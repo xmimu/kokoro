@@ -244,6 +244,16 @@ impl EngineRenderer {
                     self.push_garbage(Garbage::Effect(effect));
                 }
             }
+            AudioCommand::SetBusEffectParam {
+                bus,
+                effect,
+                param,
+                value,
+            } => {
+                let _ = self
+                    .mixer
+                    .set_effect_param(bus, effect.as_str(), param.as_str(), value);
+            }
             AudioCommand::SetListener { listener } => {
                 self.listener = listener;
             }

@@ -41,8 +41,12 @@ func _ready() -> void:
 
 	# Bus effects.
 	manager.add_limiter_effect("Master", 0.95)
+	manager.add_compressor_effect("Master", -14.0, 3.0, 8.0, 150.0)
 	manager.add_lowpass_effect("SFX", 7000.0, 0.7)
+	manager.add_reverb_effect("SFX", 0.45, 0.6, 0.18, 1.0, 1.0)
 	manager.add_delay_effect("Music", 160.0, 0.2, 0.12)
+	manager.add_chorus_effect("Music", 0.4, 3.0, 14.0, 0.2)
+	manager.set_bus_effect_param("Music", "delay", "mix", 0.15)
 
 	# Camera + listener.
 	camera = Camera3D.new()

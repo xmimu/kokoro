@@ -195,13 +195,19 @@ AudioManager.set_bus_mute("Music", true)
 AudioManager.set_bus_solo("SFX", true)
 
 AudioManager.add_limiter_effect("Master", 0.95)
+AudioManager.add_compressor_effect("Master", -14.0, 3.0, 8.0, 150.0)
 AudioManager.add_lowpass_effect("SFX", 6000.0, 0.7)
 AudioManager.add_highpass_effect("Voice", 120.0, 0.7)
+AudioManager.add_reverb_effect("SFX", 0.45, 0.6, 0.18, 1.0, 1.0)
 AudioManager.add_delay_effect("Music", 160.0, 0.2, 0.12)
+AudioManager.add_chorus_effect("Music", 0.4, 3.0, 14.0, 0.2)
 AudioManager.add_gain_effect("UI", 0.8)
+
+# Runtime parameter automation (for example, change delay mix while playing)
+AudioManager.set_bus_effect_param("Music", "delay", "mix", 0.15)
 ```
 
-Bus 名称未注册时会自动创建（以 Master 为父 Bus）。
+Bus 名称未注册时会自动创建（以 Master 为父 Bus）。`set_bus_effect_param` 的效果名与参数名对应 `AudioEffect::name` / `set_param`（见 [docs/API.md](API.md) 的 DSP 表）。
 
 #### 3D 空间
 
@@ -278,7 +284,7 @@ func _on_shoot() -> void:
 `main.gd` 在 `_ready()` 中：
 
 - 用 GDScript 创建 `Music.Loop`、`SFX.Shoot`（2 个 Clip 随机）、`SFX.Footstep`、`SFX.Spatial` 四个事件并 `add_event`；
-- 给 Master 加 Limiter、SFX 加 Lowpass、Music 加 Delay；
+- 给 Master 加 Limiter + Compressor、SFX 加 Lowpass + Reverb、Music 加 Delay + Chorus，并演示运行时 `set_bus_effect_param`；
 - 创建 Camera3D + `KokoroAudioListener3D`、一个环绕移动的 `KokoroAudioEmitter3D`；
 - 创建 HUD Label 显示统计；
 - 开始播放 Music 循环。

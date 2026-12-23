@@ -9,7 +9,7 @@ use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
 use kokoro_types::{AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 
-use crate::command::{AudioCommand, PlayOptions};
+use crate::command::{AudioCommand, PlayOptions, ShortName};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, SelectionMode};
@@ -405,6 +405,55 @@ impl EngineControl {
         }
         effect.prepare(&self.inner.config.audio);
         self.send(AudioCommand::AddBusEffect { bus, effect })
+    }
+
+    /// Updates a parameter of a bus effect at runtime.
+    ///
+    /// `effect_name` and `param_name` match [`kokoro_dsp::AudioEffect::name`]
+    /// and [`kokoro_dsp::AudioEffect::set_param`]. Names are limited to 32
+    /// bytes. Unknown effect/parameter names are ignored on the audio thread;
+    /// the bus must exist on the control side.
+    pub fn set_bus_effect_param(
+        &self,
+        bus: BusId,
+        effect_name: &str,
+        param_name: &str,
+        value: f32,
+    ) -> EngineResult<()> {
+        if !value.is_finite() {
+            return Err(EngineError::InvalidValue(
+                "effect parameter value must be finite",
+            ));
+        }
+        if !self.lock_state().buses.contains_key(&bus) {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        let Some(effect) = ShortName::new(effect_name) else {
+            return Err(EngineError::InvalidValue(
+                "effect name must be 1..=32 bytes",
+            ));
+        };
+        let Some(param) = ShortName::new(param_name) else {
+            return Err(EngineError::InvalidValue(
+                "parameter name must be 1..=32 bytes",
+            ));
+        };
+        self.send(AudioCommand::SetBusEffectParam {
+            bus,
+            effect,
+            param,
+            value,
+        })
+    }
+
+    /// Convenience helper to update a master bus effect parameter.
+    pub fn set_master_effect_param(
+        &self,
+        effect_name: &str,
+        param_name: &str,
+        value: f32,
+    ) -> EngineResult<()> {
+        self.set_bus_effect_param(BusId::MASTER, effect_name, param_name, value)
     }
 
     /// Convenience helper to set the master bus volume.

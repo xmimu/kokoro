@@ -157,8 +157,21 @@ Rust audio middleware with a Godot 4 adapter).
   - `--mode steady`: single configuration with `--spatial` / `--effects` options.
 - `docs/BENCHMARKS.md`: environment, full matrix table, churn and 10-minute
   long-run results, interpretation and limitations.
-- 4 unit tests for the stress tool (timing percentiles/mean, CLI parsing); total
-  workspace tests: 48 passed.
+- 4 unit tests for the stress tool (timing percentiles/mean, CLI parsing).
+- 0.2 stage 1: runtime effect parameters and new DSP effects:
+  - `AudioCommand::SetBusEffectParam` with fixed-size inline names;
+    `EngineControl::set_bus_effect_param` / `set_master_effect_param` with
+    validation (unknown bus, non-finite value, empty/too-long names).
+  - New effects: `Compressor` (stereo-linked feed-forward, soft knee, smoothed
+    makeup), `Reverb` (Freeverb-style 8 combs + 4 allpasses per channel),
+    `Chorus` (stereo modulated delay, smoothed parameters, feedback).
+  - Godot `KokoroAudioManager`: `add_compressor_effect`,
+    `add_reverb_effect`, `add_chorus_effect`, `set_bus_effect_param`; demo
+    uses the new effects and runtime parameter update.
+  - 13 new tests (10 DSP + 3 engine integration/validation); total workspace
+    tests: 61 passed.
+  - C ABI still covers only 0.1 functionality (effect add/param not exposed
+    yet).
 - Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =

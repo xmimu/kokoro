@@ -2,8 +2,8 @@ use std::f32::consts::PI;
 use std::sync::Arc;
 
 use kokoro_engine::{
-    ClipDefinition, ConcurrencyMode, EngineConfig, EngineControl, EngineRenderer, EventDefinition,
-    LoopMode, PlayOptions, SelectionMode, create_engine,
+    ClipDefinition, ConcurrencyMode, EngineConfig, EngineControl, EngineError, EngineRenderer,
+    EventDefinition, LoopMode, PlayOptions, SelectionMode, create_engine,
 };
 use kokoro_spatial::{AttenuationModel, Listener, SpatialConfig};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
@@ -491,4 +491,111 @@ fn renderer_splits_large_callbacks_deterministically() {
     // is deterministic because event randomization is seeded identically.
     assert_eq!(control_a.sample_position(), 2_000);
     assert_eq!(control_b.sample_position(), 2_000);
+}
+
+#[test]
+fn runtime_bus_effect_param_updates_output() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(1.0, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.DC", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+    control
+        .add_bus_effect(BusId::MASTER, Box::new(kokoro_dsp::Gain::new(1.0)))
+        .unwrap();
+    control.play_event("SFX.DC").unwrap();
+
+    let out = render(&mut renderer, 64);
+    assert!((out.sample(0, 32) - 1.0).abs() < 0.05);
+
+    control
+        .set_bus_effect_param(BusId::MASTER, "gain", "gain", 0.25)
+        .unwrap();
+    // Gain smoothing is 5 ms (240 frames at 48 kHz); let it settle.
+    let _ = render(&mut renderer, 512);
+    let out = render(&mut renderer, 64);
+    assert!(
+        (out.sample(0, 32) - 0.25).abs() < 0.01,
+        "got {}",
+        out.sample(0, 32)
+    );
+
+    // Unknown effect/parameter names are ignored without stopping the audio.
+    control
+        .set_bus_effect_param(BusId::MASTER, "missing-effect", "gain", 0.0)
+        .unwrap();
+    let _ = render(&mut renderer, 64);
+    let out = render(&mut renderer, 64);
+    assert!((out.sample(0, 32) - 0.25).abs() < 0.01);
+}
+
+#[test]
+fn runtime_effect_param_input_validation() {
+    let (control, _renderer) = create_engine(config(4)).unwrap();
+    assert!(matches!(
+        control.set_bus_effect_param(BusId(99), "gain", "gain", 0.5),
+        Err(EngineError::BusNotFound(_))
+    ));
+    assert!(matches!(
+        control.set_bus_effect_param(BusId::MASTER, "gain", "gain", f32::NAN),
+        Err(EngineError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        control.set_bus_effect_param(BusId::MASTER, "", "gain", 0.5),
+        Err(EngineError::InvalidValue(_))
+    ));
+    let long_name = "x".repeat(33);
+    assert!(matches!(
+        control.set_bus_effect_param(BusId::MASTER, &long_name, "gain", 0.5),
+        Err(EngineError::InvalidValue(_))
+    ));
+    control
+        .set_bus_effect_param(BusId::MASTER, "gain", "gain", 0.5)
+        .unwrap();
+    control
+        .set_master_effect_param("gain", "gain", 0.75)
+        .unwrap();
+}
+
+#[test]
+fn new_effects_integrate_with_mixer() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(0.5, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.DC", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+    control
+        .add_bus_effect(
+            BusId::MASTER,
+            Box::new(kokoro_dsp::Compressor::new(-12.0, 4.0, 5.0, 100.0)),
+        )
+        .unwrap();
+    control
+        .add_bus_effect(
+            BusId::MASTER,
+            Box::new(kokoro_dsp::Reverb::new(0.5, 0.5, 0.2)),
+        )
+        .unwrap();
+    control
+        .add_bus_effect(
+            BusId::MASTER,
+            Box::new(kokoro_dsp::Chorus::new(0.5, 2.0, 10.0, 0.3)),
+        )
+        .unwrap();
+    control.play_event("SFX.DC").unwrap();
+    let out = render(&mut renderer, 512);
+    assert!(out.peak() > 0.01);
+    assert!(out.samples().iter().all(|s| s.is_finite()));
 }

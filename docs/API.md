@@ -261,6 +261,8 @@ impl EventDefinition {
 | `set_bus_mute(bus, muted) -> Result<(), EngineError>` | 静音/取消静音 |
 | `set_bus_solo(bus, solo) -> Result<(), EngineError>` | Solo/取消 Solo |
 | `add_bus_effect(bus, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 自动 `prepare` 后加入效果链 |
+| `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 运行时修改 Bus 效果器参数（名称 1..=32 字节，值需有限；未知效果/参数在音频线程被忽略；总线不存在返回 `BusNotFound`） |
+| `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 
 #### 空间
@@ -339,6 +341,9 @@ pub trait AudioEffect: Send {
 | `Biquad` | `Biquad::low_pass(freq, q)` / `Biquad::high_pass(freq, q)` / `Biquad::new(FilterKind, freq, q)` | `"frequency"`, `"q"` |
 | `Delay` | `Delay::new(delay_ms, feedback, mix)` / `Delay::with_max_delay(..., max_delay_ms)` | `"delay_ms"`, `"feedback"`, `"mix"` |
 | `Limiter` | `Limiter::new(threshold)` / `Limiter::with_release(threshold, release_ms)` | `"threshold"`, `"release_ms"` |
+| `Compressor` | `Compressor::new(threshold_db, ratio, attack_ms, release_ms)` / `.with_makeup_db(db)` / `.with_knee_db(db)` | `"threshold_db"`, `"ratio"`, `"attack_ms"`, `"release_ms"`, `"makeup_db"`, `"knee_db"` |
+| `Reverb` | `Reverb::new(room_size, damping, wet)` / `.with_dry(dry)` / `.with_width(width)` | `"room_size"`, `"damping"`, `"wet"`, `"dry"`, `"width"` |
+| `Chorus` | `Chorus::new(rate_hz, depth_ms, delay_ms, mix)` / `.with_feedback(fb)` | `"rate_hz"`, `"depth_ms"`, `"delay_ms"`, `"mix"`, `"feedback"` |
 
 其它：
 
@@ -657,6 +662,10 @@ Features：
 | `add_highpass_effect(bus, frequency, q)` | void | 添加高通 |
 | `add_delay_effect(bus, delay_ms, feedback, mix)` | void | 添加 Delay |
 | `add_limiter_effect(bus, threshold)` | void | 添加 Limiter |
+| `add_compressor_effect(bus, threshold_db, ratio, attack_ms, release_ms)` | void | 添加 Compressor |
+| `add_reverb_effect(bus, room_size, damping, wet, dry, width)` | void | 添加 Reverb |
+| `add_chorus_effect(bus, rate_hz, depth_ms, delay_ms, mix)` | void | 添加 Chorus |
+| `set_bus_effect_param(bus, effect_name, param_name, value)` | void | 运行时修改 Bus 效果器参数（效果名如 `"gain"` / `"lowpass"` / `"delay"` / `"compressor"` / `"reverb"` / `"chorus"`） |
 
 导出属性：`events: Array[AudioEvent]`、`banks: Array[AudioBank]`。
 

@@ -56,7 +56,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Commonly used types and functions.
 pub mod prelude {
     pub use crate::assets::{AssetManager, AudioAsset, AudioMetadata};
-    pub use crate::dsp::{AudioEffect, Biquad, Delay, EffectChain, FilterKind, Gain, Limiter, Pan};
+    pub use crate::dsp::{
+        AudioEffect, Biquad, Chorus, Compressor, Delay, EffectChain, FilterKind, Gain, Limiter,
+        Pan, Reverb,
+    };
     pub use crate::engine::{
         ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl,
         EngineError, EngineRenderer, EngineStats, EventDefinition, LoopMode, PlayOptions,

@@ -14,7 +14,7 @@
 | 版本 | 代号 | 主题 | 状态 |
 | --- | --- | --- | --- |
 | 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（剩余人工听感） |
-| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 未开始 |
+| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 进行中（第一阶段完成） |
 | 0.3.0 | Spatial & Music | 高级空间音频 / 交互式音乐 | 未开始 |
 | 0.4.0 | Authoring Data | AudioEvent / AudioBank / 编译管线 | 未开始 |
 | 0.5.0 | Godot Editor Plugin | 编辑器面板 / Profiler / Preview | 未开始 |
@@ -92,6 +92,18 @@
 ## 0.2.0 — Advanced Runtime
 
 **目标**：达到可上线游戏所需的动态音频能力与流式资源。
+
+### 当前进度（2026-12-23，第一阶段）
+
+已完成（本地提交）：
+
+- 运行时 Bus 效果器参数命令：`AudioCommand::SetBusEffectParam`、`EngineControl::set_bus_effect_param` / `set_master_effect_param`（固定 32 字节内联名称，音频线程不分配/释放堆字符串）。
+- 新 DSP 效果器：`Compressor`（软拐点立体声联动压缩）、`Reverb`（Freeverb 风格 8 Comb + 4 Allpass 每声道）、`Chorus`（立体声调制延迟），全部支持运行时参数。
+- Godot 便捷方法：`add_compressor_effect` / `add_reverb_effect` / `add_chorus_effect` / `set_bus_effect_param`，Demo 已使用并冒烟通过。
+- 测试：workspace 由 48 增至 61 tests，全部通过。
+- 尚未同步：C ABI 仍只覆盖 0.1 能力。
+
+待开始：Streaming / RTPC / State / Switch / Send / Return / Snapshot / Scheduler / 每 Voice 效果链 / 重采样改进 / 0.2 压测扩展 / Godot Demo 覆盖。
 
 ### 计划范围
 

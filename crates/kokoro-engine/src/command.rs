@@ -79,6 +79,35 @@ impl PlayOptions {
     }
 }
 
+const SHORT_NAME_MAX: usize = 32;
+
+/// Fixed-size inline UTF-8 name used in commands so the audio thread never
+/// frees heap strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShortName {
+    bytes: [u8; SHORT_NAME_MAX],
+    len: u8,
+}
+
+impl ShortName {
+    pub(crate) fn new(value: &str) -> Option<Self> {
+        let bytes = value.as_bytes();
+        if bytes.is_empty() || bytes.len() > SHORT_NAME_MAX {
+            return None;
+        }
+        let mut buffer = [0_u8; SHORT_NAME_MAX];
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            bytes: buffer,
+            len: bytes.len() as u8,
+        })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
 /// Commands sent from the control thread to the audio thread.
 ///
 /// Every variant is fixed-size or carries `Arc`/`Box` ownership, so the command
@@ -132,6 +161,12 @@ pub(crate) enum AudioCommand {
     AddBusEffect {
         bus: BusId,
         effect: Box<dyn AudioEffect>,
+    },
+    SetBusEffectParam {
+        bus: BusId,
+        effect: ShortName,
+        param: ShortName,
+        value: f32,
     },
     SetListener {
         listener: Listener,

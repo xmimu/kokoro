@@ -437,6 +437,9 @@ pub trait AudioEffect: Send {
 | `Biquad` | RBJ 二阶滤波器：`FilterKind::LowPass` / `HighPass`，TDF-II，每声道独立状态。 |
 | `Delay` | 反馈延迟线，`delay_ms` / `feedback` / `mix`；环形缓冲在 `prepare` 分配，`max_delay_ms` 默认 2000ms。 |
 | `Limiter` | 瞬时 attack + 指数 release 的峰值限幅器，保证幅度不超过 threshold；用作 Master 安全限幅。 |
+| `Compressor` | 立体声联动前馈压缩器，参数 `threshold_db` / `ratio` / `attack_ms` / `release_ms` / `makeup_db` / `knee_db`；dB 域 one-pole 包络，makeup 平滑。 |
+| `Reverb` | Freeverb 风格混响（每声道 8 Comb + 4 Allpass，左右延迟微差），参数 `room_size` / `damping` / `wet` / `dry` / `width`；缓冲在 `prepare` 分配。 |
+| `Chorus` | 立体声调制延迟合唱（右声道 LFO 相差 90°），参数 `rate_hz` / `depth_ms` / `delay_ms` / `mix` / `feedback`；参数平滑，环形缓冲在 `prepare` 分配。 |
 
 `EffectChain` 按插入顺序处理，预留容量 `max_effects_per_bus`；`push` 满时返回 `Err(effect)` 以便归还 garbage 队列。
 
@@ -453,12 +456,13 @@ for frame in 0..frames { let g = gain.next(); ... }
 - 新目标从**当前插值值**开始，避免中途打断产生跳变。
 - 多声道时每帧调用一次 `next()`，同一帧的所有声道共享同一个值。
 
-### 7.4 0.1 边界
+### 7.4 当前边界（0.1 / 0.2 第一阶段）
 
+- 支持运行时通过 `EngineControl::set_bus_effect_param` / `AudioCommand::SetBusEffectParam` 修改 Bus 效果器参数；名称使用固定 32 字节内联 `ShortName`，音频线程不分配/释放堆字符串。
 - 不支持每 Voice 效果链。
-- 不支持在运行时通过命令修改某个效果器参数（`EffectChain::set_effect_param` 已存在，但 Engine 0.1 未暴露命令；效果器参数在创建时配置）。
 - 不支持效果器移除（避免音频线程 drop）。
 - 没有动态 DSP Graph；Master/Bus 的 Effect Chain 是固定顺序。
+- 暂无 RTPC/参数自动化曲线与效果器旁路开关（0.2 后续）。
 
 ---
 
@@ -653,7 +657,7 @@ kokoro/
 ├── LICENSE / README.md / CHANGELOG.md
 ├── crates/
 │   ├── kokoro-types/src/lib.rs
-│   ├── kokoro-dsp/src/{lib,effect,smoothed,gain,pan,biquad,delay,limiter}.rs
+│   ├── kokoro-dsp/src/{lib,effect,smoothed,gain,pan,biquad,delay,limiter,compressor,reverb,chorus}.rs
 │   ├── kokoro-decoder/src/lib.rs + tests/testdata.rs
 │   ├── kokoro-assets/src/lib.rs
 │   ├── kokoro-spatial/src/lib.rs

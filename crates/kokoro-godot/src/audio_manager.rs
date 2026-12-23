@@ -1,6 +1,6 @@
 use godot::classes::{AudioServer, AudioStream, AudioStreamPlayer, FileAccess, Node};
 use godot::prelude::*;
-use kokoro_dsp::{Biquad, Delay, Gain, Limiter};
+use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl,
     EventDefinition, LoopMode, PlayOptions, SelectionMode, SpatialSettings, create_engine,
@@ -385,6 +385,89 @@ impl KokoroAudioManager {
     fn add_limiter_effect(&self, bus: GString, threshold: f32) {
         let name = bus.to_string();
         self.add_effect(&name, Box::new(Limiter::new(threshold)));
+    }
+
+    /// Adds a stereo-linked compressor to a bus.
+    #[func]
+    fn add_compressor_effect(
+        &self,
+        bus: GString,
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+    ) {
+        let name = bus.to_string();
+        self.add_effect(
+            &name,
+            Box::new(Compressor::new(threshold_db, ratio, attack_ms, release_ms)),
+        );
+    }
+
+    /// Adds a Freeverb-style reverb to a bus.
+    #[func]
+    fn add_reverb_effect(
+        &self,
+        bus: GString,
+        room_size: f32,
+        damping: f32,
+        wet: f32,
+        dry: f32,
+        width: f32,
+    ) {
+        let name = bus.to_string();
+        self.add_effect(
+            &name,
+            Box::new(
+                Reverb::new(room_size, damping, wet)
+                    .with_dry(dry)
+                    .with_width(width),
+            ),
+        );
+    }
+
+    /// Adds a modulated-delay chorus to a bus.
+    #[func]
+    fn add_chorus_effect(
+        &self,
+        bus: GString,
+        rate_hz: f32,
+        depth_ms: f32,
+        delay_ms: f32,
+        mix: f32,
+    ) {
+        let name = bus.to_string();
+        self.add_effect(
+            &name,
+            Box::new(Chorus::new(rate_hz, depth_ms, delay_ms, mix)),
+        );
+    }
+
+    /// Updates a parameter of an effect on a bus at runtime.
+    ///
+    /// `effect_name` matches `AudioEffect::name` (`"gain"`, `"lowpass"`,
+    /// `"compressor"`, `"reverb"`, `"chorus"`, ...).
+    #[func]
+    fn set_bus_effect_param(
+        &self,
+        bus: GString,
+        effect_name: GString,
+        param_name: GString,
+        value: f32,
+    ) {
+        let name = bus.to_string();
+        let bus_id = self.ensure_bus(&name);
+        let Some(control) = &self.control else {
+            return;
+        };
+        if let Err(err) = control.set_bus_effect_param(
+            bus_id,
+            &effect_name.to_string(),
+            &param_name.to_string(),
+            value,
+        ) {
+            godot_error!("Kokoro: set_bus_effect_param('{name}') failed: {err}");
+        }
     }
 
     /// Registers a single [`AudioEvent`] immediately. Useful when events are
