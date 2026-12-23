@@ -13,14 +13,14 @@
 
 | 版本 | 代号 | 主题 | 状态 |
 | --- | --- | --- | --- |
-| 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（压测待补） |
+| 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（剩余导出验证/听感） |
 | 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 未开始 |
 | 0.3.0 | Spatial & Music | 高级空间音频 / 交互式音乐 | 未开始 |
 | 0.4.0 | Authoring Data | AudioEvent / AudioBank / 编译管线 | 未开始 |
 | 0.5.0 | Godot Editor Plugin | 编辑器面板 / Profiler / Preview | 未开始 |
 | 1.0.0 | Production Ready | 稳定性 / 跨平台 / 文档 / 发布 | 未开始 |
 
-> **0.1.0 状态**：全部核心功能与自动化测试已完成；已在 Godot 4.7.2（headless + CoreAudio）与 CPAL/CoreAudio 实机完成冒烟验证；剩余长时压力测试、Godot 导出包验证与人工听感确认（见 `docs/PROGRESS.md`）。
+> **0.1.0 状态**：全部核心功能与自动化测试已完成；已在 Godot 4.7.2（headless + CoreAudio）与 CPAL/CoreAudio 实机完成冒烟验证；压力测试与性能基线已完成（见 `docs/BENCHMARKS.md`）；剩余 Godot 导出包验证与人工听感确认（见 `docs/PROGRESS.md`）。
 
 ---
 
@@ -57,17 +57,18 @@
 | C ABI + 头文件 | 已完成 | `crates/kokoro-ffi/include/kokoro.h`；`ffi_end_to_end_offline` |
 | Godot 4.5+ GDExtension | 已完成 | `cargo build` 产出 6.4 MB cdylib；Godot 4.7.2 `--import` + 两种音频驱动 smoke test PASS |
 | Godot Demo 工程与 GDScript API | 已完成 | `examples/godot-demo/` 在 Godot 4.7.2 实机冒烟 PASS；内置 `--smoke-test` |
-| 文档体系 | 已完成 | README + docs/6 篇 + CHANGELOG |
+| 压力测试与性能基线 | 已完成 | `examples/stress-test` + `docs/BENCHMARKS.md`；48 组矩阵、60s churn、10min long 全部 PASS |
+| 文档体系 | 已完成 | README + docs/7 篇 + CHANGELOG |
 
 ### 0.1.0 验收标准（Release Criteria）
 
-- [x] `cargo test --workspace` 全部通过（44 tests）
+- [x] `cargo test --workspace` 全部通过（48 tests）
 - [x] `cargo check --workspace --all-targets` 无 warning / error
 - [x] `cargo run -p offline-render` 生成有效 WAV（峰值受 Limiter 限制 ≤ 0.95，时钟推进正确）
 - [x] `cargo build -p kokoro-godot` 成功生成动态库
 - [x] Godot 4.7.2 中扩展加载与 headless / CoreAudio 冒烟测试通过（手动交互验收仍建议执行）
 - [x] 在真实 CoreAudio 设备上运行 `standalone-player`（192000 Hz / 2ch，1.2s 播放完成；音质听感建议人工确认）
-- [ ] 基础压力测试：100 / 256 / 512 Voice 长时间运行无异常（脚本化测试待补）
+- [x] 基础压力测试与性能基线：48 组矩阵、60s 高频 churn、10min 长时运行全部 PASS（见 `docs/BENCHMARKS.md`）
 
 ### 0.1.0 明确延后项
 
@@ -130,15 +131,15 @@
    - Effect 尾音处理与重启
 
 7. **稳定性与压力**
-   - 自动化压力测试（100/256/512 Voice、长时间、高频 Play/Stop）
+   - 将 `examples/stress-test` 扩展到 0.2 新功能（Streaming / RTPC / Snapshot / 动态效果器）
    - 真实设备 CPAL 冒烟与设备切换错误处理
-   - Godot 实机验收与导出包验证
+   - Godot 导出包验证
 
 ### 0.2.0 验收标准
 
 - Streaming 播放 10 分钟无明显断音，内存占用受预算控制
 - RTPC 实时驱动音量/音高/滤波无 Click
-- 512 Voice 管理 + 基础混音压力测试通过
+- Streaming / RTPC / Snapshot 在压力测试下稳定，512 Voice 基础混音基准不回退
 - Godot Demo 覆盖 Streaming、RTPC、Snapshot 演示
 - 所有公开 API 有 rustdoc，CHANGELOG 更新
 
@@ -213,11 +214,11 @@
 
 ## 里程碑时间估算（单人参考）
 
-原始计划为 8 周交付 0.1。当前开发已把 0.1 的核心功能与测试完成；剩余工作主要是实机验收与压力测试：
+原始计划为 8 周交付 0.1。当前开发已把 0.1 的核心功能、自动化测试、Godot/CPAL 实机冒烟与压力测试基线完成；剩余工作主要是导出包验证、人工听感确认与后续版本开发：
 
 | 阶段 | 内容 | 参考时间 |
 | --- | --- | --- |
-| 0.1 收尾 | Godot 实机验收、CPAL 听感验收、压力测试、问题修复 | 1–2 周 |
+| 0.1 收尾 | Godot 导出包验证、人工听感确认、问题修复 | 2–4 天 |
 | 0.2 | Streaming / RTPC / State / Switch / Snapshot / Scheduler | 6–10 周 |
 | 0.3 | 高级空间 + 交互式音乐 | 4–8 周 |
 | 0.4 | Bank 编译与 Authoring 数据 | 4–6 周 |

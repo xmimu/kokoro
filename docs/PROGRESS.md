@@ -1,9 +1,9 @@
 # Kokoro 开发进度（Progress Snapshot）
 
 > **快照时间**：2026-12-23  
-> **当前版本**：`0.1.0`（Core Runtime，功能、自动化测试与 Godot / CPAL 实机冒烟均已完成；剩余压力测试与听感确认）  
-> **代码规模**：40 个 Rust 源文件，约 8,600 行（含测试与示例）  
-> **自动化测试**：`44 passed / 0 failed`（`cargo test --workspace`）
+> **当前版本**：`0.1.0`（Core Runtime，功能、自动化测试、Godot/CPAL 实机冒烟、压力测试与性能基线均已完成；剩余导出包验证与人工听感确认）  
+> **代码规模**：41 个 Rust 源文件，约 10,300 行（含测试与示例）  
+> **自动化测试**：`48 passed / 0 failed`（`cargo test --workspace`）
 
 ---
 
@@ -12,17 +12,17 @@
 本轮从空目录搭建了完整的 Kokoro 工作区，并完成了 0.1 阶段几乎所有工程内容：
 
 - 11 个 Cargo crate（10 个核心/适配 crate + 1 个门面 crate）
-- 2 个 Rust 示例程序（离线渲染、CPAL 独立播放）
+- 3 个 Rust 示例程序（离线渲染、CPAL 独立播放、压力测试）
 - 1 个 Godot 4.5+ Demo 工程与 GDExtension 构建脚本（已在 Godot 4.7.2 实测）
 - 4 个测试音频 fixture（WAV / OGG / FLAC / 立体声 WAV）
-- 完整的文档体系（README + 6 篇 docs + CHANGELOG）
-- 44 个自动化测试，覆盖 DSP、解码、资源、Mixer、引擎线程模型、空间音频、FFI
+- 完整的文档体系（README + 7 篇 docs + CHANGELOG）
+- 48 个自动化测试，覆盖 DSP、解码、资源、Mixer、引擎线程模型、空间音频、FFI、压力测试工具
 
 ### 本轮实测命令与结果
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 通过：44 passed，0 failed |
+| `cargo test --workspace` | 通过：48 passed，0 failed |
 | `cargo check --workspace --all-targets` | 通过，无 warning / error |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，0 warning |
 | `cargo run -p offline-render -- /tmp/kokoro_offline.wav` | 成功：加载 44.1 kHz WAV → 重采样 48 kHz；渲染 240,000 帧（5.0 s）；输出 WAV 峰值 0.950（Limiter 生效）；`peak_voices=5`、`total_plays=15`、`dropped_commands=0` |
@@ -33,7 +33,10 @@
 | Godot 4.7.2 `--headless -- --smoke-test`（Dummy 音频） | 成功：44100 Hz，`[SMOKE] RESULT: PASS`，音频时钟推进到 32768 帧，3 个事件播放、峰值 0.458 |
 | Godot 4.7.2 `--display-driver headless --audio-driver CoreAudio -- --smoke-test` | 成功：自动匹配设备 192000 Hz / 2ch，`[SMOKE] RESULT: PASS`，时钟 147456 帧（0.768s），峰值 0.454，无 ObjectDB 泄漏警告 |
 | `cargo run -p standalone-player`（CPAL / CoreAudio） | 成功：设备格式 192000 Hz / 2ch，播放约 1.2s，`sample_position=230912`、`peak_voices=2`、`completed_voices=2`、`master_peak=0.714`、`dropped_commands=0` |
-| 100/256/512 Voice 长时压力测试 | 待办：脚本化压测列入 0.1 收尾 |
+| `cargo run --release -p stress-test -- --mode matrix --markdown` | 通过：Voice × Block × 采样率 48 组全部 PASS；最紧 512 Voice / 192 kHz / Block 64：平均 121.1 µs、p99 143.1 µs、预算 333.3 µs、Load 36.3%、RTF 2.75× |
+| `cargo run --release -p stress-test -- --mode churn ... --seconds 60` | 通过：180,000 次播放/停止，RTF 43.07×，`dropped_commands=0`，RSS +0.1 MB，结束后 `active_voices=0` |
+| `cargo run --release -p stress-test -- --mode long --minutes 10` | 通过：600 秒音频/112,500 Block，RTF 21.70×，598 次 Voice 替换，RSS 7.0→7.2 MB（+0.2 MB），前后半段均值 +0.0 MB |
+| `cargo run --release -p stress-test -- --mode steady ... --spatial / --effects` | 通过：256 Voice 抽检，RTF 19.37× / 21.30×，Load 5.2% / 4.7% |
 
 ---
 
@@ -76,7 +79,7 @@
 | Week 5 | DSP | 已完成（范围收敛） | `AudioEffect`、Gain、Pan、Biquad LP/HP、Delay、Limiter、参数平滑、EffectChain 完成；Reverb/Compressor/Chorus 延后 0.2 |
 | Week 6 | Event System | 已完成（核心） | EventDefinition、随机/加权随机、Event 实例（1:1 Voice）、并发、优先级、Voice Stealing 完成；Layered/Container 延后 0.2 |
 | Week 7 | Spatial Audio | 已完成（基础） | Emitter/Listener、距离衰减、声像、移动声源完成；Doppler 数学已测试但未接入；HRTF/Occlusion 延后 0.3 |
-| Week 8 | 整合、测试、性能分析 | 部分完成 | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行已完成；长时压测与 Godot 导出包验证待补 |
+| Week 8 | 整合、测试、性能分析 | 已完成（导出验证待补） | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行 + 48 组矩阵/高频 churn/10 分钟长时压测已完成；Godot 导出包验证待补 |
 
 ---
 
@@ -94,7 +97,8 @@
 | `kokoro-backend` | 1 | 离线渲染 + WAV 往返 + `render_offline_to_wav` |
 | `kokoro-ffi` | 1 | `KokoroEngine` C ABI 端到端离线播放与统计 |
 | `kokoro` doctest | 1 | 门面 crate 文档示例编译 |
-| **合计** | **44** | 全部通过 |
+| `stress-test` 单元测试 | 4 | TimingStats 分位数/均值/极值、CLI 解析与默认值校验 |
+| **合计** | **48** | 全部通过 |
 
 ---
 
@@ -117,13 +121,20 @@
    - Godot 4.7 在立即退出且全局 Playback 仍活跃时会报告 1 个泄漏实例（AudioStreamPlayback 释放竞态）。
    - 已添加 `AudioManager.shutdown()` 并在 Demo 冒烟测试中停止流后等待 0.1s 再退出，警告消失；正常退出时由 `_exit_tree` 自动调用停止逻辑。
 
+### 已完成压力测试与性能基线（2026-12-23）
+
+工具：`examples/stress-test`；完整数据与分析见 [docs/BENCHMARKS.md](BENCHMARKS.md)。
+
+- 矩阵：100/256/512 Voice × Block 64/128/256/512 × 44.1k/48k/192k 共 48 组全部 PASS；无丢命令/抢占/拒绝，时钟与 drain 不变量通过。
+- 最紧配置 512 Voice / 192 kHz / Block 64：RTF 2.75×，平均 121.1 µs，p99 143.1 µs，实时预算 333.3 µs，Load 36.3%。
+- 高频 churn（60 秒音频、18 万次 Voice 生命周期）：RTF 43.07×，RSS +0.1 MB，`dropped_commands=0`。
+- 长时（10 分钟音频、256 Voice、每秒替换 1 个 Voice）：RTF 21.70×，RSS +0.2 MB，前后半段均值 +0.0 MB，无泄漏趋势。
+- 空间化与效果器抽检：256 Voice 下 Load 5.2% / 4.7%，均远低于实时预算。
+- 结论：当前未发现必须优化的瓶颈；Voice 线性扫描暂不优化，保留为 0.2 可选改进。
+
 ### 仍需补充
 
-1. **压力测试与性能基线**
-   - 100 / 256 / 512 Voice、Block 64/128/256/512、44.1k/48k/192k
-   - 高频 Play/Stop 持续 1 分钟检查 `active_voices` 回落与无泄漏
-   - 长时运行 10 分钟以上内存稳定性
-2. **Godot 导出包验证**
+1. **Godot 导出包验证**
    - 安装导出模板后导出桌面平台，确认 PCK 中包含音频原文件（`Export -> Resources -> Filters to export non-resource files`）
    - 验证导出后 GDExtension 加载与播放
 3. **听感确认**
@@ -137,15 +148,14 @@
 
 ## 6. 下一步（建议顺序）
 
-1. 补充压力测试与基准（Voice 数量、Block 大小、长时运行、高频 Play/Stop）。
-2. Godot 导出包验证（确认音频文件进入 PCK、GDExtension 正常加载）。
-3. 开始 0.2：
+1. Godot 导出包验证（确认音频文件进入 PCK、GDExtension 正常加载）。
+2. 开始 0.2：
    - Streaming + 后台解码
    - RTPC / State / Switch
    - Send / Return / Snapshot
    - 运行时效果器参数命令与 Reverb/Compressor
    - 改进重采样
-4. 0.4/0.5：Bank 编译与 Godot Editor 插件。
+3. 0.4/0.5：Bank 编译与 Godot Editor 插件。
 
 ## 7. 维护约定
 

@@ -1,0 +1,1643 @@
+use std::collections::VecDeque;
+use std::hint::black_box;
+use std::process::Command;
+use std::time::Instant;
+
+use kokoro::prelude::*;
+
+const CHANNELS: u16 = 2;
+const EVENT_NAME: &str = "Bench.Tone";
+const DRAIN_BLOCKS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Steady,
+    Churn,
+    Long,
+    Matrix,
+}
+
+#[derive(Clone, Debug)]
+struct Options {
+    mode: Mode,
+    voices: usize,
+    block_size: usize,
+    sample_rate: u32,
+    seconds: Option<f64>,
+    minutes: f64,
+    churn_per_block: usize,
+    churn_lifetime_blocks: usize,
+    warmup_seconds: f64,
+    spatial: bool,
+    effects: bool,
+    markdown: bool,
+    no_assert: bool,
+    max_rss_growth_mb: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Steady,
+            voices: 256,
+            block_size: 256,
+            sample_rate: 48_000,
+            seconds: None,
+            minutes: 10.0,
+            churn_per_block: 8,
+            churn_lifetime_blocks: 16,
+            warmup_seconds: 0.25,
+            spatial: false,
+            effects: false,
+            markdown: false,
+            no_assert: false,
+            max_rss_growth_mb: 32.0,
+        }
+    }
+}
+
+impl Options {
+    fn resolved_seconds(&self) -> f64 {
+        self.seconds.unwrap_or(match self.mode {
+            Mode::Steady => 5.0,
+            Mode::Churn => 60.0,
+            Mode::Long => self.minutes * 60.0,
+            Mode::Matrix => 2.0,
+        })
+    }
+
+    fn budget_us(&self) -> f64 {
+        self.block_size as f64 / self.sample_rate as f64 * 1_000_000.0
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print_help();
+        return;
+    }
+
+    let options = match parse_args_from(args) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("error: {err}");
+            println!();
+            print_help();
+            std::process::exit(2);
+        }
+    };
+
+    match run(&options) {
+        Ok(passed) => {
+            if !passed && !options.no_assert {
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "Kokoro stress test
+
+Usage:
+  cargo run --release -p stress-test -- [options]
+
+Options:
+  --mode <steady|churn|long|matrix>  Workload mode (default: steady)
+  --voices <n>                       Active voices / voice pool size (default: 256)
+  --block-size <n>                   Internal block size in frames (default: 256)
+  --sample-rate <hz>                 Sample rate (default: 48000)
+  --seconds <s>                      Audio seconds for steady/churn/matrix
+                                     (defaults: steady 5, churn 60, matrix 2)
+  --minutes <m>                      Audio minutes for long mode (default: 10)
+  --churn-per-block <n>              Play batch size per block in churn mode (default: 8)
+  --churn-lifetime-blocks <n>        Blocks before a churn voice is stopped (default: 16)
+  --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
+  --spatial                          Play events at fixed 3D positions
+  --effects                          Add Gain + Lowpass on the SFX bus
+  --max-rss-growth-mb <mb>           Allowed RSS growth (default: 32)
+  --markdown                         Print matrix as a Markdown table
+  --no-assert                        Print invariant failures but exit 0
+  --help                             Show this help
+
+Examples:
+  cargo run --release -p stress-test -- --mode matrix
+  cargo run --release -p stress-test -- --mode churn --seconds 60
+  cargo run --release -p stress-test -- --mode long --minutes 10
+  cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64 --sample-rate 192000
+"
+    );
+}
+
+fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
+    let mut options = Options::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--mode" => {
+                let value = next_value(&mut iter, "--mode")?;
+                options.mode = match value.as_str() {
+                    "steady" => Mode::Steady,
+                    "churn" => Mode::Churn,
+                    "long" => Mode::Long,
+                    "matrix" => Mode::Matrix,
+                    other => {
+                        return Err(format!(
+                            "unknown mode '{other}' (expected steady|churn|long|matrix)"
+                        ));
+                    }
+                };
+            }
+            "--voices" => {
+                options.voices =
+                    parse_positive_usize(&next_value(&mut iter, "--voices")?, "--voices")?;
+            }
+            "--block-size" => {
+                options.block_size =
+                    parse_positive_usize(&next_value(&mut iter, "--block-size")?, "--block-size")?;
+            }
+            "--sample-rate" => {
+                let raw = next_value(&mut iter, "--sample-rate")?;
+                options.sample_rate = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --sample-rate '{raw}'"))?;
+                if options.sample_rate < 8_000 {
+                    return Err("--sample-rate must be >= 8000".to_string());
+                }
+            }
+            "--seconds" => {
+                let raw = next_value(&mut iter, "--seconds")?;
+                let value = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --seconds '{raw}'"))?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err("--seconds must be finite and > 0".to_string());
+                }
+                options.seconds = Some(value);
+            }
+            "--minutes" => {
+                let raw = next_value(&mut iter, "--minutes")?;
+                let value = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --minutes '{raw}'"))?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err("--minutes must be finite and > 0".to_string());
+                }
+                options.minutes = value;
+            }
+            "--churn-per-block" => {
+                options.churn_per_block = parse_positive_usize(
+                    &next_value(&mut iter, "--churn-per-block")?,
+                    "--churn-per-block",
+                )?;
+            }
+            "--churn-lifetime-blocks" => {
+                options.churn_lifetime_blocks = parse_positive_usize(
+                    &next_value(&mut iter, "--churn-lifetime-blocks")?,
+                    "--churn-lifetime-blocks",
+                )?;
+            }
+            "--warmup-seconds" => {
+                let raw = next_value(&mut iter, "--warmup-seconds")?;
+                let value = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --warmup-seconds '{raw}'"))?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--warmup-seconds must be finite and >= 0".to_string());
+                }
+                options.warmup_seconds = value;
+            }
+            "--max-rss-growth-mb" => {
+                let raw = next_value(&mut iter, "--max-rss-growth-mb")?;
+                let value = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --max-rss-growth-mb '{raw}'"))?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--max-rss-growth-mb must be finite and >= 0".to_string());
+                }
+                options.max_rss_growth_mb = value;
+            }
+            "--spatial" => options.spatial = true,
+            "--effects" => options.effects = true,
+            "--markdown" => options.markdown = true,
+            "--no-assert" => options.no_assert = true,
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    Ok(options)
+}
+
+fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    let value = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {flag} '{raw}'"))?;
+    if value == 0 {
+        return Err(format!("{flag} must be > 0"));
+    }
+    Ok(value)
+}
+
+fn run(options: &Options) -> Result<bool, String> {
+    print_environment(options)?;
+
+    match options.mode {
+        Mode::Steady => {
+            let seconds = options.resolved_seconds();
+            let mut summary = run_steady(options, seconds, true, true)?;
+            print_steady_summary(options, &mut summary, "steady");
+            Ok(summary.checks.passed() || options.no_assert)
+        }
+        Mode::Churn => {
+            let seconds = options.resolved_seconds();
+            let mut summary = run_churn(options, seconds)?;
+            print_churn_summary(options, &mut summary);
+            Ok(summary.checks.passed() || options.no_assert)
+        }
+        Mode::Long => {
+            let mut summary = run_long(options, options.minutes)?;
+            print_long_summary(options, &mut summary);
+            Ok(summary.checks.passed() || options.no_assert)
+        }
+        Mode::Matrix => run_matrix(options),
+    }
+}
+
+fn print_environment(options: &Options) -> Result<(), String> {
+    println!("Kokoro stress test");
+    println!(
+        "  platform: {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    if let Some(cpu) = cpu_name() {
+        println!("  cpu: {cpu}");
+    }
+    println!(
+        "  build: {}",
+        if cfg!(debug_assertions) {
+            "debug (run with --release for meaningful numbers)"
+        } else {
+            "release"
+        }
+    );
+    println!(
+        "  defaults: {} Hz / {} ch, block {}, warmup {:.2}s",
+        options.sample_rate, CHANNELS, options.block_size, options.warmup_seconds
+    );
+    if cfg!(debug_assertions) {
+        eprintln!("warning: debug build detected; use `cargo run --release -p stress-test -- ...`");
+    }
+    Ok(())
+}
+
+fn cpu_name() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        let output = Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    for line in cpuinfo.lines() {
+        if let Some(rest) = line.strip_prefix("model name")
+            && let Some((_, value)) = rest.split_once(':')
+        {
+            let value = value.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn setup_engine(
+    options: &Options,
+    max_voices: usize,
+) -> Result<(EngineControl, EngineRenderer), String> {
+    let audio = AudioConfig {
+        sample_rate: options.sample_rate,
+        channels: CHANNELS,
+        max_block_size: options.block_size,
+    };
+    audio.validate().map_err(|err| err.to_string())?;
+
+    let max_commands = 1024usize
+        .max(max_voices.saturating_mul(4))
+        .max(options.churn_per_block.saturating_mul(4) + 64);
+    let config = EngineConfig::new(audio)
+        .with_max_voices(max_voices)
+        .with_max_buses(8)
+        .with_max_commands(max_commands);
+    let (control, renderer) = create_engine(config).map_err(|err| err.to_string())?;
+
+    let sfx = control
+        .create_bus("SFX", None)
+        .map_err(|err| format!("create SFX bus: {err}"))?;
+    if options.effects {
+        control
+            .add_bus_effect(sfx, Box::new(Gain::new(0.9)))
+            .map_err(|err| format!("add Gain: {err}"))?;
+        control
+            .add_bus_effect(sfx, Box::new(Biquad::low_pass(6_000.0, 0.7)))
+            .map_err(|err| format!("add Lowpass: {err}"))?;
+    }
+
+    // Synthesize a 1-second stereo asset in memory at the target sample rate.
+    let frames = options.sample_rate as usize;
+    let sample_rate = options.sample_rate as f32;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let t = frame as f32 / sample_rate;
+        left.push(0.02 * (std::f32::consts::TAU * 220.0 * t).sin());
+        right.push(0.02 * (std::f32::consts::TAU * 330.0 * t).sin());
+    }
+    let mut data = Vec::with_capacity(frames * CHANNELS as usize);
+    data.extend_from_slice(&left);
+    data.extend_from_slice(&right);
+    let buffer = AudioBuffer::from_planar(CHANNELS, frames, data);
+    let asset_id = control
+        .register_asset_buffer(Some("stress_tone".into()), buffer, options.sample_rate)
+        .map_err(|err| format!("register asset: {err}"))?;
+    let asset = control
+        .asset(asset_id)
+        .ok_or_else(|| "registered asset missing".to_string())?;
+
+    let mut event = EventDefinition::new(EVENT_NAME, sfx)
+        .with_clip(ClipDefinition::new(asset))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0)
+        .with_priority(128);
+    if options.spatial {
+        event = event.with_spatial(SpatialConfig {
+            min_distance: 0.5,
+            max_distance: 50.0,
+            attenuation: AttenuationModel::Linear,
+            gain: 1.0,
+        });
+    }
+    control
+        .register_event(event)
+        .map_err(|err| format!("register event: {err}"))?;
+
+    Ok((control, renderer))
+}
+
+fn play_options(options: &Options, index: usize) -> PlayOptions {
+    if !options.spatial {
+        return PlayOptions::new();
+    }
+    let angle = (index % 128) as f32 * 0.618_034;
+    PlayOptions::new().at_position([angle.cos() * 4.0, 0.0, -3.0 + angle.sin() * 2.0])
+}
+
+fn blocks_for_seconds(seconds: f64, sample_rate: u32, block_size: usize) -> usize {
+    if seconds <= 0.0 {
+        return 0;
+    }
+    ((seconds * sample_rate as f64) / block_size as f64).ceil() as usize
+}
+
+fn audio_seconds(blocks: usize, block_size: usize, sample_rate: u32) -> f64 {
+    blocks as f64 * block_size as f64 / sample_rate as f64
+}
+
+struct TimingStats {
+    samples: Option<Vec<u64>>,
+    count: u64,
+    total_ns: u64,
+    min_ns: u64,
+    max_ns: u64,
+}
+
+impl TimingStats {
+    fn new(collect_samples: bool, capacity: usize) -> Self {
+        Self {
+            samples: if collect_samples {
+                Some(Vec::with_capacity(capacity))
+            } else {
+                None
+            },
+            count: 0,
+            total_ns: 0,
+            min_ns: u64::MAX,
+            max_ns: 0,
+        }
+    }
+
+    fn record(&mut self, ns: u64) {
+        self.count += 1;
+        self.total_ns += ns;
+        self.min_ns = self.min_ns.min(ns);
+        self.max_ns = self.max_ns.max(ns);
+        if let Some(samples) = &mut self.samples {
+            samples.push(ns);
+        }
+    }
+
+    fn render_seconds(&self) -> f64 {
+        self.total_ns as f64 / 1_000_000_000.0
+    }
+
+    fn avg_us(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.total_ns as f64 / self.count as f64 / 1_000.0
+        }
+    }
+
+    fn min_us(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.min_ns as f64 / 1_000.0
+        }
+    }
+
+    fn max_us(&self) -> f64 {
+        self.max_ns as f64 / 1_000.0
+    }
+
+    fn percentiles_us(&mut self) -> Option<(f64, f64, f64)> {
+        let samples = self.samples.as_mut()?;
+        if samples.is_empty() {
+            return Some((0.0, 0.0, 0.0));
+        }
+        samples.sort_unstable();
+        let percentile = |q: f64| -> f64 {
+            let index = ((samples.len() as f64 - 1.0) * q).round() as usize;
+            samples[index] as f64 / 1_000.0
+        };
+        Some((percentile(0.50), percentile(0.95), percentile(0.99)))
+    }
+}
+
+struct MemoryTracker {
+    start_kb: Option<u64>,
+    end_kb: Option<u64>,
+    min_kb: Option<u64>,
+    max_kb: Option<u64>,
+    samples_kb: Vec<u64>,
+}
+
+impl MemoryTracker {
+    fn new() -> Self {
+        Self {
+            start_kb: None,
+            end_kb: None,
+            min_kb: None,
+            max_kb: None,
+            samples_kb: Vec::new(),
+        }
+    }
+
+    fn start(&mut self) {
+        self.samples_kb.clear();
+        self.start_kb = current_rss_kb();
+        let rss = self.start_kb;
+        self.record(rss);
+    }
+
+    fn record(&mut self, rss_kb: Option<u64>) {
+        if let Some(kb) = rss_kb {
+            self.samples_kb.push(kb);
+            self.min_kb = Some(self.min_kb.map_or(kb, |min| min.min(kb)));
+            self.max_kb = Some(self.max_kb.map_or(kb, |max| max.max(kb)));
+        }
+    }
+
+    fn sample(&mut self) {
+        let rss = current_rss_kb();
+        self.record(rss);
+    }
+
+    fn finish(&mut self) {
+        self.end_kb = current_rss_kb();
+        let rss = self.end_kb;
+        self.record(rss);
+    }
+
+    fn growth_kb(&self) -> Option<i64> {
+        Some(self.end_kb? as i64 - self.start_kb? as i64)
+    }
+
+    fn half_avg_growth_kb(&self) -> Option<f64> {
+        if self.samples_kb.len() < 4 {
+            return None;
+        }
+        let mid = self.samples_kb.len() / 2;
+        let first: f64 = self.samples_kb[..mid].iter().sum::<u64>() as f64 / mid as f64;
+        let second_len = self.samples_kb.len() - mid;
+        let second: f64 = self.samples_kb[mid..].iter().sum::<u64>() as f64 / second_len as f64;
+        Some(second - first)
+    }
+
+    fn report(&self) -> String {
+        format!(
+            "RSS: start {}, min {}, max {}, end {}, growth {}",
+            format_rss(self.start_kb),
+            format_rss(self.min_kb),
+            format_rss(self.max_kb),
+            format_rss(self.end_kb),
+            self.growth_kb()
+                .map(format_signed_kb)
+                .unwrap_or_else(|| "n/a".to_string())
+        )
+    }
+}
+
+fn current_rss_kb() -> Option<u64> {
+    let pid = std::process::id().to_string();
+    let output = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace().next()?.parse::<u64>().ok()
+}
+
+fn format_rss(kb: Option<u64>) -> String {
+    match kb {
+        Some(kb) => format!("{:.1} MB", kb as f64 / 1024.0),
+        None => "n/a".to_string(),
+    }
+}
+
+fn format_signed_kb(kb: i64) -> String {
+    let mb = kb as f64 / 1024.0;
+    format!("{mb:+.1} MB")
+}
+
+#[derive(Default)]
+struct Checks {
+    errors: Vec<String>,
+}
+
+impl Checks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn check(&mut self, condition: bool, message: impl Into<String>) {
+        if !condition {
+            self.errors.push(message.into());
+        }
+    }
+
+    fn passed(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    fn print(&self, no_assert: bool) {
+        for error in &self.errors {
+            eprintln!("  FAIL: {error}");
+        }
+        if self.errors.is_empty() {
+            println!("Assertions: PASS");
+        } else if no_assert {
+            println!("Assertions: FAIL (ignored by --no-assert)");
+        } else {
+            println!("Assertions: FAIL");
+        }
+    }
+}
+
+struct RunSummary {
+    timing: TimingStats,
+    stats_before_stop: EngineStats,
+    stats_after_stop: EngineStats,
+    memory: MemoryTracker,
+    audio_seconds: f64,
+    warmup_blocks: usize,
+    blocks: usize,
+    block_size: usize,
+    sample_rate: u32,
+    checks: Checks,
+}
+
+impl RunSummary {
+    fn rtf(&self) -> f64 {
+        let render = self.timing.render_seconds();
+        if render <= 0.0 {
+            0.0
+        } else {
+            self.audio_seconds / render
+        }
+    }
+
+    fn load_percent(&self) -> f64 {
+        let budget = self.block_size as f64 / self.sample_rate as f64 * 1_000_000.0;
+        if budget <= 0.0 {
+            0.0
+        } else {
+            self.timing.avg_us() / budget * 100.0
+        }
+    }
+}
+
+fn run_steady(
+    options: &Options,
+    seconds: f64,
+    collect_samples: bool,
+    sample_memory: bool,
+) -> Result<RunSummary, String> {
+    let (control, mut renderer) = setup_engine(options, options.voices)?;
+    let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let warmup_blocks = blocks_for_seconds(
+        options.warmup_seconds,
+        options.sample_rate,
+        options.block_size,
+    );
+
+    for index in 0..options.voices {
+        control
+            .play_event_with(EVENT_NAME, play_options(options, index))
+            .map_err(|err| format!("play voice {index}: {err}"))?;
+    }
+
+    for _ in 0..warmup_blocks {
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        control.maintain();
+    }
+
+    let mut memory = MemoryTracker::new();
+    if sample_memory {
+        memory.start();
+    }
+    let mut timing = TimingStats::new(collect_samples, blocks);
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+
+    for block in 0..blocks {
+        let start = Instant::now();
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        timing.record(start.elapsed().as_nanos() as u64);
+        control.maintain();
+        if sample_memory && block > 0 && block % sample_interval == 0 {
+            memory.sample();
+        }
+    }
+
+    let stats_before_stop = control.stats();
+    drain_voices(&control, &mut renderer, &mut scratch)?;
+    let stats_after_stop = control.stats();
+    if sample_memory {
+        memory.finish();
+    }
+
+    let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
+    let mut checks = Checks::new();
+    checks.check(
+        stats_before_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands before stop = {}",
+            stats_before_stop.dropped_commands
+        ),
+    );
+    checks.check(
+        stats_before_stop.active_voices as usize == options.voices,
+        format!(
+            "active_voices before stop = {}, expected {}",
+            stats_before_stop.active_voices, options.voices
+        ),
+    );
+    checks.check(
+        stats_before_stop.peak_voices as usize == options.voices,
+        format!(
+            "peak_voices = {}, expected {}",
+            stats_before_stop.peak_voices, options.voices
+        ),
+    );
+    checks.check(
+        stats_before_stop.total_plays == options.voices as u64,
+        format!(
+            "total_plays = {}, expected {}",
+            stats_before_stop.total_plays, options.voices
+        ),
+    );
+    checks.check(
+        stats_before_stop.stolen_voices == 0,
+        format!("stolen_voices = {}", stats_before_stop.stolen_voices),
+    );
+    checks.check(
+        stats_before_stop.rejected_plays == 0,
+        format!("rejected_plays = {}", stats_before_stop.rejected_plays),
+    );
+    let expected_before = ((warmup_blocks + blocks) * options.block_size) as u64;
+    checks.check(
+        stats_before_stop.sample_position == expected_before,
+        format!(
+            "sample_position before stop = {}, expected {}",
+            stats_before_stop.sample_position, expected_before
+        ),
+    );
+    checks.check(
+        stats_after_stop.active_voices == 0,
+        format!(
+            "active_voices after drain = {}",
+            stats_after_stop.active_voices
+        ),
+    );
+    checks.check(
+        stats_after_stop.completed_voices + stats_after_stop.stolen_voices
+            == stats_after_stop.total_plays,
+        format!(
+            "completed({}) + stolen({}) != total_plays({})",
+            stats_after_stop.completed_voices,
+            stats_after_stop.stolen_voices,
+            stats_after_stop.total_plays
+        ),
+    );
+    let expected_after = expected_before + (DRAIN_BLOCKS * options.block_size) as u64;
+    checks.check(
+        stats_after_stop.sample_position == expected_after,
+        format!(
+            "sample_position after drain = {}, expected {}",
+            stats_after_stop.sample_position, expected_after
+        ),
+    );
+    checks.check(
+        stats_after_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands after drain = {}",
+            stats_after_stop.dropped_commands
+        ),
+    );
+    if sample_memory && let Some(growth) = memory.growth_kb() {
+        let limit = (options.max_rss_growth_mb * 1024.0) as i64;
+        checks.check(
+            growth <= limit,
+            format!(
+                "RSS growth {} exceeds limit {:.1} MB",
+                format_signed_kb(growth),
+                options.max_rss_growth_mb
+            ),
+        );
+    }
+
+    Ok(RunSummary {
+        timing,
+        stats_before_stop,
+        stats_after_stop,
+        memory,
+        audio_seconds: audio,
+        warmup_blocks,
+        blocks,
+        block_size: options.block_size,
+        sample_rate: options.sample_rate,
+        checks,
+    })
+}
+
+fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
+    let per_block = options.churn_per_block;
+    let lifetime = options.churn_lifetime_blocks.max(1);
+    let max_concurrent = per_block.saturating_mul(lifetime);
+    if max_concurrent > options.voices {
+        return Err(format!(
+            "churn requires churn_per_block * churn_lifetime_blocks ({max_concurrent}) <= --voices ({})",
+            options.voices
+        ));
+    }
+
+    let (control, mut renderer) = setup_engine(options, options.voices)?;
+    let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let warmup_blocks = blocks_for_seconds(
+        options.warmup_seconds,
+        options.sample_rate,
+        options.block_size,
+    );
+
+    for _ in 0..warmup_blocks {
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        control.maintain();
+    }
+
+    let mut memory = MemoryTracker::new();
+    memory.start();
+    let mut timing = TimingStats::new(true, blocks);
+    let mut pending: VecDeque<Vec<VoiceHandle>> = VecDeque::with_capacity(lifetime + 1);
+    let mut expected_plays = 0u64;
+    let mut command_errors = 0usize;
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+
+    for block in 0..blocks {
+        if pending.len() >= lifetime
+            && let Some(handles) = pending.pop_front()
+        {
+            for handle in handles {
+                if control.stop(handle).is_err() {
+                    command_errors += 1;
+                }
+            }
+        }
+        let mut handles = Vec::with_capacity(per_block);
+        for index in 0..per_block {
+            let voice_index = block * per_block + index;
+            match control.play_event_with(EVENT_NAME, play_options(options, voice_index)) {
+                Ok(handle) => {
+                    handles.push(handle);
+                    expected_plays += 1;
+                }
+                Err(_) => command_errors += 1,
+            }
+        }
+        pending.push_back(handles);
+
+        let start = Instant::now();
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        timing.record(start.elapsed().as_nanos() as u64);
+        control.maintain();
+        if block > 0 && block % sample_interval == 0 {
+            memory.sample();
+            let _ = control.stats();
+        }
+    }
+
+    let stats_before_stop = control.stats();
+    drain_voices(&control, &mut renderer, &mut scratch)?;
+    let stats_after_stop = control.stats();
+    memory.finish();
+
+    let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
+    let expected_active = options.churn_per_block * blocks.min(lifetime);
+    let mut checks = Checks::new();
+    checks.check(
+        command_errors == 0,
+        format!("command errors during churn = {command_errors}"),
+    );
+    checks.check(
+        stats_before_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands before stop = {}",
+            stats_before_stop.dropped_commands
+        ),
+    );
+    checks.check(
+        stats_before_stop.rejected_plays == 0,
+        format!("rejected_plays = {}", stats_before_stop.rejected_plays),
+    );
+    checks.check(
+        stats_before_stop.stolen_voices == 0,
+        format!("stolen_voices = {}", stats_before_stop.stolen_voices),
+    );
+    checks.check(
+        stats_before_stop.active_voices as usize == expected_active,
+        format!(
+            "active_voices before stop = {}, expected {}",
+            stats_before_stop.active_voices, expected_active
+        ),
+    );
+    checks.check(
+        stats_before_stop.peak_voices as usize >= expected_active,
+        format!(
+            "peak_voices = {}, expected >= {}",
+            stats_before_stop.peak_voices, expected_active
+        ),
+    );
+    checks.check(
+        stats_before_stop.peak_voices as usize <= options.voices,
+        format!(
+            "peak_voices = {}, expected <= {}",
+            stats_before_stop.peak_voices, options.voices
+        ),
+    );
+    checks.check(
+        stats_before_stop.total_plays == expected_plays,
+        format!(
+            "total_plays = {}, expected {}",
+            stats_before_stop.total_plays, expected_plays
+        ),
+    );
+    let expected_before = ((warmup_blocks + blocks) * options.block_size) as u64;
+    checks.check(
+        stats_before_stop.sample_position == expected_before,
+        format!(
+            "sample_position before stop = {}, expected {}",
+            stats_before_stop.sample_position, expected_before
+        ),
+    );
+    checks.check(
+        stats_after_stop.active_voices == 0,
+        format!(
+            "active_voices after drain = {}",
+            stats_after_stop.active_voices
+        ),
+    );
+    checks.check(
+        stats_after_stop.completed_voices + stats_after_stop.stolen_voices
+            == stats_after_stop.total_plays,
+        format!(
+            "completed({}) + stolen({}) != total_plays({})",
+            stats_after_stop.completed_voices,
+            stats_after_stop.stolen_voices,
+            stats_after_stop.total_plays
+        ),
+    );
+    checks.check(
+        stats_after_stop.total_plays == expected_plays,
+        format!(
+            "total_plays after drain = {}, expected {}",
+            stats_after_stop.total_plays, expected_plays
+        ),
+    );
+    let expected_after = expected_before + (DRAIN_BLOCKS * options.block_size) as u64;
+    checks.check(
+        stats_after_stop.sample_position == expected_after,
+        format!(
+            "sample_position after drain = {}, expected {}",
+            stats_after_stop.sample_position, expected_after
+        ),
+    );
+    checks.check(
+        stats_after_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands after drain = {}",
+            stats_after_stop.dropped_commands
+        ),
+    );
+    if let Some(growth) = memory.growth_kb() {
+        let limit = (options.max_rss_growth_mb * 1024.0) as i64;
+        checks.check(
+            growth <= limit,
+            format!(
+                "RSS growth {} exceeds limit {:.1} MB",
+                format_signed_kb(growth),
+                options.max_rss_growth_mb
+            ),
+        );
+    }
+
+    Ok(RunSummary {
+        timing,
+        stats_before_stop,
+        stats_after_stop,
+        memory,
+        audio_seconds: audio,
+        warmup_blocks,
+        blocks,
+        block_size: options.block_size,
+        sample_rate: options.sample_rate,
+        checks,
+    })
+}
+
+fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
+    let seconds = minutes * 60.0;
+    let (control, mut renderer) = setup_engine(options, options.voices)?;
+    let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let warmup_blocks = blocks_for_seconds(
+        options.warmup_seconds,
+        options.sample_rate,
+        options.block_size,
+    );
+
+    let mut handles: VecDeque<VoiceHandle> = VecDeque::with_capacity(options.voices);
+    for index in 0..options.voices {
+        let handle = control
+            .play_event_with(EVENT_NAME, play_options(options, index))
+            .map_err(|err| format!("play voice {index}: {err}"))?;
+        handles.push_back(handle);
+    }
+
+    for _ in 0..warmup_blocks {
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        control.maintain();
+    }
+
+    let mut memory = MemoryTracker::new();
+    memory.start();
+    let mut timing = TimingStats::new(false, 0);
+    let mut expected_plays = options.voices as u64;
+    let mut replacements = 0u64;
+    let mut command_errors = 0usize;
+    let replace_interval = blocks_for_seconds(1.0, options.sample_rate, options.block_size).max(1);
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+
+    for block in 0..blocks {
+        if block > 0 && block % replace_interval == 0 {
+            if let Some(old) = handles.pop_front()
+                && control.stop_immediately(old).is_err()
+            {
+                command_errors += 1;
+            }
+            let voice_index = (options.voices + replacements as usize) % 128;
+            match control.play_event_with(EVENT_NAME, play_options(options, voice_index)) {
+                Ok(handle) => {
+                    handles.push_back(handle);
+                    expected_plays += 1;
+                    replacements += 1;
+                }
+                Err(_) => command_errors += 1,
+            }
+        }
+
+        let start = Instant::now();
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        timing.record(start.elapsed().as_nanos() as u64);
+        control.maintain();
+        if block > 0 && block % sample_interval == 0 {
+            memory.sample();
+            let _ = control.stats();
+        }
+    }
+
+    let stats_before_stop = control.stats();
+    drain_voices(&control, &mut renderer, &mut scratch)?;
+    let stats_after_stop = control.stats();
+    memory.finish();
+
+    let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
+    let mut checks = Checks::new();
+    checks.check(
+        command_errors == 0,
+        format!("command errors during long run = {command_errors}"),
+    );
+    checks.check(
+        stats_before_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands before stop = {}",
+            stats_before_stop.dropped_commands
+        ),
+    );
+    checks.check(
+        stats_before_stop.rejected_plays == 0,
+        format!("rejected_plays = {}", stats_before_stop.rejected_plays),
+    );
+    checks.check(
+        stats_before_stop.stolen_voices == 0,
+        format!("stolen_voices = {}", stats_before_stop.stolen_voices),
+    );
+    checks.check(
+        stats_before_stop.active_voices as usize == options.voices,
+        format!(
+            "active_voices before stop = {}, expected {}",
+            stats_before_stop.active_voices, options.voices
+        ),
+    );
+    checks.check(
+        stats_before_stop.peak_voices as usize == options.voices,
+        format!(
+            "peak_voices = {}, expected {}",
+            stats_before_stop.peak_voices, options.voices
+        ),
+    );
+    checks.check(
+        stats_before_stop.total_plays == expected_plays,
+        format!(
+            "total_plays = {}, expected {}",
+            stats_before_stop.total_plays, expected_plays
+        ),
+    );
+    let expected_before = ((warmup_blocks + blocks) * options.block_size) as u64;
+    checks.check(
+        stats_before_stop.sample_position == expected_before,
+        format!(
+            "sample_position before stop = {}, expected {}",
+            stats_before_stop.sample_position, expected_before
+        ),
+    );
+    checks.check(
+        stats_after_stop.active_voices == 0,
+        format!(
+            "active_voices after drain = {}",
+            stats_after_stop.active_voices
+        ),
+    );
+    checks.check(
+        stats_after_stop.completed_voices + stats_after_stop.stolen_voices
+            == stats_after_stop.total_plays,
+        format!(
+            "completed({}) + stolen({}) != total_plays({})",
+            stats_after_stop.completed_voices,
+            stats_after_stop.stolen_voices,
+            stats_after_stop.total_plays
+        ),
+    );
+    checks.check(
+        stats_after_stop.total_plays == expected_plays,
+        format!(
+            "total_plays after drain = {}, expected {}",
+            stats_after_stop.total_plays, expected_plays
+        ),
+    );
+    let expected_after = expected_before + (DRAIN_BLOCKS * options.block_size) as u64;
+    checks.check(
+        stats_after_stop.sample_position == expected_after,
+        format!(
+            "sample_position after drain = {}, expected {}",
+            stats_after_stop.sample_position, expected_after
+        ),
+    );
+    checks.check(
+        stats_after_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands after drain = {}",
+            stats_after_stop.dropped_commands
+        ),
+    );
+    if let Some(growth) = memory.growth_kb() {
+        let limit = (options.max_rss_growth_mb * 1024.0) as i64;
+        checks.check(
+            growth <= limit,
+            format!(
+                "RSS growth {} exceeds limit {:.1} MB",
+                format_signed_kb(growth),
+                options.max_rss_growth_mb
+            ),
+        );
+    }
+    if let Some(half_growth) = memory.half_avg_growth_kb() {
+        let limit = options.max_rss_growth_mb * 1024.0;
+        checks.check(
+            half_growth <= limit,
+            format!(
+                "RSS second-half average grew by {:.1} MB (limit {:.1} MB)",
+                half_growth / 1024.0,
+                options.max_rss_growth_mb
+            ),
+        );
+    }
+
+    Ok(RunSummary {
+        timing,
+        stats_before_stop,
+        stats_after_stop,
+        memory,
+        audio_seconds: audio,
+        warmup_blocks,
+        blocks,
+        block_size: options.block_size,
+        sample_rate: options.sample_rate,
+        checks,
+    })
+}
+
+fn drain_voices(
+    control: &EngineControl,
+    renderer: &mut EngineRenderer,
+    scratch: &mut [f32],
+) -> Result<(), String> {
+    control
+        .stop_all_with_fade(0.0)
+        .map_err(|err| format!("stop_all_with_fade: {err}"))?;
+    for _ in 0..DRAIN_BLOCKS {
+        renderer.render_interleaved(scratch);
+        black_box(&scratch[..]);
+        control.maintain();
+    }
+    Ok(())
+}
+
+fn print_timing(label: &str, timing: &mut TimingStats, audio_seconds: f64, budget_us: f64) {
+    let render_seconds = timing.render_seconds();
+    let rtf = if render_seconds > 0.0 {
+        audio_seconds / render_seconds
+    } else {
+        0.0
+    };
+    let avg = timing.avg_us();
+    let load = if budget_us > 0.0 {
+        avg / budget_us * 100.0
+    } else {
+        0.0
+    };
+    if let Some((p50, p95, p99)) = timing.percentiles_us() {
+        println!("{label}:");
+        println!(
+            "  render: {:.2} ms total, RTF {:.2}x, block avg {:.1} us, p50 {:.1} us, p95 {:.1} us, p99 {:.1} us, max {:.1} us",
+            render_seconds * 1000.0,
+            rtf,
+            avg,
+            p50,
+            p95,
+            p99,
+            timing.max_us()
+        );
+    } else {
+        println!(
+            "  render: {:.2} ms total, RTF {:.2}x, block avg {:.1} us, min {:.1} us, max {:.1} us",
+            render_seconds * 1000.0,
+            rtf,
+            avg,
+            timing.min_us(),
+            timing.max_us()
+        );
+    }
+    println!(
+        "  budget: {:.1} us/block, average audio-thread load {:.1}% of one core",
+        budget_us, load
+    );
+}
+
+fn print_common_checks(summary: &RunSummary, options: &Options) {
+    summary.checks.print(options.no_assert);
+}
+
+fn print_steady_summary(options: &Options, summary: &mut RunSummary, label: &str) {
+    println!();
+    println!(
+        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, spatial={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
+        options.sample_rate,
+        options.block_size,
+        options.budget_us(),
+        options.voices,
+        options.spatial,
+        options.effects,
+        summary.audio_seconds,
+        summary.blocks,
+        summary.warmup_blocks,
+        options.voices
+    );
+    print_timing(
+        "Timing",
+        &mut summary.timing,
+        summary.audio_seconds,
+        options.budget_us(),
+    );
+    println!("{}", summary.memory.report());
+    println!(
+        "Stats before stop: active={}, peak={}, plays={}, completed={}, stolen={}, rejected={}, dropped={}, clock={} frames",
+        summary.stats_before_stop.active_voices,
+        summary.stats_before_stop.peak_voices,
+        summary.stats_before_stop.total_plays,
+        summary.stats_before_stop.completed_voices,
+        summary.stats_before_stop.stolen_voices,
+        summary.stats_before_stop.rejected_plays,
+        summary.stats_before_stop.dropped_commands,
+        summary.stats_before_stop.sample_position
+    );
+    println!(
+        "Stats after drain: active={}, completed={}, stolen={}, plays={}, clock={} frames",
+        summary.stats_after_stop.active_voices,
+        summary.stats_after_stop.completed_voices,
+        summary.stats_after_stop.stolen_voices,
+        summary.stats_after_stop.total_plays,
+        summary.stats_after_stop.sample_position
+    );
+    print_common_checks(summary, options);
+}
+
+fn print_churn_summary(options: &Options, summary: &mut RunSummary) {
+    println!();
+    println!(
+        "=== churn ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, spatial={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), churn={} plays/block, lifetime={} blocks",
+        options.sample_rate,
+        options.block_size,
+        options.budget_us(),
+        options.voices,
+        options.spatial,
+        options.effects,
+        summary.audio_seconds,
+        summary.blocks,
+        summary.warmup_blocks,
+        options.churn_per_block,
+        options.churn_lifetime_blocks
+    );
+    print_timing(
+        "Timing",
+        &mut summary.timing,
+        summary.audio_seconds,
+        options.budget_us(),
+    );
+    println!("{}", summary.memory.report());
+    println!(
+        "Stats before stop: active={}, peak={}, plays={}, completed={}, stolen={}, rejected={}, dropped={}, clock={} frames",
+        summary.stats_before_stop.active_voices,
+        summary.stats_before_stop.peak_voices,
+        summary.stats_before_stop.total_plays,
+        summary.stats_before_stop.completed_voices,
+        summary.stats_before_stop.stolen_voices,
+        summary.stats_before_stop.rejected_plays,
+        summary.stats_before_stop.dropped_commands,
+        summary.stats_before_stop.sample_position
+    );
+    println!(
+        "Stats after drain: active={}, completed={}, stolen={}, plays={}, clock={} frames",
+        summary.stats_after_stop.active_voices,
+        summary.stats_after_stop.completed_voices,
+        summary.stats_after_stop.stolen_voices,
+        summary.stats_after_stop.total_plays,
+        summary.stats_after_stop.sample_position
+    );
+    print_common_checks(summary, options);
+}
+
+fn print_long_summary(options: &Options, summary: &mut RunSummary) {
+    println!();
+    println!(
+        "=== long ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, spatial={}, effects={}\n  audio={:.3}s ({:.3} min, {} blocks, warmup {} blocks), replace 1 voice per audio second",
+        options.sample_rate,
+        options.block_size,
+        options.budget_us(),
+        options.voices,
+        options.spatial,
+        options.effects,
+        summary.audio_seconds,
+        summary.audio_seconds / 60.0,
+        summary.blocks,
+        summary.warmup_blocks
+    );
+    println!(
+        "  voice replacements: {}",
+        summary
+            .stats_before_stop
+            .total_plays
+            .saturating_sub(options.voices as u64)
+    );
+    print_timing(
+        "Timing",
+        &mut summary.timing,
+        summary.audio_seconds,
+        options.budget_us(),
+    );
+    println!("{}", summary.memory.report());
+    if let Some(half) = summary.memory.half_avg_growth_kb() {
+        println!("RSS half-average growth: {}", format_signed_kb(half as i64));
+    }
+    println!(
+        "Stats before stop: active={}, peak={}, plays={}, completed={}, stolen={}, rejected={}, dropped={}, clock={} frames",
+        summary.stats_before_stop.active_voices,
+        summary.stats_before_stop.peak_voices,
+        summary.stats_before_stop.total_plays,
+        summary.stats_before_stop.completed_voices,
+        summary.stats_before_stop.stolen_voices,
+        summary.stats_before_stop.rejected_plays,
+        summary.stats_before_stop.dropped_commands,
+        summary.stats_before_stop.sample_position
+    );
+    println!(
+        "Stats after drain: active={}, completed={}, stolen={}, plays={}, clock={} frames",
+        summary.stats_after_stop.active_voices,
+        summary.stats_after_stop.completed_voices,
+        summary.stats_after_stop.stolen_voices,
+        summary.stats_after_stop.total_plays,
+        summary.stats_after_stop.sample_position
+    );
+    print_common_checks(summary, options);
+}
+
+struct MatrixRow {
+    rate: u32,
+    block: usize,
+    voices: usize,
+    rtf: f64,
+    avg_us: f64,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    budget_us: f64,
+    load_pct: f64,
+    peak: u32,
+    dropped: u64,
+    status: String,
+}
+
+fn run_matrix(options: &Options) -> Result<bool, String> {
+    let seconds = options.resolved_seconds();
+    let rates = [44_100u32, 48_000, 192_000];
+    let blocks = [64usize, 128, 256, 512];
+    let voices = [100usize, 256, 512];
+    let mut rows = Vec::new();
+    let mut all_passed = true;
+
+    for &rate in &rates {
+        for &block in &blocks {
+            for &voice_count in &voices {
+                let mut cell = options.clone();
+                cell.mode = Mode::Steady;
+                cell.voices = voice_count;
+                cell.block_size = block;
+                cell.sample_rate = rate;
+                cell.seconds = Some(seconds);
+                match run_steady(&cell, seconds, true, false) {
+                    Ok(mut summary) => {
+                        let passed = summary.checks.passed();
+                        if !passed {
+                            all_passed = false;
+                            eprintln!("FAIL rate={rate} block={block} voices={voice_count}:");
+                            summary.checks.print(options.no_assert);
+                        }
+                        let (p50, p95, p99) =
+                            summary.timing.percentiles_us().unwrap_or((0.0, 0.0, 0.0));
+                        let budget_us = block as f64 / rate as f64 * 1_000_000.0;
+                        rows.push(MatrixRow {
+                            rate,
+                            block,
+                            voices: voice_count,
+                            rtf: summary.rtf(),
+                            avg_us: summary.timing.avg_us(),
+                            p50_us: p50,
+                            p95_us: p95,
+                            p99_us: p99,
+                            budget_us,
+                            load_pct: summary.load_percent(),
+                            peak: summary.stats_before_stop.peak_voices,
+                            dropped: summary.stats_before_stop.dropped_commands,
+                            status: if passed {
+                                "PASS".to_string()
+                            } else if options.no_assert {
+                                "FAIL*".to_string()
+                            } else {
+                                "FAIL".to_string()
+                            },
+                        });
+                    }
+                    Err(err) => {
+                        all_passed = false;
+                        eprintln!("ERROR rate={rate} block={block} voices={voice_count}: {err}");
+                        rows.push(MatrixRow {
+                            rate,
+                            block,
+                            voices: voice_count,
+                            rtf: 0.0,
+                            avg_us: 0.0,
+                            p50_us: 0.0,
+                            p95_us: 0.0,
+                            p99_us: 0.0,
+                            budget_us: block as f64 / rate as f64 * 1_000_000.0,
+                            load_pct: 0.0,
+                            peak: 0,
+                            dropped: 0,
+                            status: "ERROR".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    print_matrix_table(&rows, options.markdown, seconds);
+    Ok(all_passed || options.no_assert)
+}
+
+fn print_matrix_table(rows: &[MatrixRow], markdown: bool, seconds: f64) {
+    if markdown {
+        println!(
+            "| Rate (Hz) | Block | Voices | RTF | Avg (us) | p50 (us) | p95 (us) | p99 (us) | Budget (us) | Load % | Peak V | Dropped | Status |"
+        );
+        println!(
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
+        );
+        for row in rows {
+            println!(
+                "| {} | {} | {} | {:.2} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} |",
+                row.rate,
+                row.block,
+                row.voices,
+                row.rtf,
+                row.avg_us,
+                row.p50_us,
+                row.p95_us,
+                row.p99_us,
+                row.budget_us,
+                row.load_pct,
+                row.peak,
+                row.dropped,
+                row.status
+            );
+        }
+    } else {
+        println!();
+        println!("=== matrix (audio seconds per cell: {seconds:.2}) ===");
+        println!(
+            "{:>9} {:>6} {:>6} {:>7} {:>9} {:>9} {:>9} {:>9} {:>10} {:>7} {:>6} {:>7} {:>7}",
+            "Rate",
+            "Block",
+            "Voices",
+            "RTF",
+            "Avg(us)",
+            "p50(us)",
+            "p95(us)",
+            "p99(us)",
+            "Budget(us)",
+            "Load%",
+            "Peak",
+            "Dropped",
+            "Status"
+        );
+        for row in rows {
+            println!(
+                "{:>9} {:>6} {:>6} {:>7.2} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>10.1} {:>7.1} {:>6} {:>7} {:>7}",
+                row.rate,
+                row.block,
+                row.voices,
+                row.rtf,
+                row.avg_us,
+                row.p50_us,
+                row.p95_us,
+                row.p99_us,
+                row.budget_us,
+                row.load_pct,
+                row.peak,
+                row.dropped,
+                row.status
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_percentiles_and_summary() {
+        let mut timing = TimingStats::new(true, 100);
+        for i in 0..100u64 {
+            timing.record(i * 1_000);
+        }
+        let (p50, p95, p99) = timing.percentiles_us().unwrap();
+        assert_eq!(p50, 50.0);
+        assert_eq!(p95, 94.0);
+        assert_eq!(p99, 98.0);
+        assert!((timing.avg_us() - 49.5).abs() < 1e-9);
+        assert_eq!(timing.min_us(), 0.0);
+        assert!((timing.max_us() - 99.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timing_without_samples_tracks_mean_and_extremes() {
+        let mut timing = TimingStats::new(false, 0);
+        timing.record(1_000);
+        timing.record(3_000);
+        assert!(timing.percentiles_us().is_none());
+        assert!((timing.avg_us() - 2.0).abs() < 1e-9);
+        assert!((timing.min_us() - 1.0).abs() < 1e-9);
+        assert!((timing.max_us() - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_cli_options_and_defaults() {
+        let defaults = Options::default();
+        assert_eq!(defaults.mode, Mode::Steady);
+        assert_eq!(defaults.voices, 256);
+        assert_eq!(defaults.resolved_seconds(), 5.0);
+
+        let parsed = parse_args_from(vec![
+            "--mode".into(),
+            "churn".into(),
+            "--voices".into(),
+            "128".into(),
+            "--block-size".into(),
+            "64".into(),
+            "--sample-rate".into(),
+            "192000".into(),
+            "--seconds".into(),
+            "12.5".into(),
+            "--spatial".into(),
+            "--effects".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Churn);
+        assert_eq!(parsed.voices, 128);
+        assert_eq!(parsed.block_size, 64);
+        assert_eq!(parsed.sample_rate, 192_000);
+        assert_eq!(parsed.seconds, Some(12.5));
+        assert!(parsed.spatial);
+        assert!(parsed.effects);
+    }
+
+    #[test]
+    fn matrix_seconds_default_and_invalid_flags() {
+        let options = Options {
+            mode: Mode::Matrix,
+            ..Options::default()
+        };
+        assert_eq!(options.resolved_seconds(), 2.0);
+        assert!(parse_args_from(vec!["--voices".into(), "0".into()]).is_err());
+        assert!(parse_args_from(vec!["--sample-rate".into(), "100".into()]).is_err());
+        assert!(parse_args_from(vec!["--mode".into(), "nope".into()]).is_err());
+    }
+}

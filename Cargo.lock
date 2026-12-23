@@ -821,6 +821,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stress-test"
+version = "0.1.0"
+dependencies = [
+ "kokoro",
+]
+
+[[package]]
 name = "symphonia"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

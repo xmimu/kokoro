@@ -5,7 +5,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-44%20passing-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-48%20passing-brightgreen)](#测试)
 [![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
 
 ---
@@ -37,6 +37,7 @@
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
 | 离线渲染 + WAV 导出 | 已完成 |
+| 压力测试与性能基线（48 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
 | C ABI（FFI） | 已完成 |
 | Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试通过） |
 | Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
@@ -92,9 +93,10 @@ kokoro/
 ├── examples/
 │   ├── offline-render/    离线合成 5 秒 Demo，输出 WAV
 │   ├── standalone-player/ CPAL 实时播放 Demo
+│   ├── stress-test/       压力测试与性能基准工具（matrix / churn / long / steady）
 │   └── godot-demo/        Godot 4 演示工程
 ├── testdata/              WAV / OGG / FLAC 测试音频
-└── docs/                  架构、路线图、进度、测试、Godot、API 文档
+└── docs/                  架构、路线图、进度、基准、测试、Godot、API 文档
 ```
 
 依赖方向严格单向，核心层不依赖 Godot 或 CPAL：
@@ -128,7 +130,7 @@ kokoro-types
 cargo test --workspace
 ```
 
-当前共 **44 个测试**（单元 + 集成 + 文档测试），全部通过。
+当前共 **48 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
 
 ### 2. 离线渲染（不需要声卡）
 
@@ -151,7 +153,25 @@ cargo run -p standalone-player
 
 需要可用的输出设备；程序会按默认设备格式创建引擎，播放 1 秒测试音频后退出。
 
-### 4. Godot 4 Demo
+### 4. 压力测试与性能基准
+
+```bash
+# 48 组 Voice x Block x 采样率矩阵（Markdown 表格）
+cargo run --release -p stress-test -- --mode matrix --markdown
+
+# 60 秒音频的高频 Play/Stop（18 万次 Voice 生命周期）
+cargo run --release -p stress-test -- --mode churn --voices 256 --block-size 128 --sample-rate 48000 --seconds 60
+
+# 10 分钟音频长时运行（每秒替换 1 个 Voice）
+cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 --sample-rate 48000 --minutes 10
+
+# 稳态单配置（可加 --spatial / --effects）
+cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64 --sample-rate 192000 --seconds 5
+```
+
+完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
+### 5. Godot 4 Demo
 
 ```bash
 # 构建 GDExtension 并复制动态库到 examples/godot-demo/bin/
@@ -178,7 +198,7 @@ Demo 操作：
 
 Godot 集成细节、属性说明与 GDScript API 见 [docs/GODOT.md](docs/GODOT.md)。
 
-### 5. 最小 Rust 用法
+### 6. 最小 Rust 用法
 
 ```rust
 use kokoro::prelude::*;
@@ -248,6 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源/Godot 适配层详解 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 从 0.1 到 1.0 的路线图、版本范围与验收标准 |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度快照、8 周计划对照、测试证据、已知限制与下一步 |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 压力测试与性能基线：环境、48 组矩阵、churn、长时运行与结论 |
 | [docs/API.md](docs/API.md) | Rust API 指南、C ABI 参考、Godot GDScript API |
 | [docs/TESTING.md](docs/TESTING.md) | 测试策略、离线渲染验证、实时安全检查清单、手动验收步骤 |
 | [docs/GODOT.md](docs/GODOT.md) | Godot 4.5+ 集成指南、资源属性、Demo 说明、故障排查 |

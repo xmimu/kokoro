@@ -109,7 +109,7 @@ Rust audio middleware with a Godot 4 adapter).
 
 ### Verification
 
-- `cargo test --workspace`: 44 passed, 0 failed.
+- `cargo test --workspace`: 44 passed, 0 failed (48 after adding the stress-test tool in Unreleased).
 - `cargo check --workspace --all-targets`: no warnings/errors.
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo run -p offline-render`: succeeded, 240,000 frames (5.0 s) at 48 kHz
@@ -139,12 +139,30 @@ Rust audio middleware with a Godot 4 adapter).
 - No automatic master limiter.
 - C ABI is not frozen.
 - Godot and CPAL paths were smoke-tested on Godot 4.7.2 and CoreAudio; stress
-  tests, Godot export validation and human listening checks remain (see
+  tests and performance baselines are complete (see `docs/BENCHMARKS.md`);
+  Godot export validation and human listening checks remain (see
   `docs/PROGRESS.md`).
 
 ---
 
 ## [Unreleased]
+
+### Added
+
+- `examples/stress-test`: custom stress/benchmark tool (no extra dependencies)
+  - `--mode matrix`: 48 cells (100/256/512 voices x 64/128/256/512 block sizes
+    x 44.1/48/192 kHz), Markdown table output.
+  - `--mode churn`: high-frequency Play/Stop with invariant and RSS checks.
+  - `--mode long`: long-run memory stability with periodic voice replacement.
+  - `--mode steady`: single configuration with `--spatial` / `--effects` options.
+- `docs/BENCHMARKS.md`: environment, full matrix table, churn and 10-minute
+  long-run results, interpretation and limitations.
+- 4 unit tests for the stress tool (timing percentiles/mean, CLI parsing); total
+  workspace tests: 48 passed.
+- Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
+  worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
+  333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =
+  RSS +0.2 MB.
 
 ### Planned — 0.2.0
 
@@ -153,5 +171,5 @@ Rust audio middleware with a Godot 4 adapter).
 - Sample-accurate scheduling and enhanced audio clock.
 - Runtime effect parameter commands; Compressor / Reverb / Chorus; per-voice effects.
 - Band-limited resampling upgrade.
-- Stress tests and performance baselines.
-- Godot real-device acceptance and export validation.
+- Extend stress tests to 0.2 features (Streaming / RTPC / Snapshot / effects).
+- Godot export validation and human listening checks.

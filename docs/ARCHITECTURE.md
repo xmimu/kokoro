@@ -667,9 +667,10 @@ kokoro/
 ├── examples/
 │   ├── offline-render/src/main.rs
 │   ├── standalone-player/src/main.rs
+│   ├── stress-test/src/main.rs
 │   └── godot-demo/{project.godot,kokoro.gdextension,build.sh,main.gd,main.tscn,addons/,audio/,bin/}
 ├── testdata/{tone_440_1s.wav,tone_440_1s.ogg,tone_440_1s.flac,stereo_tone.wav}
-└── docs/{ARCHITECTURE,ROADMAP,PROGRESS,API,TESTING,GODOT}.md
+└── docs/{ARCHITECTURE,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING,GODOT}.md
 ```
 
 ---

@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-当前基线（2026-12-23）：**44 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning。
+当前基线（2026-12-23）：**48 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning，`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 ---
 
@@ -51,6 +51,7 @@ cargo doc --workspace --no-deps --open
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
 | FFI | `crates/kokoro-ffi/tests/ffi.rs` | 1 | C ABI 创建/加载/注册/播放/渲染/统计/销毁/辅助调用 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
+| 压力测试工具 | `examples/stress-test/src/main.rs` | 4 | TimingStats 分位数/均值、CLI 解析与默认值 |
 
 ### `kokoro-engine` 11 个集成测试覆盖
 
@@ -151,21 +152,38 @@ godot --display-driver headless --audio-driver CoreAudio --path examples/godot-d
 - [ ] 场景切换/重新加载无崩溃
 - [ ] （可选）导出 PCK 后运行，确认 `res://audio/*.wav` 可通过 `FileAccess` 读取（需按 Godot 导出规则包含非资源文件）
 
-### 4.4 压力测试（0.1 收尾待补）
+### 4.4 压力测试与性能基准
 
-建议用示例或独立测试完成并记录基线：
+工具：`examples/stress-test`（离线渲染，无音频设备依赖），完整基线结果见 [docs/BENCHMARKS.md](BENCHMARKS.md)。
 
-| 项目 | 目标 |
-| --- | --- |
-| Voice 数量 | 100 / 256 / 512（基础 Mixer，无每 Voice 效果） |
-| Block Size | 64 / 128 / 256 / 512 |
-| Sample Rate | 44.1 kHz / 48 kHz |
-| 长时运行 | ≥ 10 分钟无异常、无持续内存增长 |
-| 高频 Play/Stop | 每秒数百次持续 1 分钟，`active_voices` 正确回落 |
-| 资源卸载 | 注销 Event + Voice 结束后 garbage 释放，内存回落 |
-| Underrun/丢失 | `dropped_commands == 0`（在合理命令速率下） |
+```bash
+# 48 组 Voice / Block / 采样率矩阵（Markdown 表格）
+cargo run --release -p stress-test -- --mode matrix --markdown
 
-可将压测实现为 `#[ignore]` 测试或 `examples/stress-test`，在 CI 夜间任务运行。
+# 高频 Play/Stop（60 秒音频）
+cargo run --release -p stress-test -- --mode churn --voices 256 --block-size 128 --sample-rate 48000 --seconds 60
+
+# 长时运行（10 分钟音频，每秒替换 1 个 Voice）
+cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 --sample-rate 48000 --minutes 10
+
+# 单配置稳态（可叠加 --spatial / --effects）
+cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5
+```
+
+已完成的测试维度与结果摘要：
+
+| 项目 | 目标 | 结果 |
+| --- | --- | --- |
+| Voice 数量 | 100 / 256 / 512 | 48 组矩阵全部 PASS |
+| Block Size | 64 / 128 / 256 / 512 | 全部 PASS |
+| Sample Rate | 44.1 kHz / 48 kHz / 192 kHz | 全部 PASS |
+| 最紧组合 | 512 Voice / 192 kHz / Block 64 | 平均 121.1 µs，p99 143.1 µs，预算 333.3 µs，Load 36.3%，RTF 2.75× |
+| 高频 Play/Stop | 60 秒音频，8 plays/Block | 180,000 次播放/停止，`dropped_commands=0`，RSS +0.1 MB |
+| 长时运行 | 10 分钟音频，256 Voice，每秒替换 1 个 Voice | 112,500 Block，RSS +0.2 MB，前后半段均值 +0.0 MB |
+| 空间化 / 效果器 | 256 Voice 稳态抽检 | 仍远低于实时预算，全部 PASS |
+| 不变量 | `active_voices` 回落、`completed + stolen == total_plays`、时钟一致 | 全部 PASS |
+
+说明：压测工具使用 `--release` 构建；结果依赖机器性能，跨机器对比时请以相同环境复测。未单独计时的场景（单 Block 突发 512+ 命令、真实设备中断抖动、解码/重采样）见 `docs/BENCHMARKS.md` 第 6 节。
 
 ---
 
