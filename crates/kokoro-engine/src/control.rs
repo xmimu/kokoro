@@ -16,11 +16,15 @@ use crate::event::{EventDefinition, SelectionMode};
 use crate::parameters::ShortName;
 use crate::renderer::Garbage;
 use crate::shared::{EngineShared, EngineStats};
+use crate::snapshot::{BusSendState, BusState, Snapshot};
 
 #[allow(dead_code)]
 struct BusRecord {
     name: Arc<str>,
     parent: Option<BusId>,
+    volume: f32,
+    muted: bool,
+    solo: bool,
 }
 
 struct ControlState {
@@ -29,6 +33,8 @@ struct ControlState {
     event_names: HashMap<String, EventId>,
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
+    bus_sends: HashMap<(BusId, BusId), f32>,
+    snapshots: HashMap<String, Snapshot>,
     next_event_id: u64,
     next_bus_id: u32,
     emitter_count: u32,
@@ -68,6 +74,9 @@ impl EngineControl {
             BusRecord {
                 name: Arc::from("Master"),
                 parent: None,
+                volume: 1.0,
+                muted: false,
+                solo: false,
             },
         );
         bus_names.insert("Master".to_string(), BusId::MASTER);
@@ -78,6 +87,8 @@ impl EngineControl {
             event_names: HashMap::new(),
             buses,
             bus_names,
+            bus_sends: HashMap::new(),
+            snapshots: HashMap::new(),
             next_event_id: 1,
             next_bus_id: 1,
             emitter_count: 0,
@@ -395,6 +406,9 @@ impl EngineControl {
             BusRecord {
                 name: name_arc,
                 parent: Some(parent),
+                volume: 1.0,
+                muted: false,
+                solo: false,
             },
         );
         state.bus_names.insert(name.to_string(), id);
@@ -418,26 +432,192 @@ impl EngineControl {
                 "bus volume must be finite and >= 0",
             ));
         }
-        if !self.lock_state().buses.contains_key(&bus) {
+        let volume = volume.clamp(0.0, 16.0);
+        let mut state = self.lock_state();
+        if !state.buses.contains_key(&bus) {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
-        self.send(AudioCommand::SetBusVolume { bus, volume })
+        self.send(AudioCommand::SetBusVolume { bus, volume })?;
+        if let Some(record) = state.buses.get_mut(&bus) {
+            record.volume = volume;
+        }
+        Ok(())
     }
 
     /// Mutes or unmutes a bus.
     pub fn set_bus_mute(&self, bus: BusId, muted: bool) -> EngineResult<()> {
-        if !self.lock_state().buses.contains_key(&bus) {
+        let mut state = self.lock_state();
+        if !state.buses.contains_key(&bus) {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
-        self.send(AudioCommand::SetBusMute { bus, muted })
+        self.send(AudioCommand::SetBusMute { bus, muted })?;
+        if let Some(record) = state.buses.get_mut(&bus) {
+            record.muted = muted;
+        }
+        Ok(())
     }
 
     /// Solos or unsolos a bus.
     pub fn set_bus_solo(&self, bus: BusId, solo: bool) -> EngineResult<()> {
-        if !self.lock_state().buses.contains_key(&bus) {
+        let mut state = self.lock_state();
+        if !state.buses.contains_key(&bus) {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
-        self.send(AudioCommand::SetBusSolo { bus, solo })
+        self.send(AudioCommand::SetBusSolo { bus, solo })?;
+        if let Some(record) = state.buses.get_mut(&bus) {
+            record.solo = solo;
+        }
+        Ok(())
+    }
+
+    /// Adds or updates a post-fader send from `source` to `target`.
+    ///
+    /// Return buses must be created before the buses that send to them. Master
+    /// cannot be a source and self-sends are rejected. Send gain is smoothed
+    /// over 5 ms on the audio thread.
+    pub fn set_bus_send(&self, source: BusId, target: BusId, gain: f32) -> EngineResult<()> {
+        if !gain.is_finite() || gain < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "send gain must be finite and >= 0",
+            ));
+        }
+        let gain = gain.clamp(0.0, 16.0);
+        let mut state = self.lock_state();
+        if !state.buses.contains_key(&source) {
+            return Err(EngineError::BusNotFound(format!("{source:?}")));
+        }
+        if !state.buses.contains_key(&target) {
+            return Err(EngineError::BusNotFound(format!("{target:?}")));
+        }
+        if source == BusId::MASTER || source == target || target.raw() >= source.raw() {
+            return Err(EngineError::InvalidValue(
+                "send target must be created before source bus and differ from it",
+            ));
+        }
+        self.send(AudioCommand::SetBusSend {
+            bus: source,
+            target,
+            gain,
+        })?;
+        state.bus_sends.insert((source, target), gain);
+        Ok(())
+    }
+
+    /// Saves the current bus volumes/mute/solo and send gains as a named snapshot.
+    ///
+    /// Saving with an existing name overwrites the previous snapshot.
+    pub fn save_snapshot(&self, name: &str) -> EngineResult<()> {
+        if name.trim().is_empty() {
+            return Err(EngineError::InvalidValue("snapshot name must not be empty"));
+        }
+        let mut state = self.lock_state();
+        let mut buses: Vec<BusState> = state
+            .buses
+            .iter()
+            .map(|(bus, record)| BusState {
+                bus: *bus,
+                volume: record.volume,
+                muted: record.muted,
+                solo: record.solo,
+            })
+            .collect();
+        buses.sort_by_key(|entry| entry.bus.raw());
+        let mut sends: Vec<BusSendState> = state
+            .bus_sends
+            .iter()
+            .map(|((source, target), gain)| BusSendState {
+                source: *source,
+                target: *target,
+                gain: *gain,
+            })
+            .collect();
+        sends.sort_by_key(|entry| (entry.source.raw(), entry.target.raw()));
+        state.snapshots.insert(
+            name.to_string(),
+            Snapshot {
+                name: name.to_string(),
+                buses,
+                sends,
+            },
+        );
+        Ok(())
+    }
+
+    /// Applies a named snapshot, queuing commands for bus volumes/mute/solo and sends.
+    ///
+    /// Sends that exist now but are absent from the snapshot are muted by
+    /// setting their gain to zero.
+    pub fn apply_snapshot(&self, name: &str) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        let Some(snapshot) = state.snapshots.get(name).cloned() else {
+            return Err(EngineError::SnapshotNotFound(name.to_string()));
+        };
+        for entry in &snapshot.buses {
+            if !state.buses.contains_key(&entry.bus) {
+                continue;
+            }
+            self.send(AudioCommand::SetBusVolume {
+                bus: entry.bus,
+                volume: entry.volume,
+            })?;
+            self.send(AudioCommand::SetBusMute {
+                bus: entry.bus,
+                muted: entry.muted,
+            })?;
+            self.send(AudioCommand::SetBusSolo {
+                bus: entry.bus,
+                solo: entry.solo,
+            })?;
+            if let Some(record) = state.buses.get_mut(&entry.bus) {
+                record.volume = entry.volume;
+                record.muted = entry.muted;
+                record.solo = entry.solo;
+            }
+        }
+        let saved_sends: Vec<(BusId, BusId)> = snapshot
+            .sends
+            .iter()
+            .map(|entry| (entry.source, entry.target))
+            .collect();
+        let extra_sends: Vec<(BusId, BusId)> = state
+            .bus_sends
+            .keys()
+            .filter(|key| !saved_sends.contains(key))
+            .copied()
+            .collect();
+        for (source, target) in extra_sends {
+            self.send(AudioCommand::SetBusSend {
+                bus: source,
+                target,
+                gain: 0.0,
+            })?;
+            state.bus_sends.remove(&(source, target));
+        }
+        for entry in &snapshot.sends {
+            if !state.buses.contains_key(&entry.source) || !state.buses.contains_key(&entry.target)
+            {
+                continue;
+            }
+            self.send(AudioCommand::SetBusSend {
+                bus: entry.source,
+                target: entry.target,
+                gain: entry.gain,
+            })?;
+            state
+                .bus_sends
+                .insert((entry.source, entry.target), entry.gain);
+        }
+        Ok(())
+    }
+
+    /// Removes a saved snapshot by name.
+    pub fn remove_snapshot(&self, name: &str) -> bool {
+        self.lock_state().snapshots.remove(name).is_some()
+    }
+
+    /// Returns a saved snapshot by name.
+    pub fn snapshot(&self, name: &str) -> Option<Snapshot> {
+        self.lock_state().snapshots.get(name).cloned()
     }
 
     /// Prepares and adds an effect to a bus's effect chain.

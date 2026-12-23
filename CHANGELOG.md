@@ -184,9 +184,25 @@ Rust audio middleware with a Godot 4 adapter).
     `AudioEvent` exported clip condition arrays and RTPC parallel arrays; demo
     drives music gain with `MusicEnergy` RTPC.
   - 4 new engine tests (RTPC gain/pan, RTPC pitch rate, switch/state selection,
-    validation); total workspace tests: 65 passed.
-  - C ABI still covers only 0.1 functionality (effects, RTPC/state/switch not
-    exposed yet).
+    validation).
+- 0.2 stage 3: Send/Return buses and Snapshots:
+  - Preallocated per-bus send slots (`MixerConfig.max_sends_per_bus`,
+    `EngineConfig.max_sends_per_bus`, default 4); post-fader sends with 5 ms
+    gain smoothing; target bus must be created before source (return buses
+    created first); master cannot be a source; solo propagates through sends.
+  - `EngineControl::set_bus_send` / `AudioCommand::SetBusSend`; Godot
+    `KokoroAudioManager::set_bus_send`.
+  - Control-side bus state tracking and named snapshots
+    (`save_snapshot` / `apply_snapshot` / `remove_snapshot` / `snapshot`),
+    covering bus volume/mute/solo and send gains; applying a snapshot uses the
+    regular commands (5 ms smoothing) and mutes sends absent from the snapshot.
+    Godot exposes `save_snapshot` / `apply_snapshot` / `remove_snapshot`.
+  - Demo creates a `Reverb` return bus and sends `SFX` into it; smoke test
+    covers snapshot save/apply/remove.
+  - 3 new tests (1 mixer send routing + solo propagation, 2 engine send and
+    snapshot integration); total workspace tests: 68 passed.
+  - C ABI still covers only 0.1 functionality (effects, RTPC/state/switch,
+    send/snapshot not exposed yet).
 - Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =

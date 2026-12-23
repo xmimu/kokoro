@@ -809,3 +809,106 @@ fn parameter_and_condition_validation() {
         Err(EngineError::InvalidValue(_))
     ));
 }
+
+#[test]
+fn bus_send_routes_to_return_bus() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let reverb = control.create_bus("Reverb", None).unwrap();
+    let sfx = control.create_bus("SFX", None).unwrap();
+    control.set_bus_volume(sfx, 0.5).unwrap();
+    control.set_bus_send(sfx, reverb, 0.5).unwrap();
+
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(1.0, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.DC", sfx)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+
+    // Warm up bus volume smoothing.
+    let _ = render(&mut renderer, 512);
+    control.play_event("SFX.DC").unwrap();
+    let out = render(&mut renderer, 64);
+    // SFX post-fader = 0.5; direct master 0.5 + send 0.5 * 0.5 = 0.75.
+    assert!(
+        (out.sample(0, 32) - 0.75).abs() < 0.01,
+        "got {}",
+        out.sample(0, 32)
+    );
+
+    assert!(matches!(
+        control.set_bus_send(BusId::MASTER, sfx, 0.5),
+        Err(EngineError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        control.set_bus_send(reverb, sfx, 0.5),
+        Err(EngineError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        control.set_bus_send(sfx, sfx, 0.5),
+        Err(EngineError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        control.set_bus_send(sfx, reverb, f32::NAN),
+        Err(EngineError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn snapshots_restore_bus_and_send_state() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let reverb = control.create_bus("Reverb", None).unwrap();
+    let sfx = control.create_bus("SFX", None).unwrap();
+    control.set_bus_volume(sfx, 1.0).unwrap();
+    control.set_bus_send(sfx, reverb, 0.5).unwrap();
+    control.save_snapshot("Loud").unwrap();
+
+    control.set_bus_volume(sfx, 0.25).unwrap();
+    control.set_bus_send(sfx, reverb, 0.0).unwrap();
+    control.set_bus_mute(sfx, true).unwrap();
+    control.save_snapshot("Quiet").unwrap();
+
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(1.0, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.DC", sfx)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+    control.play_event("SFX.DC").unwrap();
+
+    control.apply_snapshot("Loud").unwrap();
+    let _ = render(&mut renderer, 512);
+    let out = render(&mut renderer, 64);
+    // 1.0 direct + 0.5 send to Reverb.
+    assert!(
+        (out.sample(0, 32) - 1.5).abs() < 0.02,
+        "loud snapshot output {}",
+        out.sample(0, 32)
+    );
+
+    control.apply_snapshot("Quiet").unwrap();
+    let _ = render(&mut renderer, 512);
+    let out = render(&mut renderer, 64);
+    assert!(out.is_silent(1e-4));
+
+    control.apply_snapshot("Loud").unwrap();
+    let _ = render(&mut renderer, 512);
+    let out = render(&mut renderer, 64);
+    assert!((out.sample(0, 32) - 1.5).abs() < 0.02);
+
+    assert!(matches!(
+        control.apply_snapshot("Missing"),
+        Err(EngineError::SnapshotNotFound(_))
+    ));
+    assert!(control.snapshot("Quiet").is_some());
+    assert!(control.remove_snapshot("Quiet"));
+    assert!(!control.remove_snapshot("Quiet"));
+}

@@ -21,6 +21,9 @@ const HUD_FONT_SIZE := 40
 func _ready() -> void:
 	manager = get_node("/root/AudioManager")
 
+	# Create the Reverb return bus before source buses so sends target an earlier bus.
+	manager.set_bus_volume("Reverb", 1.0)
+
 	# Register demo events at runtime.
 	var music_event := make_event(
 		"Music.Loop",
@@ -44,8 +47,9 @@ func _ready() -> void:
 	# Bus effects.
 	manager.add_limiter_effect("Master", 0.95)
 	manager.add_compressor_effect("Master", -14.0, 3.0, 8.0, 150.0)
+	manager.add_reverb_effect("Reverb", 0.45, 0.6, 0.18, 1.0, 1.0)
+	manager.set_bus_send("SFX", "Reverb", 0.25)
 	manager.add_lowpass_effect("SFX", 7000.0, 0.7)
-	manager.add_reverb_effect("SFX", 0.45, 0.6, 0.18, 1.0, 1.0)
 	manager.add_delay_effect("Music", 160.0, 0.2, 0.12)
 	manager.add_chorus_effect("Music", 0.4, 3.0, 14.0, 0.2)
 	manager.set_bus_effect_param("Music", "delay", "mix", 0.15)
@@ -97,6 +101,9 @@ func _run_smoke_test() -> void:
 	manager.set_rtpc("MusicEnergy", 0.75)
 	manager.set_switch("Surface", "Metal")
 	manager.set_state("Combat", "Idle")
+	manager.save_snapshot("Smoke")
+	manager.apply_snapshot("Smoke")
+	manager.remove_snapshot("Smoke")
 	await get_tree().create_timer(0.4).timeout
 	var stats_music: Dictionary = manager.stats()
 	print("[SMOKE] after music: ", stats_music)

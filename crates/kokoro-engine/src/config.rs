@@ -13,6 +13,8 @@ pub struct EngineConfig {
     pub max_buses: usize,
     /// Maximum number of effects per bus.
     pub max_effects_per_bus: usize,
+    /// Maximum number of send routes per bus.
+    pub max_sends_per_bus: usize,
     /// Capacity of the lock-free control-to-audio command queue.
     pub max_commands: usize,
     /// Maximum number of spatial emitters tracked by the renderer.
@@ -28,14 +30,15 @@ pub struct EngineConfig {
 impl EngineConfig {
     /// Creates a configuration with sensible defaults for `audio`.
     ///
-    /// Defaults: 128 voices, 64 buses, 8 effects per bus, 1024 queued commands,
-    /// 256 emitters, 64 each for RTPC / switch / state slots.
+    /// Defaults: 128 voices, 64 buses, 8 effects and 4 sends per bus, 1024 queued
+    /// commands, 256 emitters, 64 each for RTPC / switch / state slots.
     pub fn new(audio: AudioConfig) -> Self {
         Self {
             audio,
             max_voices: 128,
             max_buses: 64,
             max_effects_per_bus: 8,
+            max_sends_per_bus: 4,
             max_commands: 1024,
             max_emitters: 256,
             max_rtpcs: 64,

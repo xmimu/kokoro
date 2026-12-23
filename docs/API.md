@@ -121,6 +121,7 @@ pub struct EngineConfig {
     pub max_voices: usize,          // 默认 128
     pub max_buses: usize,           // 默认 64
     pub max_effects_per_bus: usize, // 默认 8
+    pub max_sends_per_bus: usize,   // 默认 4
     pub max_commands: usize,        // 默认 1024
     pub max_emitters: usize,        // 默认 256
     pub max_rtpcs: usize,           // 默认 64
@@ -291,7 +292,12 @@ impl EventDefinition {
 | `add_bus_effect(bus, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 自动 `prepare` 后加入效果链 |
 | `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 运行时修改 Bus 效果器参数（名称 1..=32 字节，值需有限；未知效果/参数在音频线程被忽略；总线不存在返回 `BusNotFound`） |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
+| `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；target 必须先于 source 创建，Master 不能作为 source，禁止自 Send；gain 0..16 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
+| `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo 与 Send 增益快照（同名覆盖） |
+| `apply_snapshot(name) -> Result<(), EngineError>` | 恢复快照（5ms 平滑；快照外的 Send 会被静音） |
+| `remove_snapshot(name) -> bool` | 删除快照 |
+| `snapshot(name) -> Option<Snapshot>` | 查询快照内容 |
 
 #### RTPC / State / Switch
 
@@ -327,7 +333,9 @@ impl EventDefinition {
 | `set_voice_pitch(handle, pitch) -> Result<(), EngineError>` | 音高乘数（乘在 event*clip pitch 上） |
 | `set_voice_position(handle, pos) -> Result<(), EngineError>` | 固定位置并启用空间化 |
 
-错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`。
+错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`SnapshotNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`。
+
+快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`（位于 `kokoro_engine` 根导出）。
 
 ### `EngineRenderer`（Audio Thread）
 
@@ -495,6 +503,7 @@ pub struct MixerConfig {
     pub audio: AudioConfig,
     pub max_buses: usize,        // 默认 64
     pub max_effects_per_bus: usize, // 默认 8
+    pub max_sends_per_bus: usize, // 默认 4
 }
 
 pub struct Mixer { /* ... */ }
@@ -506,6 +515,9 @@ impl Mixer {
     pub fn capacity(&self) -> usize;
     pub fn add_bus(&mut self, id: BusId, name: Arc<str>, parent: Option<BusId>) -> Result<(), MixerError>;
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError>;
+    pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError>;
+    pub fn send_gain(&self, bus: BusId, target: BusId) -> Option<f32>;
+    pub fn send_count(&self, bus: BusId) -> usize;
     pub fn bus_volume(&self, bus: BusId) -> Option<f32>;
     pub fn set_bus_mute(&mut self, bus: BusId, muted: bool) -> Result<(), MixerError>;
     pub fn is_bus_muted(&self, bus: BusId) -> Option<bool>;
@@ -520,7 +532,7 @@ impl Mixer {
 }
 ```
 
-`MixerError`：`TooManyBuses`、`DuplicateBus`、`UnknownParent`、`UnknownBus`、`MasterBusProtected`。
+`MixerError`：`TooManyBuses`、`DuplicateBus`、`UnknownParent`、`UnknownBus`、`MasterBusProtected`、`InvalidSend { source, target }`、`TooManySends(BusId)`。
 
 > 一般用户直接使用 `EngineControl` 的 Bus API 即可，无需直接操作 `Mixer`。
 
@@ -685,6 +697,10 @@ Features：
 | `set_bus_volume(bus: String, volume: float)` | void | 按名称设置 Bus 音量（按需创建） |
 | `set_bus_mute(bus: String, muted: bool)` | void | 静音 |
 | `set_bus_solo(bus: String, solo: bool)` | void | Solo |
+| `set_bus_send(source: String, target: String, gain: float)` | void | 按名称添加/更新 Send（目标 Return Bus 应先创建；两者都新建时先建 target） |
+| `save_snapshot(name: String)` | void | 保存 Bus/Send 快照 |
+| `apply_snapshot(name: String)` | void | 恢复快照 |
+| `remove_snapshot(name: String)` | void | 删除快照 |
 | `set_rtpc(name: String, value: float)` | void | 设置全局 RTPC |
 | `set_switch(group: String, switch_value: String)` | void | 设置全局 Switch 组 |
 | `set_state(group: String, state: String)` | void | 设置全局 State 组 |

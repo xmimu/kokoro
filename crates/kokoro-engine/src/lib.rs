@@ -25,6 +25,7 @@ mod parameters;
 mod renderer;
 mod rng;
 mod shared;
+mod snapshot;
 mod voice;
 
 pub use command::PlayOptions;
@@ -37,6 +38,7 @@ pub use event::{
 };
 pub use renderer::EngineRenderer;
 pub use shared::EngineStats;
+pub use snapshot::{BusSendState, BusState, Snapshot};
 
 use std::sync::Arc;
 

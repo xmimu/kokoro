@@ -27,6 +27,9 @@ pub enum EngineError {
     /// No bus with the requested id is registered.
     #[error("bus not found: {0}")]
     BusNotFound(String),
+    /// No snapshot with the requested name exists.
+    #[error("snapshot not found: {0}")]
+    SnapshotNotFound(String),
     /// A bus with the same name is already registered.
     #[error("bus already registered: {0}")]
     DuplicateBus(String),

@@ -294,6 +294,51 @@ impl KokoroAudioManager {
         }
     }
 
+    /// Adds or updates a post-fader send between two buses by name.
+    ///
+    /// Return buses should be created before the buses that send to them; when
+    /// both names are new, the target bus is created first.
+    #[func]
+    fn set_bus_send(&self, source: GString, target: GString, gain: f32) {
+        let source_name = source.to_string();
+        let target_name = target.to_string();
+        let target_id = self.ensure_bus(&target_name);
+        let source_id = self.ensure_bus(&source_name);
+        if let Some(control) = &self.control
+            && let Err(err) = control.set_bus_send(source_id, target_id, gain)
+        {
+            godot_error!("Kokoro: set_bus_send('{source_name}', '{target_name}') failed: {err}");
+        }
+    }
+
+    /// Saves the current bus volumes/mute/solo and send gains as a named snapshot.
+    #[func]
+    fn save_snapshot(&self, name: GString) {
+        if let Some(control) = &self.control
+            && let Err(err) = control.save_snapshot(&name.to_string())
+        {
+            godot_error!("Kokoro: save_snapshot('{name}') failed: {err}");
+        }
+    }
+
+    /// Applies a previously saved snapshot by name.
+    #[func]
+    fn apply_snapshot(&self, name: GString) {
+        if let Some(control) = &self.control
+            && let Err(err) = control.apply_snapshot(&name.to_string())
+        {
+            godot_error!("Kokoro: apply_snapshot('{name}') failed: {err}");
+        }
+    }
+
+    /// Removes a saved snapshot by name.
+    #[func]
+    fn remove_snapshot(&self, name: GString) {
+        if let Some(control) = &self.control {
+            control.remove_snapshot(&name.to_string());
+        }
+    }
+
     /// Sets a global RTPC (real-time parameter) value.
     #[func]
     fn set_rtpc(&self, name: GString, value: f32) {

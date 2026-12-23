@@ -134,6 +134,11 @@ pub(crate) enum AudioCommand {
         bus: BusId,
         effect: Box<dyn AudioEffect>,
     },
+    SetBusSend {
+        bus: BusId,
+        target: BusId,
+        gain: f32,
+    },
     SetBusEffectParam {
         bus: BusId,
         effect: ShortName,

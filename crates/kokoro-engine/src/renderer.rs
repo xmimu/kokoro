@@ -63,6 +63,7 @@ impl EngineRenderer {
             audio,
             max_buses: config.max_buses,
             max_effects_per_bus: config.max_effects_per_bus,
+            max_sends_per_bus: config.max_sends_per_bus,
         });
         let voices = (0..config.max_voices)
             .map(|_| Voice::inactive(audio.sample_rate))
@@ -256,6 +257,9 @@ impl EngineRenderer {
                 if let Err(effect) = self.mixer.push_effect(bus, effect) {
                     self.push_garbage(Garbage::Effect(effect));
                 }
+            }
+            AudioCommand::SetBusSend { bus, target, gain } => {
+                let _ = self.mixer.set_bus_send(bus, target, gain);
             }
             AudioCommand::SetBusEffectParam {
                 bus,

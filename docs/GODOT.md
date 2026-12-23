@@ -209,13 +209,19 @@ AudioManager.add_limiter_effect("Master", 0.95)
 AudioManager.add_compressor_effect("Master", -14.0, 3.0, 8.0, 150.0)
 AudioManager.add_lowpass_effect("SFX", 6000.0, 0.7)
 AudioManager.add_highpass_effect("Voice", 120.0, 0.7)
-AudioManager.add_reverb_effect("SFX", 0.45, 0.6, 0.18, 1.0, 1.0)
+AudioManager.add_reverb_effect("Reverb", 0.45, 0.6, 0.18, 1.0, 1.0)
+AudioManager.set_bus_send("SFX", "Reverb", 0.25)
 AudioManager.add_delay_effect("Music", 160.0, 0.2, 0.12)
 AudioManager.add_chorus_effect("Music", 0.4, 3.0, 14.0, 0.2)
 AudioManager.add_gain_effect("UI", 0.8)
 
 # Runtime parameter automation (for example, change delay mix while playing)
 AudioManager.set_bus_effect_param("Music", "delay", "mix", 0.15)
+
+# Snapshots (bus volumes/mute/solo and send gains)
+AudioManager.save_snapshot("Gameplay")
+AudioManager.apply_snapshot("Gameplay")
+AudioManager.remove_snapshot("Gameplay")
 ```
 
 Bus 名称未注册时会自动创建（以 Master 为父 Bus）。`set_bus_effect_param` 的效果名与参数名对应 `AudioEffect::name` / `set_param`（见 [docs/API.md](API.md) 的 DSP 表）。
@@ -295,7 +301,7 @@ func _on_shoot() -> void:
 `main.gd` 在 `_ready()` 中：
 
 - 用 GDScript 创建 `Music.Loop`、`SFX.Shoot`（2 个 Clip 随机）、`SFX.Footstep`、`SFX.Spatial` 四个事件并 `add_event`；
-- 给 Master 加 Limiter + Compressor、SFX 加 Lowpass + Reverb、Music 加 Delay + Chorus，并演示运行时 `set_bus_effect_param`；
+- 给 Master 加 Limiter + Compressor、新建 `Reverb` Return Bus 并添加 Reverb、SFX 经 `set_bus_send` 发送到 Reverb、SFX 加 Lowpass、Music 加 Delay + Chorus，并演示运行时 `set_bus_effect_param`；
 - 给 Music 事件配置 RTPC 绑定 `MusicEnergy` → Gain，并在 `_process` 中实时改变 RTPC；
 - 创建 Camera3D + `KokoroAudioListener3D`、一个环绕移动的 `KokoroAudioEmitter3D`；
 - 创建 HUD Label 显示统计；

@@ -26,6 +26,8 @@ pub struct MixerConfig {
     pub max_buses: usize,
     /// Maximum number of effects per bus.
     pub max_effects_per_bus: usize,
+    /// Maximum number of send routes per bus.
+    pub max_sends_per_bus: usize,
 }
 
 impl MixerConfig {
@@ -35,6 +37,7 @@ impl MixerConfig {
             audio,
             max_buses: 64,
             max_effects_per_bus: 8,
+            max_sends_per_bus: 4,
         }
     }
 }
@@ -58,6 +61,15 @@ pub enum MixerError {
     UnknownBus(BusId),
     /// The master bus cannot be added or removed.
     MasterBusProtected,
+    /// A send route is invalid (master source, self target or target created later).
+    InvalidSend {
+        /// Source bus.
+        source: BusId,
+        /// Target bus.
+        target: BusId,
+    },
+    /// The bus already has the maximum number of send routes.
+    TooManySends(BusId),
 }
 
 impl std::fmt::Display for MixerError {
@@ -68,11 +80,32 @@ impl std::fmt::Display for MixerError {
             MixerError::UnknownParent(id) => write!(f, "unknown parent bus {:?}", id),
             MixerError::UnknownBus(id) => write!(f, "unknown bus {:?}", id),
             MixerError::MasterBusProtected => write!(f, "master bus is protected"),
+            MixerError::InvalidSend { source, target } => {
+                write!(f, "invalid send {:?} -> {:?}", source, target)
+            }
+            MixerError::TooManySends(bus) => write!(f, "too many sends on bus {:?}", bus),
         }
     }
 }
 
 impl std::error::Error for MixerError {}
+
+#[derive(Clone, Copy)]
+struct SendSlot {
+    active: bool,
+    target: BusId,
+    gain: SmoothedValue,
+}
+
+impl SendSlot {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            active: false,
+            target: BusId::MASTER,
+            gain: SmoothedValue::new(0.0, sample_rate, 5.0),
+        }
+    }
+}
 
 struct BusSlot {
     active: bool,
@@ -84,11 +117,16 @@ struct BusSlot {
     solo: bool,
     audible: bool,
     effects: EffectChain,
+    sends: Vec<SendSlot>,
     scratch: AudioBuffer,
 }
 
 impl BusSlot {
-    fn new(audio: &AudioConfig, max_effects: usize) -> Self {
+    fn new(audio: &AudioConfig, max_effects: usize, max_sends: usize) -> Self {
+        let mut sends = Vec::with_capacity(max_sends);
+        for _ in 0..max_sends {
+            sends.push(SendSlot::new(audio.sample_rate));
+        }
         Self {
             active: false,
             id: BusId(u32::MAX),
@@ -99,6 +137,7 @@ impl BusSlot {
             solo: false,
             audible: false,
             effects: EffectChain::new(max_effects),
+            sends,
             scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
         }
     }
@@ -117,7 +156,11 @@ impl Mixer {
         let max_buses = config.max_buses.max(1);
         let mut buses = Vec::with_capacity(max_buses);
         for _ in 0..max_buses {
-            buses.push(BusSlot::new(&config.audio, config.max_effects_per_bus));
+            buses.push(BusSlot::new(
+                &config.audio,
+                config.max_effects_per_bus,
+                config.max_sends_per_bus,
+            ));
         }
         if let Some(master) = buses.first_mut() {
             master.active = true;
@@ -198,6 +241,11 @@ impl Mixer {
         slot.audible = true;
         slot.volume.set_immediate(1.0);
         slot.effects.reset();
+        for send in &mut slot.sends {
+            send.active = false;
+            send.target = BusId::MASTER;
+            send.gain.set_immediate(0.0);
+        }
         slot.scratch.clear();
         Ok(())
     }
@@ -235,6 +283,71 @@ impl Mixer {
     /// Returns whether a bus is soloed.
     pub fn is_bus_solo(&self, bus: BusId) -> Option<bool> {
         self.find_index(bus).map(|index| self.buses[index].solo)
+    }
+
+    /// Adds or updates a post-fader send from `bus` to `target`.
+    ///
+    /// The target bus must have been created before the source bus so it is
+    /// processed later in the fixed mixing order (use a return bus created
+    /// before its source buses). Master cannot be a source and self-sends are
+    /// rejected. The send gain is smoothed over 5 ms.
+    pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError> {
+        if bus == BusId::MASTER || bus == target {
+            return Err(MixerError::InvalidSend {
+                source: bus,
+                target,
+            });
+        }
+        let Some(index) = self.find_index(bus) else {
+            return Err(MixerError::UnknownBus(bus));
+        };
+        let Some(target_index) = self.find_index(target) else {
+            return Err(MixerError::UnknownBus(target));
+        };
+        if target_index >= index {
+            return Err(MixerError::InvalidSend {
+                source: bus,
+                target,
+            });
+        }
+        let gain = gain.clamp(0.0, 16.0);
+        let slot = &mut self.buses[index];
+        if let Some(send) = slot
+            .sends
+            .iter_mut()
+            .find(|s| s.active && s.target == target)
+        {
+            send.gain.set_target(gain);
+            return Ok(());
+        }
+        let max_sends = slot.sends.len();
+        for i in 0..max_sends {
+            if !slot.sends[i].active {
+                slot.sends[i].active = true;
+                slot.sends[i].target = target;
+                slot.sends[i].gain.set_immediate(gain);
+                return Ok(());
+            }
+        }
+        Err(MixerError::TooManySends(bus))
+    }
+
+    /// Returns the current gain of a send route, if configured.
+    pub fn send_gain(&self, bus: BusId, target: BusId) -> Option<f32> {
+        self.find_index(bus).and_then(|index| {
+            self.buses[index]
+                .sends
+                .iter()
+                .find(|send| send.active && send.target == target)
+                .map(|send| send.gain.current())
+        })
+    }
+
+    /// Number of active send routes on a bus.
+    pub fn send_count(&self, bus: BusId) -> usize {
+        self.find_index(bus)
+            .map(|index| self.buses[index].sends.iter().filter(|s| s.active).count())
+            .unwrap_or(0)
     }
 
     /// Adds an already-prepared effect to a bus.
@@ -328,6 +441,14 @@ impl Mixer {
                 {
                     self.buses[parent_index].audible = true;
                 }
+                for send_index in 0..self.buses[index].sends.len() {
+                    if self.buses[index].sends[send_index].active {
+                        let target_id = self.buses[index].sends[send_index].target;
+                        if let Some(target_index) = self.find_index(target_id) {
+                            self.buses[target_index].audible = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -368,19 +489,52 @@ impl Mixer {
             if is_master {
                 let slot = &self.buses[index];
                 out.copy_prefix_from(&slot.scratch, frames);
-            } else if let Some(parent_id) = parent_id
-                && let Some(parent_index) = self.find_index(parent_id)
-            {
-                debug_assert!(parent_index < index);
+            } else {
                 let (left, right) = self.buses.split_at_mut(index);
-                let parent = &mut left[parent_index];
-                let child = &right[0];
-                parent
-                    .scratch
-                    .add_prefix_from_scaled(&child.scratch, frames, 1.0);
+                if let Some(parent_id) = parent_id
+                    && let Some(parent_index) = find_bus_index(left, parent_id)
+                {
+                    debug_assert!(parent_index < index);
+                    left[parent_index].scratch.add_prefix_from_scaled(
+                        &right[0].scratch,
+                        frames,
+                        1.0,
+                    );
+                }
+                let BusSlot { scratch, sends, .. } = &mut right[0];
+                let source_stride = scratch.frames();
+                let source_data = scratch.samples();
+                for send in sends.iter_mut() {
+                    if !send.active {
+                        continue;
+                    }
+                    let Some(target_index) = find_bus_index(left, send.target) else {
+                        for _ in 0..frames {
+                            send.gain.next();
+                        }
+                        continue;
+                    };
+                    let target = &mut left[target_index];
+                    let target_stride = target.scratch.frames();
+                    for frame in 0..frames {
+                        let gain = send.gain.next();
+                        if gain == 0.0 {
+                            continue;
+                        }
+                        for channel in 0..channels {
+                            let src_idx = channel * source_stride + frame;
+                            let dst_idx = channel * target_stride + frame;
+                            target.scratch.samples_mut()[dst_idx] += source_data[src_idx] * gain;
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+fn find_bus_index(slots: &[BusSlot], bus: BusId) -> Option<usize> {
+    slots.iter().position(|slot| slot.active && slot.id == bus)
 }
 
 #[cfg(test)]
@@ -470,5 +624,55 @@ mod tests {
         let mut out = AudioBuffer::new(2, 256);
         mixer.process(64, &mut out);
         assert!((out.sample(1, 32) - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn send_routes_post_fader_signal_to_return_bus() {
+        let audio = config();
+        let mut mixer = Mixer::new(MixerConfig::new(audio));
+        mixer
+            .add_bus(BusId(1), Arc::from("Reverb"), Some(BusId::MASTER))
+            .unwrap();
+        mixer
+            .add_bus(BusId(2), Arc::from("SFX"), Some(BusId::MASTER))
+            .unwrap();
+        mixer.set_bus_volume(BusId(2), 0.5).unwrap();
+        let mut out = AudioBuffer::new(2, 256);
+        for _ in 0..4 {
+            mixer.begin_block(256);
+            mixer.process(256, &mut out);
+        }
+
+        mixer.set_bus_send(BusId(2), BusId(1), 0.5).unwrap();
+        assert_eq!(mixer.send_count(BusId(2)), 1);
+        assert!(mixer.send_gain(BusId(2), BusId(1)).is_some());
+
+        mixer.begin_block(64);
+        mixer.add_to_bus(BusId(2), &constant_buffer(256, 1.0), 64);
+        mixer.process(64, &mut out);
+        // SFX post-fader = 0.5; direct to master 0.5 + send 0.5 * 0.5 to Reverb = 0.75.
+        assert!((out.sample(0, 32) - 0.75).abs() < 1e-3);
+
+        // Solo propagation through sends keeps the return bus audible.
+        mixer.set_bus_solo(BusId(2), true).unwrap();
+        mixer.begin_block(64);
+        mixer.add_to_bus(BusId(2), &constant_buffer(256, 1.0), 64);
+        mixer.process(64, &mut out);
+        assert!((out.sample(0, 32) - 0.75).abs() < 1e-3);
+
+        assert_eq!(
+            mixer.set_bus_send(BusId(1), BusId(2), 0.5),
+            Err(MixerError::InvalidSend {
+                source: BusId(1),
+                target: BusId(2)
+            })
+        );
+        assert_eq!(
+            mixer.set_bus_send(BusId::MASTER, BusId(1), 0.5),
+            Err(MixerError::InvalidSend {
+                source: BusId::MASTER,
+                target: BusId(1)
+            })
+        );
     }
 }

@@ -1,9 +1,9 @@
 # Kokoro 开发进度（Progress Snapshot）
 
 > **快照时间**：2026-12-23  
-> **当前版本**：`0.1.0` 基线完成；`0.2.0` 开发中（已完成：运行时效果器参数 + 新 DSP、RTPC / State / Switch）  
-> **代码规模**：45 个 Rust 源文件，约 12,500 行（含测试与示例）  
-> **自动化测试**：`65 passed / 0 failed`（`cargo test --workspace`）
+> **当前版本**：`0.1.0` 基线完成；`0.2.0` 开发中（已完成：运行时效果器参数 + 新 DSP、RTPC / State / Switch、Send / Return / Snapshot）  
+> **代码规模**：46 个 Rust 源文件，约 13,100 行（含测试与示例）  
+> **自动化测试**：`68 passed / 0 failed`（`cargo test --workspace`）
 
 ---
 
@@ -22,7 +22,7 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 通过：65 passed，0 failed |
+| `cargo test --workspace` | 通过：68 passed，0 failed |
 | `cargo check --workspace --all-targets` | 通过，无 warning / error |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，0 warning |
 | `cargo run -p offline-render -- /tmp/kokoro_offline.wav` | 成功：加载 44.1 kHz WAV → 重采样 48 kHz；渲染 240,000 帧（5.0 s）；输出 WAV 峰值 0.950（Limiter 生效）；`peak_voices=5`、`total_plays=15`、`dropped_commands=0` |
@@ -96,13 +96,13 @@
 | `kokoro-decoder` | 7 | 内存 WAV、文件 WAV、重采样音高/RMS、OGG/FLAC fixture |
 | `kokoro-assets` | 2 | 加载重采样、名称映射与卸载 |
 | `kokoro-spatial` | 5 | 右方向、声像、behind、衰减模型、Doppler |
-| `kokoro-mixer` | 3 | 子 Bus 路由、Mute/Solo、效果链 |
-| `kokoro-engine` | 20 | 正弦播放/零点、音量叠加、随机选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销、运行时效果器参数更新与校验、新效果器集成、RTPC Gain/Pitch/Pan、Switch/State Clip 选择与校验 |
+| `kokoro-mixer` | 4 | 子 Bus 路由、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
+| `kokoro-engine` | 22 | 正弦播放/零点、音量叠加、随机选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销、运行时效果器参数更新与校验、新效果器集成、RTPC Gain/Pitch/Pan、Switch/State Clip 选择、Send/Return 与 Snapshot |
 | `kokoro-backend` | 1 | 离线渲染 + WAV 往返 + `render_offline_to_wav` |
 | `kokoro-ffi` | 1 | `KokoroEngine` C ABI 端到端离线播放与统计 |
 | `kokoro` doctest | 1 | 门面 crate 文档示例编译 |
 | `stress-test` 单元测试 | 4 | TimingStats 分位数/均值/极值、CLI 解析与默认值校验 |
-| **合计** | **65** | 全部通过 |
+| **合计** | **68** | 全部通过 |
 
 ---
 
@@ -176,18 +176,28 @@
 - Godot：`KokoroAudioManager` 新增 `set_rtpc` / `set_switch` / `set_state`；`AudioEvent` 新增 Clip 条件数组与 RTPC 并行数组；Demo Music 事件通过 `MusicEnergy` RTPC 驱动增益，smoke 通过。
 - 测试：`cargo test --workspace` 65 passed（DSP 17、Engine 20 等）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
+### 第三阶段：Send / Return 与 Snapshot
+
+已完成（本地提交）：
+
+- Mixer 预分配 `max_sends_per_bus`（默认 4）个 `SendSlot`；`set_bus_send(source, target, gain)` 添加/更新 post-fader Send（5ms 平滑，0..16）。
+- Send 目标必须比源 Bus 更早创建（`target.id < source.id`），Master 不能作为 Send 源且禁止自 Send；Solo 传播会沿 Send 目标传播，Return Bus 在源 Bus Solo 时保持可听。
+- `EngineControl::set_bus_send` 与 `AudioCommand::SetBusSend`；Godot `KokoroAudioManager::set_bus_send`（两者都新建时自动先创建 target）。
+- Snapshot：Control 侧跟踪 Bus 音量/Mute/Solo 与 Send 增益；`save_snapshot` / `apply_snapshot` / `remove_snapshot` / `snapshot`；恢复时通过常规命令应用（5ms 平滑），快照外的 Send 会被增益置 0（静音）。Godot 对应 `save_snapshot` / `apply_snapshot` / `remove_snapshot`。
+- Demo：新建 `Reverb` Return Bus，SFX 经 Send 发送到 Reverb；smoke 中验证 Snapshot 保存/应用/删除。
+- 测试：`cargo test --workspace` 68 passed（DSP 17、Engine 22、Mixer 4 等）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
 仍需同步/待开始：
 
-- C ABI 尚未暴露效果器添加/参数命令与 RTPC/State/Switch 接口。
-- Streaming、Send / Return / Snapshot、Scheduler、每 Voice 效果链、重采样升级、0.2 压测扩展。
+- C ABI 尚未暴露效果器添加/参数命令、RTPC/State/Switch、Send 与 Snapshot 接口。
+- Streaming、Scheduler、每 Voice 效果链、重采样升级、0.2 压测扩展。
 
 ## 7. 下一步（建议顺序）
 
 1. 完成人工听感确认（可选）。
 2. 继续 0.2：
    - Streaming + 后台解码
-   - Send / Return / Snapshot
-   - 每 Voice 效果链、改进重采样、C ABI 效果器/参数接口
+   - 每 Voice 效果链、改进重采样、C ABI 效果器/参数/Send/Snapshot 接口
    - 0.2 压测扩展与 Godot Demo 演示
 3. 0.4/0.5：Bank 编译与 Godot Editor 插件。
 

@@ -425,7 +425,16 @@ Game Thread                                   Audio Thread
   - 因此 Solo 某条 Bus 时，其祖先（含 Master）也保持可听，兄弟 Bus 静音。
 - `muted` 与 Solo 相互独立：muted 的 Bus 始终不输出，即使被 Solo 或作为 Solo 的祖先。
 
-### 6.4 音量平滑
+### 6.4 Send / Return 路由
+
+- 每个 Bus 预留 `max_sends_per_bus`（默认 4）个 `SendSlot { active, target, gain: SmoothedValue }`，在 `Mixer::new` 中预分配。
+- Send 为 **post-fader**：Bus 经过音量平滑与效果链处理后的信号，除送往父 Bus 外，还按 Send 增益累加到目标 Bus 的输入 scratch。
+- 目标 Bus 必须先于源 Bus 创建（`target.id < source.id`，Return Bus 应预先创建），这样在逆序处理时目标会在后续步骤中处理并应用自己的效果链。
+- Master 不能作为 Send 源，禁止自 Send；`set_bus_send` 可新增或更新（5ms 平滑）Send 增益，默认 0..16。
+- Solo 传播同时沿父 Bus 与 Send 目标传播，Solo 源 Bus 时其 Return Bus 保持可听。
+- Snapshot：Control 侧跟踪 Bus 音量/Mute/Solo 与 Send 增益；`save_snapshot(name)` 捕获当前状态，`apply_snapshot(name)` 通过常规 Bus/Send 命令恢复（沿用 5ms 平滑），不在快照中的 Send 会被静音（gain=0）。Snapshot 不包含效果器参数与拓扑变化。
+
+### 6.5 音量平滑
 
 - Bus 音量使用 `SmoothedValue`（线性、5ms），初始 1.0。
 - 用户 `set_bus_volume` 设置目标值；`process` 每帧推进一次，不会产生突变 Click。
@@ -687,7 +696,7 @@ kokoro/
 │   ├── kokoro-assets/src/lib.rs
 │   ├── kokoro-spatial/src/lib.rs
 │   ├── kokoro-mixer/src/lib.rs
-│   ├── kokoro-engine/src/{lib,config,error,event,parameters,command,rng,shared,voice,control,renderer}.rs
+│   ├── kokoro-engine/src/{lib,config,error,event,parameters,snapshot,command,rng,shared,voice,control,renderer}.rs
 │   │                              + tests/{engine,pipeline}.rs
 │   ├── kokoro-backend/src/{lib,error,offline,cpal_backend}.rs
 │   ├── kokoro-ffi/src/lib.rs + include/kokoro.h + tests/ffi.rs
