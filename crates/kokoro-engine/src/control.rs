@@ -15,8 +15,10 @@ use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, SelectionMode};
 use crate::parameters::ShortName;
 use crate::renderer::Garbage;
+use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats};
 use crate::snapshot::{BusSendState, BusState, Snapshot};
+use crate::stream::{StreamControl, spawn_stream};
 
 #[allow(dead_code)]
 struct BusRecord {
@@ -35,9 +37,14 @@ struct ControlState {
     bus_names: HashMap<String, BusId>,
     bus_sends: HashMap<(BusId, BusId), f32>,
     snapshots: HashMap<String, Snapshot>,
+    switches: HashMap<String, String>,
+    states: HashMap<String, String>,
+    streams: HashMap<u64, StreamControl>,
     next_event_id: u64,
     next_bus_id: u32,
+    next_stream_id: u64,
     emitter_count: u32,
+    rng: XorShift64,
 }
 
 struct ControlInner {
@@ -89,9 +96,14 @@ impl EngineControl {
             bus_names,
             bus_sends: HashMap::new(),
             snapshots: HashMap::new(),
+            switches: HashMap::new(),
+            states: HashMap::new(),
+            streams: HashMap::new(),
             next_event_id: 1,
             next_bus_id: 1,
+            next_stream_id: 1,
             emitter_count: 0,
+            rng: XorShift64::new(0x9e37_79b9_7f4a_7c15),
         };
 
         Self {
@@ -146,7 +158,26 @@ impl EngineControl {
     }
 
     fn drain_garbage(&self) {
-        while self.inner.garbage.pop().is_some() {}
+        let mut streams = Vec::new();
+        while let Some(item) = self.inner.garbage.pop() {
+            if let Garbage::Stream(handle) = item {
+                let id = handle.id;
+                drop(handle);
+                if let Some(control) = self.lock_state().streams.remove(&id) {
+                    streams.push(control);
+                }
+            }
+        }
+        for mut control in streams {
+            control.stop_and_join();
+        }
+    }
+
+    fn stop_stream(&self, id: u64) {
+        let control = self.lock_state().streams.remove(&id);
+        if let Some(mut control) = control {
+            control.stop_and_join();
+        }
     }
 
     /// Returns a snapshot of engine statistics and the audio clock.
@@ -180,6 +211,23 @@ impl EngineControl {
     pub fn load_asset_file(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
         Ok(state.assets.load_file(path)?)
+    }
+
+    /// Registers a streaming audio asset from a file path, caching by path.
+    pub fn load_asset_file_streaming(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
+        let mut state = self.lock_state();
+        Ok(state.assets.load_file_streaming(path)?)
+    }
+
+    /// Registers a streaming audio asset from memory, caching by `key`.
+    pub fn load_asset_bytes_streaming(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+    ) -> EngineResult<AssetId> {
+        let mut state = self.lock_state();
+        Ok(state.assets.load_bytes_streaming(key, bytes, extension)?)
     }
 
     /// Loads and decodes audio from memory, caching by `key`.
@@ -709,7 +757,7 @@ impl EngineControl {
     /// Switches are evaluated when an event is played and select clips with
     /// matching [`crate::SwitchRequirement`]s.
     pub fn set_switch(&self, group: &str, switch_name: &str) -> EngineResult<()> {
-        let Some(group) = ShortName::new(group) else {
+        let Some(group_name) = ShortName::new(group) else {
             return Err(EngineError::InvalidValue(
                 "switch group must be 1..=32 bytes",
             ));
@@ -719,25 +767,41 @@ impl EngineControl {
                 "switch value must be 1..=32 bytes",
             ));
         };
-        self.send(AudioCommand::SetSwitch { group, value })
+        let mut state = self.lock_state();
+        self.send(AudioCommand::SetSwitch {
+            group: group_name,
+            value,
+        })?;
+        state
+            .switches
+            .insert(group.to_string(), switch_name.to_string());
+        Ok(())
     }
 
     /// Sets the active value of a global state group.
     ///
     /// States are evaluated when an event is played and select clips with
     /// matching [`crate::StateRequirement`]s.
-    pub fn set_state(&self, group: &str, state: &str) -> EngineResult<()> {
-        let Some(group) = ShortName::new(group) else {
+    pub fn set_state(&self, group: &str, state_name: &str) -> EngineResult<()> {
+        let Some(group_name) = ShortName::new(group) else {
             return Err(EngineError::InvalidValue(
                 "state group must be 1..=32 bytes",
             ));
         };
-        let Some(state) = ShortName::new(state) else {
+        let Some(state) = ShortName::new(state_name) else {
             return Err(EngineError::InvalidValue(
                 "state value must be 1..=32 bytes",
             ));
         };
-        self.send(AudioCommand::SetState { group, state })
+        let mut guard = self.lock_state();
+        self.send(AudioCommand::SetState {
+            group: group_name,
+            state,
+        })?;
+        guard
+            .states
+            .insert(group.to_string(), state_name.to_string());
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -844,13 +908,115 @@ impl EngineControl {
         {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
+
+        let has_streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
+        let mut stream = None;
+        let mut stream_id_created = None;
+        let mut preselected_clip = None;
+        if has_streaming && let Some(index) = self.select_clip_for_play(&event) {
+            preselected_clip = Some(index);
+            if event.clips[index].asset.is_streaming() {
+                let Some(streaming) = event.clips[index].asset.streaming_source() else {
+                    return Err(EngineError::Stream(
+                        "streaming asset has no streaming source".to_string(),
+                    ));
+                };
+                let stream_id = {
+                    let mut state = self.lock_state();
+                    let id = state.next_stream_id;
+                    state.next_stream_id += 1;
+                    id
+                };
+                let looping = event.loop_mode == crate::event::LoopMode::Loop;
+                let (handle, control) =
+                    spawn_stream(stream_id, streaming, looping).map_err(EngineError::Stream)?;
+                self.lock_state().streams.insert(stream_id, control);
+                stream_id_created = Some(stream_id);
+                stream = Some(handle);
+            }
+        }
+
         let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
-        self.send(AudioCommand::Play {
+        if let Err(err) = self.send(AudioCommand::Play {
             handle,
             event,
             options,
-        })?;
+            stream,
+            preselected_clip,
+        }) {
+            if let Some(id) = stream_id_created {
+                self.stop_stream(id);
+            }
+            return Err(err);
+        }
         Ok(handle)
+    }
+
+    fn select_clip_for_play(&self, event: &EventDefinition) -> Option<usize> {
+        let mut guard = self.lock_state();
+        let clips = &event.clips;
+        if clips.is_empty() {
+            return None;
+        }
+        let state = &mut *guard;
+        let ControlState {
+            switches,
+            states,
+            rng,
+            ..
+        } = state;
+        match event.selection {
+            SelectionMode::Single => clips
+                .iter()
+                .position(|clip| control_clip_matches(clip, switches, states)),
+            SelectionMode::Random => {
+                let count = clips
+                    .iter()
+                    .filter(|clip| control_clip_matches(clip, switches, states))
+                    .count();
+                if count == 0 {
+                    return None;
+                }
+                let target = rng.next_bounded(count);
+                clips
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, clip)| control_clip_matches(clip, switches, states))
+                    .nth(target)
+                    .map(|(index, _)| index)
+            }
+            SelectionMode::WeightedRandom => {
+                if !clips
+                    .iter()
+                    .any(|clip| control_clip_matches(clip, switches, states))
+                {
+                    return None;
+                }
+                let total: f32 = clips
+                    .iter()
+                    .filter(|clip| control_clip_matches(clip, switches, states))
+                    .map(|clip| clip.weight.max(0.0))
+                    .sum();
+                if total <= 0.0 {
+                    return clips
+                        .iter()
+                        .position(|clip| control_clip_matches(clip, switches, states));
+                }
+                let mut pick = rng.next_f32() * total;
+                for (index, clip) in clips.iter().enumerate() {
+                    if !control_clip_matches(clip, switches, states) {
+                        continue;
+                    }
+                    pick -= clip.weight.max(0.0);
+                    if pick < 0.0 {
+                        return Some(index);
+                    }
+                }
+                clips
+                    .iter()
+                    .rposition(|clip| control_clip_matches(clip, switches, states))
+            }
+        }
     }
 
     /// Stops a voice using the event's default fade-out time.
@@ -947,5 +1113,34 @@ impl std::fmt::Debug for EngineControl {
         f.debug_struct("EngineControl")
             .field("config", &self.inner.config)
             .finish()
+    }
+}
+
+fn control_clip_matches(
+    clip: &crate::event::ClipDefinition,
+    switches: &HashMap<String, String>,
+    states: &HashMap<String, String>,
+) -> bool {
+    clip.switch_requirements.iter().all(|requirement| {
+        switches
+            .get(&requirement.group)
+            .is_some_and(|value| value == &requirement.switch)
+    }) && clip.state_requirements.iter().all(|requirement| {
+        states
+            .get(&requirement.group)
+            .is_some_and(|value| value == &requirement.state)
+    })
+}
+
+impl Drop for ControlInner {
+    fn drop(&mut self) {
+        let controls: Vec<StreamControl> = if let Ok(mut state) = self.state.lock() {
+            state.streams.drain().map(|(_, control)| control).collect()
+        } else {
+            Vec::new()
+        };
+        for mut control in controls {
+            control.stop_and_join();
+        }
     }
 }

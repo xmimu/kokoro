@@ -81,6 +81,9 @@ pub struct AudioEvent {
     /// Random pitch variation in semitones.
     #[export]
     pub pitch_randomization: f32,
+    /// Stream clips through a background decoder instead of decoding fully into memory.
+    #[export]
+    pub streaming: bool,
     /// Per-clip switch group names (aligned with `clips`; empty = no condition).
     #[export]
     #[init(val = PackedStringArray::default())]

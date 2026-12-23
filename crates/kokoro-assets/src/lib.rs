@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kokoro_decoder::{DecodeError, decode_bytes, decode_file, resample_linear};
+use kokoro_decoder::{
+    DecodeError, StreamDecoder, StreamSource, decode_bytes, decode_file, resample_linear,
+};
 use kokoro_types::{AssetId, AudioBuffer};
 
 /// Error returned while loading or registering an asset.
@@ -42,7 +44,25 @@ pub struct AudioMetadata {
     pub duration_seconds: f32,
 }
 
-/// A decoded, engine-rate audio asset shared with the audio thread.
+/// How an asset produces audio.
+#[derive(Debug)]
+pub enum AssetSource {
+    /// Fully decoded planar PCM at the engine sample rate.
+    Decoded(Arc<AudioBuffer>),
+    /// Streaming source; a background thread decodes and resamples into a ring buffer.
+    Streaming(Arc<StreamingSource>),
+}
+
+/// Input and target rate for a streaming asset.
+#[derive(Debug)]
+pub struct StreamingSource {
+    /// Encoded input source (file or immutable bytes).
+    pub source: StreamSource,
+    /// Engine sample rate the stream is resampled to.
+    pub target_sample_rate: u32,
+}
+
+/// An audio asset shared with the audio thread.
 #[derive(Debug)]
 pub struct AudioAsset {
     /// Unique identifier assigned by the [`AssetManager`].
@@ -51,23 +71,40 @@ pub struct AudioAsset {
     pub name: Option<Arc<str>>,
     /// Asset metadata.
     pub metadata: AudioMetadata,
-    /// Planar PCM buffer at the engine sample rate.
-    pub buffer: Arc<AudioBuffer>,
+    /// Decoded buffer or streaming source.
+    pub source: AssetSource,
 }
 
 impl AudioAsset {
-    /// Number of frames in the stored buffer.
+    /// Number of frames (for decoded assets) or estimated frames (for streaming assets).
     pub fn frames(&self) -> usize {
-        self.buffer.frames()
+        self.metadata.frames
     }
 
-    /// Duration in seconds at the engine sample rate.
+    /// Duration in seconds.
     pub fn duration_seconds(&self) -> f32 {
-        if self.metadata.sample_rate == 0 {
-            0.0
-        } else {
-            self.buffer.frames() as f32 / self.metadata.sample_rate as f32
+        self.metadata.duration_seconds
+    }
+
+    /// Returns the decoded buffer for `DecompressOnLoad` assets.
+    pub fn decoded_buffer(&self) -> Option<Arc<AudioBuffer>> {
+        match &self.source {
+            AssetSource::Decoded(buffer) => Some(buffer.clone()),
+            AssetSource::Streaming(_) => None,
         }
+    }
+
+    /// Returns the streaming source for `Streaming` assets.
+    pub fn streaming_source(&self) -> Option<Arc<StreamingSource>> {
+        match &self.source {
+            AssetSource::Decoded(_) => None,
+            AssetSource::Streaming(source) => Some(source.clone()),
+        }
+    }
+
+    /// Returns `true` when this asset is streamed from a background decoder.
+    pub fn is_streaming(&self) -> bool {
+        matches!(self.source, AssetSource::Streaming(_))
     }
 }
 
@@ -133,7 +170,47 @@ impl AssetManager {
         Ok(id)
     }
 
-    /// Loads an audio asset from memory, caching by `key`.
+    /// Registers a streaming asset from a file path, caching by canonical path.
+    ///
+    /// The file is only probed on the control thread; audio frames are decoded
+    /// on a background thread when an event referencing this asset is played.
+    pub fn load_file_streaming(&mut self, path: impl AsRef<Path>) -> Result<AssetId, AssetError> {
+        let path = path.as_ref();
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(&id) = self.by_path.get(&key) {
+            return Ok(id);
+        }
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| key.to_string_lossy().into_owned());
+        let id = self.insert_streaming(Some(name.clone()), StreamSource::File(key.clone()))?;
+        self.by_name.insert(name, id);
+        self.by_path.insert(key, id);
+        Ok(id)
+    }
+
+    /// Registers a streaming asset from encoded bytes, caching by `key`.
+    pub fn load_bytes_streaming(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+    ) -> Result<AssetId, AssetError> {
+        if let Some(&id) = self.by_name.get(key) {
+            return Ok(id);
+        }
+        let data: Arc<[u8]> = Arc::from(bytes);
+        let source = StreamSource::Bytes {
+            data,
+            extension: extension.map(str::to_string),
+        };
+        let id = self.insert_streaming(Some(key.to_string()), source)?;
+        self.by_name.insert(key.to_string(), id);
+        Ok(id)
+    }
+
+    /// Loads and decodes an audio asset from memory, caching by `key`.
     ///
     /// `extension` is an optional format hint such as `"wav"` or `"ogg"`.
     pub fn load_bytes(
@@ -199,7 +276,46 @@ impl AssetManager {
             id,
             name: name.map(|n| Arc::<str>::from(n.as_str())),
             metadata,
-            buffer: Arc::new(buffer),
+            source: AssetSource::Decoded(Arc::new(buffer)),
+        });
+        self.assets.insert(id, asset);
+        Ok(id)
+    }
+
+    fn insert_streaming(
+        &mut self,
+        name: Option<String>,
+        source: StreamSource,
+    ) -> Result<AssetId, AssetError> {
+        if self.target_sample_rate == 0 {
+            return Err(AssetError::InvalidSampleRate(self.target_sample_rate));
+        }
+        let decoder = StreamDecoder::open(&source, self.target_sample_rate)?;
+        let original_sample_rate = decoder.source_sample_rate();
+        let channels = decoder.channels();
+        let frames = decoder.estimated_target_frames().unwrap_or(0) as usize;
+        drop(decoder);
+        let metadata = AudioMetadata {
+            original_sample_rate,
+            sample_rate: self.target_sample_rate,
+            channels,
+            frames,
+            duration_seconds: if frames == 0 {
+                0.0
+            } else {
+                frames as f32 / self.target_sample_rate as f32
+            },
+        };
+        let id = AssetId(self.next_id);
+        self.next_id += 1;
+        let asset = Arc::new(AudioAsset {
+            id,
+            name: name.map(|n| Arc::<str>::from(n.as_str())),
+            metadata,
+            source: AssetSource::Streaming(Arc::new(StreamingSource {
+                source,
+                target_sample_rate: self.target_sample_rate,
+            })),
         });
         self.assets.insert(id, asset);
         Ok(id)
@@ -261,6 +377,37 @@ mod tests {
         assert_eq!(asset.metadata.sample_rate, 48_000);
         assert_eq!(asset.frames(), 4_800);
         assert_eq!(manager.get_by_name("tone"), Some(id));
+    }
+
+    #[test]
+    fn registers_streaming_asset_from_bytes() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for _ in 0..4_410 {
+                writer.write_sample(1000_i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let mut manager = AssetManager::new(48_000);
+        let id = manager
+            .load_bytes_streaming("stream.wav", &bytes, Some("wav"))
+            .unwrap();
+        let asset = manager.get(id).unwrap();
+        assert!(asset.is_streaming());
+        assert!(asset.decoded_buffer().is_none());
+        assert!(asset.streaming_source().is_some());
+        assert_eq!(asset.metadata.original_sample_rate, 44_100);
+        assert_eq!(asset.metadata.sample_rate, 48_000);
+        assert_eq!(asset.metadata.channels, 1);
+        assert_eq!(manager.get_by_name("stream.wav"), Some(id));
     }
 
     #[test]

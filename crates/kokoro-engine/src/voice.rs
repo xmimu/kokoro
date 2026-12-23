@@ -1,11 +1,14 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use kokoro_assets::AssetSource;
 use kokoro_dsp::SmoothedValue;
 use kokoro_spatial::{Listener, SpatialConfig, spatialize};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 
 use crate::EventDefinition;
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
+use crate::stream::{StreamFrame, StreamHandle};
 
 /// Position source for a spatially enabled voice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +56,7 @@ pub(crate) struct VoiceInit {
     pub(crate) fade_in_frames: u32,
     pub(crate) default_fade_out_frames: u32,
     pub(crate) sample_rate: u32,
+    pub(crate) stream: Option<StreamHandle>,
 }
 
 /// State of one voice slot on the audio thread.
@@ -85,6 +89,13 @@ pub(crate) struct Voice {
     pub(crate) fade_out_frames: u32,
     pub(crate) fade_out_remaining: u32,
     pub(crate) default_fade_out_frames: u32,
+    pub(crate) stream: Option<StreamHandle>,
+    pub(crate) stream_cur: [f32; 2],
+    pub(crate) stream_next: [f32; 2],
+    pub(crate) stream_frac: f64,
+    pub(crate) stream_has_cur: bool,
+    pub(crate) stream_has_next: bool,
+    pub(crate) stream_last: bool,
 }
 
 impl Voice {
@@ -118,6 +129,13 @@ impl Voice {
             fade_out_frames: 0,
             fade_out_remaining: 0,
             default_fade_out_frames: 0,
+            stream: None,
+            stream_cur: [0.0, 0.0],
+            stream_next: [0.0, 0.0],
+            stream_frac: 0.0,
+            stream_has_cur: false,
+            stream_has_next: false,
+            stream_last: false,
         }
     }
 
@@ -151,7 +169,66 @@ impl Voice {
         self.fade_out_frames = 0;
         self.fade_out_remaining = 0;
         self.default_fade_out_frames = init.default_fade_out_frames;
+        self.stream = init.stream;
+        self.stream_cur = [0.0, 0.0];
+        self.stream_next = [0.0, 0.0];
+        self.stream_frac = 0.0;
+        self.stream_has_cur = false;
+        self.stream_has_next = false;
+        self.stream_last = false;
     }
+
+    fn next_frame_params(&mut self, has_rtpc: bool) -> FrameParams {
+        let user_gain = self.volume.next();
+        let fade_in = if self.fade_in_pos < self.fade_in_frames {
+            self.fade_in_pos += 1;
+            self.fade_in_pos as f32 / self.fade_in_frames as f32
+        } else {
+            1.0
+        };
+        let fade_out = if self.stopping {
+            let denom = self.fade_out_frames.max(1) as f32;
+            let gain = self.fade_out_remaining as f32 / denom;
+            self.fade_out_remaining = self.fade_out_remaining.saturating_sub(1);
+            gain
+        } else {
+            1.0
+        };
+        let (rtpc_gain, rtpc_pitch, rtpc_pan) = if has_rtpc {
+            (
+                self.rtpc_gain.next(),
+                self.rtpc_pitch.next(),
+                self.rtpc_pan.next(),
+            )
+        } else {
+            (1.0, 1.0, 0.0)
+        };
+        let gain = self.base_gain * user_gain * fade_in * fade_out * rtpc_gain;
+        let gl = self.spatial_left.next();
+        let gr = self.spatial_right.next();
+        let (pan_left, pan_right) = if rtpc_pan > 0.0 {
+            (1.0 - rtpc_pan, 1.0)
+        } else {
+            (1.0, 1.0 + rtpc_pan)
+        };
+        FrameParams {
+            gain,
+            gl,
+            gr,
+            pan_left,
+            pan_right,
+            rtpc_pitch,
+        }
+    }
+}
+
+struct FrameParams {
+    gain: f32,
+    gl: f32,
+    gr: f32,
+    pan_left: f32,
+    pan_right: f32,
+    rtpc_pitch: f32,
 }
 
 /// Renders one voice into `out` for `frames` frames.
@@ -185,13 +262,7 @@ pub(crate) fn render_voice(
         return true;
     }
     let asset = &event.clips[voice.clip_index].asset;
-    let buffer = &asset.buffer;
-    let src_frames = buffer.frames();
-    if src_frames == 0 {
-        return true;
-    }
 
-    let src_channels = buffer.channels() as usize;
     let out_channels = out.channels() as usize;
     let stereo_out = out_channels >= 2;
 
@@ -225,6 +296,27 @@ pub(crate) fn render_voice(
         voice.rtpc_pan.set_target(pan);
     }
 
+    match &asset.source {
+        AssetSource::Decoded(buffer) => {
+            render_decoded(voice, buffer, frames, stereo_out, has_rtpc, out)
+        }
+        AssetSource::Streaming(_) => render_streaming(voice, frames, stereo_out, has_rtpc, out),
+    }
+}
+
+fn render_decoded(
+    voice: &mut Voice,
+    buffer: &AudioBuffer,
+    frames: usize,
+    stereo_out: bool,
+    has_rtpc: bool,
+    out: &mut AudioBuffer,
+) -> bool {
+    let src_frames = buffer.frames();
+    if src_frames == 0 {
+        return true;
+    }
+    let src_channels = buffer.channels() as usize;
     let src_left = buffer.channel(0);
     let src_right = if src_channels >= 2 {
         Some(buffer.channel(1))
@@ -259,53 +351,146 @@ pub(crate) fn render_voice(
             None => s_left,
         };
 
-        let user_gain = voice.volume.next();
-        let fade_in = if voice.fade_in_pos < voice.fade_in_frames {
-            voice.fade_in_pos += 1;
-            voice.fade_in_pos as f32 / voice.fade_in_frames as f32
-        } else {
-            1.0
-        };
-        let fade_out = if voice.stopping {
-            let denom = voice.fade_out_frames.max(1) as f32;
-            let gain = voice.fade_out_remaining as f32 / denom;
-            voice.fade_out_remaining = voice.fade_out_remaining.saturating_sub(1);
-            gain
-        } else {
-            1.0
-        };
-        let (rtpc_gain, rtpc_pitch, rtpc_pan) = if has_rtpc {
-            (
-                voice.rtpc_gain.next(),
-                voice.rtpc_pitch.next(),
-                voice.rtpc_pan.next(),
-            )
-        } else {
-            (1.0, 1.0, 0.0)
-        };
-        let gain = voice.base_gain * user_gain * fade_in * fade_out * rtpc_gain;
-        let gl = voice.spatial_left.next();
-        let gr = voice.spatial_right.next();
-        let (pan_left, pan_right) = if rtpc_pan > 0.0 {
-            (1.0 - rtpc_pan, 1.0)
-        } else {
-            (1.0, 1.0 + rtpc_pan)
-        };
-
+        let params = voice.next_frame_params(has_rtpc);
         if stereo_out {
-            *out.sample_mut(0, frame) = s_left * gain * gl * pan_left;
-            *out.sample_mut(1, frame) = s_right * gain * gr * pan_right;
+            *out.sample_mut(0, frame) = s_left * params.gain * params.gl * params.pan_left;
+            *out.sample_mut(1, frame) = s_right * params.gain * params.gr * params.pan_right;
         } else {
-            *out.sample_mut(0, frame) = (s_left + s_right) * 0.5 * gain * gl;
+            *out.sample_mut(0, frame) = (s_left + s_right) * 0.5 * params.gain * params.gl;
         }
 
-        voice.cursor +=
-            (voice.base_pitch * voice.pitch_factor * rtpc_pitch).clamp(0.01, 16.0) as f64;
+        let rate =
+            (voice.base_pitch * voice.pitch_factor * params.rtpc_pitch).clamp(0.01, 16.0) as f64;
+        voice.cursor += rate;
         if voice.stopping && voice.fade_out_remaining == 0 {
             finished = true;
             break;
         }
         if !voice.looping && voice.cursor >= src_frames_f {
+            finished = true;
+            break;
+        }
+    }
+
+    finished
+}
+
+fn pop_stream(voice: &mut Voice) -> Option<StreamFrame> {
+    voice
+        .stream
+        .as_mut()
+        .and_then(|stream| stream.consumer.pop().ok())
+}
+
+fn stream_finished(voice: &Voice) -> bool {
+    voice
+        .stream
+        .as_ref()
+        .map(|stream| stream.finished.load(Ordering::Acquire))
+        .unwrap_or(true)
+}
+
+fn render_streaming(
+    voice: &mut Voice,
+    frames: usize,
+    stereo_out: bool,
+    has_rtpc: bool,
+    out: &mut AudioBuffer,
+) -> bool {
+    if voice.stream.is_none() {
+        return true;
+    }
+    let mut finished = false;
+
+    for frame in 0..frames {
+        if voice.stopping && voice.fade_out_remaining == 0 {
+            finished = true;
+            break;
+        }
+        if !voice.stream_has_cur {
+            match pop_stream(voice) {
+                Some(frame_data) => {
+                    voice.stream_cur = [frame_data.left, frame_data.right];
+                    voice.stream_has_cur = true;
+                    voice.stream_last = false;
+                }
+                None => {
+                    if stream_finished(voice) {
+                        finished = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if !voice.stream_has_next {
+            match pop_stream(voice) {
+                Some(frame_data) => {
+                    voice.stream_next = [frame_data.left, frame_data.right];
+                    voice.stream_has_next = true;
+                }
+                None => {
+                    if stream_finished(voice) {
+                        voice.stream_next = voice.stream_cur;
+                        voice.stream_has_next = true;
+                        voice.stream_last = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let frac = voice.stream_frac as f32;
+        let s_left = voice.stream_cur[0] + (voice.stream_next[0] - voice.stream_cur[0]) * frac;
+        let s_right = voice.stream_cur[1] + (voice.stream_next[1] - voice.stream_cur[1]) * frac;
+        let params = voice.next_frame_params(has_rtpc);
+        if stereo_out {
+            *out.sample_mut(0, frame) = s_left * params.gain * params.gl * params.pan_left;
+            *out.sample_mut(1, frame) = s_right * params.gain * params.gr * params.pan_right;
+        } else {
+            *out.sample_mut(0, frame) = (s_left + s_right) * 0.5 * params.gain * params.gl;
+        }
+
+        if voice.stream_last {
+            finished = true;
+            break;
+        }
+
+        let rate =
+            (voice.base_pitch * voice.pitch_factor * params.rtpc_pitch).clamp(0.01, 16.0) as f64;
+        voice.stream_frac += rate;
+        let mut next_frame = voice.stream_next;
+        let mut underrun = false;
+        while voice.stream_frac >= 1.0 {
+            voice.stream_cur = next_frame;
+            voice.stream_frac -= 1.0;
+            match pop_stream(voice) {
+                Some(frame_data) => {
+                    next_frame = [frame_data.left, frame_data.right];
+                    voice.stream_next = next_frame;
+                    voice.stream_has_next = true;
+                }
+                None => {
+                    if stream_finished(voice) {
+                        next_frame = voice.stream_cur;
+                        voice.stream_next = next_frame;
+                        voice.stream_has_next = true;
+                        voice.stream_last = true;
+                        break;
+                    } else {
+                        voice.stream_next = next_frame;
+                        voice.stream_has_next = false;
+                        voice.stream_frac = voice.stream_frac.min(0.999_999);
+                        underrun = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if underrun {
+            break;
+        }
+        if voice.stopping && voice.fade_out_remaining == 0 {
             finished = true;
             break;
         }

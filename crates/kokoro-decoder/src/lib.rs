@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+mod stream;
+
 use std::fs::File;
 use std::io::Cursor;
 use std::path::Path;
@@ -22,6 +24,8 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+
+pub use stream::{StreamChunk, StreamDecoder, StreamSource};
 
 /// Error returned while decoding or resampling audio.
 #[derive(Debug, thiserror::Error)]

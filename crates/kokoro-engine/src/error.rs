@@ -39,6 +39,9 @@ pub enum EngineError {
     /// A value failed validation.
     #[error("invalid value: {0}")]
     InvalidValue(&'static str),
+    /// A streaming session could not be created or decoded.
+    #[error("streaming error: {0}")]
+    Stream(String),
 }
 
 /// Convenience result alias.

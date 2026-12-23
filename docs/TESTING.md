@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-当前基线（2026-12-23）：**68 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning，`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+当前基线（2026-12-23）：**76 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning，`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 ---
 
@@ -42,12 +42,13 @@ cargo doc --workspace --no-deps --open
 | --- | --- | ---: | --- |
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、交错化、缩放混音、时间换算、配置校验 |
 | DSP | `crates/kokoro-dsp/src/*.rs` | 17 | 平滑 ramp、Gain/Pan/Biquad/Delay/Limiter、Compressor 压缩/静音/makeup、Reverb 干声/尾音/reset、Chorus 干声/延迟/数值稳定 |
-| 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 7 | 内存 WAV、文件 WAV、线性重采样长度/音高/RMS、WAV/OGG/FLAC/立体声 fixture |
-| 资源 | `crates/kokoro-assets/src/lib.rs` | 2 | 加载时重采样、名称映射与卸载 |
+| 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 10 | 内存/文件 WAV、线性重采样、OGG/FLAC/立体声 fixture、增量 Streaming 分块/重采样一致性 |
+| 资源 | `crates/kokoro-assets/src/lib.rs` | 3 | 加载时重采样、名称映射与卸载、Streaming 资产注册 |
 | 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 右向量、声像、behind 判定、衰减模型、Doppler 数学 |
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 4 | 子 Bus 路由与音量、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 20 | 见下（含运行时效果器参数、RTPC Gain/Pitch/Pan、Switch/State Clip 选择、Send/Return 与 Snapshot） |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 4 | 一次性流结束后释放、循环流可停止、Switch 条件预选、文件 Streaming |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
 | FFI | `crates/kokoro-ffi/tests/ffi.rs` | 1 | C ABI 创建/加载/注册/播放/渲染/统计/销毁/辅助调用 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |

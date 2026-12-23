@@ -5,7 +5,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-68%20passing-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-76%20passing-brightgreen)](#测试)
 [![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
 
 ---
@@ -36,6 +36,7 @@
 | 0.2 第一阶段：运行时 Bus 效果器参数 + Compressor / Reverb / Chorus | 已完成（本地） |
 | 0.2 第二阶段：RTPC / State / Switch 参数系统 | 已完成（本地） |
 | 0.2 第三阶段：Send / Return Bus 与 Snapshot | 已完成（本地） |
+| 0.2 第四阶段：Streaming / 后台解码（MVP） | 已完成（本地） |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
@@ -44,7 +45,7 @@
 | C ABI（FFI） | 已完成 |
 | Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
 | Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
-| Streaming、RTPC、State、Switch、Snapshot、交互式音乐 | 未开始（0.2+ 规划） |
+| 交互式音乐 / Scheduler / 每 Voice 效果链 | 未开始（0.2 后续 / 0.3 规划） |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -133,7 +134,7 @@ kokoro-types
 cargo test --workspace
 ```
 
-当前共 **68 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
+当前共 **76 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
 
 ### 2. 离线渲染（不需要声卡）
 
@@ -250,7 +251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | **Control Thread**（游戏主线程） | 加载/解码资源、注册 Event、创建 Bus、分配 Handle、发送命令、读取 Stats、回收垃圾。 |
 | **Audio Thread**（Godot `_mix` 或 CPAL 回调） | 独占 `EngineRenderer`：消费命令、选 Clip、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
-| **Background（0.2 规划）** | Streaming 预读、后台解码。 |
+| **Background（0.2）** | Streaming 后台解码与预读；每个活跃 Streaming Voice 一个解码线程（`kokoro-stream-*`），音频线程通过无锁环形缓冲消费。 |
 
 音频线程规则（已通过代码结构约束）：
 
@@ -283,11 +284,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 以下限制是刻意为之（避免过早复杂化），已列入 0.2+ 路线：
 
-- 资源全部**解码到内存**，尚无 Streaming / 后台预读。
+- 资源默认解码到内存；0.2 已支持 Streaming（后台解码线程 + 环形缓冲 + 预取 + 循环），但暂无 Seek、异步加载回调/Future、内存预算与长时间 Streaming 压测。
 - 重采样使用**线性插值**（非带限重采样）。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
-- 已实现 RTPC / State / Switch、Send/Return Bus 与 Snapshot；尚未实现 Streaming、交互式音乐。
-- DSP 包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter / Compressor / Reverb / Chorus，支持运行时修改 Bus 效果器参数；仍无每 Voice 效果链、动态 DSP Graph 和 RTPC 参数自动化（0.2 后续）。
+- 已实现 RTPC / State / Switch、Send/Return Bus、Snapshot 与 Streaming MVP；尚未实现 Seek/异步加载、交互式音乐与每 Voice 效果链。
+- DSP 包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter / Compressor / Reverb / Chorus，支持运行时修改 Bus 效果器参数；仍无每 Voice 效果链、动态 DSP Graph 和滤波器映射。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除，拓扑固定为树形；创建顺序必须保证父 Bus 已存在。
 - Godot 适配层使用**单个全局 AudioStreamPlayer/Playback**；`get_length()` 返回 0；`_mix` 的 `rate_scale` 被忽略；尚未提供 Editor 插件与自定义 Inspector。

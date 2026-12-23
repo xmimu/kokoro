@@ -29,6 +29,7 @@ func _ready() -> void:
 		"Music.Loop",
 		["res://audio/music_loop.wav"],
 		"Music", true, false, 0, PackedFloat32Array(), 0.7, 1.0, 1, false)
+	music_event.streaming = true
 	add_rtpc(music_event, "MusicEnergy", 0, 0.0, 1.0, 0.35, 1.0)
 	manager.add_event(music_event)
 	manager.add_event(make_event(

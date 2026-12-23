@@ -265,6 +265,8 @@ impl EventDefinition {
 | --- | --- |
 | `load_asset_file(path) -> Result<AssetId, EngineError>` | 解码文件，按路径缓存 |
 | `load_asset_bytes(key, bytes, extension) -> Result<AssetId, EngineError>` | 从内存解码，按 key 缓存 |
+| `load_asset_file_streaming(path) -> Result<AssetId, EngineError>` | 注册文件 Streaming 资产（仅探测元数据，播放时后台解码） |
+| `load_asset_bytes_streaming(key, bytes, extension) -> Result<AssetId, EngineError>` | 从内存注册 Streaming 资产（编码字节保留在 `Arc<[u8]>`） |
 | `register_asset_buffer(name, buffer, original_sample_rate) -> Result<AssetId, EngineError>` | 注册已解码 PCM |
 | `asset(id) -> Option<Arc<AudioAsset>>` | 获取资产 |
 | `asset_id(name) -> Option<AssetId>` | 按名称/缓存 key 查找 |
@@ -333,7 +335,7 @@ impl EventDefinition {
 | `set_voice_pitch(handle, pitch) -> Result<(), EngineError>` | 音高乘数（乘在 event*clip pitch 上） |
 | `set_voice_position(handle, pos) -> Result<(), EngineError>` | 固定位置并启用空间化 |
 
-错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`SnapshotNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`。
+错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`SnapshotNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`、`Stream(String)`。
 
 快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`（位于 `kokoro_engine` 根导出）。
 
@@ -405,6 +407,23 @@ pub fn decode_file(path: impl AsRef<Path>) -> Result<DecodedAudio, DecodeError>;
 pub fn decode_bytes(bytes: &[u8], extension: Option<&str>) -> Result<DecodedAudio, DecodeError>;
 pub fn resample_linear(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> AudioBuffer;
 
+pub enum StreamSource {
+    File(PathBuf),
+    Bytes { data: Arc<[u8]>, extension: Option<String> },
+}
+pub struct StreamChunk { pub channels: u16, pub frames: usize, pub data: Vec<f32> }
+impl StreamChunk { pub fn channel(&self, channel: usize) -> &[f32]; }
+pub struct StreamDecoder { /* ... */ }
+impl StreamDecoder {
+    pub fn open(source: &StreamSource, target_sample_rate: u32) -> Result<Self, DecodeError>;
+    pub fn channels(&self) -> u16;
+    pub fn source_sample_rate(&self) -> u32;
+    pub fn target_sample_rate(&self) -> u32;
+    pub fn total_source_frames(&self) -> Option<u64>;
+    pub fn estimated_target_frames(&self) -> Option<u64>;
+    pub fn read_chunk(&mut self, max_frames: usize) -> Result<Option<StreamChunk>, DecodeError>;
+}
+
 pub struct DecodedAudio { pub buffer: AudioBuffer, pub sample_rate: u32 }
 impl DecodedAudio {
     pub fn frames(&self) -> usize;
@@ -424,13 +443,24 @@ pub struct AudioMetadata {
     pub frames: usize,
     pub duration_seconds: f32,
 }
+pub enum AssetSource {
+    Decoded(Arc<AudioBuffer>),
+    Streaming(Arc<StreamingSource>),
+}
+pub struct StreamingSource { pub source: StreamSource, pub target_sample_rate: u32 }
 pub struct AudioAsset {
     pub id: AssetId,
     pub name: Option<Arc<str>>,
     pub metadata: AudioMetadata,
-    pub buffer: Arc<AudioBuffer>,
+    pub source: AssetSource,
 }
-impl AudioAsset { pub fn frames(&self) -> usize; pub fn duration_seconds(&self) -> f32; }
+impl AudioAsset {
+    pub fn frames(&self) -> usize;
+    pub fn duration_seconds(&self) -> f32;
+    pub fn decoded_buffer(&self) -> Option<Arc<AudioBuffer>>;
+    pub fn streaming_source(&self) -> Option<Arc<StreamingSource>>;
+    pub fn is_streaming(&self) -> bool;
+}
 
 pub struct AssetManager { /* ... */ }
 impl AssetManager {
@@ -441,6 +471,8 @@ impl AssetManager {
     pub fn is_empty(&self) -> bool;
     pub fn load_file(&mut self, path) -> Result<AssetId, AssetError>;
     pub fn load_bytes(&mut self, key: &str, bytes: &[u8], extension: Option<&str>) -> Result<AssetId, AssetError>;
+    pub fn load_file_streaming(&mut self, path) -> Result<AssetId, AssetError>;
+    pub fn load_bytes_streaming(&mut self, key: &str, bytes: &[u8], extension: Option<&str>) -> Result<AssetId, AssetError>;
     pub fn insert_buffer(&mut self, name: Option<String>, buffer: AudioBuffer, original_sample_rate: u32) -> Result<AssetId, AssetError>;
     pub fn get(&self, id: AssetId) -> Option<Arc<AudioAsset>>;
     pub fn get_by_name(&self, name: &str) -> Option<AssetId>;
@@ -726,7 +758,7 @@ Features：
 
 ### `AudioEvent`（Resource 导出属性）
 
-`event_name`、`clips: PackedStringArray`、`bus`、`volume`、`pitch`、`looping`、`selection_mode`（0/1/2）、`clip_weights`、`priority`、`max_instances`、`steal_oldest`、`spatial`、`min_distance`、`max_distance`、`rolloff`、`attenuation_model`（0 inverse / 1 linear / 2 exponential / 3 none）、`fade_in_ms`、`fade_out_ms`、`volume_randomization`、`pitch_randomization`。
+`event_name`、`clips: PackedStringArray`、`bus`、`volume`、`pitch`、`looping`、`selection_mode`（0/1/2）、`clip_weights`、`priority`、`max_instances`、`steal_oldest`、`spatial`、`min_distance`、`max_distance`、`rolloff`、`attenuation_model`（0 inverse / 1 linear / 2 exponential / 3 none）、`fade_in_ms`、`fade_out_ms`、`volume_randomization`、`pitch_randomization`、`streaming`（bool，true 时使用后台 Streaming 解码）。
 
 0.2 新增导出属性（按 Clip 对齐）：`clip_switch_groups`、`clip_switch_values`、`clip_state_groups`、`clip_state_values`（与 `clips` 同索引，空字符串表示无该条件）；RTPC 绑定使用并行数组：`rtpc_parameters`、`rtpc_targets`（0 gain / 1 pitch / 2 pan）、`rtpc_input_min`、`rtpc_input_max`、`rtpc_output_min`、`rtpc_output_max`。
 

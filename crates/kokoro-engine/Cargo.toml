@@ -12,9 +12,11 @@ description = "Realtime audio runtime: control/render split, voices, events, com
 kokoro-types.workspace = true
 kokoro-dsp.workspace = true
 kokoro-assets.workspace = true
+kokoro-decoder.workspace = true
 kokoro-mixer.workspace = true
 kokoro-spatial.workspace = true
 crossbeam-queue.workspace = true
+rtrb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -200,9 +200,25 @@ Rust audio middleware with a Godot 4 adapter).
   - Demo creates a `Reverb` return bus and sends `SFX` into it; smoke test
     covers snapshot save/apply/remove.
   - 3 new tests (1 mixer send routing + solo propagation, 2 engine send and
-    snapshot integration); total workspace tests: 68 passed.
-  - C ABI still covers only 0.1 functionality (effects, RTPC/state/switch,
-    send/snapshot not exposed yet).
+    snapshot integration).
+- 0.2 stage 4: Streaming / background decoding MVP:
+  - `kokoro-decoder`: `StreamDecoder` incremental decode + stateful linear
+    resampling, `StreamSource::{File, Bytes}`, `StreamChunk`, metadata helpers.
+  - `kokoro-assets`: `AssetSource::{Decoded, Streaming}`, `StreamingSource`;
+    `load_file_streaming` / `load_bytes_streaming`; accessors
+    `decoded_buffer` / `streaming_source` / `is_streaming`.
+  - `kokoro-engine`: `load_asset_file_streaming` / `load_asset_bytes_streaming`;
+    per-stream background decoder thread with `rtrb` lock-free ring buffer,
+    ~0.25 s capacity, 2048-frame prefill, automatic looping in the producer;
+    control-side streaming clip preselection (mirrored switch/state + RNG);
+    stream handles returned through the garbage queue; voice streaming
+    interpolation/rate/RTPC/fade/spatial with underrun silence handling.
+  - `kokoro-godot`: `AudioEvent.streaming`; manager loads clips through the
+    streaming asset path; demo music uses streaming.
+  - 8 new tests (3 decoder stream, 1 assets streaming, 4 engine streaming);
+    total workspace tests: 76 passed.
+  - C ABI still covers only 0.1 functionality. Streaming MVP does not yet
+    include seek, async load callbacks/futures or memory-budget policies.
 - Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =

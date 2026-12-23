@@ -158,6 +158,7 @@ func _ready() -> void:
 | `rtpc_targets` | `PackedInt32Array` | 空 | RTPC 目标：0 gain、1 pitch、2 pan |
 | `rtpc_input_min` / `rtpc_input_max` | `PackedFloat32Array` | 空 | RTPC 输入范围 |
 | `rtpc_output_min` / `rtpc_output_max` | `PackedFloat32Array` | 空 | RTPC 输出范围 |
+| `streaming` | `bool` | `false` | 为 `true` 时通过 `load_asset_bytes_streaming` 加载 Clip（后台解码 + 环形缓冲；适合音乐/长音频）。当前 MVP 不支持 Seek。 |
 
 ### 4.4 音频文件与导出
 
@@ -302,7 +303,7 @@ func _on_shoot() -> void:
 
 - 用 GDScript 创建 `Music.Loop`、`SFX.Shoot`（2 个 Clip 随机）、`SFX.Footstep`、`SFX.Spatial` 四个事件并 `add_event`；
 - 给 Master 加 Limiter + Compressor、新建 `Reverb` Return Bus 并添加 Reverb、SFX 经 `set_bus_send` 发送到 Reverb、SFX 加 Lowpass、Music 加 Delay + Chorus，并演示运行时 `set_bus_effect_param`；
-- 给 Music 事件配置 RTPC 绑定 `MusicEnergy` → Gain，并在 `_process` 中实时改变 RTPC；
+- 给 Music 事件配置 RTPC 绑定 `MusicEnergy` → Gain，并在 `_process` 中实时改变 RTPC；Music 事件启用 `streaming = true`，演示后台解码 Streaming；
 - 创建 Camera3D + `KokoroAudioListener3D`、一个环绕移动的 `KokoroAudioEmitter3D`；
 - 创建 HUD Label 显示统计；
 - 开始播放 Music 循环。
@@ -430,7 +431,7 @@ AudioManager (Rust Node, autoload)
 - 仅立体声输出（`AudioServer` 混音率自动匹配；双声道）。
 - 无 Editor 插件/自定义 Inspector/Preview。
 - 无 AudioBank 二进制编译；资源以 `.tres` 或 GDScript 配置。
-- 无 Streaming：事件在 `add_event` / `_ready` 时全部解码进内存。
+- Streaming 已支持 MVP（`AudioEvent.streaming = true`，后台解码 + 环形缓冲，预取与循环）；暂无 Seek、异步加载回调/Future、内存预算控制；每个活跃 Streaming Voice 使用一个后台解码线程。
 - 无 RTPC / State / Switch / Snapshot（0.2 规划）。
 - 无运行时修改效果器参数（效果器在添加时配置）。
 - `set_listener` 只应影响一个 Listener 节点；`KokoroAudioListener3D` 每帧覆盖。

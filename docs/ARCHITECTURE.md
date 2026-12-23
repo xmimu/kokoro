@@ -505,15 +505,17 @@ for frame in 0..frames { let g = gain.next(); ... }
 ```text
 Path / bytes
    │  kokoro-decoder（Symphonia）
-   ▼
-DecodedAudio { buffer @ 原始采样率, sample_rate }
-   │  resample_linear → 引擎采样率
-   ▼
-AudioAsset {
-    id, name,
-    metadata { original_sample_rate, sample_rate, channels, frames, duration_seconds },
-    buffer: Arc<AudioBuffer>,
-}
+   ├── DecompressOnLoad（默认，load_file / load_bytes）
+   │      DecodedAudio @ 原始采样率
+   │      resample_linear → 引擎采样率
+   │      AudioAsset { source: AssetSource::Decoded(Arc<AudioBuffer>) }
+   │
+   └── Streaming（load_file_streaming / load_bytes_streaming）
+          StreamDecoder::open 探测元数据
+          AudioAsset { source: AssetSource::Streaming(Arc<StreamingSource>) }
+          播放时：控制线程创建 StreamSession（每活跃 Streaming Voice 一个后台解码线程
+                  + rtrb 无锁环形缓冲，预填充 2048 帧/或到 EOF）
+                  → Producer 解码/重采样为 stereo StreamFrame → Audio Thread 逐帧消费
    │
    ▼
 ClipDefinition { asset: Arc<AudioAsset>, ... }
@@ -523,6 +525,9 @@ Arc<EventDefinition> ── Play command ──▶ Audio Thread（只读，不�
 ```
 
 - 支持的容器/编码：WAV、OGG/Vorbis、FLAC、PCM（由 workspace `symphonia` features 启用）。
+- 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。
+- Streaming：`AudioAsset.source` 为 `AssetSource::Streaming`；控制线程在播放时（对含 Streaming Clip 的 Event 在控制侧预选 Clip）创建 `StreamSession`，后台线程使用 `StreamDecoder` 增量解码并以 `rtrb` 环形缓冲推送 stereo 帧。缓冲容量约为 `target_rate / 4`（0.25 秒，2048..65536 帧）。音频线程通过 `StreamHandle` 无锁消费；欠载时输出静音并保留游标，下一块重试。Event 为 `Loop` 时 Producer 在 EOF 自动重新打开源，Voice 无需回绕。Voice 结束后 `StreamHandle` 进入 garbage 队列，控制线程停止并 join 后台线程。
+- Streaming 当前为 MVP：不支持 Seek、异步加载回调/Future、内存预算策略；每个活跃 Streaming Voice 启动一个后台线程（适合音乐/环境等少量并发流）。
 - `AssetManager`：
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。
@@ -692,11 +697,11 @@ kokoro/
 ├── crates/
 │   ├── kokoro-types/src/lib.rs
 │   ├── kokoro-dsp/src/{lib,effect,smoothed,gain,pan,biquad,delay,limiter,compressor,reverb,chorus}.rs
-│   ├── kokoro-decoder/src/lib.rs + tests/testdata.rs
+│   ├── kokoro-decoder/src/{lib,stream}.rs + tests/testdata.rs
 │   ├── kokoro-assets/src/lib.rs
 │   ├── kokoro-spatial/src/lib.rs
 │   ├── kokoro-mixer/src/lib.rs
-│   ├── kokoro-engine/src/{lib,config,error,event,parameters,snapshot,command,rng,shared,voice,control,renderer}.rs
+│   ├── kokoro-engine/src/{lib,config,error,event,parameters,snapshot,command,rng,shared,stream,voice,control,renderer}.rs
 │   │                              + tests/{engine,pipeline}.rs
 │   ├── kokoro-backend/src/{lib,error,offline,cpal_backend}.rs
 │   ├── kokoro-ffi/src/lib.rs + include/kokoro.h + tests/ffi.rs

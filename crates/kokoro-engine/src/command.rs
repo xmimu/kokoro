@@ -6,6 +6,7 @@ use kokoro_types::{BusId, EmitterId, VoiceHandle};
 
 use crate::EventDefinition;
 use crate::parameters::ShortName;
+use crate::stream::StreamHandle;
 
 /// Optional overrides for a single play request.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +90,8 @@ pub(crate) enum AudioCommand {
         handle: VoiceHandle,
         event: Arc<EventDefinition>,
         options: PlayOptions,
+        stream: Option<StreamHandle>,
+        preselected_clip: Option<usize>,
     },
     Stop {
         handle: VoiceHandle,

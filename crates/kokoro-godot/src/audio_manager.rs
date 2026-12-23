@@ -74,6 +74,7 @@ struct EventData {
     rtpc_input_max: Vec<f32>,
     rtpc_output_min: Vec<f32>,
     rtpc_output_max: Vec<f32>,
+    streaming: bool,
 }
 
 #[godot_api]
@@ -702,6 +703,7 @@ impl KokoroAudioManager {
                 rtpc_input_max: event.rtpc_input_max.as_slice().to_vec(),
                 rtpc_output_min: event.rtpc_output_min.as_slice().to_vec(),
                 rtpc_output_max: event.rtpc_output_max.as_slice().to_vec(),
+                streaming: event.streaming,
             }
         };
 
@@ -733,14 +735,18 @@ impl KokoroAudioManager {
                 continue;
             }
             let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_string());
-            let asset_id =
-                match control.load_asset_bytes(path, bytes.as_slice(), extension.as_deref()) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        godot_error!("Kokoro: failed to decode clip '{}': {err}", path);
-                        continue;
-                    }
-                };
+            let load_result = if data.streaming {
+                control.load_asset_bytes_streaming(path, bytes.as_slice(), extension.as_deref())
+            } else {
+                control.load_asset_bytes(path, bytes.as_slice(), extension.as_deref())
+            };
+            let asset_id = match load_result {
+                Ok(id) => id,
+                Err(err) => {
+                    godot_error!("Kokoro: failed to decode clip '{}': {err}", path);
+                    continue;
+                }
+            };
             let Some(asset) = control.asset(asset_id) else {
                 continue;
             };

@@ -17,6 +17,7 @@ use crate::parameters::{
 };
 use crate::rng::XorShift64;
 use crate::shared::EngineShared;
+use crate::stream::StreamHandle;
 use crate::voice::{EmitterSlot, SpatialPosition, Voice, VoiceInit, render_voice};
 
 /// Objects that must be dropped on the control thread.
@@ -25,6 +26,7 @@ pub(crate) enum Garbage {
     Event(Arc<EventDefinition>),
     Effect(Box<dyn AudioEffect>),
     Name(Arc<str>),
+    Stream(StreamHandle),
 }
 
 /// Audio-thread half of a Kokoro engine.
@@ -194,7 +196,9 @@ impl EngineRenderer {
                 handle,
                 event,
                 options,
-            } => self.handle_play(handle, event, options),
+                stream,
+                preselected_clip,
+            } => self.handle_play(handle, event, options, stream, preselected_clip),
             AudioCommand::Stop { handle, fade_ms } => {
                 if let Some(index) = self.find_voice(handle) {
                     self.stop_voice(index, fade_ms);
@@ -294,6 +298,8 @@ impl EngineRenderer {
         handle: VoiceHandle,
         event: Arc<EventDefinition>,
         options: PlayOptions,
+        stream: Option<StreamHandle>,
+        preselected_clip: Option<usize>,
     ) {
         let event_id = event.id;
         let priority = options.priority.unwrap_or(event.priority);
@@ -307,7 +313,7 @@ impl EngineRenderer {
             if active >= event.concurrency.max_instances {
                 match event.concurrency.mode {
                     ConcurrencyMode::Reject => {
-                        self.reject_play(event);
+                        self.reject_play(event, stream);
                         return;
                     }
                     ConcurrencyMode::StealOldest => {
@@ -337,22 +343,44 @@ impl EngineRenderer {
                 .min_by_key(|(_, voice)| (voice.priority, voice.handle.0))
                 .map(|(index, voice)| (index, voice.priority));
             let Some((victim_index, victim_priority)) = victim else {
-                self.reject_play(event);
+                self.reject_play(event, stream);
                 return;
             };
             if victim_priority <= priority {
                 self.deactivate_voice(victim_index, true);
                 victim_index
             } else {
-                self.reject_play(event);
+                self.reject_play(event, stream);
                 return;
             }
         };
 
-        let Some(clip_index) = select_clip(&event, &mut self.rng, &self.switches, &self.states)
-        else {
-            self.reject_play(event);
-            return;
+        let clip_index = if let Some(index) = preselected_clip {
+            if index >= event.clips.len() {
+                self.reject_play(event, stream);
+                return;
+            }
+            index
+        } else {
+            let Some(index) = select_clip(&event, &mut self.rng, &self.switches, &self.states)
+            else {
+                self.reject_play(event, stream);
+                return;
+            };
+            index
+        };
+        let is_streaming = event.clips[clip_index].asset.is_streaming();
+        let stream = if is_streaming {
+            if stream.is_none() {
+                self.reject_play(event, None);
+                return;
+            }
+            stream
+        } else {
+            if let Some(handle) = stream {
+                self.push_garbage(Garbage::Stream(handle));
+            }
+            None
         };
         let clip = &event.clips[clip_index];
         let volume_random = if event.volume_randomization > 0.0 {
@@ -408,14 +436,18 @@ impl EngineRenderer {
             fade_in_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_in_ms)),
             default_fade_out_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_out_ms)),
             sample_rate,
+            stream,
             event,
         };
         self.voices[slot].activate(init);
         self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn reject_play(&mut self, event: Arc<EventDefinition>) {
+    fn reject_play(&mut self, event: Arc<EventDefinition>, stream: Option<StreamHandle>) {
         self.shared.rejected_plays.fetch_add(1, Ordering::Relaxed);
+        if let Some(stream) = stream {
+            self.push_garbage(Garbage::Stream(stream));
+        }
         self.push_garbage(Garbage::Event(event));
     }
 
@@ -425,7 +457,12 @@ impl EngineRenderer {
             return;
         }
         voice.active = false;
-        if let Some(event) = voice.event.take() {
+        let stream = voice.stream.take();
+        let event = voice.event.take();
+        if let Some(stream) = stream {
+            self.push_garbage(Garbage::Stream(stream));
+        }
+        if let Some(event) = event {
             self.push_garbage(Garbage::Event(event));
         }
         if stolen {
@@ -512,6 +549,9 @@ impl EngineRenderer {
             mixer.add_to_bus(bus, voice_scratch, frames);
             if finished {
                 voice.active = false;
+                if let Some(stream) = voice.stream.take() {
+                    queue_garbage(pending_garbage, garbage, Garbage::Stream(stream));
+                }
                 if let Some(event) = voice.event.take() {
                     queue_garbage(pending_garbage, garbage, Garbage::Event(event));
                 }

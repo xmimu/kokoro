@@ -26,6 +26,7 @@ mod renderer;
 mod rng;
 mod shared;
 mod snapshot;
+mod stream;
 mod voice;
 
 pub use command::PlayOptions;
