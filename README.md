@@ -39,7 +39,7 @@
 | 离线渲染 + WAV 导出 | 已完成 |
 | 压力测试与性能基线（48 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
 | C ABI（FFI） | 已完成 |
-| Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试通过） |
+| Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
 | Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
 | Streaming、RTPC、State、Switch、Snapshot、交互式音乐 | 未开始（0.2+ 规划） |
 
@@ -184,7 +184,7 @@ godot --headless --path examples/godot-demo -- --smoke-test
 godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
 ```
 
-> 已验证：Godot 4.7.2 下扩展加载、Autoload、事件注册、`_mix` 音频回调与音频时钟均正常；`--smoke-test` 输出 `[SMOKE] RESULT: PASS`。
+> 已验证：Godot 4.7.2 下扩展加载、Autoload、事件注册、`_mix` 音频回调与音频时钟均正常；`--smoke-test` 输出 `[SMOKE] RESULT: PASS`。macOS 导出包验证也已通过（音频导入方式设为 `Keep File (exported as is)`，PCK 包含原始 wav，导出 `.app` 冒烟测试 PASS）。导出步骤见 [docs/GODOT.md](docs/GODOT.md)。
 
 Demo 操作：
 

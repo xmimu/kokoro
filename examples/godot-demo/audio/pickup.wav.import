@@ -1,6 +1,6 @@
 [remap]
 
-importer="wav"
+importer="keep"
 type="AudioStreamWAV"
 uid="uid://1ecyoffoyv8v"
 path="res://.godot/imported/pickup.wav-50ccb85162b55cb36c5fcbb14a14a19a.sample"

@@ -1,7 +1,7 @@
 # Kokoro 开发进度（Progress Snapshot）
 
 > **快照时间**：2026-12-23  
-> **当前版本**：`0.1.0`（Core Runtime，功能、自动化测试、Godot/CPAL 实机冒烟、压力测试与性能基线均已完成；剩余导出包验证与人工听感确认）  
+> **当前版本**：`0.1.0`（Core Runtime，功能、自动化测试、Godot/CPAL 实机冒烟、压力测试与性能基线、Godot 导出包验证均已完成；剩余人工听感确认）  
 > **代码规模**：41 个 Rust 源文件，约 10,300 行（含测试与示例）  
 > **自动化测试**：`48 passed / 0 failed`（`cargo test --workspace`）
 
@@ -37,6 +37,10 @@
 | `cargo run --release -p stress-test -- --mode churn ... --seconds 60` | 通过：180,000 次播放/停止，RTF 43.07×，`dropped_commands=0`，RSS +0.1 MB，结束后 `active_voices=0` |
 | `cargo run --release -p stress-test -- --mode long --minutes 10` | 通过：600 秒音频/112,500 Block，RTF 21.70×，598 次 Voice 替换，RSS 7.0→7.2 MB（+0.2 MB），前后半段均值 +0.0 MB |
 | `cargo run --release -p stress-test -- --mode steady ... --spatial / --effects` | 通过：256 Voice 抽检，RTF 19.37× / 21.30×，Load 5.2% / 4.7% |
+| Godot `--export-pack "macOS"` | 成功：PCK 包含原始 `audio/*.wav`（`importer="keep"`），不再只有导入 `.sample` |
+| Godot `--export-release "macOS" /tmp/kokoro_export/KokoroDemo.app` | 成功：生成完整 `.app`（约 166 MB），包含 `Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib` |
+| 导出应用 `--headless -- --smoke-test` | 成功：`[SMOKE] RESULT: PASS`（44100 Hz） |
+| 导出应用 `--display-driver headless --audio-driver CoreAudio -- --smoke-test` | 成功：`[SMOKE] RESULT: PASS`（48000 Hz，真实 CoreAudio） |
 
 ---
 
@@ -79,7 +83,7 @@
 | Week 5 | DSP | 已完成（范围收敛） | `AudioEffect`、Gain、Pan、Biquad LP/HP、Delay、Limiter、参数平滑、EffectChain 完成；Reverb/Compressor/Chorus 延后 0.2 |
 | Week 6 | Event System | 已完成（核心） | EventDefinition、随机/加权随机、Event 实例（1:1 Voice）、并发、优先级、Voice Stealing 完成；Layered/Container 延后 0.2 |
 | Week 7 | Spatial Audio | 已完成（基础） | Emitter/Listener、距离衰减、声像、移动声源完成；Doppler 数学已测试但未接入；HRTF/Occlusion 延后 0.3 |
-| Week 8 | 整合、测试、性能分析 | 已完成（导出验证待补） | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行 + 48 组矩阵/高频 churn/10 分钟长时压测已完成；Godot 导出包验证待补 |
+| Week 8 | 整合、测试、性能分析 | 已完成 | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行 + 48 组矩阵/高频 churn/10 分钟长时压测 + macOS 导出包验证全部完成 |
 
 ---
 
@@ -132,15 +136,20 @@
 - 空间化与效果器抽检：256 Voice 下 Load 5.2% / 4.7%，均远低于实时预算。
 - 结论：当前未发现必须优化的瓶颈；Voice 线性扫描暂不优化，保留为 0.2 可选改进。
 
+### 已完成 Godot 导出包验证（2026-12-23，Godot 4.7.2 + macOS 模板）
+
+- 解决导出关键问题：Godot 默认把 WAV 作为资源导入，PCK 中不包含原始文件，导致导出后 `FileAccess` 读不到音频。已将 Demo 的 `audio/*.wav.import` 改为 `importer="keep"`（Godot Import 面板选择 `Keep File (exported as is)`），PCK 即包含原始 `audio/*.wav`。
+- 导出配置：`examples/godot-demo/export_presets.cfg`（macOS 预设、`include_filter="*.wav"`、bundle id `com.kokoro.demo`）；`project.godot` 启用 `rendering/textures/vram_compression/import_etc2_astc=true`（Godot 4.7.2 universal/arm64 macOS 导出必需）。
+- 本地安装了 Godot 4.7.2 导出模板（仅 macOS 模板：`~/Library/Application Support/Godot/export_templates/4.7.2.stable/macos.zip` + `version.txt`）。
+- 验证结果：`--export-pack` 生成 193 KB PCK 且包含原始 wav；`--export-release "macOS"` 生成约 166 MB `.app`，包含 `Contents/Resources/Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib`；导出应用在 `--headless`（44100 Hz）与 CoreAudio（48000 Hz）冒烟测试均为 `[SMOKE] RESULT: PASS`。
+- 说明：导出使用 ad-hoc 签名，Godot 自动写入 `Disable Library Validation` 授权；正式分发仍需开发者签名与公证。
+
 ### 仍需补充
 
-1. **Godot 导出包验证**
-   - 安装导出模板后导出桌面平台，确认 PCK 中包含音频原文件（`Export -> Resources -> Filters to export non-resource files`）
-   - 验证导出后 GDExtension 加载与播放
-3. **听感确认**
-   - 自动冒烟测试验证了 PCM 输出与统计，最终音质/音量平衡建议由人工试听确认
-4. **代码级待改进（非阻塞 0.1）**
-   - Voice 查找为线性扫描（512 Voice 时命令密集可能成为热点），0.2 可换为固定容量开放寻址表。
+1. **听感确认**
+   - 自动冒烟测试与导出验证已覆盖 PCM、时钟、统计、PCK/扩展加载；最终音质与音量平衡建议由人工试听确认。
+2. **代码级待改进（非阻塞 0.1）**
+   - Voice 查找为线性扫描；压测显示 512 Voice 稳态与 60 秒高频 churn 均未出现热点，0.2 可保持现状或换为固定容量开放寻址表。
    - Godot `_mix` 忽略 `rate_scale`；`get_length()` 返回 0；仅立体声。
    - 主输出不自动限幅（Demo 已给 Master 添加 Limiter；CPAL 输出做 clamp）。
    - `AssetManager` 解码与重采样在控制侧同步执行，大文件可能阻塞主线程。
@@ -148,7 +157,7 @@
 
 ## 6. 下一步（建议顺序）
 
-1. Godot 导出包验证（确认音频文件进入 PCK、GDExtension 正常加载）。
+1. 完成人工听感确认（可选）。
 2. 开始 0.2：
    - Streaming + 后台解码
    - RTPC / State / Switch

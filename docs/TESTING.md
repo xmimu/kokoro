@@ -185,6 +185,31 @@ cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 12
 
 说明：压测工具使用 `--release` 构建；结果依赖机器性能，跨机器对比时请以相同环境复测。未单独计时的场景（单 Block 突发 512+ 命令、真实设备中断抖动、解码/重采样）见 `docs/BENCHMARKS.md` 第 6 节。
 
+### 4.5 Godot 导出验证
+
+已使用 Godot 4.7.2 + macOS 导出模板 4.7.2.stable 完成验证（详细步骤见 [docs/GODOT.md](GODOT.md) 第 6 节）：
+
+```bash
+# 仅导出 PCK
+godot --headless --path examples/godot-demo --export-pack "macOS" /tmp/kokoro_demo.pck
+
+# 导出完整 macOS .app
+godot --headless --path examples/godot-demo --export-release "macOS" /tmp/kokoro_export/KokoroDemo.app
+
+# 运行导出应用冒烟测试
+"/tmp/kokoro_export/KokoroDemo.app/Contents/MacOS/Kokoro Audio Demo" --headless -- --smoke-test
+"/tmp/kokoro_export/KokoroDemo.app/Contents/MacOS/Kokoro Audio Demo" --display-driver headless --audio-driver CoreAudio -- --smoke-test
+```
+
+验证要点与结果：
+
+- 音频 `.wav` 的 `.import` 设为 `importer="keep"`（Import As → `Keep File (exported as is)`），否则 PCK 中只有导入 `.sample`，导出后 `FileAccess` 读不到原始音频。
+- `export_presets.cfg` 包含 macOS 预设、`include_filter="*.wav"` 与 `application/bundle_identifier="com.kokoro.demo"`。
+- `project.godot` 启用 `rendering/textures/vram_compression/import_etc2_astc=true`（Godot 4.7.2 universal/arm64 macOS 导出要求）。
+- 导出 `.app` 约 166 MB，包含 `Contents/Resources/Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib`。
+- 导出应用在 Dummy 音频（44100 Hz）与 CoreAudio（48000 Hz）下均为 `[SMOKE] RESULT: PASS`。
+- 导出使用 ad-hoc 签名，Godot 自动处理 `Disable Library Validation` 授权；正式分发需签名与 notarization。
+
 ---
 
 ## 5. FFI 边界测试

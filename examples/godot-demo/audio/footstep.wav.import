@@ -1,6 +1,6 @@
 [remap]
 
-importer="wav"
+importer="keep"
 type="AudioStreamWAV"
 uid="uid://br2y1n4b1wt1k"
 path="res://.godot/imported/footstep.wav-713471070f8032247c1fe48c94683a94.sample"

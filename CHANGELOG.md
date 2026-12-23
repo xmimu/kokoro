@@ -163,6 +163,16 @@ Rust audio middleware with a Godot 4 adapter).
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =
   RSS +0.2 MB.
+- Godot demo export validation on Godot 4.7.2 (macOS):
+  - WAV imports switched to `importer="keep"` so raw audio files are packed
+    into the PCK (required by `FileAccess`-based loading); `include_filter="*.wav"`.
+  - Added macOS export preset (`examples/godot-demo/export_presets.cfg`,
+    bundle id `com.kokoro.demo`) and enabled
+    `rendering/textures/vram_compression/import_etc2_astc=true` in
+    `project.godot` (required by Godot 4.7.2 for universal/arm64 macOS export).
+  - `--export-release "macOS"` produced a ~166 MB `.app` containing the PCK and
+    `Contents/Frameworks/libkokoro_godot.dylib`; exported app passed `--headless`
+    and CoreAudio `--smoke-test` (`[SMOKE] RESULT: PASS`).
 
 ### Planned — 0.2.0
 

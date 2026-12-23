@@ -156,8 +156,11 @@ func _ready() -> void:
 ### 4.4 音频文件与导出
 
 - 文件通过 `FileAccess::file_exists` / `FileAccess::get_file_as_bytes` 读取，因此 `res://` 与 `user://` 都可用。
-- **导出 PCK 时**：Godot 默认可能不把 `.wav/.ogg/.flac` 原文件打进 PCK（因为它们是 Resource 导入资源）。请在导出设置的 **Resources → Filters to export non-resource files/folders** 中加入 `*.wav, *.ogg, *.flac`（或把这些文件放在被包含的目录中），否则导出后 `FileAccess::file_exists` 会失败并打印 `Kokoro: event '...' clip '...' not found`。
-- 也可以把音频放在 `res://audio/` 并在导出过滤器中加入 `audio/*`。Demo 即采用此方式。
+- **关键**：Godot 默认会把 `.wav/.ogg/.flac` 作为 Resource 导入；导出时 PCK 中只有导入后的 `.sample`，不会有原始音频文件，仅配置 `include_filter="*.wav"` 不足以把原文件打进 PCK。
+- 解决方法：在 Godot 中选中每个音频文件 → **Import 面板 → Import As → `Keep File (exported as is)`** → 点击 **Reimport**（对应 `.import` 文件中 `importer="keep"`）。这样导出时会原样打包原始音频，`FileAccess` 才能读取。Demo 的 `examples/godot-demo/audio/*.wav.import` 已设置为 `importer="keep"`。
+- `examples/godot-demo/export_presets.cfg` 已包含 macOS 导出预设（`include_filter="*.wav"` 作为额外保险，bundle id 为 `com.kokoro.demo`）。
+- `project.godot` 已启用 `rendering/textures/vram_compression/import_etc2_astc=true`；Godot 4.7.2 对 universal / arm64 macOS 导出要求该设置，否则导出会报配置错误。
+- 若使用普通 Import（不是 Keep File）并且仍想让 Kokoro 读取原始文件，需要改用导出插件把原始文件加入 PCK，或把音频放到不参与导入的扩展名/目录中；0.1 Demo 直接采用 Keep File 方案。
 
 ---
 
@@ -326,13 +329,29 @@ Kokoro: engine started at 44100 Hz, 2 ch
 7. 按 `L`：Voice 淡出，HUD `Voices` 回到 0。
 8. 关闭项目/重新加载场景：无崩溃、无卡死。
 
-### 尝试导出
+### 导出验证（已完成）
 
-在 Godot 中安装导出模板并导出桌面平台后：
+已在 Godot 4.7.2 + macOS 导出模板 4.7.2.stable 验证：
 
-- 确认导出过滤器包含音频原文件（见 4.4）。
-- 运行导出后的可执行文件，重复上述验收。
-- 若扩展未加载：检查 `.gdextension` 中平台路径是否与动态库文件名/架构一致。
+```bash
+# 仅导出 PCK
+godot --headless --path examples/godot-demo --export-pack "macOS" /tmp/kokoro_demo.pck
+
+# 导出完整 macOS .app（预设名 "macOS"）
+godot --headless --path examples/godot-demo --export-release "macOS" /tmp/kokoro_export/KokoroDemo.app
+
+# 运行导出后的应用（无界面）做冒烟测试
+"/tmp/kokoro_export/KokoroDemo.app/Contents/MacOS/Kokoro Audio Demo" --headless -- --smoke-test
+"/tmp/kokoro_export/KokoroDemo.app/Contents/MacOS/Kokoro Audio Demo" --display-driver headless --audio-driver CoreAudio -- --smoke-test
+```
+
+验证结果：
+
+- PCK 中包含原始 `audio/*.wav` 文件；完整 `.app` 大小约 166 MB，包含 `Contents/Resources/Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib`。
+- 导出应用 `--headless -- --smoke-test`：`[SMOKE] RESULT: PASS`（44100 Hz，事件注册与播放正常）。
+- 导出应用 `--display-driver headless --audio-driver CoreAudio -- --smoke-test`：`[SMOKE] RESULT: PASS`（48000 Hz，真实 CoreAudio 输出）。
+- 导出日志提示 ad-hoc 签名需要 `Disable Library Validation` 授权；Godot 导出流程已自动处理，本地可直接运行。正式分发需要开发者签名与 notarization。
+- 若扩展未加载：检查 `.gdextension` 中平台路径是否与动态库文件名/架构一致，以及导出后 `Contents/Frameworks/` 是否存在动态库。
 
 ---
 
@@ -374,7 +393,7 @@ AudioManager (Rust Node, autoload)
 | 没有声音但统计在增长 | 检查 Godot 主音量、AudioStreamPlayer 是否在播放、Master Bus 是否被 Mute/Solo 影响；`get_length()` 为 0 属正常（无限流） |
 | 空间音频没有方向变化 | 事件 `spatial` 未开启且播放时未提供位置/Emitter；或场景中没有 `KokoroAudioListener3D`（默认 Listener 在原点朝向 -Z） |
 | 输出失真/削波 | 0.1 不自动限幅；给 Master 添加 `AudioLimiter`（Demo 已加），或降低事件/Bus 音量 |
-| 音乐/音效在导出后消失 | 检查 PCK 非资源文件过滤；或改用 `user://` 存放外部音频 |
+| 音乐/音效在导出后消失 / 日志提示 clip not found | 音频 `.wav` 导入方式不是 `Keep File (exported as is)`，PCK 中没有原始文件；按 4.4 设置 `importer="keep"` 并重新导出 |
 | `rate_scale` 无效 | 0.1 的 `_mix` 忽略 `rate_scale`，请用 `set_voice_pitch` 或事件 pitch 控制音高 |
 | 多个 Listener 行为异常 | 0.1 仅支持单 Listener；只激活一个 `KokoroAudioListener3D` |
 | 退出时警告 `1 ObjectDB instance was leaked` 且提到 Playback | Godot 4.7 在全局 Playback 仍活跃时立即退出会出现释放竞态；退出前调用 `AudioManager.shutdown()` 并等待一帧/0.1s（Demo 冒烟测试已这样做） |
