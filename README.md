@@ -33,11 +33,11 @@
 | Event 系统：随机/加权随机选 Clip、随机音量/音高、并发限制、优先级抢占 | 已完成 |
 | Bus 树形 Mixer、音量/静音/独奏、Gain/效果器链 | 已完成 |
 | DSP：Gain、Pan、Biquad 低通/高通、Delay、Limiter、参数平滑 | 已完成 |
-| 0.2 第一阶段：运行时 Bus 效果器参数 + Compressor / Reverb / Chorus | 已完成（本地） |
-| 0.2 第二阶段：RTPC / State / Switch 参数系统 | 已完成（本地） |
-| 0.2 第三阶段：Send / Return Bus 与 Snapshot | 已完成（本地） |
-| 0.2 第四阶段：Streaming / 后台解码 | 已完成（本地） |
-| 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成（本地） |
+| 0.2 第一阶段：运行时 Bus 效果器参数 + Compressor / Reverb / Chorus | 已完成 |
+| 0.2 第二阶段：RTPC / State / Switch 参数系统 | 已完成 |
+| 0.2 第三阶段：Send / Return Bus 与 Snapshot | 已完成 |
+| 0.2 第四阶段：Streaming / 后台解码 | 已完成 |
+| 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成 |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |

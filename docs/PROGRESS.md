@@ -159,7 +159,7 @@
 
 ### 第一阶段：运行时参数命令 + DSP 扩展
 
-已完成（本地提交）：
+已完成：
 
 - 运行时 Bus 效果器参数命令：`AudioCommand::SetBusEffectParam`（固定 32 字节内联名称）；`EngineControl::set_bus_effect_param` / `set_master_effect_param`；非法 Bus、非有限值、空/超长名称会返回 `EngineError`。
 - 新增 DSP：`Compressor`（立体声联动、软拐点可选、dB 域 attack/release、平滑 makeup）、`Reverb`（Freeverb 风格）、`Chorus`（立体声调制延迟、反馈、参数平滑）；所有缓冲在 `prepare` 预分配，`process` 零分配。
@@ -167,7 +167,7 @@
 
 ### 第二阶段：RTPC / State / Switch
 
-已完成（本地提交）：
+已完成：
 
 - 全局参数系统：`EngineControl::set_rtpc` / `set_switch` / `set_state`；`AudioCommand::SetRtpc` / `SetSwitch` / `SetState`；Renderer 预分配固定容量槽位表（默认 64，可用 `EngineConfig.max_rtpcs/max_switches/max_states` 调整），名称为 1..=32 字节内联 `ShortName`，音频线程零分配。
 - RTPC：`RtpcBinding` 将全局连续参数线性映射到 `RtpcTarget::{Gain, Pitch, Pan}`（支持多绑定乘/加组合）；Voice 使用 `SmoothedValue`（5ms）平滑，存量 Voice 实时响应，新 Voice 以当前值初始化。
@@ -178,7 +178,7 @@
 
 ### 第三阶段：Send / Return 与 Snapshot
 
-已完成（本地提交）：
+已完成：
 
 - Mixer 预分配 `max_sends_per_bus`（默认 4）个 `SendSlot`；`set_bus_send(source, target, gain)` 添加/更新 post-fader Send（5ms 平滑，0..16）。
 - Send 目标必须比源 Bus 更早创建（`target.id < source.id`），Master 不能作为 Send 源且禁止自 Send；Solo 传播会沿 Send 目标传播，Return Bus 在源 Bus Solo 时保持可听。
@@ -189,7 +189,7 @@
 
 ### 第四阶段：Streaming / 后台解码（MVP）
 
-已完成（本地提交）：
+已完成：
 
 - `kokoro-decoder::StreamDecoder`：增量解码 + 有状态线性重采样，`StreamSource::{File, Bytes}`、`StreamChunk`、`stream.channels/source_sample_rate/target_sample_rate/total_source_frames/estimated_target_frames/read_chunk`。
 - `kokoro-assets`：`AudioAsset.source: AssetSource::{Decoded, Streaming}`、`StreamingSource`；`AssetManager::load_file_streaming` / `load_bytes_streaming`；`decoded_buffer` / `streaming_source` / `is_streaming` 访问器。
@@ -204,7 +204,7 @@
 
 ### 第五阶段：0.2 完善（Event / 调度 / 每 Voice 效果 / 异步加载 / C ABI）
 
-已完成（本地提交）：
+已完成：
 
 - **Streaming 完善**：
   - `EngineControl::seek_voice(handle, seconds)`：为 Streaming Voice 创建从目标帧预填充的新 `StreamSession`，通过 `AudioCommand::SeekStream` 替换 `StreamHandle` 并重置插值；旧 Stream 经 garbage 停止/join；控制侧维护 `VoiceHandle -> VoiceStream` 映射，Stream 结束自动清理。

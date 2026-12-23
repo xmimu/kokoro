@@ -14,7 +14,7 @@
 | 版本 | 代号 | 主题 | 状态 |
 | --- | --- | --- | --- |
 | 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（剩余人工听感） |
-| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 核心范围完成（本地提交；长时 Streaming 压测/带限重采样/Layered Container 留作后续） |
+| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 核心范围完成（长时 Streaming 压测/带限重采样/Layered Container 留作后续） |
 | 0.3.0 | Spatial & Music | 高级空间音频 / 交互式音乐 | 未开始 |
 | 0.4.0 | Authoring Data | AudioEvent / AudioBank / 编译管线 | 未开始 |
 | 0.5.0 | Godot Editor Plugin | 编辑器面板 / Profiler / Preview | 未开始 |
@@ -95,7 +95,7 @@
 
 ### 当前进度（2026-12-23）
 
-已完成（本地提交）：
+已完成：
 
 - 运行时 Bus 效果器参数命令：`AudioCommand::SetBusEffectParam`、`EngineControl::set_bus_effect_param` / `set_master_effect_param`（固定 32 字节内联名称，音频线程不分配/释放堆字符串）。
 - 新 DSP 效果器：`Compressor`（软拐点立体声联动压缩）、`Reverb`（Freeverb 风格 8 Comb + 4 Allpass 每声道）、`Chorus`（立体声调制延迟），全部支持运行时参数。
