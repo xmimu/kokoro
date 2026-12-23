@@ -152,6 +152,12 @@ func _ready() -> void:
 | `fade_out_ms` | `float` | `5.0` | 停止时的默认淡出时间 |
 | `volume_randomization` | `float` | `0.0` | 音量随机化 `[0,1]`，因子 ∈ `[1-r, 1+r]` |
 | `pitch_randomization` | `float` | `0.0` | 音高随机化半音范围 ±r |
+| `clip_switch_groups` / `clip_switch_values` | `PackedStringArray` | 空 | 按 Clip 索引对齐的 Switch 条件组/值；空串表示无该条件 |
+| `clip_state_groups` / `clip_state_values` | `PackedStringArray` | 空 | 按 Clip 索引对齐的 State 条件组/值；空串表示无该条件 |
+| `rtpc_parameters` | `PackedStringArray` | 空 | RTPC 绑定参数名（与后续 RTPC 数组成并行数组） |
+| `rtpc_targets` | `PackedInt32Array` | 空 | RTPC 目标：0 gain、1 pitch、2 pan |
+| `rtpc_input_min` / `rtpc_input_max` | `PackedFloat32Array` | 空 | RTPC 输入范围 |
+| `rtpc_output_min` / `rtpc_output_max` | `PackedFloat32Array` | 空 | RTPC 输出范围 |
 
 ### 4.4 音频文件与导出
 
@@ -193,6 +199,11 @@ AudioManager.stop_all()
 AudioManager.set_bus_volume("Music", 0.6)
 AudioManager.set_bus_mute("Music", true)
 AudioManager.set_bus_solo("SFX", true)
+
+# RTPC / Switch / State (global parameter systems)
+AudioManager.set_rtpc("MusicEnergy", 0.75)
+AudioManager.set_switch("Surface", "Metal")
+AudioManager.set_state("Combat", "Boss")
 
 AudioManager.add_limiter_effect("Master", 0.95)
 AudioManager.add_compressor_effect("Master", -14.0, 3.0, 8.0, 150.0)
@@ -285,6 +296,7 @@ func _on_shoot() -> void:
 
 - 用 GDScript 创建 `Music.Loop`、`SFX.Shoot`（2 个 Clip 随机）、`SFX.Footstep`、`SFX.Spatial` 四个事件并 `add_event`；
 - 给 Master 加 Limiter + Compressor、SFX 加 Lowpass + Reverb、Music 加 Delay + Chorus，并演示运行时 `set_bus_effect_param`；
+- 给 Music 事件配置 RTPC 绑定 `MusicEnergy` → Gain，并在 `_process` 中实时改变 RTPC；
 - 创建 Camera3D + `KokoroAudioListener3D`、一个环绕移动的 `KokoroAudioEmitter3D`；
 - 创建 HUD Label 显示统计；
 - 开始播放 Music 循环。

@@ -63,7 +63,8 @@ pub mod prelude {
     pub use crate::engine::{
         ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl,
         EngineError, EngineRenderer, EngineStats, EventDefinition, LoopMode, PlayOptions,
-        SelectionMode, SpatialSettings, create_engine, default_engine_config,
+        RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings, StateRequirement,
+        SwitchRequirement, create_engine, default_engine_config,
     };
     pub use crate::spatial::{
         AttenuationModel, Listener, SpatialConfig, SpatialOutput, spatialize,

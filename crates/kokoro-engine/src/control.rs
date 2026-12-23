@@ -9,10 +9,11 @@ use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
 use kokoro_types::{AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 
-use crate::command::{AudioCommand, PlayOptions, ShortName};
+use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, SelectionMode};
+use crate::parameters::ShortName;
 use crate::renderer::Garbage;
 use crate::shared::{EngineShared, EngineStats};
 
@@ -270,6 +271,50 @@ impl EngineControl {
                     "clip pitch must be finite and > 0",
                 ));
             }
+            for requirement in &clip.switch_requirements {
+                if ShortName::new(&requirement.group).is_none() {
+                    return Err(EngineError::InvalidValue(
+                        "switch group must be 1..=32 bytes",
+                    ));
+                }
+                if ShortName::new(&requirement.switch).is_none() {
+                    return Err(EngineError::InvalidValue(
+                        "switch value must be 1..=32 bytes",
+                    ));
+                }
+            }
+            for requirement in &clip.state_requirements {
+                if ShortName::new(&requirement.group).is_none() {
+                    return Err(EngineError::InvalidValue(
+                        "state group must be 1..=32 bytes",
+                    ));
+                }
+                if ShortName::new(&requirement.state).is_none() {
+                    return Err(EngineError::InvalidValue(
+                        "state value must be 1..=32 bytes",
+                    ));
+                }
+            }
+        }
+        for binding in &event.rtpc_bindings {
+            if ShortName::new(&binding.parameter).is_none() {
+                return Err(EngineError::InvalidValue(
+                    "RTPC parameter name must be 1..=32 bytes",
+                ));
+            }
+            if !binding.input_min.is_finite()
+                || !binding.input_max.is_finite()
+                || (binding.input_max - binding.input_min).abs() <= f32::EPSILON
+            {
+                return Err(EngineError::InvalidValue(
+                    "RTPC input range must be finite and non-empty",
+                ));
+            }
+            if !binding.output_min.is_finite() || !binding.output_max.is_finite() {
+                return Err(EngineError::InvalidValue(
+                    "RTPC output range must be finite",
+                ));
+            }
         }
         if matches!(event.selection, SelectionMode::WeightedRandom) {
             let total: f32 = event.clips.iter().map(|clip| clip.weight).sum();
@@ -459,6 +504,60 @@ impl EngineControl {
     /// Convenience helper to set the master bus volume.
     pub fn set_master_volume(&self, volume: f32) -> EngineResult<()> {
         self.set_bus_volume(BusId::MASTER, volume)
+    }
+
+    // ------------------------------------------------------------------
+    // RTPC / Switch / State
+    // ------------------------------------------------------------------
+
+    /// Sets a global RTPC (real-time parameter) value.
+    ///
+    /// RTPC values are clamped by each event's [`RtpcBinding`] input range.
+    /// Parameter names are limited to 32 bytes.
+    pub fn set_rtpc(&self, name: &str, value: f32) -> EngineResult<()> {
+        if !value.is_finite() {
+            return Err(EngineError::InvalidValue("RTPC value must be finite"));
+        }
+        let Some(name) = ShortName::new(name) else {
+            return Err(EngineError::InvalidValue("RTPC name must be 1..=32 bytes"));
+        };
+        self.send(AudioCommand::SetRtpc { name, value })
+    }
+
+    /// Sets the active value of a global switch group.
+    ///
+    /// Switches are evaluated when an event is played and select clips with
+    /// matching [`crate::SwitchRequirement`]s.
+    pub fn set_switch(&self, group: &str, switch_name: &str) -> EngineResult<()> {
+        let Some(group) = ShortName::new(group) else {
+            return Err(EngineError::InvalidValue(
+                "switch group must be 1..=32 bytes",
+            ));
+        };
+        let Some(value) = ShortName::new(switch_name) else {
+            return Err(EngineError::InvalidValue(
+                "switch value must be 1..=32 bytes",
+            ));
+        };
+        self.send(AudioCommand::SetSwitch { group, value })
+    }
+
+    /// Sets the active value of a global state group.
+    ///
+    /// States are evaluated when an event is played and select clips with
+    /// matching [`crate::StateRequirement`]s.
+    pub fn set_state(&self, group: &str, state: &str) -> EngineResult<()> {
+        let Some(group) = ShortName::new(group) else {
+            return Err(EngineError::InvalidValue(
+                "state group must be 1..=32 bytes",
+            ));
+        };
+        let Some(state) = ShortName::new(state) else {
+            return Err(EngineError::InvalidValue(
+                "state value must be 1..=32 bytes",
+            ));
+        };
+        self.send(AudioCommand::SetState { group, state })
     }
 
     // ------------------------------------------------------------------

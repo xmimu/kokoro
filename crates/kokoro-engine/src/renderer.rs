@@ -11,6 +11,10 @@ use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, VoiceHandle, ms_t
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::event::{ConcurrencyMode, EventDefinition, LoopMode, SelectionMode};
+use crate::parameters::{
+    RtpcSlot, StateSlot, SwitchSlot, clip_matches, eval_rtpc_bindings, set_rtpc, set_state,
+    set_switch,
+};
 use crate::rng::XorShift64;
 use crate::shared::EngineShared;
 use crate::voice::{EmitterSlot, SpatialPosition, Voice, VoiceInit, render_voice};
@@ -41,6 +45,9 @@ pub struct EngineRenderer {
     output_scratch: AudioBuffer,
     listener: Listener,
     emitters: Vec<EmitterSlot>,
+    rtpcs: Vec<RtpcSlot>,
+    switches: Vec<SwitchSlot>,
+    states: Vec<StateSlot>,
     rng: XorShift64,
 }
 
@@ -63,6 +70,9 @@ impl EngineRenderer {
         let emitters = (0..config.max_emitters.max(1))
             .map(|_| EmitterSlot::new())
             .collect();
+        let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
+        let switches = vec![SwitchSlot::default(); config.max_switches];
+        let states = vec![StateSlot::default(); config.max_states];
         let pending_capacity = config.max_commands + config.max_voices + 16;
         Self {
             config,
@@ -77,6 +87,9 @@ impl EngineRenderer {
             output_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             listener: Listener::default(),
             emitters,
+            rtpcs,
+            switches,
+            states,
             rng: XorShift64::new(0x6b6f_6b6f_726f_5f01),
         }
     }
@@ -254,6 +267,15 @@ impl EngineRenderer {
                     .mixer
                     .set_effect_param(bus, effect.as_str(), param.as_str(), value);
             }
+            AudioCommand::SetRtpc { name, value } => {
+                set_rtpc(&mut self.rtpcs, name, value);
+            }
+            AudioCommand::SetSwitch { group, value } => {
+                set_switch(&mut self.switches, group, value);
+            }
+            AudioCommand::SetState { group, state } => {
+                set_state(&mut self.states, group, state);
+            }
             AudioCommand::SetListener { listener } => {
                 self.listener = listener;
             }
@@ -323,7 +345,11 @@ impl EngineRenderer {
             }
         };
 
-        let clip_index = select_clip(&event, &mut self.rng);
+        let Some(clip_index) = select_clip(&event, &mut self.rng, &self.switches, &self.states)
+        else {
+            self.reject_play(event);
+            return;
+        };
         let clip = &event.clips[clip_index];
         let volume_random = if event.volume_randomization > 0.0 {
             (1.0 + event.volume_randomization * self.rng.next_signed()).max(0.0)
@@ -355,6 +381,8 @@ impl EngineRenderer {
         } else {
             SpatialPosition::None
         };
+        let (rtpc_gain, rtpc_pitch, rtpc_pan) =
+            eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs);
         let sample_rate = self.audio.sample_rate;
         let clamp_u32 = |value: usize| value.min(u32::MAX as usize) as u32;
         let init = VoiceInit {
@@ -364,6 +392,9 @@ impl EngineRenderer {
             initial_volume,
             base_pitch,
             pitch_factor,
+            rtpc_gain,
+            rtpc_pitch,
+            rtpc_pan,
             looping: event.loop_mode == LoopMode::Loop,
             bus,
             priority,
@@ -455,6 +486,7 @@ impl EngineRenderer {
             shared,
             pending_garbage,
             garbage,
+            rtpcs,
             ..
         } = self;
 
@@ -463,7 +495,15 @@ impl EngineRenderer {
             if !voice.active {
                 continue;
             }
-            let finished = render_voice(voice, frames, audio, listener, emitters, voice_scratch);
+            let finished = render_voice(
+                voice,
+                frames,
+                audio,
+                listener,
+                emitters,
+                rtpcs,
+                voice_scratch,
+            );
             let bus = voice.bus;
             mixer.add_to_bus(bus, voice_scratch, frames);
             if finished {
@@ -487,27 +527,66 @@ impl EngineRenderer {
     }
 }
 
-fn select_clip(event: &EventDefinition, rng: &mut XorShift64) -> usize {
+fn select_clip(
+    event: &EventDefinition,
+    rng: &mut XorShift64,
+    switches: &[SwitchSlot],
+    states: &[StateSlot],
+) -> Option<usize> {
     let clips = &event.clips;
     if clips.is_empty() {
-        return 0;
+        return None;
     }
     match event.selection {
-        SelectionMode::Single => 0,
-        SelectionMode::Random => rng.next_bounded(clips.len()),
+        SelectionMode::Single => clips
+            .iter()
+            .position(|clip| clip_matches(clip, switches, states)),
+        SelectionMode::Random => {
+            let count = clips
+                .iter()
+                .filter(|clip| clip_matches(clip, switches, states))
+                .count();
+            if count == 0 {
+                return None;
+            }
+            let target = rng.next_bounded(count);
+            clips
+                .iter()
+                .enumerate()
+                .filter(|(_, clip)| clip_matches(clip, switches, states))
+                .nth(target)
+                .map(|(index, _)| index)
+        }
         SelectionMode::WeightedRandom => {
-            let total: f32 = clips.iter().map(|clip| clip.weight.max(0.0)).sum();
+            if !clips
+                .iter()
+                .any(|clip| clip_matches(clip, switches, states))
+            {
+                return None;
+            }
+            let total: f32 = clips
+                .iter()
+                .filter(|clip| clip_matches(clip, switches, states))
+                .map(|clip| clip.weight.max(0.0))
+                .sum();
             if total <= 0.0 {
-                return 0;
+                return clips
+                    .iter()
+                    .position(|clip| clip_matches(clip, switches, states));
             }
             let mut pick = rng.next_f32() * total;
             for (index, clip) in clips.iter().enumerate() {
+                if !clip_matches(clip, switches, states) {
+                    continue;
+                }
                 pick -= clip.weight.max(0.0);
                 if pick < 0.0 {
-                    return index;
+                    return Some(index);
                 }
             }
-            clips.len() - 1
+            clips
+                .iter()
+                .rposition(|clip| clip_matches(clip, switches, states))
         }
     }
 }

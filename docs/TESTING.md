@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-当前基线（2026-12-23）：**61 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning，`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+当前基线（2026-12-23）：**65 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning，`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 ---
 
@@ -46,7 +46,7 @@ cargo doc --workspace --no-deps --open
 | 资源 | `crates/kokoro-assets/src/lib.rs` | 2 | 加载时重采样、名称映射与卸载 |
 | 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 右向量、声像、behind 判定、衰减模型、Doppler 数学 |
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 3 | 子 Bus 路由与音量、Mute/Solo、效果链 |
-| 引擎 | `crates/kokoro-engine/tests/engine.rs` | 14 | 见下（含运行时效果器参数更新、参数校验、新效果器集成） |
+| 引擎 | `crates/kokoro-engine/tests/engine.rs` | 18 | 见下（含运行时效果器参数、RTPC Gain/Pitch/Pan、Switch/State Clip 选择与参数校验） |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
 | FFI | `crates/kokoro-ffi/tests/ffi.rs` | 1 | C ABI 创建/加载/注册/播放/渲染/统计/销毁/辅助调用 |

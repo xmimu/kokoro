@@ -63,6 +63,97 @@ pub struct SpatialSettings {
     pub config: SpatialConfig,
 }
 
+/// Target property driven by a continuous RTPC binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtpcTarget {
+    /// Multiplies the voice gain.
+    Gain,
+    /// Multiplies the voice pitch/playback rate.
+    Pitch,
+    /// Adds a stereo balance pan offset in `[-1, 1]`.
+    Pan,
+}
+
+/// Maps a global RTPC value to a voice property.
+///
+/// The input value is clamped to `[input_min, input_max]` and linearly mapped
+/// to `[output_min, output_max]`. Multiple bindings targeting the same
+/// property are combined: gain and pitch multiply, pan adds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtpcBinding {
+    /// Global RTPC name (1..=32 bytes).
+    pub parameter: String,
+    /// Voice property to drive.
+    pub target: RtpcTarget,
+    /// Lower bound of the input RTPC range.
+    pub input_min: f32,
+    /// Upper bound of the input RTPC range.
+    pub input_max: f32,
+    /// Output value when the input is at or below `input_min`.
+    pub output_min: f32,
+    /// Output value when the input is at or above `input_max`.
+    pub output_max: f32,
+}
+
+impl RtpcBinding {
+    /// Creates a linear RTPC binding.
+    pub fn new(
+        parameter: impl Into<String>,
+        target: RtpcTarget,
+        input_min: f32,
+        input_max: f32,
+        output_min: f32,
+        output_max: f32,
+    ) -> Self {
+        Self {
+            parameter: parameter.into(),
+            target,
+            input_min,
+            input_max,
+            output_min,
+            output_max,
+        }
+    }
+}
+
+/// Clip requirement for a global Switch group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchRequirement {
+    /// Switch group name (1..=32 bytes).
+    pub group: String,
+    /// Required switch value (1..=32 bytes).
+    pub switch: String,
+}
+
+impl SwitchRequirement {
+    /// Creates a switch requirement.
+    pub fn new(group: impl Into<String>, switch: impl Into<String>) -> Self {
+        Self {
+            group: group.into(),
+            switch: switch.into(),
+        }
+    }
+}
+
+/// Clip requirement for a global State group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateRequirement {
+    /// State group name (1..=32 bytes).
+    pub group: String,
+    /// Required state value (1..=32 bytes).
+    pub state: String,
+}
+
+impl StateRequirement {
+    /// Creates a state requirement.
+    pub fn new(group: impl Into<String>, state: impl Into<String>) -> Self {
+        Self {
+            group: group.into(),
+            state: state.into(),
+        }
+    }
+}
+
 /// One playable clip inside an [`EventDefinition`].
 ///
 /// A clip owns a strong reference to its decoded asset, so assets stay alive
@@ -77,6 +168,10 @@ pub struct ClipDefinition {
     pub volume: f32,
     /// Pitch multiplier for this clip.
     pub pitch: f32,
+    /// Switch conditions that must all match at play time for this clip to be eligible.
+    pub switch_requirements: Vec<SwitchRequirement>,
+    /// State conditions that must all match at play time for this clip to be eligible.
+    pub state_requirements: Vec<StateRequirement>,
 }
 
 impl ClipDefinition {
@@ -87,6 +182,8 @@ impl ClipDefinition {
             weight: 1.0,
             volume: 1.0,
             pitch: 1.0,
+            switch_requirements: Vec::new(),
+            state_requirements: Vec::new(),
         }
     }
 
@@ -107,6 +204,20 @@ impl ClipDefinition {
         self.pitch = pitch;
         self
     }
+
+    /// Requires a global switch group to equal `switch` at play time.
+    pub fn with_switch(mut self, group: impl Into<String>, switch: impl Into<String>) -> Self {
+        self.switch_requirements
+            .push(SwitchRequirement::new(group, switch));
+        self
+    }
+
+    /// Requires a global state group to equal `state` at play time.
+    pub fn with_state(mut self, group: impl Into<String>, state: impl Into<String>) -> Self {
+        self.state_requirements
+            .push(StateRequirement::new(group, state));
+        self
+    }
 }
 
 /// A data-driven audio event, analogous to an FMOD event or Wwise event.
@@ -122,6 +233,8 @@ pub struct EventDefinition {
     pub name: String,
     /// Clips that can be selected when the event plays.
     pub clips: Vec<ClipDefinition>,
+    /// Continuous RTPC bindings applied to every voice of this event.
+    pub rtpc_bindings: Vec<RtpcBinding>,
     /// Target bus. Defaults to the master bus.
     pub bus: BusId,
     /// Linear volume applied to the event.
@@ -156,6 +269,7 @@ impl EventDefinition {
             id: EventId(0),
             name: name.into(),
             clips: Vec::new(),
+            rtpc_bindings: Vec::new(),
             bus,
             volume: 1.0,
             pitch: 1.0,
@@ -180,6 +294,18 @@ impl EventDefinition {
     /// Adds a clip in place.
     pub fn add_clip(&mut self, clip: ClipDefinition) -> &mut Self {
         self.clips.push(clip);
+        self
+    }
+
+    /// Adds an RTPC binding and returns the event for chaining.
+    pub fn with_rtpc_binding(mut self, binding: RtpcBinding) -> Self {
+        self.rtpc_bindings.push(binding);
+        self
+    }
+
+    /// Adds an RTPC binding in place.
+    pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self {
+        self.rtpc_bindings.push(binding);
         self
     }
 

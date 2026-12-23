@@ -168,10 +168,25 @@ Rust audio middleware with a Godot 4 adapter).
   - Godot `KokoroAudioManager`: `add_compressor_effect`,
     `add_reverb_effect`, `add_chorus_effect`, `set_bus_effect_param`; demo
     uses the new effects and runtime parameter update.
-  - 13 new tests (10 DSP + 3 engine integration/validation); total workspace
-    tests: 61 passed.
-  - C ABI still covers only 0.1 functionality (effect add/param not exposed
-    yet).
+  - 13 new tests (10 DSP + 3 engine integration/validation).
+- 0.2 stage 2: RTPC / State / Switch parameter systems:
+  - `AudioCommand::SetRtpc` / `SetSwitch` / `SetState` and
+    `EngineControl::set_rtpc` / `set_switch` / `set_state`; preallocated
+    renderer slot tables (`EngineConfig.max_rtpcs/max_switches/max_states`,
+    default 64), fixed-size inline names, zero allocation on the audio thread.
+  - `RtpcBinding` / `RtpcTarget::{Gain, Pitch, Pan}`: continuous RTPC values
+    mapped linearly to voice gain/pitch/pan with 5 ms smoothing, applied to
+    existing voices in real time and used to initialize new voices.
+  - `ClipDefinition::with_switch` / `with_state` and `SwitchRequirement` /
+    `StateRequirement`: clips are filtered by active global switch/state at play
+    time (Single/Random/WeightedRandom); unmatched plays are rejected and counted.
+  - Godot `KokoroAudioManager`: `set_rtpc`, `set_switch`, `set_state`;
+    `AudioEvent` exported clip condition arrays and RTPC parallel arrays; demo
+    drives music gain with `MusicEnergy` RTPC.
+  - 4 new engine tests (RTPC gain/pan, RTPC pitch rate, switch/state selection,
+    validation); total workspace tests: 65 passed.
+  - C ABI still covers only 0.1 functionality (effects, RTPC/state/switch not
+    exposed yet).
 - Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =

@@ -1,9 +1,9 @@
 # Kokoro 开发进度（Progress Snapshot）
 
 > **快照时间**：2026-12-23  
-> **当前版本**：`0.1.0` 基线完成；`0.2.0` 开发中（第一阶段：运行时效果器参数 + Compressor/Reverb/Chorus 已完成）  
-> **代码规模**：44 个 Rust 源文件，约 11,700 行（含测试与示例）  
-> **自动化测试**：`61 passed / 0 failed`（`cargo test --workspace`）
+> **当前版本**：`0.1.0` 基线完成；`0.2.0` 开发中（已完成：运行时效果器参数 + 新 DSP、RTPC / State / Switch）  
+> **代码规模**：45 个 Rust 源文件，约 12,500 行（含测试与示例）  
+> **自动化测试**：`65 passed / 0 failed`（`cargo test --workspace`）
 
 ---
 
@@ -22,7 +22,7 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 通过：61 passed，0 failed |
+| `cargo test --workspace` | 通过：65 passed，0 failed |
 | `cargo check --workspace --all-targets` | 通过，无 warning / error |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，0 warning |
 | `cargo run -p offline-render -- /tmp/kokoro_offline.wav` | 成功：加载 44.1 kHz WAV → 重采样 48 kHz；渲染 240,000 帧（5.0 s）；输出 WAV 峰值 0.950（Limiter 生效）；`peak_voices=5`、`total_plays=15`、`dropped_commands=0` |
@@ -97,12 +97,12 @@
 | `kokoro-assets` | 2 | 加载重采样、名称映射与卸载 |
 | `kokoro-spatial` | 5 | 右方向、声像、behind、衰减模型、Doppler |
 | `kokoro-mixer` | 3 | 子 Bus 路由、Mute/Solo、效果链 |
-| `kokoro-engine` | 16 | 正弦播放/零点、音量叠加、随机选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销、运行时效果器参数更新与校验、新效果器集成 |
+| `kokoro-engine` | 20 | 正弦播放/零点、音量叠加、随机选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销、运行时效果器参数更新与校验、新效果器集成、RTPC Gain/Pitch/Pan、Switch/State Clip 选择与校验 |
 | `kokoro-backend` | 1 | 离线渲染 + WAV 往返 + `render_offline_to_wav` |
 | `kokoro-ffi` | 1 | `KokoroEngine` C ABI 端到端离线播放与统计 |
 | `kokoro` doctest | 1 | 门面 crate 文档示例编译 |
 | `stress-test` 单元测试 | 4 | TimingStats 分位数/均值/极值、CLI 解析与默认值校验 |
-| **合计** | **61** | 全部通过 |
+| **合计** | **65** | 全部通过 |
 
 ---
 
@@ -155,26 +155,39 @@
    - `AssetManager` 解码与重采样在控制侧同步执行，大文件可能阻塞主线程。
    - C ABI 尚未冻结。
 
-## 6. 0.2 第一阶段进展（2026-12-23）
+## 6. 0.2 进展（2026-12-23）
+
+### 第一阶段：运行时参数命令 + DSP 扩展
 
 已完成（本地提交）：
 
 - 运行时 Bus 效果器参数命令：`AudioCommand::SetBusEffectParam`（固定 32 字节内联名称）；`EngineControl::set_bus_effect_param` / `set_master_effect_param`；非法 Bus、非有限值、空/超长名称会返回 `EngineError`。
 - 新增 DSP：`Compressor`（立体声联动、软拐点可选、dB 域 attack/release、平滑 makeup）、`Reverb`（Freeverb 风格）、`Chorus`（立体声调制延迟、反馈、参数平滑）；所有缓冲在 `prepare` 预分配，`process` 零分配。
-- Godot：`KokoroAudioManager` 新增 `add_compressor_effect` / `add_reverb_effect` / `add_chorus_effect` / `set_bus_effect_param`；Demo 已添加新效果与运行时参数修改并通过 headless smoke。
-- 测试：`cargo test --workspace` 61 passed（DSP 17、Engine 16 等）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- 未同步：C ABI 尚未暴露效果器添加/参数命令（后续 0.2 补齐）。
+- Godot：`KokoroAudioManager` 新增 `add_compressor_effect` / `add_reverb_effect` / `add_chorus_effect` / `set_bus_effect_param`；Demo 已添加新效果与运行时参数修改。
 
-待开始：RTPC / State / Switch、Streaming、Send / Return / Snapshot、Scheduler、每 Voice 效果链、重采样升级、0.2 压测扩展。
+### 第二阶段：RTPC / State / Switch
+
+已完成（本地提交）：
+
+- 全局参数系统：`EngineControl::set_rtpc` / `set_switch` / `set_state`；`AudioCommand::SetRtpc` / `SetSwitch` / `SetState`；Renderer 预分配固定容量槽位表（默认 64，可用 `EngineConfig.max_rtpcs/max_switches/max_states` 调整），名称为 1..=32 字节内联 `ShortName`，音频线程零分配。
+- RTPC：`RtpcBinding` 将全局连续参数线性映射到 `RtpcTarget::{Gain, Pitch, Pan}`（支持多绑定乘/加组合）；Voice 使用 `SmoothedValue`（5ms）平滑，存量 Voice 实时响应，新 Voice 以当前值初始化。
+- Switch / State：`ClipDefinition::with_switch` / `with_state` 为 Clip 添加条件；Play 时在满足条件的 Clip 中执行 Single/Random/WeightedRandom 选择；没有匹配 Clip 时拒绝播放并计入 `rejected_plays`。
+- Event 校验：RTPC 名称/范围、Switch/State 组和值名称、输入范围非空/有限、输出范围有限；非法配置返回 `EngineError::InvalidValue`。
+- Godot：`KokoroAudioManager` 新增 `set_rtpc` / `set_switch` / `set_state`；`AudioEvent` 新增 Clip 条件数组与 RTPC 并行数组；Demo Music 事件通过 `MusicEnergy` RTPC 驱动增益，smoke 通过。
+- 测试：`cargo test --workspace` 65 passed（DSP 17、Engine 20 等）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+仍需同步/待开始：
+
+- C ABI 尚未暴露效果器添加/参数命令与 RTPC/State/Switch 接口。
+- Streaming、Send / Return / Snapshot、Scheduler、每 Voice 效果链、重采样升级、0.2 压测扩展。
 
 ## 7. 下一步（建议顺序）
 
 1. 完成人工听感确认（可选）。
 2. 继续 0.2：
-   - RTPC / State / Switch
    - Streaming + 后台解码
    - Send / Return / Snapshot
-   - 每 Voice 效果链、改进重采样、C ABI 效果器接口
+   - 每 Voice 效果链、改进重采样、C ABI 效果器/参数接口
    - 0.2 压测扩展与 Godot Demo 演示
 3. 0.4/0.5：Bank 编译与 Godot Editor 插件。
 

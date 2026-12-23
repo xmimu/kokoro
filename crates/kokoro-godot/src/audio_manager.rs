@@ -3,7 +3,8 @@ use godot::prelude::*;
 use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl,
-    EventDefinition, LoopMode, PlayOptions, SelectionMode, SpatialSettings, create_engine,
+    EventDefinition, LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode,
+    SpatialSettings, create_engine,
 };
 use kokoro_spatial::{AttenuationModel, SpatialConfig};
 use kokoro_types::{AudioConfig, BusId, EmitterId, VoiceHandle};
@@ -63,6 +64,16 @@ struct EventData {
     fade_out_ms: f32,
     volume_randomization: f32,
     pitch_randomization: f32,
+    clip_switch_groups: Vec<String>,
+    clip_switch_values: Vec<String>,
+    clip_state_groups: Vec<String>,
+    clip_state_values: Vec<String>,
+    rtpc_parameters: Vec<String>,
+    rtpc_targets: Vec<i32>,
+    rtpc_input_min: Vec<f32>,
+    rtpc_input_max: Vec<f32>,
+    rtpc_output_min: Vec<f32>,
+    rtpc_output_max: Vec<f32>,
 }
 
 #[godot_api]
@@ -280,6 +291,36 @@ impl KokoroAudioManager {
         let bus_id = self.ensure_bus(&name);
         if let Some(control) = &self.control {
             let _ = control.set_bus_solo(bus_id, solo);
+        }
+    }
+
+    /// Sets a global RTPC (real-time parameter) value.
+    #[func]
+    fn set_rtpc(&self, name: GString, value: f32) {
+        if let Some(control) = &self.control
+            && let Err(err) = control.set_rtpc(&name.to_string(), value)
+        {
+            godot_error!("Kokoro: set_rtpc('{name}') failed: {err}");
+        }
+    }
+
+    /// Sets the active value of a global switch group.
+    #[func]
+    fn set_switch(&self, group: GString, switch_value: GString) {
+        if let Some(control) = &self.control
+            && let Err(err) = control.set_switch(&group.to_string(), &switch_value.to_string())
+        {
+            godot_error!("Kokoro: set_switch('{group}') failed: {err}");
+        }
+    }
+
+    /// Sets the active value of a global state group.
+    #[func]
+    fn set_state(&self, group: GString, state: GString) {
+        if let Some(control) = &self.control
+            && let Err(err) = control.set_state(&group.to_string(), &state.to_string())
+        {
+            godot_error!("Kokoro: set_state('{group}') failed: {err}");
         }
     }
 
@@ -581,6 +622,41 @@ impl KokoroAudioManager {
                 fade_out_ms: event.fade_out_ms,
                 volume_randomization: event.volume_randomization,
                 pitch_randomization: event.pitch_randomization,
+                clip_switch_groups: event
+                    .clip_switch_groups
+                    .as_slice()
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+                clip_switch_values: event
+                    .clip_switch_values
+                    .as_slice()
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+                clip_state_groups: event
+                    .clip_state_groups
+                    .as_slice()
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+                clip_state_values: event
+                    .clip_state_values
+                    .as_slice()
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+                rtpc_parameters: event
+                    .rtpc_parameters
+                    .as_slice()
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+                rtpc_targets: event.rtpc_targets.as_slice().to_vec(),
+                rtpc_input_min: event.rtpc_input_min.as_slice().to_vec(),
+                rtpc_input_max: event.rtpc_input_max.as_slice().to_vec(),
+                rtpc_output_min: event.rtpc_output_min.as_slice().to_vec(),
+                rtpc_output_max: event.rtpc_output_max.as_slice().to_vec(),
             }
         };
 
@@ -625,6 +701,22 @@ impl KokoroAudioManager {
             };
             let mut clip = ClipDefinition::new(asset);
             clip.weight = data.weights.get(index).copied().unwrap_or(1.0);
+            if let (Some(group), Some(value)) = (
+                data.clip_switch_groups.get(index),
+                data.clip_switch_values.get(index),
+            ) && !group.is_empty()
+                && !value.is_empty()
+            {
+                clip = clip.with_switch(group.clone(), value.clone());
+            }
+            if let (Some(group), Some(value)) = (
+                data.clip_state_groups.get(index),
+                data.clip_state_values.get(index),
+            ) && !group.is_empty()
+                && !value.is_empty()
+            {
+                clip = clip.with_state(group.clone(), value.clone());
+            }
             clips.push(clip);
         }
         if clips.is_empty() {
@@ -638,6 +730,21 @@ impl KokoroAudioManager {
         let bus = self.ensure_bus(&data.bus);
         let mut definition = EventDefinition::new(data.name.clone(), bus);
         definition.clips = clips;
+        for index in 0..data.rtpc_parameters.len() {
+            let target = match data.rtpc_targets.get(index).copied().unwrap_or(0) {
+                1 => RtpcTarget::Pitch,
+                2 => RtpcTarget::Pan,
+                _ => RtpcTarget::Gain,
+            };
+            definition.add_rtpc_binding(RtpcBinding::new(
+                data.rtpc_parameters[index].clone(),
+                target,
+                data.rtpc_input_min.get(index).copied().unwrap_or(0.0),
+                data.rtpc_input_max.get(index).copied().unwrap_or(1.0),
+                data.rtpc_output_min.get(index).copied().unwrap_or(0.0),
+                data.rtpc_output_max.get(index).copied().unwrap_or(1.0),
+            ));
+        }
         definition.volume = data.volume;
         definition.pitch = data.pitch;
         definition.loop_mode = if data.looping {

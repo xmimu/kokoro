@@ -81,6 +81,46 @@ pub struct AudioEvent {
     /// Random pitch variation in semitones.
     #[export]
     pub pitch_randomization: f32,
+    /// Per-clip switch group names (aligned with `clips`; empty = no condition).
+    #[export]
+    #[init(val = PackedStringArray::default())]
+    pub clip_switch_groups: PackedStringArray,
+    /// Per-clip switch values (aligned with `clips`).
+    #[export]
+    #[init(val = PackedStringArray::default())]
+    pub clip_switch_values: PackedStringArray,
+    /// Per-clip state group names (aligned with `clips`; empty = no condition).
+    #[export]
+    #[init(val = PackedStringArray::default())]
+    pub clip_state_groups: PackedStringArray,
+    /// Per-clip state values (aligned with `clips`).
+    #[export]
+    #[init(val = PackedStringArray::default())]
+    pub clip_state_values: PackedStringArray,
+    /// RTPC parameter names (parallel arrays with the following RTPC fields).
+    #[export]
+    #[init(val = PackedStringArray::default())]
+    pub rtpc_parameters: PackedStringArray,
+    /// RTPC targets: 0 = gain, 1 = pitch, 2 = pan.
+    #[export]
+    #[init(val = PackedInt32Array::default())]
+    pub rtpc_targets: PackedInt32Array,
+    /// Lower bound of each RTPC input range.
+    #[export]
+    #[init(val = PackedFloat32Array::default())]
+    pub rtpc_input_min: PackedFloat32Array,
+    /// Upper bound of each RTPC input range.
+    #[export]
+    #[init(val = PackedFloat32Array::default())]
+    pub rtpc_input_max: PackedFloat32Array,
+    /// Output value at the lower input bound.
+    #[export]
+    #[init(val = PackedFloat32Array::default())]
+    pub rtpc_output_min: PackedFloat32Array,
+    /// Output value at the upper input bound.
+    #[export]
+    #[init(val = PackedFloat32Array::default())]
+    pub rtpc_output_max: PackedFloat32Array,
 }
 
 /// Resource grouping a list of [`AudioEvent`]s.

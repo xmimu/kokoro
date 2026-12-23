@@ -5,6 +5,7 @@ use kokoro_spatial::{Listener, SpatialConfig, spatialize};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 
 use crate::EventDefinition;
+use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
 
 /// Position source for a spatially enabled voice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +41,9 @@ pub(crate) struct VoiceInit {
     pub(crate) initial_volume: f32,
     pub(crate) base_pitch: f32,
     pub(crate) pitch_factor: f32,
+    pub(crate) rtpc_gain: f32,
+    pub(crate) rtpc_pitch: f32,
+    pub(crate) rtpc_pan: f32,
     pub(crate) looping: bool,
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
@@ -63,6 +67,9 @@ pub(crate) struct Voice {
     pub(crate) volume: SmoothedValue,
     pub(crate) base_pitch: f32,
     pub(crate) pitch_factor: f32,
+    pub(crate) rtpc_gain: SmoothedValue,
+    pub(crate) rtpc_pitch: SmoothedValue,
+    pub(crate) rtpc_pan: SmoothedValue,
     pub(crate) looping: bool,
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
@@ -93,6 +100,9 @@ impl Voice {
             volume: SmoothedValue::new(1.0, sample_rate, 5.0),
             base_pitch: 1.0,
             pitch_factor: 1.0,
+            rtpc_gain: SmoothedValue::new(1.0, sample_rate, 5.0),
+            rtpc_pitch: SmoothedValue::new(1.0, sample_rate, 5.0),
+            rtpc_pan: SmoothedValue::new(0.0, sample_rate, 5.0),
             looping: false,
             bus: BusId::MASTER,
             priority: 0,
@@ -123,6 +133,9 @@ impl Voice {
         self.volume = SmoothedValue::new(init.initial_volume, sample_rate, 5.0);
         self.base_pitch = init.base_pitch;
         self.pitch_factor = init.pitch_factor;
+        self.rtpc_gain = SmoothedValue::new(init.rtpc_gain, sample_rate, 5.0);
+        self.rtpc_pitch = SmoothedValue::new(init.rtpc_pitch, sample_rate, 5.0);
+        self.rtpc_pan = SmoothedValue::new(init.rtpc_pan, sample_rate, 5.0);
         self.looping = init.looping;
         self.bus = init.bus;
         self.priority = init.priority;
@@ -152,6 +165,7 @@ pub(crate) fn render_voice(
     audio: &AudioConfig,
     listener: &Listener,
     emitters: &[EmitterSlot],
+    rtpcs: &[RtpcSlot],
     out: &mut AudioBuffer,
 ) -> bool {
     let frames = frames.min(audio.max_block_size).min(out.frames());
@@ -203,7 +217,14 @@ pub(crate) fn render_voice(
     voice.spatial_left.set_target(left_target);
     voice.spatial_right.set_target(right_target);
 
-    let rate = (voice.base_pitch * voice.pitch_factor).clamp(0.01, 16.0) as f64;
+    let has_rtpc = !event.rtpc_bindings.is_empty();
+    if has_rtpc {
+        let (gain, pitch, pan) = eval_rtpc_bindings(&event.rtpc_bindings, rtpcs);
+        voice.rtpc_gain.set_target(gain);
+        voice.rtpc_pitch.set_target(pitch);
+        voice.rtpc_pan.set_target(pan);
+    }
+
     let src_left = buffer.channel(0);
     let src_right = if src_channels >= 2 {
         Some(buffer.channel(1))
@@ -253,18 +274,33 @@ pub(crate) fn render_voice(
         } else {
             1.0
         };
-        let gain = voice.base_gain * user_gain * fade_in * fade_out;
+        let (rtpc_gain, rtpc_pitch, rtpc_pan) = if has_rtpc {
+            (
+                voice.rtpc_gain.next(),
+                voice.rtpc_pitch.next(),
+                voice.rtpc_pan.next(),
+            )
+        } else {
+            (1.0, 1.0, 0.0)
+        };
+        let gain = voice.base_gain * user_gain * fade_in * fade_out * rtpc_gain;
         let gl = voice.spatial_left.next();
         let gr = voice.spatial_right.next();
+        let (pan_left, pan_right) = if rtpc_pan > 0.0 {
+            (1.0 - rtpc_pan, 1.0)
+        } else {
+            (1.0, 1.0 + rtpc_pan)
+        };
 
         if stereo_out {
-            *out.sample_mut(0, frame) = s_left * gain * gl;
-            *out.sample_mut(1, frame) = s_right * gain * gr;
+            *out.sample_mut(0, frame) = s_left * gain * gl * pan_left;
+            *out.sample_mut(1, frame) = s_right * gain * gr * pan_right;
         } else {
             *out.sample_mut(0, frame) = (s_left + s_right) * 0.5 * gain * gl;
         }
 
-        voice.cursor += rate;
+        voice.cursor +=
+            (voice.base_pitch * voice.pitch_factor * rtpc_pitch).clamp(0.01, 16.0) as f64;
         if voice.stopping && voice.fade_out_remaining == 0 {
             finished = true;
             break;

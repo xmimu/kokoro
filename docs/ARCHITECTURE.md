@@ -285,6 +285,30 @@ Voice 池固定大小 `max_voices`，按线性扫描查找空闲槽位与 Handle
 
 `EngineControl::stats()` 返回快照，并顺带回收 garbage。
 
+### 4.6 RTPC / Switch / State 参数系统
+
+参数系统在 Renderer 内使用固定容量、无分配的槽位表保存（位于 `parameters.rs`）：
+
+- `RtpcSlot { active, name: ShortName, value: f32 }`：全局连续参数，默认值 0.0。
+- `SwitchSlot { active, group: ShortName, value: ShortName }`：全局 Switch 组当前值。
+- `StateSlot { active, group: ShortName, state: ShortName }`：全局 State 组当前值。
+- 名称统一为 1..=32 字节的内联 `ShortName`，Control 侧校验后通过指令下发；音频线程不分配/释放字符串。
+- 容量由 `EngineConfig.max_rtpcs` / `max_switches` / `max_states`（默认各 64）决定，表满时新的未知组会被忽略。
+
+**RTPC 绑定**：`EventDefinition.rtpc_bindings: Vec<RtpcBinding>`，每个绑定把某个全局 RTPC 值从 `[input_min, input_max]` 线性（clamp）映射到 `[output_min, output_max]`：
+
+- `RtpcTarget::Gain`：乘到 Voice 增益上；多个绑定相乘，负值按 0 处理。
+- `RtpcTarget::Pitch`：乘到播放速率上；最终 clamp `[0.01, 16.0]`。
+- `RtpcTarget::Pan`：相加后 clamp `[-1, 1]`，以立体声 balance 方式应用（`pan > 0` 衰减左声道，`pan < 0` 衰减右声道）；Mono 输出忽略 pan。
+- Voice 使用 `rtpc_gain` / `rtpc_pitch` / `rtpc_pan` 三个 `SmoothedValue`（5ms），每个 Block 根据当前 RTPC 值更新目标，逐帧平滑；新 Voice 以当前 RTPC 求值结果初始化，不会从默认值跳变。
+
+**Switch / State**：`ClipDefinition` 可带 `switch_requirements` / `state_requirements`（`with_switch` / `with_state`）：
+
+- 播放 Event 时，只考虑所有要求都匹配当前全局 Switch/State 的 Clip。
+- `SelectionMode::Single` 取第一个匹配 Clip；`Random` / `WeightedRandom` 在匹配 Clip 中按原策略选择。
+- 没有任何匹配 Clip 时，本次播放被拒绝并计入 `rejected_plays`。
+- Switch / State 在 **Play 时**求值，不改变已经播放中的 Voice；RTPC 则对存量 Voice 实时生效。
+
 ---
 
 ## 5. 一次播放的生命周期
@@ -336,7 +360,7 @@ Game Thread                                   Audio Thread
 
 ### Voice 渲染细节
 
-- **播放速率**：`rate = (base_pitch * pitch_factor).clamp(0.01, 16.0)`。
+- **播放速率**：`rate = (base_pitch * pitch_factor * rtpc_pitch_smoothed).clamp(0.01, 16.0)`。
   - 因为 Asset 已重采样到 Engine 采样率，`rate = 1.0` 即原速。
   - 采样点使用线性插值：`x0 + (x1 - x0) * frac`。
 - **声道映射**：
@@ -345,7 +369,8 @@ Game Thread                                   Audio Thread
   - 源 stereo → 输出 mono：`(L+R) * 0.5`。
 - **循环**：`LoopMode::Loop` 时 cursor 按源长度取模；`LoopMode::Once` 到达末尾后结束。
 - **增益**：
-  `sample_out = sample_in * base_gain * user_volume_smoothed * fade_in * fade_out * spatial_gain`
+  `sample_out = sample_in * base_gain * user_volume_smoothed * fade_in * fade_out * rtpc_gain_smoothed * spatial_gain * rtpc_pan_balance`
+  （`rtpc_pan_balance` 仅立体声；Mono 忽略）
 - **Fade-in**：前 `fade_in_frames` 帧线性 0→1；`fade_in_ms = 0` 时无淡入。
 - **Fade-out**：`stopping` 时剩余淡出帧线性 1→0。
 - **空间化**：每个 Block 根据 Listener / Emitter 位置计算目标左右增益，通过 `SmoothedValue`（5ms）逐帧平滑，避免移动声源时出现 click。
@@ -662,7 +687,7 @@ kokoro/
 │   ├── kokoro-assets/src/lib.rs
 │   ├── kokoro-spatial/src/lib.rs
 │   ├── kokoro-mixer/src/lib.rs
-│   ├── kokoro-engine/src/{lib,config,error,event,command,rng,shared,voice,control,renderer}.rs
+│   ├── kokoro-engine/src/{lib,config,error,event,parameters,command,rng,shared,voice,control,renderer}.rs
 │   │                              + tests/{engine,pipeline}.rs
 │   ├── kokoro-backend/src/{lib,error,offline,cpal_backend}.rs
 │   ├── kokoro-ffi/src/lib.rs + include/kokoro.h + tests/ffi.rs

@@ -21,6 +21,7 @@ mod config;
 mod control;
 mod error;
 mod event;
+mod parameters;
 mod renderer;
 mod rng;
 mod shared;
@@ -31,8 +32,8 @@ pub use config::{EngineConfig, default_engine_config};
 pub use control::EngineControl;
 pub use error::EngineError;
 pub use event::{
-    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, SelectionMode,
-    SpatialSettings,
+    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RtpcBinding,
+    RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
 };
 pub use renderer::EngineRenderer;
 pub use shared::EngineStats;

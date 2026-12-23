@@ -22,10 +22,12 @@ func _ready() -> void:
 	manager = get_node("/root/AudioManager")
 
 	# Register demo events at runtime.
-	manager.add_event(make_event(
+	var music_event := make_event(
 		"Music.Loop",
 		["res://audio/music_loop.wav"],
-		"Music", true, false, 0, PackedFloat32Array(), 0.7, 1.0, 1, false))
+		"Music", true, false, 0, PackedFloat32Array(), 0.7, 1.0, 1, false)
+	add_rtpc(music_event, "MusicEnergy", 0, 0.0, 1.0, 0.35, 1.0)
+	manager.add_event(music_event)
 	manager.add_event(make_event(
 		"SFX.Shoot",
 		["res://audio/shoot_01.wav", "res://audio/shoot_02.wav"],
@@ -92,6 +94,9 @@ func _ready() -> void:
 
 func _run_smoke_test() -> void:
 	print("[SMOKE] AudioManager children: ", manager.get_child_count())
+	manager.set_rtpc("MusicEnergy", 0.75)
+	manager.set_switch("Surface", "Metal")
+	manager.set_state("Combat", "Idle")
 	await get_tree().create_timer(0.4).timeout
 	var stats_music: Dictionary = manager.stats()
 	print("[SMOKE] after music: ", stats_music)
@@ -162,9 +167,26 @@ func make_event(
 	event.pitch_randomization = 1.5
 	return event
 
+func add_rtpc(
+	event: AudioEvent,
+	parameter: String,
+	target: int,
+	input_min: float,
+	input_max: float,
+	output_min: float,
+	output_max: float
+) -> void:
+	event.rtpc_parameters = PackedStringArray([parameter])
+	event.rtpc_targets = PackedInt32Array([target])
+	event.rtpc_input_min = PackedFloat32Array([input_min])
+	event.rtpc_input_max = PackedFloat32Array([input_max])
+	event.rtpc_output_min = PackedFloat32Array([output_min])
+	event.rtpc_output_max = PackedFloat32Array([output_max])
+
 func _process(delta: float) -> void:
 	orbit_time += delta
 	emitter.position = Vector3(cos(orbit_time) * 4.0, 0.0, sin(orbit_time) * 4.0)
+	manager.set_rtpc("MusicEnergy", 0.5 + 0.5 * sin(orbit_time))
 
 	hud_timer += delta
 	if hud_timer >= 0.2:

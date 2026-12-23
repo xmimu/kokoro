@@ -5,7 +5,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-61%20passing-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-65%20passing-brightgreen)](#测试)
 [![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
 
 ---
@@ -34,6 +34,7 @@
 | Bus 树形 Mixer、音量/静音/独奏、Gain/效果器链 | 已完成 |
 | DSP：Gain、Pan、Biquad 低通/高通、Delay、Limiter、参数平滑 | 已完成 |
 | 0.2 第一阶段：运行时 Bus 效果器参数 + Compressor / Reverb / Chorus | 已完成（本地） |
+| 0.2 第二阶段：RTPC / State / Switch 参数系统 | 已完成（本地） |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
@@ -131,7 +132,7 @@ kokoro-types
 cargo test --workspace
 ```
 
-当前共 **61 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
+当前共 **65 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
 
 ### 2. 离线渲染（不需要声卡）
 
@@ -284,7 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 资源全部**解码到内存**，尚无 Streaming / 后台预读。
 - 重采样使用**线性插值**（非带限重采样）。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
-- 尚未实现 RTPC、State、Switch、Snapshot、Send/Return、交互式音乐。
+- 已实现 RTPC / State / Switch；尚未实现 Streaming、Send/Return、Snapshot、交互式音乐。
 - DSP 包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter / Compressor / Reverb / Chorus，支持运行时修改 Bus 效果器参数；仍无每 Voice 效果链、动态 DSP Graph 和 RTPC 参数自动化（0.2 后续）。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除，拓扑固定为树形；创建顺序必须保证父 Bus 已存在。

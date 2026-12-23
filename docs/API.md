@@ -123,6 +123,9 @@ pub struct EngineConfig {
     pub max_effects_per_bus: usize, // 默认 8
     pub max_commands: usize,        // 默认 1024
     pub max_emitters: usize,        // 默认 256
+    pub max_rtpcs: usize,           // 默认 64
+    pub max_switches: usize,        // 默认 64
+    pub max_states: usize,          // 默认 64
 }
 
 impl EngineConfig {
@@ -159,18 +162,39 @@ pub struct ClipDefinition {
     pub weight: f32,
     pub volume: f32,
     pub pitch: f32,
+    pub switch_requirements: Vec<SwitchRequirement>,
+    pub state_requirements: Vec<StateRequirement>,
 }
 impl ClipDefinition {
     pub fn new(asset: Arc<AudioAsset>) -> Self;
     pub fn with_weight(self, w: f32) -> Self;
     pub fn with_volume(self, v: f32) -> Self;
     pub fn with_pitch(self, p: f32) -> Self;
+    pub fn with_switch(self, group: impl Into<String>, switch: impl Into<String>) -> Self;
+    pub fn with_state(self, group: impl Into<String>, state: impl Into<String>) -> Self;
+}
+
+pub struct SwitchRequirement { pub group: String, pub switch: String }
+pub struct StateRequirement { pub group: String, pub state: String }
+
+pub enum RtpcTarget { Gain, Pitch, Pan }
+pub struct RtpcBinding {
+    pub parameter: String,
+    pub target: RtpcTarget,
+    pub input_min: f32,
+    pub input_max: f32,
+    pub output_min: f32,
+    pub output_max: f32,
+}
+impl RtpcBinding {
+    pub fn new(parameter, target, input_min, input_max, output_min, output_max) -> Self;
 }
 
 pub struct EventDefinition {
     pub id: EventId,                 // 注册时由 EngineControl 赋值
     pub name: String,
     pub clips: Vec<ClipDefinition>,
+    pub rtpc_bindings: Vec<RtpcBinding>,
     pub bus: BusId,
     pub volume: f32,
     pub pitch: f32,
@@ -198,6 +222,8 @@ impl EventDefinition {
     pub fn new(name: impl Into<String>, bus: BusId) -> Self;
     pub fn with_clip(self, clip: ClipDefinition) -> Self;
     pub fn add_clip(&mut self, clip: ClipDefinition) -> &mut Self;
+    pub fn with_rtpc_binding(self, binding: RtpcBinding) -> Self;
+    pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self;
     pub fn with_volume(self, v: f32) -> Self;
     pub fn with_pitch(self, p: f32) -> Self;
     pub fn with_loop_mode(self, mode: LoopMode) -> Self;
@@ -208,6 +234,8 @@ impl EventDefinition {
     pub fn with_fades(self, fade_in_ms: f32, fade_out_ms: f32) -> Self;
     pub fn with_randomization(self, volume_randomization: f32, pitch_randomization_semitones: f32) -> Self;
     pub fn with_bus(self, bus: BusId) -> Self;
+    pub fn with_rtpc_binding(self, binding: RtpcBinding) -> Self;
+    pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self;
 }
 ```
 
@@ -264,6 +292,14 @@ impl EventDefinition {
 | `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 运行时修改 Bus 效果器参数（名称 1..=32 字节，值需有限；未知效果/参数在音频线程被忽略；总线不存在返回 `BusNotFound`） |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
+
+#### RTPC / State / Switch
+
+| 方法 | 说明 |
+| --- | --- |
+| `set_rtpc(name, value) -> Result<(), EngineError>` | 设置全局连续参数（名称 1..=32 字节，值需有限；事件通过 `RtpcBinding` 映射到 Gain/Pitch/Pan） |
+| `set_switch(group, switch_value) -> Result<(), EngineError>` | 设置全局 Switch 组当前值（Play 时选择满足条件的 Clip） |
+| `set_state(group, state) -> Result<(), EngineError>` | 设置全局 State 组当前值（Play 时选择满足条件的 Clip） |
 
 #### 空间
 
@@ -649,6 +685,9 @@ Features：
 | `set_bus_volume(bus: String, volume: float)` | void | 按名称设置 Bus 音量（按需创建） |
 | `set_bus_mute(bus: String, muted: bool)` | void | 静音 |
 | `set_bus_solo(bus: String, solo: bool)` | void | Solo |
+| `set_rtpc(name: String, value: float)` | void | 设置全局 RTPC |
+| `set_switch(group: String, switch_value: String)` | void | 设置全局 Switch 组 |
+| `set_state(group: String, state: String)` | void | 设置全局 State 组 |
 | `create_emitter() -> int` | Emitter ID | 分配 Emitter |
 | `set_emitter_position(emitter: int, position: Vector3)` | void | 更新 Emitter 位置 |
 | `set_listener(position: Vector3, forward: Vector3, up: Vector3)` | void | 更新 Listener |
@@ -672,6 +711,8 @@ Features：
 ### `AudioEvent`（Resource 导出属性）
 
 `event_name`、`clips: PackedStringArray`、`bus`、`volume`、`pitch`、`looping`、`selection_mode`（0/1/2）、`clip_weights`、`priority`、`max_instances`、`steal_oldest`、`spatial`、`min_distance`、`max_distance`、`rolloff`、`attenuation_model`（0 inverse / 1 linear / 2 exponential / 3 none）、`fade_in_ms`、`fade_out_ms`、`volume_randomization`、`pitch_randomization`。
+
+0.2 新增导出属性（按 Clip 对齐）：`clip_switch_groups`、`clip_switch_values`、`clip_state_groups`、`clip_state_values`（与 `clips` 同索引，空字符串表示无该条件）；RTPC 绑定使用并行数组：`rtpc_parameters`、`rtpc_targets`（0 gain / 1 pitch / 2 pan）、`rtpc_input_min`、`rtpc_input_max`、`rtpc_output_min`、`rtpc_output_max`。
 
 ### `AudioBank`
 

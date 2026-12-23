@@ -14,7 +14,7 @@
 | 版本 | 代号 | 主题 | 状态 |
 | --- | --- | --- | --- |
 | 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（剩余人工听感） |
-| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 进行中（第一阶段完成） |
+| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 进行中（RTPC/State/Switch 与 DSP 扩展完成） |
 | 0.3.0 | Spatial & Music | 高级空间音频 / 交互式音乐 | 未开始 |
 | 0.4.0 | Authoring Data | AudioEvent / AudioBank / 编译管线 | 未开始 |
 | 0.5.0 | Godot Editor Plugin | 编辑器面板 / Profiler / Preview | 未开始 |
@@ -93,7 +93,7 @@
 
 **目标**：达到可上线游戏所需的动态音频能力与流式资源。
 
-### 当前进度（2026-12-23，第一阶段）
+### 当前进度（2026-12-23）
 
 已完成（本地提交）：
 
@@ -101,9 +101,11 @@
 - 新 DSP 效果器：`Compressor`（软拐点立体声联动压缩）、`Reverb`（Freeverb 风格 8 Comb + 4 Allpass 每声道）、`Chorus`（立体声调制延迟），全部支持运行时参数。
 - Godot 便捷方法：`add_compressor_effect` / `add_reverb_effect` / `add_chorus_effect` / `set_bus_effect_param`，Demo 已使用并冒烟通过。
 - 测试：workspace 由 48 增至 61 tests，全部通过。
+- RTPC / Switch / State：`set_rtpc` / `set_switch` / `set_state` 命令与预分配参数槽位表；`RtpcBinding` 驱动 Voice 的 Gain/Pitch/Pan（平滑）；`ClipDefinition` 的 Switch/State 条件用于 Play 时 Clip 选择；Godot 对应 API 与 `AudioEvent` 属性；Demo 演示 RTPC。
+- 测试：workspace 增至 65 tests（DSP 17、Engine 20 等），全部通过。
 - 尚未同步：C ABI 仍只覆盖 0.1 能力。
 
-待开始：Streaming / RTPC / State / Switch / Send / Return / Snapshot / Scheduler / 每 Voice 效果链 / 重采样改进 / 0.2 压测扩展 / Godot Demo 覆盖。
+待开始：Streaming / Send / Return / Snapshot / Scheduler / 每 Voice 效果链 / 重采样改进 / 0.2 压测扩展 / Godot Demo 覆盖。
 
 ### 计划范围
 
@@ -114,7 +116,7 @@
    - Asset 状态查询、异步加载回调/Future
 
 2. **音频参数与状态系统**
-   - `RTPC`（全局/事件级参数，连续值驱动增益/音高/滤波/声像）
+   - `RTPC`（全局/事件级参数，连续值驱动增益/音高/声像；滤波器映射待补）
    - `State` / `StateGroup`
    - `Switch` / `SwitchGroup`
    - 参数变化通过 Command 下发；音频线程按参数计算目标值并用 `SmoothedValue` 平滑
@@ -152,7 +154,7 @@
 ### 0.2.0 验收标准
 
 - Streaming 播放 10 分钟无明显断音，内存占用受预算控制
-- RTPC 实时驱动音量/音高/滤波无 Click
+- RTPC 实时驱动音量/音高/声像无 Click；Switch/State 切换正确选择 Clip
 - Streaming / RTPC / Snapshot 在压力测试下稳定，512 Voice 基础混音基准不回退
 - Godot Demo 覆盖 Streaming、RTPC、Snapshot 演示
 - 所有公开 API 有 rustdoc，CHANGELOG 更新
