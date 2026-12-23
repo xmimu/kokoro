@@ -1,0 +1,18 @@
+[package]
+name = "kokoro-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Audio asset registry, loading and caching for Kokoro."
+
+[dependencies]
+kokoro-types.workspace = true
+kokoro-decoder.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hound.workspace = true

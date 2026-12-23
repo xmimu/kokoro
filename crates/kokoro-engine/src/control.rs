@@ -1,0 +1,623 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crossbeam_queue::ArrayQueue;
+use kokoro_assets::{AssetManager, AudioAsset};
+use kokoro_dsp::AudioEffect;
+use kokoro_spatial::Listener;
+use kokoro_types::{AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
+
+use crate::command::{AudioCommand, PlayOptions};
+use crate::config::EngineConfig;
+use crate::error::{EngineError, EngineResult};
+use crate::event::{EventDefinition, SelectionMode};
+use crate::renderer::Garbage;
+use crate::shared::{EngineShared, EngineStats};
+
+#[allow(dead_code)]
+struct BusRecord {
+    name: Arc<str>,
+    parent: Option<BusId>,
+}
+
+struct ControlState {
+    assets: AssetManager,
+    events: HashMap<EventId, Arc<EventDefinition>>,
+    event_names: HashMap<String, EventId>,
+    buses: HashMap<BusId, BusRecord>,
+    bus_names: HashMap<String, BusId>,
+    next_event_id: u64,
+    next_bus_id: u32,
+    emitter_count: u32,
+}
+
+struct ControlInner {
+    config: EngineConfig,
+    commands: Arc<ArrayQueue<AudioCommand>>,
+    garbage: Arc<ArrayQueue<Garbage>>,
+    shared: Arc<EngineShared>,
+    state: Mutex<ControlState>,
+    next_voice: AtomicU64,
+    next_emitter: AtomicU64,
+}
+
+/// Control-thread handle to a Kokoro engine.
+///
+/// `EngineControl` is cheap to clone, `Send + Sync`, and safe to share between
+/// control threads. It never touches audio-thread state directly; all runtime
+/// mutations are delivered through a bounded lock-free command queue.
+#[derive(Clone)]
+pub struct EngineControl {
+    inner: Arc<ControlInner>,
+}
+
+impl EngineControl {
+    pub(crate) fn new(
+        config: EngineConfig,
+        commands: Arc<ArrayQueue<AudioCommand>>,
+        shared: Arc<EngineShared>,
+        garbage: Arc<ArrayQueue<Garbage>>,
+    ) -> Self {
+        let mut buses = HashMap::new();
+        let mut bus_names = HashMap::new();
+        buses.insert(
+            BusId::MASTER,
+            BusRecord {
+                name: Arc::from("Master"),
+                parent: None,
+            },
+        );
+        bus_names.insert("Master".to_string(), BusId::MASTER);
+
+        let state = ControlState {
+            assets: AssetManager::new(config.audio.sample_rate),
+            events: HashMap::new(),
+            event_names: HashMap::new(),
+            buses,
+            bus_names,
+            next_event_id: 1,
+            next_bus_id: 1,
+            emitter_count: 0,
+        };
+
+        Self {
+            inner: Arc::new(ControlInner {
+                config,
+                commands,
+                garbage,
+                shared,
+                state: Mutex::new(state),
+                next_voice: AtomicU64::new(1),
+                next_emitter: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ControlState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn send(&self, command: AudioCommand) -> EngineResult<()> {
+        match self.inner.commands.push(command) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.inner
+                    .shared
+                    .dropped_commands
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(EngineError::CommandQueueFull)
+            }
+        }
+    }
+
+    /// Engine configuration.
+    pub fn config(&self) -> &EngineConfig {
+        &self.inner.config
+    }
+
+    /// Audio format used by the engine and renderer.
+    pub fn audio_config(&self) -> AudioConfig {
+        self.inner.config.audio
+    }
+
+    /// Drains garbage returned by the audio thread. Call from the control
+    /// thread periodically (for example once per frame).
+    ///
+    /// Garbage is also drained by [`EngineControl::stats`].
+    pub fn maintain(&self) {
+        self.drain_garbage();
+    }
+
+    fn drain_garbage(&self) {
+        while self.inner.garbage.pop().is_some() {}
+    }
+
+    /// Returns a snapshot of engine statistics and the audio clock.
+    pub fn stats(&self) -> EngineStats {
+        self.drain_garbage();
+        self.inner
+            .shared
+            .snapshot(self.inner.config.audio.sample_rate)
+    }
+
+    /// Current audio clock in sample frames.
+    pub fn sample_position(&self) -> u64 {
+        self.inner.shared.sample_position.load(Ordering::Relaxed)
+    }
+
+    /// Current audio clock in seconds.
+    pub fn audio_time_seconds(&self) -> f64 {
+        let sr = self.inner.config.audio.sample_rate;
+        if sr == 0 {
+            0.0
+        } else {
+            self.sample_position() as f64 / sr as f64
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Assets
+    // ------------------------------------------------------------------
+
+    /// Loads and decodes an audio file, caching by path.
+    pub fn load_asset_file(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
+        let mut state = self.lock_state();
+        Ok(state.assets.load_file(path)?)
+    }
+
+    /// Loads and decodes audio from memory, caching by `key`.
+    pub fn load_asset_bytes(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+    ) -> EngineResult<AssetId> {
+        let mut state = self.lock_state();
+        Ok(state.assets.load_bytes(key, bytes, extension)?)
+    }
+
+    /// Registers an already-decoded buffer, resampling to the engine rate.
+    pub fn register_asset_buffer(
+        &self,
+        name: Option<String>,
+        buffer: AudioBuffer,
+        original_sample_rate: u32,
+    ) -> EngineResult<AssetId> {
+        let mut state = self.lock_state();
+        Ok(state
+            .assets
+            .insert_buffer(name, buffer, original_sample_rate)?)
+    }
+
+    /// Returns an asset by id.
+    pub fn asset(&self, id: AssetId) -> Option<Arc<AudioAsset>> {
+        self.lock_state().assets.get(id)
+    }
+
+    /// Returns an asset id by logical name or cache key.
+    pub fn asset_id(&self, name: &str) -> Option<AssetId> {
+        self.lock_state().assets.get_by_name(name)
+    }
+
+    /// Removes an asset from the registry.
+    pub fn unload_asset(&self, id: AssetId) -> Option<Arc<AudioAsset>> {
+        self.lock_state().assets.unload(id)
+    }
+
+    // ------------------------------------------------------------------
+    // Events
+    // ------------------------------------------------------------------
+
+    /// Registers an event definition and returns its id.
+    ///
+    /// The event inherits the bus specified in the definition, which must
+    /// already exist.
+    pub fn register_event(&self, mut event: EventDefinition) -> EngineResult<EventId> {
+        if event.name.trim().is_empty() {
+            return Err(EngineError::InvalidValue("event name must not be empty"));
+        }
+        if event.clips.is_empty() {
+            return Err(EngineError::EmptyEvent(event.name));
+        }
+        if !event.volume.is_finite() || event.volume < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "event volume must be finite and >= 0",
+            ));
+        }
+        if !event.pitch.is_finite() || event.pitch <= 0.0 {
+            return Err(EngineError::InvalidValue(
+                "event pitch must be finite and > 0",
+            ));
+        }
+        if !event.fade_in_ms.is_finite() || event.fade_in_ms < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "fade_in_ms must be finite and >= 0",
+            ));
+        }
+        if !event.fade_out_ms.is_finite() || event.fade_out_ms < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "fade_out_ms must be finite and >= 0",
+            ));
+        }
+        if event.volume_randomization < 0.0 || event.volume_randomization > 1.0 {
+            return Err(EngineError::InvalidValue(
+                "volume_randomization must be in [0, 1]",
+            ));
+        }
+        if event.pitch_randomization < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "pitch_randomization must be >= 0",
+            ));
+        }
+        for clip in &event.clips {
+            if !clip.weight.is_finite() || clip.weight < 0.0 {
+                return Err(EngineError::InvalidValue(
+                    "clip weight must be finite and >= 0",
+                ));
+            }
+            if !clip.volume.is_finite() || clip.volume < 0.0 {
+                return Err(EngineError::InvalidValue(
+                    "clip volume must be finite and >= 0",
+                ));
+            }
+            if !clip.pitch.is_finite() || clip.pitch <= 0.0 {
+                return Err(EngineError::InvalidValue(
+                    "clip pitch must be finite and > 0",
+                ));
+            }
+        }
+        if matches!(event.selection, SelectionMode::WeightedRandom) {
+            let total: f32 = event.clips.iter().map(|clip| clip.weight).sum();
+            if !total.is_finite() || total <= 0.0 {
+                return Err(EngineError::InvalidValue(
+                    "weighted random event needs positive total weight",
+                ));
+            }
+        }
+
+        let mut state = self.lock_state();
+        if state.event_names.contains_key(&event.name) {
+            return Err(EngineError::DuplicateEvent(event.name));
+        }
+        if !state.buses.contains_key(&event.bus) {
+            return Err(EngineError::BusNotFound(format!("{:?}", event.bus)));
+        }
+        let id = EventId(state.next_event_id);
+        state.next_event_id += 1;
+        event.id = id;
+        let arc = Arc::new(event);
+        state.event_names.insert(arc.name.clone(), id);
+        state.events.insert(id, arc);
+        Ok(id)
+    }
+
+    /// Removes an event from the registry by name.
+    ///
+    /// Voices already playing keep their own `Arc`, so they finish normally.
+    pub fn unregister_event(&self, name: &str) -> bool {
+        let mut state = self.lock_state();
+        let Some(id) = state.event_names.remove(name) else {
+            return false;
+        };
+        state.events.remove(&id).is_some()
+    }
+
+    /// Returns the id of a registered event name.
+    pub fn event_id(&self, name: &str) -> Option<EventId> {
+        self.lock_state().event_names.get(name).copied()
+    }
+
+    /// Returns a registered event definition by id.
+    pub fn event(&self, id: EventId) -> Option<Arc<EventDefinition>> {
+        self.lock_state().events.get(&id).cloned()
+    }
+
+    // ------------------------------------------------------------------
+    // Buses
+    // ------------------------------------------------------------------
+
+    /// Creates a mixer bus. `parent` defaults to the master bus.
+    pub fn create_bus(&self, name: &str, parent: Option<BusId>) -> EngineResult<BusId> {
+        if name.trim().is_empty() {
+            return Err(EngineError::InvalidValue("bus name must not be empty"));
+        }
+        let mut state = self.lock_state();
+        if state.bus_names.contains_key(name) {
+            return Err(EngineError::DuplicateBus(name.to_string()));
+        }
+        let parent = parent.unwrap_or(BusId::MASTER);
+        if !state.buses.contains_key(&parent) {
+            return Err(EngineError::BusNotFound(format!("{parent:?}")));
+        }
+        if state.buses.len() >= self.inner.config.max_buses {
+            return Err(EngineError::InvalidValue("too many buses"));
+        }
+        let id = BusId(state.next_bus_id);
+        let name_arc: Arc<str> = Arc::from(name);
+        self.send(AudioCommand::AddBus {
+            id,
+            name: name_arc.clone(),
+            parent: Some(parent),
+        })?;
+        state.next_bus_id += 1;
+        state.buses.insert(
+            id,
+            BusRecord {
+                name: name_arc,
+                parent: Some(parent),
+            },
+        );
+        state.bus_names.insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    /// Returns the id of a bus by name.
+    pub fn bus_id(&self, name: &str) -> Option<BusId> {
+        self.lock_state().bus_names.get(name).copied()
+    }
+
+    /// Number of registered buses including master.
+    pub fn bus_count(&self) -> usize {
+        self.lock_state().buses.len()
+    }
+
+    /// Sets the smoothed target volume of a bus.
+    pub fn set_bus_volume(&self, bus: BusId, volume: f32) -> EngineResult<()> {
+        if !volume.is_finite() || volume < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "bus volume must be finite and >= 0",
+            ));
+        }
+        if !self.lock_state().buses.contains_key(&bus) {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        self.send(AudioCommand::SetBusVolume { bus, volume })
+    }
+
+    /// Mutes or unmutes a bus.
+    pub fn set_bus_mute(&self, bus: BusId, muted: bool) -> EngineResult<()> {
+        if !self.lock_state().buses.contains_key(&bus) {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        self.send(AudioCommand::SetBusMute { bus, muted })
+    }
+
+    /// Solos or unsolos a bus.
+    pub fn set_bus_solo(&self, bus: BusId, solo: bool) -> EngineResult<()> {
+        if !self.lock_state().buses.contains_key(&bus) {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        self.send(AudioCommand::SetBusSolo { bus, solo })
+    }
+
+    /// Prepares and adds an effect to a bus's effect chain.
+    ///
+    /// `prepare` runs on the calling control thread; the audio thread only
+    /// processes the prepared effect.
+    pub fn add_bus_effect(&self, bus: BusId, mut effect: Box<dyn AudioEffect>) -> EngineResult<()> {
+        if !self.lock_state().buses.contains_key(&bus) {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        effect.prepare(&self.inner.config.audio);
+        self.send(AudioCommand::AddBusEffect { bus, effect })
+    }
+
+    /// Convenience helper to set the master bus volume.
+    pub fn set_master_volume(&self, volume: f32) -> EngineResult<()> {
+        self.set_bus_volume(BusId::MASTER, volume)
+    }
+
+    // ------------------------------------------------------------------
+    // Spatial
+    // ------------------------------------------------------------------
+
+    /// Updates the listener pose used for spatialization.
+    pub fn set_listener(&self, listener: Listener) -> EngineResult<()> {
+        self.send(AudioCommand::SetListener { listener })
+    }
+
+    /// Convenience setter for listener position and orientation.
+    pub fn set_listener_pose(
+        &self,
+        position: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+    ) -> EngineResult<()> {
+        self.set_listener(Listener {
+            position,
+            forward,
+            up,
+        })
+    }
+
+    /// Allocates a new spatial emitter id.
+    pub fn create_emitter(&self) -> EngineResult<EmitterId> {
+        let mut state = self.lock_state();
+        if state.emitter_count as usize >= self.inner.config.max_emitters {
+            return Err(EngineError::TooManyEmitters);
+        }
+        state.emitter_count += 1;
+        let id = self.inner.next_emitter.fetch_add(1, Ordering::Relaxed);
+        Ok(EmitterId(id as u32))
+    }
+
+    /// Updates the world-space position of an emitter.
+    pub fn set_emitter_position(&self, emitter: EmitterId, position: [f32; 3]) -> EngineResult<()> {
+        if !position.iter().all(|v| v.is_finite()) {
+            return Err(EngineError::InvalidValue("emitter position must be finite"));
+        }
+        self.send(AudioCommand::SetEmitterPosition { emitter, position })
+    }
+
+    // ------------------------------------------------------------------
+    // Playback
+    // ------------------------------------------------------------------
+
+    /// Plays an event by name with default options.
+    pub fn play_event(&self, name: &str) -> EngineResult<VoiceHandle> {
+        self.play_event_with(name, PlayOptions::default())
+    }
+
+    /// Plays an event by name with options.
+    pub fn play_event_with(&self, name: &str, options: PlayOptions) -> EngineResult<VoiceHandle> {
+        let event = {
+            let state = self.lock_state();
+            let Some(&id) = state.event_names.get(name) else {
+                return Err(EngineError::EventNotFound(name.to_string()));
+            };
+            let Some(event) = state.events.get(&id) else {
+                return Err(EngineError::EventNotFound(name.to_string()));
+            };
+            event.clone()
+        };
+        self.start_event(event, options)
+    }
+
+    /// Plays an event by id with options.
+    pub fn play_event_id(&self, id: EventId, options: PlayOptions) -> EngineResult<VoiceHandle> {
+        let event = {
+            let state = self.lock_state();
+            state
+                .events
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| EngineError::EventNotFound(format!("{id:?}")))?
+        };
+        self.start_event(event, options)
+    }
+
+    fn start_event(
+        &self,
+        event: Arc<EventDefinition>,
+        options: PlayOptions,
+    ) -> EngineResult<VoiceHandle> {
+        if !options.volume.is_finite() || options.volume < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "play volume must be finite and >= 0",
+            ));
+        }
+        if !options.pitch.is_finite() || options.pitch <= 0.0 {
+            return Err(EngineError::InvalidValue(
+                "play pitch must be finite and > 0",
+            ));
+        }
+        if let Some(position) = options.position
+            && !position.iter().all(|v| v.is_finite())
+        {
+            return Err(EngineError::InvalidValue("play position must be finite"));
+        }
+        if let Some(bus) = options.bus
+            && !self.lock_state().buses.contains_key(&bus)
+        {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
+        self.send(AudioCommand::Play {
+            handle,
+            event,
+            options,
+        })?;
+        Ok(handle)
+    }
+
+    /// Stops a voice using the event's default fade-out time.
+    pub fn stop(&self, handle: VoiceHandle) -> EngineResult<()> {
+        self.send(AudioCommand::Stop {
+            handle,
+            fade_ms: None,
+        })
+    }
+
+    /// Stops a voice with a custom fade-out time in milliseconds.
+    ///
+    /// A fade of `0` stops immediately.
+    pub fn stop_with_fade(&self, handle: VoiceHandle, fade_ms: f32) -> EngineResult<()> {
+        if !fade_ms.is_finite() || fade_ms < 0.0 {
+            return Err(EngineError::InvalidValue("fade_ms must be finite and >= 0"));
+        }
+        self.send(AudioCommand::Stop {
+            handle,
+            fade_ms: Some(fade_ms),
+        })
+    }
+
+    /// Stops a voice immediately without a fade.
+    pub fn stop_immediately(&self, handle: VoiceHandle) -> EngineResult<()> {
+        self.send(AudioCommand::Stop {
+            handle,
+            fade_ms: Some(0.0),
+        })
+    }
+
+    /// Stops every active voice using each event's default fade-out time.
+    pub fn stop_all(&self) -> EngineResult<()> {
+        self.send(AudioCommand::StopAll { fade_ms: None })
+    }
+
+    /// Stops every active voice with a custom fade time.
+    pub fn stop_all_with_fade(&self, fade_ms: f32) -> EngineResult<()> {
+        if !fade_ms.is_finite() || fade_ms < 0.0 {
+            return Err(EngineError::InvalidValue("fade_ms must be finite and >= 0"));
+        }
+        self.send(AudioCommand::StopAll {
+            fade_ms: Some(fade_ms),
+        })
+    }
+
+    /// Pauses a voice.
+    pub fn pause(&self, handle: VoiceHandle) -> EngineResult<()> {
+        self.send(AudioCommand::SetPaused {
+            handle,
+            paused: true,
+        })
+    }
+
+    /// Resumes a paused voice.
+    pub fn resume(&self, handle: VoiceHandle) -> EngineResult<()> {
+        self.send(AudioCommand::SetPaused {
+            handle,
+            paused: false,
+        })
+    }
+
+    /// Sets the user volume of a voice (smoothed on the audio thread).
+    pub fn set_voice_volume(&self, handle: VoiceHandle, volume: f32) -> EngineResult<()> {
+        if !volume.is_finite() || volume < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "voice volume must be finite and >= 0",
+            ));
+        }
+        self.send(AudioCommand::SetVoiceVolume { handle, volume })
+    }
+
+    /// Sets the pitch multiplier of a voice (multiplied with event/clip pitch).
+    pub fn set_voice_pitch(&self, handle: VoiceHandle, pitch: f32) -> EngineResult<()> {
+        if !pitch.is_finite() || pitch <= 0.0 {
+            return Err(EngineError::InvalidValue(
+                "voice pitch must be finite and > 0",
+            ));
+        }
+        self.send(AudioCommand::SetVoicePitch { handle, pitch })
+    }
+
+    /// Moves a voice to a fixed world-space position and enables spatialization.
+    pub fn set_voice_position(&self, handle: VoiceHandle, position: [f32; 3]) -> EngineResult<()> {
+        if !position.iter().all(|v| v.is_finite()) {
+            return Err(EngineError::InvalidValue("voice position must be finite"));
+        }
+        self.send(AudioCommand::SetVoicePosition { handle, position })
+    }
+}
+
+impl std::fmt::Debug for EngineControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineControl")
+            .field("config", &self.inner.config)
+            .finish()
+    }
+}

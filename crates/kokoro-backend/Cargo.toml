@@ -1,0 +1,21 @@
+[package]
+name = "kokoro-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Audio output backends (CPAL and offline) for Kokoro."
+
+[features]
+default = ["cpal"]
+cpal = ["dep:cpal"]
+
+[dependencies]
+kokoro-types.workspace = true
+kokoro-engine.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+hound.workspace = true
+cpal = { workspace = true, optional = true }

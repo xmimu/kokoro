@@ -1,0 +1,175 @@
+use kokoro_types::{AudioBuffer, AudioConfig};
+
+/// Describes a parameter exposed by an effect.
+#[derive(Clone, Copy, Debug)]
+pub struct ParamDesc {
+    /// Parameter name accepted by [`AudioEffect::set_param`].
+    pub name: &'static str,
+    /// Human readable unit (for example `ms`, `Hz`, `dB`).
+    pub unit: &'static str,
+    /// Kind of value.
+    pub kind: ParamKind,
+}
+
+/// Hint about a parameter's valid range.
+#[derive(Clone, Copy, Debug)]
+pub enum ParamKind {
+    /// Unbounded or externally bounded float.
+    Float { min: f32, max: f32 },
+    /// Normalized value in `[0, 1]`.
+    Normalized,
+}
+
+/// A realtime-safe audio effect.
+///
+/// # Contract
+///
+/// * [`AudioEffect::prepare`] may allocate and is called on a control thread
+///   before the effect enters the audio thread.
+/// * [`AudioEffect::process`] must not allocate, block, perform I/O or log.
+/// * [`AudioEffect::reset`] must not allocate and clears internal state.
+/// * Effects are processed in place on a planar [`AudioBuffer`].
+pub trait AudioEffect: Send {
+    /// Short human readable effect name.
+    fn name(&self) -> &'static str;
+
+    /// Prepares internal buffers for `config`. Called on the control thread.
+    fn prepare(&mut self, config: &AudioConfig);
+
+    /// Processes the first `frames` frames of the buffer in place.
+    ///
+    /// `frames` may be smaller than `buffer.frames()` because scratch buffers
+    /// are allocated for `max_block_size` while callbacks vary in length.
+    /// Must be realtime-safe.
+    fn process(&mut self, buffer: &mut AudioBuffer, frames: usize);
+
+    /// Clears internal state (delay lines, filter states, envelopes).
+    fn reset(&mut self);
+
+    /// Sets a parameter by name. Returns `true` when the parameter exists.
+    fn set_param(&mut self, _param: &str, _value: f32) -> bool {
+        false
+    }
+
+    /// Describes the parameters exposed by this effect.
+    fn params(&self) -> &'static [ParamDesc] {
+        &[]
+    }
+
+    /// Number of frames of tail produced after input stops.
+    fn tail_frames(&self) -> usize {
+        0
+    }
+
+    /// Processing latency in frames.
+    fn latency_frames(&self) -> usize {
+        0
+    }
+}
+
+/// A fixed-capacity chain of effects processed in insertion order.
+///
+/// The chain preallocates its `Vec` capacity in [`EffectChain::new`]. Pushing
+/// an already-prepared effect on the audio thread does not allocate as long as
+/// the capacity is not exceeded.
+pub struct EffectChain {
+    effects: Vec<Box<dyn AudioEffect>>,
+    capacity: usize,
+}
+
+impl EffectChain {
+    /// Creates an empty chain with room for `capacity` effects.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            effects: Vec::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    /// Adds an effect if capacity allows.
+    ///
+    /// Does not allocate when capacity was reserved and at least one slot is
+    /// free. Returns the effect back if the chain is full.
+    pub fn push(&mut self, effect: Box<dyn AudioEffect>) -> Result<(), Box<dyn AudioEffect>> {
+        if self.effects.len() >= self.capacity {
+            return Err(effect);
+        }
+        self.effects.push(effect);
+        Ok(())
+    }
+
+    /// Returns the number of effects in the chain.
+    pub fn len(&self) -> usize {
+        self.effects.len()
+    }
+
+    /// Returns `true` if the chain has no effects.
+    pub fn is_empty(&self) -> bool {
+        self.effects.is_empty()
+    }
+
+    /// Maximum number of effects allowed in this chain.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Prepares every effect in order.
+    pub fn prepare(&mut self, config: &AudioConfig) {
+        for effect in &mut self.effects {
+            effect.prepare(config);
+        }
+    }
+
+    /// Resets every effect in order.
+    pub fn reset(&mut self) {
+        for effect in &mut self.effects {
+            effect.reset();
+        }
+    }
+
+    /// Processes the first `frames` frames through every effect in order.
+    pub fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {
+        for effect in &mut self.effects {
+            effect.process(buffer, frames);
+        }
+    }
+
+    /// Sets a parameter on the first effect whose name matches `effect_name`.
+    pub fn set_effect_param(&mut self, effect_name: &str, param: &str, value: f32) -> bool {
+        let mut changed = false;
+        for effect in &mut self.effects {
+            if effect.name() == effect_name {
+                changed |= effect.set_param(param, value);
+            }
+        }
+        changed
+    }
+
+    /// Iterates over the effects.
+    pub fn iter<'a>(&'a self) -> impl Iterator<Item = &'a (dyn AudioEffect + 'static)> + 'a {
+        self.effects.iter().map(|e| e.as_ref())
+    }
+
+    /// Iterates mutably over the effects.
+    pub fn iter_mut<'a>(
+        &'a mut self,
+    ) -> impl Iterator<Item = &'a mut (dyn AudioEffect + 'static)> + 'a {
+        self.effects.iter_mut().map(|e| e.as_mut())
+    }
+
+    /// Total tail frames of all effects.
+    pub fn tail_frames(&self) -> usize {
+        self.effects.iter().map(|e| e.tail_frames()).sum()
+    }
+
+    /// Total latency frames of all effects.
+    pub fn latency_frames(&self) -> usize {
+        self.effects.iter().map(|e| e.latency_frames()).sum()
+    }
+}
+
+impl Default for EffectChain {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}

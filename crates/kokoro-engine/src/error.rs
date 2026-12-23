@@ -1,0 +1,42 @@
+use kokoro_assets::AssetError;
+
+/// Errors returned by the engine control API.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// The engine or audio configuration is invalid.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(&'static str),
+    /// The lock-free command queue is full.
+    ///
+    /// The audio thread is not draining commands fast enough or the queue size
+    /// is too small. The command was not accepted.
+    #[error("command queue full")]
+    CommandQueueFull,
+    /// An asset operation failed.
+    #[error(transparent)]
+    Asset(#[from] AssetError),
+    /// No event with the requested name or id is registered.
+    #[error("event not found: {0}")]
+    EventNotFound(String),
+    /// An event with the same name is already registered.
+    #[error("event already registered: {0}")]
+    DuplicateEvent(String),
+    /// The event has no clips.
+    #[error("event has no clips: {0}")]
+    EmptyEvent(String),
+    /// No bus with the requested id is registered.
+    #[error("bus not found: {0}")]
+    BusNotFound(String),
+    /// A bus with the same name is already registered.
+    #[error("bus already registered: {0}")]
+    DuplicateBus(String),
+    /// The emitter pool is full.
+    #[error("too many emitters")]
+    TooManyEmitters,
+    /// A value failed validation.
+    #[error("invalid value: {0}")]
+    InvalidValue(&'static str),
+}
+
+/// Convenience result alias.
+pub type EngineResult<T> = Result<T, EngineError>;

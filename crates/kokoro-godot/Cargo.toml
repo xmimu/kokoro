@@ -1,0 +1,21 @@
+[package]
+name = "kokoro-godot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Godot 4 GDExtension adapter for the Kokoro audio middleware."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+godot = { workspace = true, features = ["api-4-5"] }
+kokoro-types.workspace = true
+kokoro-dsp.workspace = true
+kokoro-assets.workspace = true
+kokoro-decoder.workspace = true
+kokoro-spatial.workspace = true
+kokoro-engine.workspace = true

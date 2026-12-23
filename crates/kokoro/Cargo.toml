@@ -1,0 +1,23 @@
+[package]
+name = "kokoro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Kokoro: a Rust game audio middleware with an independent runtime and Godot adapter."
+
+[features]
+default = ["cpal"]
+cpal = ["kokoro-backend/cpal"]
+
+[dependencies]
+kokoro-types.workspace = true
+kokoro-dsp.workspace = true
+kokoro-decoder.workspace = true
+kokoro-assets.workspace = true
+kokoro-spatial.workspace = true
+kokoro-mixer.workspace = true
+kokoro-engine.workspace = true
+kokoro-backend = { workspace = true }

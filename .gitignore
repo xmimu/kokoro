@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+.DS_Store
+.vscode/
+.idea/
+.kokoro_offline.wav
+kokoro_offline.wav
+examples/godot-demo/.godot/
+examples/godot-demo/bin/*.dylib
+examples/godot-demo/bin/*.so
+examples/godot-demo/bin/*.dll

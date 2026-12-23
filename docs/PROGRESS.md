@@ -1,0 +1,155 @@
+# Kokoro 开发进度（Progress Snapshot）
+
+> **快照时间**：2026-12-23  
+> **当前版本**：`0.1.0`（Core Runtime，功能、自动化测试与 Godot / CPAL 实机冒烟均已完成；剩余压力测试与听感确认）  
+> **代码规模**：40 个 Rust 源文件，约 8,600 行（含测试与示例）  
+> **自动化测试**：`44 passed / 0 failed`（`cargo test --workspace`）
+
+---
+
+## 1. 本轮完成摘要
+
+本轮从空目录搭建了完整的 Kokoro 工作区，并完成了 0.1 阶段几乎所有工程内容：
+
+- 11 个 Cargo crate（10 个核心/适配 crate + 1 个门面 crate）
+- 2 个 Rust 示例程序（离线渲染、CPAL 独立播放）
+- 1 个 Godot 4.5+ Demo 工程与 GDExtension 构建脚本（已在 Godot 4.7.2 实测）
+- 4 个测试音频 fixture（WAV / OGG / FLAC / 立体声 WAV）
+- 完整的文档体系（README + 6 篇 docs + CHANGELOG）
+- 44 个自动化测试，覆盖 DSP、解码、资源、Mixer、引擎线程模型、空间音频、FFI
+
+### 本轮实测命令与结果
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test --workspace` | 通过：44 passed，0 failed |
+| `cargo check --workspace --all-targets` | 通过，无 warning / error |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过，0 warning |
+| `cargo run -p offline-render -- /tmp/kokoro_offline.wav` | 成功：加载 44.1 kHz WAV → 重采样 48 kHz；渲染 240,000 帧（5.0 s）；输出 WAV 峰值 0.950（Limiter 生效）；`peak_voices=5`、`total_plays=15`、`dropped_commands=0` |
+| `cargo build -p kokoro-godot` | 成功：生成 `target/debug/libkokoro_godot.dylib`（6.4 MB，dev profile） |
+| `./examples/godot-demo/build.sh` | 成功：release 构建 51.5s，生成 4.0 MB `libkokoro_godot.dylib`；release 库下 Dummy/CoreAudio 冒烟测试仍 PASS |
+| `cargo check -p standalone-player` | 通过 |
+| Godot 4.7.2 `--import`（加载 GDExtension） | 成功：`Initialize godot-rust (API v4.5, runtime v4.7.2)`，无类冲突/注册错误 |
+| Godot 4.7.2 `--headless -- --smoke-test`（Dummy 音频） | 成功：44100 Hz，`[SMOKE] RESULT: PASS`，音频时钟推进到 32768 帧，3 个事件播放、峰值 0.458 |
+| Godot 4.7.2 `--display-driver headless --audio-driver CoreAudio -- --smoke-test` | 成功：自动匹配设备 192000 Hz / 2ch，`[SMOKE] RESULT: PASS`，时钟 147456 帧（0.768s），峰值 0.454，无 ObjectDB 泄漏警告 |
+| `cargo run -p standalone-player`（CPAL / CoreAudio） | 成功：设备格式 192000 Hz / 2ch，播放约 1.2s，`sample_position=230912`、`peak_voices=2`、`completed_voices=2`、`master_peak=0.714`、`dropped_commands=0` |
+| 100/256/512 Voice 长时压力测试 | 待办：脚本化压测列入 0.1 收尾 |
+
+---
+
+## 2. 0.1 交付矩阵
+
+| 类别 | 目标 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| 架构 | 独立 Runtime（无 Godot 依赖） | 已完成 | `kokoro-engine` 及其依赖 crate 均不依赖 `godot` / `cpal` |
+| 架构 | Control/Audio 线程分离 + 锁自由命令队列 | 已完成 | `crates/kokoro-engine/src/control.rs`, `renderer.rs`；`types_are_send_and_control_is_sync` |
+| 架构 | 音频线程零分配、垃圾回收 | 已完成 | 预分配池 + `Garbage` 队列；`unregisters_event_while_playing_safely` |
+| 运行时 | 多 Voice + Handle + 暂停/恢复/停止 | 已完成 | 11 个 engine 测试 |
+| 运行时 | Event 随机/加权随机、随机音量/音高 | 已完成 | `weighted_and_random_clip_selection` |
+| 运行时 | 并发限制与 Voice Stealing | 已完成 | `concurrency_reject_and_steal_oldest`, `global_voice_stealing_prefers_lowest_priority` |
+| 混音 | Bus 树、音量/Mute/Solo、Effect Chain | 已完成 | `crates/kokoro-mixer` 3 tests + engine 测试 |
+| DSP | Gain / Pan / Biquad(LP/HP) / Delay / Limiter | 已完成 | `crates/kokoro-dsp` 7 tests |
+| 解码 | WAV / OGG / FLAC + 线性重采样 | 已完成 | `crates/kokoro-decoder` 7 tests（含 fixture） |
+| 资源 | AssetManager 缓存/卸载/内存加载 | 已完成 | `crates/kokoro-assets` 2 tests + pipeline 测试 |
+| 空间 | Listener / Emitter / 衰减 / 等功率声像 / 移动 Emitter | 已完成 | `crates/kokoro-spatial` 5 tests + engine 空间测试 |
+| 后端 | Offline Render + WAV 导出 | 已完成 | `kokoro-backend` 集成测试 + `offline-render` 示例 |
+| 后端 | CPAL 实时输出 | 已完成 | CoreAudio 实机运行成功（192000 Hz / 2ch，1.2s，2 Voice 完成）；`standalone-player` 示例 |
+| FFI | C ABI + 头文件 + 测试 | 已完成 | `crates/kokoro-ffi/include/kokoro.h`；`ffi_end_to_end_offline` |
+| Godot | 自定义 AudioStream + Manager + Event/Bank + Nodes | 已完成 | 在 Godot 4.7.2 中 `--import` 与 headless/CoreAudio smoke test 均 PASS；已修复类名冲突（`KokoroAudioListener3D` 等） |
+| 文档 | README / 架构 / 路线图 / 进度 / API / 测试 / Godot | 已完成 | `README.md`, `docs/*.md`, `CHANGELOG.md` |
+| 示例 | 离线示例 + 独立播放示例 + Godot Demo | 已完成 | 三个示例均已运行验证；Godot Demo 支持 `--smoke-test` |
+
+图例：已完成 = 完成并验证；部分完成 = 代码/构建完成，缺少实机验收；待办 = 未执行。
+
+---
+
+## 3. 8 周计划对照（来自最初的方案）
+
+原计划：Week 1 → Week 8 交付 0.1。本轮在实现顺序上按模块推进，对应关系如下：
+
+| 原计划周次 | 原定交付 | 当前状态 | 说明 |
+| --- | --- | --- | --- |
+| Week 1 | 项目骨架 + GODOT 音频输出 | 已完成 | Workspace、核心 crate、`kokoro-godot` 已完成；Godot 4.7.2 中扩展加载、`_mix` 回调与音频时钟均已验证 |
+| Week 2 | Runtime + Voice | 已完成 | `EngineControl` / `EngineRenderer`、命令队列、VoicePool、Play/Stop/Pause、Volume/Pitch、Loop、多 Voice 混音均有测试 |
+| Week 3 | Asset + Decoder | 已完成（无 Streaming） | Symphonia 解码 WAV/OGG/FLAC、重采样、AssetManager、缓存/卸载已完成；Streaming 延后到 0.2 |
+| Week 4 | Mixer + Bus | 已完成 | Master/SFX/Music 树、路由、音量/静音/独奏、平滑全部完成 |
+| Week 5 | DSP | 已完成（范围收敛） | `AudioEffect`、Gain、Pan、Biquad LP/HP、Delay、Limiter、参数平滑、EffectChain 完成；Reverb/Compressor/Chorus 延后 0.2 |
+| Week 6 | Event System | 已完成（核心） | EventDefinition、随机/加权随机、Event 实例（1:1 Voice）、并发、优先级、Voice Stealing 完成；Layered/Container 延后 0.2 |
+| Week 7 | Spatial Audio | 已完成（基础） | Emitter/Listener、距离衰减、声像、移动声源完成；Doppler 数学已测试但未接入；HRTF/Occlusion 延后 0.3 |
+| Week 8 | 整合、测试、性能分析 | 部分完成 | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行已完成；长时压测与 Godot 导出包验证待补 |
+
+---
+
+## 4. 测试明细
+
+| Crate / 测试目标 | 测试数 | 覆盖内容 |
+| --- | ---: | --- |
+| `kokoro-types` | 4 | Planar 布局、交错化、混音、ms↔frames、配置校验 |
+| `kokoro-dsp` | 7 | 平滑 ramp、Gain 平滑、Pan 硬左、Biquad 频响、Delay 回声、Limiter 限幅 |
+| `kokoro-decoder` | 7 | 内存 WAV、文件 WAV、重采样音高/RMS、OGG/FLAC fixture |
+| `kokoro-assets` | 2 | 加载重采样、名称映射与卸载 |
+| `kokoro-spatial` | 5 | 右方向、声像、behind、衰减模型、Doppler |
+| `kokoro-mixer` | 3 | 子 Bus 路由、Mute/Solo、效果链 |
+| `kokoro-engine` | 13 | 正弦播放/零点、音量叠加、随机选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销 |
+| `kokoro-backend` | 1 | 离线渲染 + WAV 往返 + `render_offline_to_wav` |
+| `kokoro-ffi` | 1 | `KokoroEngine` C ABI 端到端离线播放与统计 |
+| `kokoro` doctest | 1 | 门面 crate 文档示例编译 |
+| **合计** | **44** | 全部通过 |
+
+---
+
+## 5. 已完成的实机验收与待办
+
+### 已完成实机验证（2026-12-23，Godot 4.7.2 + CoreAudio）
+
+1. **Godot 4.7.2 扩展加载**
+   - `--import` 成功初始化 `godot-rust (API v4.5, runtime v4.7.2)`。
+   - 发现并修复 Godot 4.5+ 内置 `AudioListener3D` 类名冲突：Kokoro 节点改名为 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`；管理器改为 `KokoroAudioManager`（Autoload 名仍为 `AudioManager`）。
+2. **Godot headless 冒烟测试**
+   - 命令：`godot --headless --path examples/godot-demo -- --smoke-test`
+   - 结果：`[SMOKE] RESULT: PASS`；音频时钟从 0 推进到 32768 帧；Music 循环 1 个 Voice 持续活跃；`SFX.Shoot` 与空间事件各播放一次并完成；`dropped_commands=0`。
+3. **Godot + CoreAudio 实机音频驱动**
+   - 命令：`godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test`
+   - Engine 自动匹配 `AudioServer` 混音率 192000 Hz；`[SMOKE] RESULT: PASS`；时钟 147456 帧（0.768s）；无 ObjectDB 泄漏警告。
+4. **CPAL 独立播放**
+   - `cargo run -p standalone-player` 在 192000 Hz / 2ch 设备上成功播放 1.2s，两个 Voice 完成，峰值 0.714，无丢命令。
+5. **ObjectDB 泄漏警告**
+   - Godot 4.7 在立即退出且全局 Playback 仍活跃时会报告 1 个泄漏实例（AudioStreamPlayback 释放竞态）。
+   - 已添加 `AudioManager.shutdown()` 并在 Demo 冒烟测试中停止流后等待 0.1s 再退出，警告消失；正常退出时由 `_exit_tree` 自动调用停止逻辑。
+
+### 仍需补充
+
+1. **压力测试与性能基线**
+   - 100 / 256 / 512 Voice、Block 64/128/256/512、44.1k/48k/192k
+   - 高频 Play/Stop 持续 1 分钟检查 `active_voices` 回落与无泄漏
+   - 长时运行 10 分钟以上内存稳定性
+2. **Godot 导出包验证**
+   - 安装导出模板后导出桌面平台，确认 PCK 中包含音频原文件（`Export -> Resources -> Filters to export non-resource files`）
+   - 验证导出后 GDExtension 加载与播放
+3. **听感确认**
+   - 自动冒烟测试验证了 PCM 输出与统计，最终音质/音量平衡建议由人工试听确认
+4. **代码级待改进（非阻塞 0.1）**
+   - Voice 查找为线性扫描（512 Voice 时命令密集可能成为热点），0.2 可换为固定容量开放寻址表。
+   - Godot `_mix` 忽略 `rate_scale`；`get_length()` 返回 0；仅立体声。
+   - 主输出不自动限幅（Demo 已给 Master 添加 Limiter；CPAL 输出做 clamp）。
+   - `AssetManager` 解码与重采样在控制侧同步执行，大文件可能阻塞主线程。
+   - C ABI 尚未冻结。
+
+## 6. 下一步（建议顺序）
+
+1. 补充压力测试与基准（Voice 数量、Block 大小、长时运行、高频 Play/Stop）。
+2. Godot 导出包验证（确认音频文件进入 PCK、GDExtension 正常加载）。
+3. 开始 0.2：
+   - Streaming + 后台解码
+   - RTPC / State / Switch
+   - Send / Return / Snapshot
+   - 运行时效果器参数命令与 Reverb/Compressor
+   - 改进重采样
+4. 0.4/0.5：Bank 编译与 Godot Editor 插件。
+
+## 7. 维护约定
+
+- 每次版本发布更新 `CHANGELOG.md` 与 `docs/PROGRESS.md` 快照。
+- 新增音频线程代码必须检查 `docs/TESTING.md` 的实时安全清单。
+- 新增 crate 必须更新 `README.md` 与 `docs/ARCHITECTURE.md` 的 crate 表。
+- 修改公共 API 同步更新 `docs/API.md` 与 `docs/GODOT.md`。

@@ -1,0 +1,394 @@
+# Godot 4 集成指南
+
+Kokoro 将 Godot 作为第一个官方宿主，但核心运行时完全独立。Godot 侧只负责场景、输入、节点生命周期与 `AudioServer` 输出回调；音频事件、Voice、Mixer、DSP 与空间化都在 Rust Runtime 内完成。
+
+---
+
+## 1. 环境要求
+
+- **Godot 4.5 或更高**（扩展按 `api-4-5` 生成，`.gdextension` 中 `compatibility_minimum = 4.5`）
+- **Rust 1.94+**（当前用 1.98 验证）
+- 平台：macOS / Linux / Windows（Rust 侧生成 cdylib/so/dll）
+
+> 已在 **Godot 4.7.2**（macOS）实测：`--import` 加载扩展成功，`--headless`（Dummy 音频）与 `--audio-driver CoreAudio`（192000 Hz）下的 `--smoke-test` 均为 `[SMOKE] RESULT: PASS`。详见第 6 节。
+
+---
+
+## 2. 构建与安装 GDExtension
+
+### 方式 A：使用 Demo 工程
+
+```bash
+# 仓库根目录执行
+./examples/godot-demo/build.sh
+
+# 然后用 Godot 4.5+ 打开：
+# examples/godot-demo/project.godot
+```
+
+`build.sh` 会执行 `cargo build --release -p kokoro-godot`，并把动态库复制到 `examples/godot-demo/bin/`：
+
+| 平台 | 输出文件 |
+| --- | --- |
+| macOS | `libkokoro_godot.dylib` |
+| Linux | `libkokoro_godot.so` |
+| Windows | `kokoro_godot.dll` |
+
+### 方式 B：手动构建
+
+```bash
+cargo build --release -p kokoro-godot
+```
+
+把以下文件放入你的 Godot 工程：
+
+1. 动态库放入 `res://bin/`（或在 `.gdextension` 中改成实际路径）
+2. 复制 `examples/godot-demo/kokoro.gdextension` 到工程根目录（按需修改平台路径）
+3. 创建 Autoload 脚本（见下）
+
+`kokoro.gdextension` 内容：
+
+```ini
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.5
+reloadable = true
+
+[libraries]
+macos.debug = "res://bin/libkokoro_godot.dylib"
+macos.release = "res://bin/libkokoro_godot.dylib"
+windows.debug.x86_64 = "res://bin/kokoro_godot.dll"
+windows.release.x86_64 = "res://bin/kokoro_godot.dll"
+linux.debug.x86_64 = "res://bin/libkokoro_godot.so"
+linux.release.x86_64 = "res://bin/libkokoro_godot.so"
+```
+
+---
+
+## 3. 设置 Autoload
+
+`KokoroAudioManager` 是一个 `Node` 类；Godot 的 Autoload 需要一个脚本或场景，因此创建 `res://addons/kokoro/audio_manager.gd`：
+
+```gdscript
+extends KokoroAudioManager
+```
+
+在 **Project → Project Settings → Globals → Autoload** 中添加：
+
+```ini
+[autoload]
+AudioManager="*res://addons/kokoro/audio_manager.gd"
+```
+
+Autoload 名称必须是 `AudioManager`（`KokoroAudioEmitter3D` / `KokoroAudioListener3D` 通过 `/root/AudioManager` 查找管理器）。
+
+`KokoroAudioManager._ready()` 会：
+
+1. 读取 `AudioServer.get_mix_rate()` 作为引擎采样率（非法值回退 48000 Hz），固定 2 声道 / 512 帧 Block；
+2. 创建 Kokoro Engine（默认 128 Voice、64 Bus、256 Emitter、1024 命令队列）；
+3. 创建 `MiddlewareAudioStream` + 一个内部 `AudioStreamPlayer` 子节点并开始播放；
+4. 加载导出的 `events` / `banks`（见第 5 节）。
+
+---
+
+## 4. 事件配置
+
+### 4.1 在 GDScript 中创建（Demo 方式）
+
+```gdscript
+func _ready() -> void:
+    var manager: KokoroAudioManager = get_node("/root/AudioManager")
+    var event := AudioEvent.new()
+    event.event_name = "SFX.Shoot"
+    event.clips = PackedStringArray(["res://audio/shoot_01.wav", "res://audio/shoot_02.wav"])
+    event.bus = "SFX"
+    event.volume = 0.9
+    event.pitch = 1.0
+    event.selection_mode = 1          # 0 Single / 1 Random / 2 WeightedRandom
+    event.clip_weights = PackedFloat32Array([0.5, 0.5])
+    event.max_instances = 4
+    event.steal_oldest = true
+    event.volume_randomization = 0.15
+    event.pitch_randomization = 1.5
+    event.fade_in_ms = 5.0
+    event.fade_out_ms = 40.0
+    manager.add_event(event)
+```
+
+`add_event(event)` 会立即加载 Clip 并注册事件。
+
+### 4.2 在编辑器中配置资源
+
+- `AudioEvent` 与 `AudioBank` 是导出 `Resource` 类型；在 Godot 中创建对应资源并填充属性。
+- 把事件资源加入 `KokoroAudioManager` 节点的导出属性：
+  - `events: Array[AudioEvent]`
+  - `banks: Array[AudioBank]`
+- 场景加载时 `KokoroAudioManager._ready()` 会自动加载它们。
+- 运行时修改后可以调用 `AudioManager.reload_events()` 重新注册。
+
+> 提示：GDExtension 自定义 Resource 在编辑器中可能没有自定义 Inspector 和类型下拉；若无法直接创建，可先用 GDScript `AudioEvent.new()` 创建并通过 `ResourceSaver.save()` 保存，或等待 0.5 的 Editor 插件。
+
+### 4.3 `AudioEvent` 属性表
+
+| 属性 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `event_name` | `String` | `""` | 唯一事件名，例如 `SFX.Gun.Fire`；为空会被跳过 |
+| `clips` | `PackedStringArray` | 空 | 音频文件路径（`res://` / `user://`），支持 WAV / OGG / FLAC |
+| `bus` | `String` | `"Master"` | 目标 Bus 名称；空或 `"Master"` 使用主总线；不存在的 Bus 会按需创建 |
+| `volume` | `float` | `1.0` | 事件线性音量 |
+| `pitch` | `float` | `1.0` | 事件音高 |
+| `looping` | `bool` | `false` | 循环播放 |
+| `selection_mode` | `int` | `1` | `0=Single`，`1=Random`，`2=WeightedRandom` |
+| `clip_weights` | `PackedFloat32Array` | 空 | WeightedRandom 权重；缺省为 1.0 |
+| `priority` | `int` | `128` | 0–255，越高越不容易被抢占 |
+| `max_instances` | `int` | `0` | 最大并发实例；`0` 不限 |
+| `steal_oldest` | `bool` | `false` | 到达并发上限时抢占最老实例（否则拒绝） |
+| `spatial` | `bool` | `false` | 启用 3D 空间化（需要播放时提供位置或 Emitter） |
+| `min_distance` | `float` | `1.0` | 衰减起始距离 |
+| `max_distance` | `float` | `100.0` | 最大距离（超过后静音） |
+| `rolloff` | `float` | `1.0` | Inverse/Exponential 的衰减系数 |
+| `attenuation_model` | `int` | `0` | `0=InverseDistance`，`1=Linear`，`2=Exponential`，`3=None` |
+| `fade_in_ms` | `float` | `0.0` | 淡入时间 |
+| `fade_out_ms` | `float` | `5.0` | 停止时的默认淡出时间 |
+| `volume_randomization` | `float` | `0.0` | 音量随机化 `[0,1]`，因子 ∈ `[1-r, 1+r]` |
+| `pitch_randomization` | `float` | `0.0` | 音高随机化半音范围 ±r |
+
+### 4.4 音频文件与导出
+
+- 文件通过 `FileAccess::file_exists` / `FileAccess::get_file_as_bytes` 读取，因此 `res://` 与 `user://` 都可用。
+- **导出 PCK 时**：Godot 默认可能不把 `.wav/.ogg/.flac` 原文件打进 PCK（因为它们是 Resource 导入资源）。请在导出设置的 **Resources → Filters to export non-resource files/folders** 中加入 `*.wav, *.ogg, *.flac`（或把这些文件放在被包含的目录中），否则导出后 `FileAccess::file_exists` 会失败并打印 `Kokoro: event '...' clip '...' not found`。
+- 也可以把音频放在 `res://audio/` 并在导出过滤器中加入 `audio/*`。Demo 即采用此方式。
+
+---
+
+## 5. GDScript API
+
+### `AudioManager`（`/root/AudioManager`）
+
+#### 播放控制
+
+```gdscript
+var voice: int = AudioManager.play_event("SFX.Shoot")
+var voice2: int = AudioManager.play_event_at("SFX.Shoot", Vector3(3, 0, 0))
+var voice3: int = AudioManager.play_event_from_emitter("SFX.Spatial", emitter_id)
+
+AudioManager.set_voice_volume(voice, 0.8)
+AudioManager.set_voice_pitch(voice, 1.2)
+AudioManager.set_voice_position(voice, Vector3(1, 0, 0))
+AudioManager.pause(voice)
+AudioManager.resume(voice)
+AudioManager.stop(voice)                     # 事件默认淡出
+AudioManager.stop_with_fade(voice, 150.0)    # 自定义淡出 ms
+AudioManager.stop_all()
+```
+
+返回 `0` 表示失败（事件不存在、队列满、Emitter 无效等），错误会通过 `godot_error` 打印。
+
+#### Bus 与效果器
+
+```gdscript
+AudioManager.set_bus_volume("Music", 0.6)
+AudioManager.set_bus_mute("Music", true)
+AudioManager.set_bus_solo("SFX", true)
+
+AudioManager.add_limiter_effect("Master", 0.95)
+AudioManager.add_lowpass_effect("SFX", 6000.0, 0.7)
+AudioManager.add_highpass_effect("Voice", 120.0, 0.7)
+AudioManager.add_delay_effect("Music", 160.0, 0.2, 0.12)
+AudioManager.add_gain_effect("UI", 0.8)
+```
+
+Bus 名称未注册时会自动创建（以 Master 为父 Bus）。
+
+#### 3D 空间
+
+```gdscript
+# 手动控制 Listener
+AudioManager.set_listener(
+    camera.global_position,
+    -camera.global_transform.basis.z,
+    camera.global_transform.basis.y
+)
+
+# Emitter
+var emitter_id: int = AudioManager.create_emitter()
+AudioManager.set_emitter_position(emitter_id, Vector3(5, 0, -2))
+AudioManager.play_event_from_emitter("SFX.Spatial", emitter_id)
+```
+
+推荐直接使用 `KokoroAudioListener3D` 与 `KokoroAudioEmitter3D` 节点，自动完成上述更新。
+
+#### 调试与统计
+
+```gdscript
+var stats: Dictionary = AudioManager.stats()
+print(stats["active_voices"], stats["peak_voices"], stats["master_peak"])
+print(AudioManager.audio_time_seconds())
+```
+
+`stats()` 字典字段：`active_voices`、`peak_voices`、`total_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`。
+
+#### 资源与事件管理
+
+```gdscript
+AudioManager.add_event(event_resource)   # 立即注册
+AudioManager.reload_events()             # 重新加载导出的 events / banks
+AudioManager.shutdown()                  # 停止全局流并释放引擎（退出前可选）
+```
+
+导出属性：`events`、`banks`。
+
+### `KokoroAudioEmitter3D`（Node3D）
+
+- `_ready()` 自动向 `AudioManager` 申请 Emitter ID。
+- `_process` 每帧调用 `set_emitter_position(id, global_position)`。
+- `play_event(name: String) -> int`：在该 Emitter 位置播放事件。
+- `get_emitter_id() -> int`。
+
+```gdscript
+# 场景中挂载 KokoroAudioEmitter3D 后
+func _on_shoot() -> void:
+    $KokoroAudioEmitter3D.play_event("SFX.Spatial")
+```
+
+### `KokoroAudioListener3D`（Node3D）
+
+- `_ready()` 激活并在 `_process` 更新 Listener。
+- 自动读取 `global_transform`：
+  - `position = origin`
+  - `forward = -basis.col_c()`（Godot `-Z` 前向）
+  - `up = basis.col_b()`
+- `set_active(active: bool)` 可开关。
+- 0.1 只有一个 Listener；多个 Listener 节点时最后更新者生效，请只启用一个。
+
+---
+
+## 6. Demo 说明与实机验收
+
+工程位置：`examples/godot-demo/`
+
+```bash
+./examples/godot-demo/build.sh
+# Godot 4.5+ 打开 examples/godot-demo/project.godot
+```
+
+`main.gd` 在 `_ready()` 中：
+
+- 用 GDScript 创建 `Music.Loop`、`SFX.Shoot`（2 个 Clip 随机）、`SFX.Footstep`、`SFX.Spatial` 四个事件并 `add_event`；
+- 给 Master 加 Limiter、SFX 加 Lowpass、Music 加 Delay；
+- 创建 Camera3D + `KokoroAudioListener3D`、一个环绕移动的 `KokoroAudioEmitter3D`；
+- 创建 HUD Label 显示统计；
+- 开始播放 Music 循环。
+
+操作：
+
+| 按键 | 行为 |
+| --- | --- |
+| `Space` | 播放 `SFX.Shoot`（随机 Clip、随机音量/音高、并发 4 + 抢占最老） |
+| `F` | 在当前移动 Emitter 位置播放 `SFX.Spatial` |
+| `M` | 静音/恢复 Music Bus |
+| `L` | 停止全部 Voice |
+| `R` | 重新播放 Music 循环 |
+
+### 自动化冒烟测试
+
+Demo 内置 `--smoke-test` 模式，会检查引擎启动、事件注册、音频时钟推进、事件播放与统计：
+
+```bash
+# 无界面 + Dummy 音频驱动
+godot --headless --path examples/godot-demo -- --smoke-test
+
+# 无界面 + 真实 CoreAudio 输出（自动匹配 AudioServer 混音率）
+godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
+```
+
+期望输出包含：
+
+```text
+Kokoro: engine started at 44100 Hz, 2 ch
+[SMOKE] RESULT: PASS
+```
+
+说明：
+
+- 当前 Godot 4.7.2 环境实测：Dummy 44100 Hz 与 CoreAudio 192000 Hz 均 PASS；时钟推进、`total_plays`、`dropped_commands=0` 均符合预期。
+- 退出前测试会调用 `AudioManager.shutdown()` 并等待 0.1s，避免 Godot 4.7 在全局 Playback 仍活跃时产生 ObjectDB 泄漏警告。
+- 冒烟测试只能验证 PCM/时钟/统计；最终听感与音量平衡请人工试听确认。
+
+### 手动验收步骤
+
+1. 启动 Godot，确认 Output 面板没有 `Kokoro:` 开头的错误。
+2. 确认 HUD 出现并且 `Audio time` 持续增长。
+3. 按 `R` / 等待自动播放：Music 循环可听。
+4. 连续按 `Space`：能听到随机枪声；HUD `Voices` 出现且最终回落（并发抢占时 `stolen_voices` 增长）。
+5. 按 `F`：空间音效随 Emitter 绕圈，左右声道随距离/方向变化。
+6. 按 `M`：Music 静音/恢复。
+7. 按 `L`：Voice 淡出，HUD `Voices` 回到 0。
+8. 关闭项目/重新加载场景：无崩溃、无卡死。
+
+### 尝试导出
+
+在 Godot 中安装导出模板并导出桌面平台后：
+
+- 确认导出过滤器包含音频原文件（见 4.4）。
+- 运行导出后的可执行文件，重复上述验收。
+- 若扩展未加载：检查 `.gdextension` 中平台路径是否与动态库文件名/架构一致。
+
+---
+
+## 7. 架构说明（Godot 视角）
+
+### 全局单 Playback
+
+```text
+AudioManager (Rust Node, autoload)
+   └─ AudioStreamPlayer (Rust 创建的临时子节点)
+        └─ MiddlewareAudioPlayback (AudioStreamPlayback)
+             │ _mix(buffer, rate_scale, frames)
+             ▼
+        EngineerRenderer.render_interleaved(...)
+```
+
+- 所有 Voice 在 Rust 混音成一个立体声流，不创建多个 `AudioStreamPlayback`。
+- `MiddlewareAudioPlayback` 在 Drop 时把 `EngineRenderer` 归还给 `MiddlewareAudioStream` 的槽位，支持重新实例化。
+- Autoload 实例（`KokoroAudioManager`）持有 `EngineControl`（`Clone + Send + Sync`），通过无锁命令队列控制音频线程。
+- `_mix` 中不做任何分配/加锁/日志；`scratch` 在 Playback 创建时按 `max_block_size * channels` 预分配。
+
+### 版本与 API
+
+- 使用 `godot` crate 0.5.6，features `api-4-5`。
+- 入口：`#[gdextension] unsafe impl ExtensionLibrary for KokoroExtension {}`，符号 `gdext_rust_init`。
+- 类名：`KokoroAudioManager`（Autoload 名 `AudioManager`）、`AudioEvent`、`AudioBank`、`KokoroAudioEmitter3D`、`KokoroAudioListener3D`、`MiddlewareAudioStream`、`MiddlewareAudioPlayback`。
+- 注意：Godot 4.5+ 内置了 `AudioListener3D`，因此 Kokoro 的自定义节点类统一加 `Kokoro` 前缀以避免类名冲突（`KokoroAudioListener3D`、`KokoroAudioEmitter3D`）。
+
+---
+
+## 8. 已知限制与故障排查
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `Parse Error: ... AudioManager`（GDScript 加载失败） | GDExtension 未加载或动态库架构/平台不匹配；确认 `bin/` 中库文件与 `.gdextension` 一致，先单独编译 `kokoro-godot` 查看错误 |
+| 日志 `Kokoro: event '...' clip '...' not found` | `res://` 路径有误，或导出时未包含非资源音频文件（见 4.4） |
+| `Kokoro: failed to decode clip '...'` | 文件不是有效的 WAV/OGG/FLAC，或使用了未启用的编码（0.1 未启用 MP3） |
+| `play_event` 返回 0 | 事件名未注册（先 `add_event` / `reload_events`）、命令队列满或 GDExtension 未初始化 |
+| 没有声音但统计在增长 | 检查 Godot 主音量、AudioStreamPlayer 是否在播放、Master Bus 是否被 Mute/Solo 影响；`get_length()` 为 0 属正常（无限流） |
+| 空间音频没有方向变化 | 事件 `spatial` 未开启且播放时未提供位置/Emitter；或场景中没有 `KokoroAudioListener3D`（默认 Listener 在原点朝向 -Z） |
+| 输出失真/削波 | 0.1 不自动限幅；给 Master 添加 `AudioLimiter`（Demo 已加），或降低事件/Bus 音量 |
+| 音乐/音效在导出后消失 | 检查 PCK 非资源文件过滤；或改用 `user://` 存放外部音频 |
+| `rate_scale` 无效 | 0.1 的 `_mix` 忽略 `rate_scale`，请用 `set_voice_pitch` 或事件 pitch 控制音高 |
+| 多个 Listener 行为异常 | 0.1 仅支持单 Listener；只激活一个 `KokoroAudioListener3D` |
+| 退出时警告 `1 ObjectDB instance was leaked` 且提到 Playback | Godot 4.7 在全局 Playback 仍活跃时立即退出会出现释放竞态；退出前调用 `AudioManager.shutdown()` 并等待一帧/0.1s（Demo 冒烟测试已这样做） |
+| 注册类报错 `AudioListener3D` 已存在 | Godot 4.5+ 内置了 `AudioListener3D`；请使用 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`，不要与内置类混用 |
+| `get_playback_position` 不反映事件进度 | 它返回全局流已渲染时长（秒），用于调试/同步参考，不是单个事件位置 |
+
+### 当前 Godot 适配层限制
+
+- 单个全局音频流与单一 Playback（不支持每个 Voice 独立 AudioStreamPlayer）。
+- 仅立体声输出（`AudioServer` 混音率自动匹配；双声道）。
+- 无 Editor 插件/自定义 Inspector/Preview。
+- 无 AudioBank 二进制编译；资源以 `.tres` 或 GDScript 配置。
+- 无 Streaming：事件在 `add_event` / `_ready` 时全部解码进内存。
+- 无 RTPC / State / Switch / Snapshot（0.2 规划）。
+- 无运行时修改效果器参数（效果器在添加时配置）。
+- `set_listener` 只应影响一个 Listener 节点；`KokoroAudioListener3D` 每帧覆盖。
+- 热重载（`reloadable = true`）未做深度验证；生产构建建议关闭热重载或固定库版本。

@@ -1,0 +1,13 @@
+[package]
+name = "kokoro-mixer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Bus hierarchy, routing and realtime mixing for Kokoro."
+
+[dependencies]
+kokoro-types.workspace = true
+kokoro-dsp.workspace = true

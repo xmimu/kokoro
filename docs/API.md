@@ -1,0 +1,683 @@
+# Kokoro API 参考
+
+本文档汇总 Kokoro 0.1 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
+
+```bash
+cargo doc --workspace --no-deps --open
+```
+
+---
+
+## 1. Rust：快速入门
+
+```rust
+use kokoro::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. 创建引擎：Control 在游戏线程，Renderer 交给音频线程或离线驱动
+    let config = EngineConfig::new(AudioConfig::stereo_48k());
+    let (control, mut renderer) = create_engine(config)?;
+
+    // 2. 注册 Bus（Master 已存在）
+    let sfx_bus = control.create_bus("SFX", None)?;
+    control.set_bus_volume(sfx_bus, 0.8)?;
+    control.add_bus_effect(sfx_bus, Box::new(Biquad::low_pass(6000.0, 0.7)))?;
+
+    // 3. 加载资源并注册 Event
+    let asset_id = control.load_asset_file("assets/shoot.ogg")?;
+    let asset = control.asset(asset_id).unwrap();
+    let event = EventDefinition::new("SFX.Shoot", sfx_bus)
+        .with_clip(ClipDefinition::new(asset))
+        .with_selection(SelectionMode::Random)
+        .with_randomization(0.15, 1.5)
+        .with_concurrency(4, ConcurrencyMode::StealOldest);
+    control.register_event(event)?;
+
+    // 4. 播放并保存 Handle
+    let voice = control.play_event_with("SFX.Shoot", PlayOptions::new().with_volume(0.9))?;
+    control.set_voice_pitch(voice, 1.1)?;
+
+    // 5. 驱动渲染（这里演示 interleaved f32）
+    let mut pcm = vec![0.0_f32; 512 * 2];
+    renderer.render_interleaved(&mut pcm);
+    Ok(())
+}
+```
+
+---
+
+## 2. `kokoro-types`
+
+### ID / Handle
+
+```rust
+pub struct AssetId(pub u64);
+pub struct EventId(pub u64);
+pub struct BusId(pub u32);          // BusId::MASTER == BusId(0)
+pub struct EmitterId(pub u32);
+pub struct VoiceHandle(pub u64);    // 单调递增，从 1 开始
+pub struct EventInstanceId(pub u64); // 预留，0.1 未使用
+```
+
+- `BusId::raw(self) -> u32`
+- `VoiceHandle::raw(self) -> u64`
+
+### `AudioConfig`
+
+```rust
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    pub channels: u16,        // 1 或 2
+    pub max_block_size: usize,
+}
+
+impl AudioConfig {
+    pub const fn stereo_48k() -> Self; // 48_000 Hz / 2 ch / block 512
+    pub const fn stereo_44k() -> Self; // 44_100 Hz / 2 ch / block 512
+    pub fn validate(&self) -> Result<(), &'static str>;
+    pub fn ms_to_frames(&self, ms: f32) -> usize;
+    pub fn frames_to_ms(&self, frames: usize) -> f32;
+}
+pub fn ms_to_frames(sample_rate: u32, ms: f32) -> usize;
+pub fn frames_to_ms(sample_rate: u32, frames: usize) -> f32;
+```
+
+### `AudioBuffer`
+
+Planar f32 缓冲，`data.len() == channels * frames`，通道优先存储。
+
+构造：
+
+- `AudioBuffer::new(channels, frames)`：零填充
+- `AudioBuffer::from_planar(channels, frames, data)`
+
+访问：
+
+- `channels()`, `frames()`, `len()`, `is_empty()`
+- `samples()`, `samples_mut()`
+- `channel(i)`, `channel_mut(i)`
+- `channel_prefix(i, frames)`, `channel_prefix_mut(i, frames)`
+- `sample(channel, frame)`, `sample_mut(channel, frame)`
+
+零分配/块处理：
+
+- `clear()`, `clear_prefix(frames)`
+- `copy_from(&src)`, `copy_prefix_from(&src, frames)`
+- `copy_prefix_into_at(dst_frame, &src, frames)`
+- `add_from_scaled(&src, gain)`, `add_prefix_from_scaled(&src, frames, gain)`
+- `write_channel_prefix(channel, dst_frame, &[f32])`
+- `interleave_prefix_into(frames, &mut [f32])`
+- `peak()`, `peak_prefix(frames)`, `rms()`, `is_silent(epsilon)`, `clamp()`
+
+---
+
+## 3. `kokoro-engine`
+
+### 配置与创建
+
+```rust
+pub struct EngineConfig {
+    pub audio: AudioConfig,
+    pub max_voices: usize,          // 默认 128
+    pub max_buses: usize,           // 默认 64
+    pub max_effects_per_bus: usize, // 默认 8
+    pub max_commands: usize,        // 默认 1024
+    pub max_emitters: usize,        // 默认 256
+}
+
+impl EngineConfig {
+    pub fn new(audio: AudioConfig) -> Self;
+    pub fn validate(&self) -> Result<(), EngineError>;
+    pub fn with_max_voices(self, n: usize) -> Self;
+    pub fn with_max_buses(self, n: usize) -> Self;
+    pub fn with_max_commands(self, n: usize) -> Self;
+}
+
+pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRenderer), EngineError>;
+```
+
+### `PlayOptions`
+
+```rust
+pub struct PlayOptions {
+    pub volume: f32,            // 初始用户音量，默认 1.0
+    pub pitch: f32,             // 音高乘数（叠加在 event/clip pitch 上），默认 1.0
+    pub emitter: Option<EmitterId>,
+    pub position: Option<[f32; 3]>,
+    pub bus: Option<BusId>,     // 覆盖事件目标 Bus
+    pub priority: Option<u8>,   // 覆盖事件优先级
+}
+```
+
+Builder：`new()`、`with_volume(v)`、`with_pitch(p)`、`on_emitter(id)`、`at_position([x,y,z])`、`on_bus(bus)`、`with_priority(p)`。
+
+### Event / Clip 定义
+
+```rust
+pub struct ClipDefinition {
+    pub asset: Arc<AudioAsset>,
+    pub weight: f32,
+    pub volume: f32,
+    pub pitch: f32,
+}
+impl ClipDefinition {
+    pub fn new(asset: Arc<AudioAsset>) -> Self;
+    pub fn with_weight(self, w: f32) -> Self;
+    pub fn with_volume(self, v: f32) -> Self;
+    pub fn with_pitch(self, p: f32) -> Self;
+}
+
+pub struct EventDefinition {
+    pub id: EventId,                 // 注册时由 EngineControl 赋值
+    pub name: String,
+    pub clips: Vec<ClipDefinition>,
+    pub bus: BusId,
+    pub volume: f32,
+    pub pitch: f32,
+    pub loop_mode: LoopMode,             // Once | Loop
+    pub selection: SelectionMode,        // Single | Random | WeightedRandom
+    pub concurrency: ConcurrencySettings,
+    pub priority: u8,
+    pub spatial: SpatialSettings,
+    pub fade_in_ms: f32,
+    pub fade_out_ms: f32,                // 默认 5.0
+    pub volume_randomization: f32,       // [0,1]
+    pub pitch_randomization: f32,        // 半音
+}
+
+pub struct ConcurrencySettings {
+    pub max_instances: u32,              // 0 = 不限制
+    pub mode: ConcurrencyMode,           // Reject | StealOldest
+}
+pub enum LoopMode { Once, Loop }
+pub enum SelectionMode { Single, Random, WeightedRandom }
+pub enum ConcurrencyMode { Reject, StealOldest }
+pub struct SpatialSettings { pub enabled: bool, pub config: SpatialConfig }
+
+impl EventDefinition {
+    pub fn new(name: impl Into<String>, bus: BusId) -> Self;
+    pub fn with_clip(self, clip: ClipDefinition) -> Self;
+    pub fn add_clip(&mut self, clip: ClipDefinition) -> &mut Self;
+    pub fn with_volume(self, v: f32) -> Self;
+    pub fn with_pitch(self, p: f32) -> Self;
+    pub fn with_loop_mode(self, mode: LoopMode) -> Self;
+    pub fn with_selection(self, mode: SelectionMode) -> Self;
+    pub fn with_concurrency(self, max_instances: u32, mode: ConcurrencyMode) -> Self;
+    pub fn with_priority(self, priority: u8) -> Self;
+    pub fn with_spatial(self, config: SpatialConfig) -> Self;
+    pub fn with_fades(self, fade_in_ms: f32, fade_out_ms: f32) -> Self;
+    pub fn with_randomization(self, volume_randomization: f32, pitch_randomization_semitones: f32) -> Self;
+    pub fn with_bus(self, bus: BusId) -> Self;
+}
+```
+
+默认值：`volume=1.0`、`pitch=1.0`、`LoopMode::Once`、`SelectionMode::Random`、`priority=128`、`max_instances=0` + `Reject`、`fade_in_ms=0`、`fade_out_ms=5`、spatial 关闭、随机化为 0。
+
+### `EngineControl`（Control Thread）
+
+`#[derive(Clone)]`，`Send + Sync`，方法均为 `&self`。
+
+#### 基础与统计
+
+| 方法 | 说明 |
+| --- | --- |
+| `config(&self) -> &EngineConfig` | 引擎配置 |
+| `audio_config(&self) -> AudioConfig` | 音频格式 |
+| `maintain(&self)` | 回收音频线程返回的 garbage |
+| `stats(&self) -> EngineStats` | 统计快照（同时回收 garbage） |
+| `sample_position(&self) -> u64` | 音频时钟（帧） |
+| `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
+
+`EngineStats` 字段：`active_voices`、`peak_voices`、`total_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。
+
+#### 资源
+
+| 方法 | 说明 |
+| --- | --- |
+| `load_asset_file(path) -> Result<AssetId, EngineError>` | 解码文件，按路径缓存 |
+| `load_asset_bytes(key, bytes, extension) -> Result<AssetId, EngineError>` | 从内存解码，按 key 缓存 |
+| `register_asset_buffer(name, buffer, original_sample_rate) -> Result<AssetId, EngineError>` | 注册已解码 PCM |
+| `asset(id) -> Option<Arc<AudioAsset>>` | 获取资产 |
+| `asset_id(name) -> Option<AssetId>` | 按名称/缓存 key 查找 |
+| `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射（已有 Event 仍持有 Arc） |
+
+#### Event
+
+| 方法 | 说明 |
+| --- | --- |
+| `register_event(EventDefinition) -> Result<EventId, EngineError>` | 注册并分配 ID（校验名称/clip/bus/权重） |
+| `unregister_event(name) -> bool` | 注销（已播 Voice 仍安全播完） |
+| `event_id(name) -> Option<EventId>` | 名称查 ID |
+| `event(id) -> Option<Arc<EventDefinition>>` | ID 查定义 |
+
+#### Bus
+
+| 方法 | 说明 |
+| --- | --- |
+| `create_bus(name, parent: Option<BusId>) -> Result<BusId, EngineError>` | 父默认 Master；`parent` 必须已存在 |
+| `bus_id(name) -> Option<BusId>` | 名称查 ID（`"Master"` 为 `BusId::MASTER`） |
+| `bus_count() -> usize` | 已注册 Bus 数（含 Master） |
+| `set_bus_volume(bus, volume) -> Result<(), EngineError>` | 平滑设置目标音量 |
+| `set_bus_mute(bus, muted) -> Result<(), EngineError>` | 静音/取消静音 |
+| `set_bus_solo(bus, solo) -> Result<(), EngineError>` | Solo/取消 Solo |
+| `add_bus_effect(bus, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 自动 `prepare` 后加入效果链 |
+| `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
+
+#### 空间
+
+| 方法 | 说明 |
+| --- | --- |
+| `set_listener(Listener) -> Result<(), EngineError>` | 设置听者位姿 |
+| `set_listener_pose(pos, forward, up) -> Result<(), EngineError>` | 便捷设置 |
+| `create_emitter() -> Result<EmitterId, EngineError>` | 分配 Emitter ID（受 `max_emitters` 限制） |
+| `set_emitter_position(emitter, [x,y,z]) -> Result<(), EngineError>` | 更新 Emitter 位置 |
+
+#### 播放
+
+| 方法 | 说明 |
+| --- | --- |
+| `play_event(name) -> Result<VoiceHandle, EngineError>` | 默认选项播放 |
+| `play_event_with(name, PlayOptions) -> Result<VoiceHandle, EngineError>` | 带选项播放 |
+| `play_event_id(EventId, PlayOptions) -> Result<VoiceHandle, EngineError>` | 按 ID 播放 |
+| `stop(handle) -> Result<(), EngineError>` | 使用事件默认淡出 |
+| `stop_with_fade(handle, fade_ms) -> Result<(), EngineError>` | 自定义淡出；0 立即 |
+| `stop_immediately(handle) -> Result<(), EngineError>` | 立即停止 |
+| `stop_all() -> Result<(), EngineError>` | 全部默认淡出 |
+| `stop_all_with_fade(fade_ms) -> Result<(), EngineError>` | 全部自定义淡出 |
+| `pause(handle)` / `resume(handle) -> Result<(), EngineError>` | 暂停/恢复 |
+| `set_voice_volume(handle, volume) -> Result<(), EngineError>` | 用户音量（5ms 平滑） |
+| `set_voice_pitch(handle, pitch) -> Result<(), EngineError>` | 音高乘数（乘在 event*clip pitch 上） |
+| `set_voice_position(handle, pos) -> Result<(), EngineError>` | 固定位置并启用空间化 |
+
+错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`。
+
+### `EngineRenderer`（Audio Thread）
+
+```rust
+impl EngineRenderer {
+    pub fn config(&self) -> &EngineConfig;
+    pub fn audio_config(&self) -> AudioConfig;
+
+    /// 渲染任意帧数到 planar 输出；通道数必须匹配 Engine。
+    pub fn render_planar(&mut self, out: &mut AudioBuffer);
+
+    /// 渲染任意帧数到 interleaved f32；返回写入帧数。
+    pub fn render_interleaved(&mut self, interleaved: &mut [f32]) -> usize;
+
+    /// 渲染单个 Block（<= max_block_size），输出写入内部缓冲，
+    /// 通常由 Offline/测试或高级集成使用。
+    pub fn render_block(&mut self, frames: usize);
+}
+```
+
+- `render_planar` / `render_interleaved` 自动按 `max_block_size` 切块。
+- 每次 `render_block` 的顺序：flush garbage → 处理命令 → Mixer begin → 渲染 Voice → Mixer process → 更新原子统计/时钟 → flush garbage。
+
+---
+
+## 4. `kokoro-dsp`
+
+```rust
+pub trait AudioEffect: Send {
+    fn name(&self) -> &'static str;
+    fn prepare(&mut self, config: &AudioConfig);
+    fn process(&mut self, buffer: &mut AudioBuffer, frames: usize);
+    fn reset(&mut self);
+    fn set_param(&mut self, param: &str, value: f32) -> bool { false }
+    fn params(&self) -> &'static [ParamDesc] { &[] }
+    fn tail_frames(&self) -> usize { 0 }
+    fn latency_frames(&self) -> usize { 0 }
+}
+```
+
+内置效果器：
+
+| 类型 | 构造 | 参数名（`set_param`） |
+| --- | --- | --- |
+| `Gain` | `Gain::new(gain)` / `Gain::with_smoothing(gain, ms)` | `"gain"` |
+| `Pan` | `Pan::new(pan)` / `Pan::with_smoothing(pan, ms)` | `"pan"`（-1..1） |
+| `Biquad` | `Biquad::low_pass(freq, q)` / `Biquad::high_pass(freq, q)` / `Biquad::new(FilterKind, freq, q)` | `"frequency"`, `"q"` |
+| `Delay` | `Delay::new(delay_ms, feedback, mix)` / `Delay::with_max_delay(..., max_delay_ms)` | `"delay_ms"`, `"feedback"`, `"mix"` |
+| `Limiter` | `Limiter::new(threshold)` / `Limiter::with_release(threshold, release_ms)` | `"threshold"`, `"release_ms"` |
+
+其它：
+
+- `FilterKind { LowPass, HighPass }`
+- `SmoothedValue::new(value, sample_rate, smoothing_ms)`，`set_target` / `set_immediate` / `next` / `current` / `is_smoothing`
+- `EffectChain::new(capacity)`，`push -> Result<(), Box<dyn AudioEffect>>`，`prepare` / `reset` / `process(&mut buffer, frames)` / `set_effect_param` / `iter` / `iter_mut` / `tail_frames` / `latency_frames`
+
+---
+
+## 5. `kokoro-decoder` 与 `kokoro-assets`
+
+```rust
+// decoder
+pub fn decode_file(path: impl AsRef<Path>) -> Result<DecodedAudio, DecodeError>;
+pub fn decode_bytes(bytes: &[u8], extension: Option<&str>) -> Result<DecodedAudio, DecodeError>;
+pub fn resample_linear(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> AudioBuffer;
+
+pub struct DecodedAudio { pub buffer: AudioBuffer, pub sample_rate: u32 }
+impl DecodedAudio {
+    pub fn frames(&self) -> usize;
+    pub fn duration_seconds(&self) -> f32;
+    pub fn resampled(&self, target_rate: u32) -> Result<DecodedAudio, DecodeError>;
+}
+```
+
+`DecodeError`：`Io`、`UnsupportedFormat`、`NoAudioTrack`、`UnsupportedChannels(>2)`、`Decode`、`InvalidSampleRate`。
+
+```rust
+// assets
+pub struct AudioMetadata {
+    pub original_sample_rate: u32,
+    pub sample_rate: u32,      // 等于引擎采样率
+    pub channels: u16,
+    pub frames: usize,
+    pub duration_seconds: f32,
+}
+pub struct AudioAsset {
+    pub id: AssetId,
+    pub name: Option<Arc<str>>,
+    pub metadata: AudioMetadata,
+    pub buffer: Arc<AudioBuffer>,
+}
+impl AudioAsset { pub fn frames(&self) -> usize; pub fn duration_seconds(&self) -> f32; }
+
+pub struct AssetManager { /* ... */ }
+impl AssetManager {
+    pub fn new(target_sample_rate: u32) -> Self;
+    pub fn target_sample_rate(&self) -> u32;
+    pub fn set_target_sample_rate(&mut self, sr: u32);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn load_file(&mut self, path) -> Result<AssetId, AssetError>;
+    pub fn load_bytes(&mut self, key: &str, bytes: &[u8], extension: Option<&str>) -> Result<AssetId, AssetError>;
+    pub fn insert_buffer(&mut self, name: Option<String>, buffer: AudioBuffer, original_sample_rate: u32) -> Result<AssetId, AssetError>;
+    pub fn get(&self, id: AssetId) -> Option<Arc<AudioAsset>>;
+    pub fn get_by_name(&self, name: &str) -> Option<AssetId>;
+    pub fn unload(&mut self, id: AssetId) -> Option<Arc<AudioAsset>>;
+    pub fn clear(&mut self);
+}
+```
+
+---
+
+## 6. `kokoro-spatial`
+
+```rust
+pub type Vec3 = [f32; 3];
+
+pub struct Listener { pub position: Vec3, pub forward: Vec3, pub up: Vec3 }
+impl Default for Listener { /* pos [0,0,0], forward [0,0,-1], up [0,1,0] */ }
+impl Listener {
+    pub fn at(position: Vec3) -> Self;
+    pub fn forward_normalized(&self) -> Vec3;
+    pub fn right(&self) -> Vec3;  // forward × up
+}
+
+pub enum AttenuationModel {
+    None,
+    Linear,
+    InverseDistance { rolloff: f32 },
+    Exponential { rolloff: f32 },
+}
+
+pub struct SpatialConfig {
+    pub min_distance: f32,     // 默认 1.0
+    pub max_distance: f32,     // 默认 100.0
+    pub attenuation: AttenuationModel, // 默认 InverseDistance { rolloff: 1.0 }
+    pub gain: f32,             // 默认 1.0
+}
+
+pub struct SpatialOutput {
+    pub distance: f32,
+    pub pan: f32,
+    pub gain: f32,
+    pub left_gain: f32,
+    pub right_gain: f32,
+    pub behind: bool,
+}
+
+pub fn spatialize(listener: &Listener, emitter_position: Vec3, config: &SpatialConfig) -> SpatialOutput;
+pub fn constant_power_pan(pan: f32) -> (f32, f32);
+pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32;
+pub fn doppler_pitch(listener_position: Vec3, listener_velocity: Vec3, emitter_position: Vec3, emitter_velocity: Vec3, speed_of_sound: f32) -> f32;
+pub fn pan_2d(offset_x: f32, listener_range: f32) -> f32;
+```
+
+---
+
+## 7. `kokoro-mixer`
+
+```rust
+pub struct MixerConfig {
+    pub audio: AudioConfig,
+    pub max_buses: usize,        // 默认 64
+    pub max_effects_per_bus: usize, // 默认 8
+}
+
+pub struct Mixer { /* ... */ }
+impl Mixer {
+    pub fn new(config: MixerConfig) -> Self;
+    pub fn config(&self) -> &MixerConfig;
+    pub fn contains_bus(&self, bus: BusId) -> bool;
+    pub fn active_bus_count(&self) -> usize;
+    pub fn capacity(&self) -> usize;
+    pub fn add_bus(&mut self, id: BusId, name: Arc<str>, parent: Option<BusId>) -> Result<(), MixerError>;
+    pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError>;
+    pub fn bus_volume(&self, bus: BusId) -> Option<f32>;
+    pub fn set_bus_mute(&mut self, bus: BusId, muted: bool) -> Result<(), MixerError>;
+    pub fn is_bus_muted(&self, bus: BusId) -> Option<bool>;
+    pub fn set_bus_solo(&mut self, bus: BusId, solo: bool) -> Result<(), MixerError>;
+    pub fn is_bus_solo(&self, bus: BusId) -> Option<bool>;
+    pub fn push_effect(&mut self, bus: BusId, effect: Box<dyn AudioEffect>) -> Result<(), Box<dyn AudioEffect>>;
+    pub fn effect_count(&self, bus: BusId) -> usize;
+    pub fn set_effect_param(&mut self, bus: BusId, effect_name: &str, param: &str, value: f32) -> bool;
+    pub fn begin_block(&mut self, frames: usize);
+    pub fn add_to_bus(&mut self, bus: BusId, src: &AudioBuffer, frames: usize) -> bool;
+    pub fn process(&mut self, frames: usize, out: &mut AudioBuffer);
+}
+```
+
+`MixerError`：`TooManyBuses`、`DuplicateBus`、`UnknownParent`、`UnknownBus`、`MasterBusProtected`。
+
+> 一般用户直接使用 `EngineControl` 的 Bus API 即可，无需直接操作 `Mixer`。
+
+---
+
+## 8. `kokoro-backend`
+
+```rust
+pub fn render_offline(renderer: &mut EngineRenderer, frames: usize) -> AudioBuffer;
+pub fn render_offline_to_wav(renderer: &mut EngineRenderer, frames: usize, path) -> Result<AudioBuffer, BackendError>;
+pub fn write_wav_file(path, buffer: &AudioBuffer, sample_rate: u32) -> Result<(), BackendError>;
+```
+
+`cpal` feature（默认开启）：
+
+```rust
+pub struct CpalBackend;
+impl CpalBackend {
+    pub fn default_output_audio_config() -> Result<AudioConfig, BackendError>;
+    pub fn start(renderer: EngineRenderer) -> Result<CpalStream, BackendError>;
+}
+pub struct CpalStream { /* ... */ }
+impl CpalStream {
+    pub fn play(&self) -> Result<(), BackendError>;
+    pub fn pause(&self) -> Result<(), BackendError>;
+    pub fn audio_config(&self) -> AudioConfig;
+}
+```
+
+- `start` 会把 `EngineRenderer` 移动进 CPAL 回调；返回的 `CpalStream` 必须保持存活（Drop 即停止）。
+- 自动匹配设备配置：优先默认配置，否则在 `supported_output_configs` 中查找匹配声道与采样率的配置（优先 F32）。
+- 支持设备采样格式：F32/F64/I8/U8/I16/U16/I32/U32；其它格式返回 `UnsupportedSampleFormat`。
+- 回调内先 clamp 到 `[-1, 1]` 再 `FromSample`。
+- `BackendError`：`NoOutputDevice`、`ConfigMismatch`、`UnsupportedSampleFormat`、`Wav`、`Io`、`Cpal`。
+
+---
+
+## 9. `kokoro-ffi`（C ABI）
+
+头文件：`crates/kokoro-ffi/include/kokoro.h`。核心结构：
+
+```c
+typedef struct KokoroEngineConfig {
+    uint32_t sample_rate;     // 48000
+    uint16_t channels;        // 1 或 2
+    uint32_t max_block_size;  // 512
+    uint32_t max_voices;      // 128
+    uint32_t max_buses;       // 64
+    uint32_t max_emitters;    // 256
+    uint32_t max_commands;    // 1024
+} KokoroEngineConfig;
+
+typedef struct KokoroEventDesc {
+    const char* name;
+    uint32_t bus_id;            // 0 = master
+    uint32_t clip_count;
+    const uint64_t* asset_ids;
+    const float* clip_volumes;  // nullable
+    const float* clip_pitches;  // nullable
+    const float* clip_weights;  // nullable
+    float volume;
+    float pitch;
+    uint32_t selection_mode;    // 0 single / 1 random / 2 weighted
+    uint32_t loop_mode;         // 0 once / 1 loop
+    uint32_t priority;
+    uint32_t max_instances;
+    uint32_t concurrency_mode;  // 0 reject / 1 steal oldest
+    uint32_t spatial_enabled;
+    float fade_in_ms;
+    float fade_out_ms;
+    float volume_randomization;
+    float pitch_randomization;
+} KokoroEventDesc;
+```
+
+完整函数列表见头文件或 `crates/kokoro-ffi/src/lib.rs`：
+
+- 引擎：`kokoro_engine_config_default`、`kokoro_engine_create`、`kokoro_engine_destroy`
+- 资源：`kokoro_engine_load_asset_file`、`kokoro_engine_load_asset_bytes`
+- Bus：`kokoro_engine_create_bus`、`set_bus_volume/mute/solo`
+- Event：`kokoro_engine_register_event`、`kokoro_engine_unregister_event`
+- 播放：`play_event`、`play_event_at`、`stop`、`stop_all`、`pause`、`resume`、`set_voice_volume/pitch/position`
+- 空间：`create_emitter`、`set_emitter_position`、`set_listener`（9 个 float 分量）
+- 渲染与统计：`render_interleaved`、`stats`、`maintain`、`audio_time_seconds`
+
+错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`。
+
+C 侧典型流程：
+
+```c
+KokoroEngineConfig cfg = kokoro_engine_config_default();
+KokoroEngine* engine = kokoro_engine_create(&cfg);
+
+uint64_t asset = 0;
+kokoro_engine_load_asset_file(engine, "shoot.ogg", &asset);
+
+KokoroEventDesc desc = {0};
+desc.name = "SFX.Shoot";
+desc.bus_id = 0;
+desc.clip_count = 1;
+desc.asset_ids = &asset;
+desc.volume = 1.0f; desc.pitch = 1.0f;
+desc.selection_mode = 1; desc.priority = 128;
+uint64_t event = 0;
+kokoro_engine_register_event(engine, &desc, &event);
+
+kokoro_engine_play_event(engine, "SFX.Shoot");
+
+float pcm[512 * 2];
+for (;;) {
+    kokoro_engine_render_interleaved(engine, pcm, 512);
+    // send pcm to your audio API
+    kokoro_engine_maintain(engine);
+}
+```
+
+---
+
+## 10. Rust 门面 crate `kokoro`
+
+```rust
+pub use kokoro_assets as assets;
+pub use kokoro_backend as backend;
+pub use kokoro_decoder as decoder;
+pub use kokoro_dsp as dsp;
+pub use kokoro_engine as engine;
+pub use kokoro_mixer as mixer;
+pub use kokoro_spatial as spatial;
+pub use kokoro_types as types;
+pub const VERSION: &str;
+
+pub mod prelude {
+    // 常用类型与函数（见 README 示例）
+}
+```
+
+Features：
+
+- `default = ["cpal"]`
+- `cpal`：启用 `kokoro-backend/cpal`
+
+---
+
+## 11. Godot GDScript API（摘要）
+
+完整说明与属性表见 [docs/GODOT.md](GODOT.md)。
+
+### `AudioManager`（`/root/AudioManager` 单例，Rust 类 `KokoroAudioManager`）
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `play_event(name: String) -> int` | Voice Handle（0 失败） | 播放事件 |
+| `play_event_at(name: String, position: Vector3) -> int` | Handle | 固定 3D 位置播放 |
+| `play_event_from_emitter(name: String, emitter_id: int) -> int` | Handle | 绑定 Emitter 播放 |
+| `stop(voice: int)` | void | 默认淡出停止 |
+| `stop_with_fade(voice: int, fade_ms: float)` | void | 自定义淡出 |
+| `stop_all()` | void | 停止全部 |
+| `pause(voice: int)` / `resume(voice: int)` | void | 暂停/恢复 |
+| `set_voice_volume(voice: int, volume: float)` | void | 设置音量 |
+| `set_voice_pitch(voice: int, pitch: float)` | void | 设置音高乘数 |
+| `set_voice_position(voice: int, position: Vector3)` | void | 移动/启用空间化 |
+| `set_bus_volume(bus: String, volume: float)` | void | 按名称设置 Bus 音量（按需创建） |
+| `set_bus_mute(bus: String, muted: bool)` | void | 静音 |
+| `set_bus_solo(bus: String, solo: bool)` | void | Solo |
+| `create_emitter() -> int` | Emitter ID | 分配 Emitter |
+| `set_emitter_position(emitter: int, position: Vector3)` | void | 更新 Emitter 位置 |
+| `set_listener(position: Vector3, forward: Vector3, up: Vector3)` | void | 更新 Listener |
+| `audio_time_seconds() -> float` | 秒 | 音频时钟 |
+| `stats() -> Dictionary` | 统计 | `active_voices` / `peak_voices` / `total_plays` / `completed_voices` / `stolen_voices` / `rejected_plays` / `dropped_commands` / `commands_processed` / `sample_position` / `audio_time_seconds` / `master_peak` |
+| `add_event(event: AudioEvent)` | void | 立即注册事件 |
+| `reload_events()` | void | 重新遍历 `events` / `banks` |
+| `shutdown()` | void | 停止全局流并释放引擎；退出前调用可避免 Playback 泄漏警告 |
+| `add_gain_effect(bus, gain)` | void | 添加 Gain |
+| `add_lowpass_effect(bus, frequency, q)` | void | 添加低通 |
+| `add_highpass_effect(bus, frequency, q)` | void | 添加高通 |
+| `add_delay_effect(bus, delay_ms, feedback, mix)` | void | 添加 Delay |
+| `add_limiter_effect(bus, threshold)` | void | 添加 Limiter |
+
+导出属性：`events: Array[AudioEvent]`、`banks: Array[AudioBank]`。
+
+### `AudioEvent`（Resource 导出属性）
+
+`event_name`、`clips: PackedStringArray`、`bus`、`volume`、`pitch`、`looping`、`selection_mode`（0/1/2）、`clip_weights`、`priority`、`max_instances`、`steal_oldest`、`spatial`、`min_distance`、`max_distance`、`rolloff`、`attenuation_model`（0 inverse / 1 linear / 2 exponential / 3 none）、`fade_in_ms`、`fade_out_ms`、`volume_randomization`、`pitch_randomization`。
+
+### `AudioBank`
+
+导出属性：`events: Array[AudioEvent]`。
+
+### `KokoroAudioEmitter3D`
+
+- 节点 `_ready()` 自动向 `AudioManager` 申请 Emitter ID，并在 `_process` 同步全局位置。
+- `play_event(name: String) -> int`：在该 Emitter 位置播放事件。
+- `get_emitter_id() -> int`。
+
+### `KokoroAudioListener3D`
+
+- 节点 `_ready()` 激活并在 `_process` 把自身全局 Transform 写入 Listener：
+  - `position = global_transform.origin`
+  - `forward = -basis.col_c()`
+  - `up = basis.col_b()`
+- `set_active(active: bool)`。

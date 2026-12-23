@@ -1,0 +1,157 @@
+# Changelog
+
+All notable changes to Kokoro are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+this project adheres to [Semantic Versioning](https://semver.org/).
+
+---
+
+## [0.1.0] — 2026-12-23
+
+First public milestone: **Core Runtime** (FMOD Core–inspired, engine-independent
+Rust audio middleware with a Godot 4 adapter).
+
+### Added — Workspace
+
+- Cargo workspace with 11 crates:
+  - `kokoro-types`, `kokoro-dsp`, `kokoro-decoder`, `kokoro-assets`,
+    `kokoro-spatial`, `kokoro-mixer`, `kokoro-engine`, `kokoro-backend`,
+    `kokoro-ffi`, `kokoro-godot`, `kokoro` (facade + prelude)
+- Examples:
+  - `offline-render` (no audio device required, writes a 5-second WAV)
+  - `standalone-player` (CPAL realtime output)
+  - `godot-demo` (Godot 4.5 project, GDScript demo, build script)
+- Test fixtures: WAV (44.1 kHz mono, 48 kHz stereo), OGG/Vorbis, FLAC.
+
+### Added — Runtime (`kokoro-engine`)
+
+- Split ownership: `EngineControl` (control thread, `Clone + Send + Sync`) and
+  `EngineRenderer` (audio thread, exclusive ownership).
+- Lock-free bounded command queue via `crossbeam_queue::ArrayQueue`.
+- Garbage return queue so the audio thread never frees heap objects.
+- Preallocated voice pool with monotonic `VoiceHandle`s.
+- Playback: play/stop/pause/resume, loop, volume/pitch, fade-in/out,
+  linear interpolation, mono/stereo mapping.
+- Event system: `EventDefinition`, `ClipDefinition`, Single/Random/WeightedRandom
+  selection, volume/pitch randomization, priority, per-event concurrency
+  (`Reject`, `StealOldest`), global priority-based voice stealing.
+- Bus lifecycle and routing commands, effect chain commands, listener/emitter
+  commands.
+- Statistics and audio clock through atomics (`EngineStats`).
+- Offline deterministic rendering support.
+
+### Added — Mixer (`kokoro-mixer`)
+
+- Fixed-capacity bus tree with preallocated per-bus scratch buffers.
+- Smoothed bus volume (5 ms), mute, solo (with ancestor propagation).
+- Effect chain processing in reverse creation order (children before parents).
+- Master bus always present (`BusId::MASTER = 0`).
+
+### Added — DSP (`kokoro-dsp`)
+
+- `AudioEffect` trait with block/frame-aware `process(buffer, frames)`.
+- `EffectChain` with reserved capacity and prepare/reset/process.
+- `SmoothedValue` linear parameter ramping.
+- Effects: `Gain`, `Pan`, `Biquad` (low-pass/high-pass RBJ), `Delay`
+  (preallocated feedback delay line), `Limiter` (peak limiter).
+
+### Added — Assets & Decoder
+
+- Symphonia-based decoding for WAV, OGG/Vorbis, FLAC and PCM.
+- `decode_file` / `decode_bytes` APIs and linear resampling
+  (`resample_linear`).
+- `AssetManager` with path/key caching, decoded-at-engine-rate buffers,
+  register-from-memory and unload.
+- Audio assets shared with the audio thread via `Arc<AudioBuffer>`.
+
+### Added — Spatial (`kokoro-spatial`)
+
+- `Listener` with Godot convention (`forward = -Z`, `up = +Y`, `right = +X`).
+- Distance attenuation: `None`, `Linear`, `InverseDistance`, `Exponential`.
+- Constant-power stereo panning, `behind` detection.
+- Doppler pitch math function (implemented and tested, not yet wired to voices).
+
+### Added — Backends (`kokoro-backend`)
+
+- Offline rendering helpers and 16-bit PCM WAV writer.
+- CPAL backend: default device discovery, format matching, preallocated scratch,
+  sample format conversion (F32/F64/I8/U8/I16/U16/I32/U32), clamp to `[-1, 1]`.
+
+### Added — C ABI (`kokoro-ffi`)
+
+- Panic-safe C API around the engine with `KokoroEngineConfig`,
+  `KokoroEventDesc`, `KokoroStats` and `include/kokoro.h`.
+- Explicit render driving via `kokoro_engine_render_interleaved`.
+- Asset loading from file/bytes, bus/event/voice/spatial/stat functions.
+
+### Added — Godot 4 (`kokoro-godot`)
+
+- GDExtension based on `godot` crate 0.5.6 (`api-4-5`, min Godot 4.5).
+- Classes: `KokoroAudioManager` (Autoload `AudioManager`), `AudioEvent`, `AudioBank`,
+  `KokoroAudioEmitter3D`, `KokoroAudioListener3D`, `MiddlewareAudioStream`,
+  `MiddlewareAudioPlayback`. The node classes use the `KokoroAudio` prefix because
+  Godot 4.5+ ships a built-in `AudioListener3D`.
+- Single global `AudioStreamPlayback` renders the entire Kokoro mixer via
+  `mix_rawptr` (`_mix`).
+- Exported `AudioEvent` / `AudioBank` resources, runtime `add_event()`,
+  on-demand bus creation, convenience effect registration methods, stats
+  dictionary for debug HUDs.
+- Demo project under `examples/godot-demo/` with keyboard-driven showcase.
+
+### Added — Documentation
+
+- `README.md` (Chinese) with architecture, quick start, crate map, status.
+- `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/PROGRESS.md`,
+  `docs/API.md`, `docs/TESTING.md`, `docs/GODOT.md`.
+- Rustdoc on public items.
+- MIT license.
+
+### Verification
+
+- `cargo test --workspace`: 44 passed, 0 failed.
+- `cargo check --workspace --all-targets`: no warnings/errors.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo run -p offline-render`: succeeded, 240,000 frames (5.0 s) at 48 kHz
+  stereo, peak 0.950, `sample_position` 240000.
+- `cargo build -p kokoro-godot`: produced `libkokoro_godot.dylib` (debug).
+- `./examples/godot-demo/build.sh`: release build succeeded (51.5 s, 4.0 MB dylib); release library also passed both Godot smoke tests.
+- Godot 4.7.2 (macOS): `--import` loaded the GDExtension successfully;
+  `--headless --path examples/godot-demo -- --smoke-test` and
+  `--display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test`
+  both printed `[SMOKE] RESULT: PASS`.
+- `cargo run -p standalone-player` on CoreAudio (192000 Hz / 2 ch): played 1.2 s,
+  2 voices completed, `sample_position=230912`, `master_peak=0.714`.
+
+### Known limitations
+
+- No streaming / background decoding; all assets decoded into memory.
+- Linear-interpolation resampling only.
+- Event instance ↔ voice is 1:1 (no layered/multi-track containers).
+- No RTPC / State / Switch / Snapshot / Send / Return / interactive music.
+- No per-voice effects, no runtime effect parameter commands, no dynamic DSP graph.
+- Spatial: single listener, no HRTF/occlusion/reverb zones, Doppler not wired.
+- Buses cannot be removed; topology is a tree created before use.
+- Godot adapter: single global playback, `get_length()` returns 0, `rate_scale`
+  ignored, no editor plugin, no bank compiler; call `AudioManager.shutdown()`
+  before quitting to avoid a Godot 4.7 ObjectDB leak warning for an active playback.
+- Voice stealing cuts immediately (no fade).
+- No automatic master limiter.
+- C ABI is not frozen.
+- Godot and CPAL paths were smoke-tested on Godot 4.7.2 and CoreAudio; stress
+  tests, Godot export validation and human listening checks remain (see
+  `docs/PROGRESS.md`).
+
+---
+
+## [Unreleased]
+
+### Planned — 0.2.0
+
+- Streaming assets, background decode, loop points, memory budget.
+- RTPC, State, Switch, Snapshot, Send/Return buses.
+- Sample-accurate scheduling and enhanced audio clock.
+- Runtime effect parameter commands; Compressor / Reverb / Chorus; per-voice effects.
+- Band-limited resampling upgrade.
+- Stress tests and performance baselines.
+- Godot real-device acceptance and export validation.

@@ -1,0 +1,280 @@
+# Kokoro（心）
+
+> **Kokoro**（日语「心」的罗马音）是一个用 Rust 编写的游戏音频中间件，设计理念参考 FMOD Core 与 Wwise。
+> 它拥有**完全独立于游戏引擎的实时运行时**，并将 Godot 4 作为第一个官方宿主（Host）。
+
+[![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-44%20passing-brightgreen)](#测试)
+[![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
+
+---
+
+## 为什么是 Kokoro
+
+- **独立 Runtime**：`kokoro-engine` 不依赖 Godot、Bevy 或其他引擎，也不依赖 CPAL。
+- **Audio Thread First**：控制线程与音频线程彻底分离，音频回调中不分配内存、不加锁、不做 I/O。
+- **Godot First**：提供 GDExtension 适配层，用一个全局 `AudioStreamPlayback::_mix()` 承载整个 Rust 混音器。
+- **数据驱动**：Event / Clip / Bus / DSP 全部可以在运行时数据化配置。
+- **可离线渲染**：不需要声卡即可渲染出 WAV，非常适合自动化测试、CI 和离线导出。
+- **Godot 只是 Adapter**：核心层没有 Godot 类型，未来可以接 Bevy、Fyrox、Unity 或直接通过 C ABI 使用。
+
+---
+
+## 当前状态：v0.1.0
+
+**第一阶段（0.1）目标：对标 FMOD Core 的播放、Mixer、DSP、3D、Event 能力，能在 Godot 中承载中小型游戏的基础音频。**
+
+| 能力 | 状态 |
+| --- | --- |
+| 独立 Runtime：`EngineControl` / `EngineRenderer` 分离 | 已完成 |
+| 无锁命令队列、控制线程与音频线程隔离 | 已完成 |
+| 多 Voice 播放、VoiceHandle、暂停/恢复/停止/淡入淡出 | 已完成 |
+| Event 系统：随机/加权随机选 Clip、随机音量/音高、并发限制、优先级抢占 | 已完成 |
+| Bus 树形 Mixer、音量/静音/独奏、Gain/效果器链 | 已完成 |
+| DSP：Gain、Pan、Biquad 低通/高通、Delay、Limiter、参数平滑 | 已完成 |
+| WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
+| 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
+| CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
+| 离线渲染 + WAV 导出 | 已完成 |
+| C ABI（FFI） | 已完成 |
+| Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试通过） |
+| Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
+| Streaming、RTPC、State、Switch、Snapshot、交互式音乐 | 未开始（0.2+ 规划） |
+
+> 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+
+---
+
+## 架构总览
+
+```text
+                 Game Logic (Godot / Rust / C ABI)
+                               │
+                    ┌──────────▼──────────┐
+                    │    EngineControl    │  Control Thread
+                    │  assets / events    │  — 加载、解码、注册 Event、分配 Handle
+                    │  buses / emitters   │  — 发送命令、读取统计
+                    └──────────┬──────────┘
+                               │  lock-free bounded command queue (crossbeam ArrayQueue)
+                    ┌──────────▼──────────┐
+                    │   EngineRenderer    │  Audio Thread（独占所有权）
+                    │  VoicePool / Event  │  — 消费命令、选 Clip、并发/抢占
+                    │  Mixer / DSP / 3D   │  — 混音、效果链、空间化
+                    └──────────┬──────────┘
+                               │  planar f32 PCM
+          ┌────────────────────┼────────────────────┐
+          ▼                    ▼                    ▼
+   Godot AudioServer      CPAL 输出设备         Offline / WAV
+   (AudioStream::_mix)                       (测试、CI、导出)
+```
+
+完整设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+---
+
+## Crate 结构
+
+```text
+kokoro/
+├── crates/
+│   ├── kokoro-types/      ID、Handle、AudioConfig、Planar AudioBuffer
+│   ├── kokoro-dsp/        AudioEffect trait 与内置效果器、EffectChain、参数平滑
+│   ├── kokoro-decoder/    Symphonia 解码（WAV/OGG/FLAC）与线性重采样
+│   ├── kokoro-assets/     AssetManager、AudioAsset、缓存/卸载
+│   ├── kokoro-spatial/    Listener、衰减模型、等功率声像、Doppler 计算
+│   ├── kokoro-mixer/      Bus 树、音量/静音/独奏、效果链、实时混音
+│   ├── kokoro-engine/     Runtime 核心：控制/渲染拆分、Voice、Event、Command、Stats
+│   ├── kokoro-backend/    CPAL 实时输出 + 离线渲染/WAV 导出
+│   ├── kokoro-ffi/        C ABI（include/kokoro.h）
+│   ├── kokoro-godot/      Godot 4 GDExtension 适配层
+│   └── kokoro/            门面 crate，重导出所有模块与 prelude
+├── examples/
+│   ├── offline-render/    离线合成 5 秒 Demo，输出 WAV
+│   ├── standalone-player/ CPAL 实时播放 Demo
+│   └── godot-demo/        Godot 4 演示工程
+├── testdata/              WAV / OGG / FLAC 测试音频
+└── docs/                  架构、路线图、进度、测试、Godot、API 文档
+```
+
+依赖方向严格单向，核心层不依赖 Godot 或 CPAL：
+
+```text
+kokoro-types
+   ├── kokoro-dsp ──┐
+   ├── kokoro-spatial ──┤
+   ├── kokoro-decoder ── kokoro-assets ──┤
+   └─────────────────────────────────── kokoro-mixer (deps: dsp)
+                                        │
+                                  kokoro-engine
+                                   ├── kokoro-backend (CPAL / offline)
+                                   ├── kokoro-ffi
+                                   └── kokoro-godot (Godot 4)
+```
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- Rust 1.94+（当前环境 1.98 已验证）
+- 可选：Godot 4.5+（已在 Godot 4.7.2 实测）
+- 可选：系统音频输出设备（用于 CPAL 实时示例）
+
+### 1. 运行全部测试
+
+```bash
+cargo test --workspace
+```
+
+当前共 **44 个测试**（单元 + 集成 + 文档测试），全部通过。
+
+### 2. 离线渲染（不需要声卡）
+
+```bash
+cargo run -p offline-render -- kokoro_offline.wav
+```
+
+示例会：
+- 通过真实解码管线加载 `testdata/tone_440_1s.wav`（44.1 kHz → 48 kHz 重采样）
+- 注册 Music / SFX / Spatial 三个 Event 和两条 Bus
+- 添加 Limiter、Lowpass 效果器
+- 让 3D 声源围绕听者旋转 5 秒
+- 输出 `kokoro_offline.wav` 并打印 `EngineStats`
+
+### 3. 独立实时播放（CPAL）
+
+```bash
+cargo run -p standalone-player
+```
+
+需要可用的输出设备；程序会按默认设备格式创建引擎，播放 1 秒测试音频后退出。
+
+### 4. Godot 4 Demo
+
+```bash
+# 构建 GDExtension 并复制动态库到 examples/godot-demo/bin/
+./examples/godot-demo/build.sh
+
+# 然后用 Godot 4.5+ 打开 examples/godot-demo/project.godot
+
+# 或运行自动化冒烟测试（无需图形界面）
+godot --headless --path examples/godot-demo -- --smoke-test
+godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
+```
+
+> 已验证：Godot 4.7.2 下扩展加载、Autoload、事件注册、`_mix` 音频回调与音频时钟均正常；`--smoke-test` 输出 `[SMOKE] RESULT: PASS`。
+
+Demo 操作：
+
+| 按键 | 行为 |
+| --- | --- |
+| `Space` | 播放 `SFX.Shoot`（随机 Clip + 随机音高/音量 + 并发抢占） |
+| `F` | 在移动的 `KokoroAudioEmitter3D` 位置播放空间音频 |
+| `M` | 静音/取消静音 Music Bus |
+| `L` | 停止全部 Voice |
+| `R` | 重新播放循环音乐 |
+
+Godot 集成细节、属性说明与 GDScript API 见 [docs/GODOT.md](docs/GODOT.md)。
+
+### 5. 最小 Rust 用法
+
+```rust
+use kokoro::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = EngineConfig::new(AudioConfig::stereo_48k());
+    let (control, mut renderer) = create_engine(config)?;
+
+    let asset_id = control.load_asset_file("boom.ogg")?;
+    let asset = control.asset(asset_id).unwrap();
+
+    let event = EventDefinition::new("SFX.Boom", BusId::MASTER)
+        .with_clip(ClipDefinition::new(asset))
+        .with_selection(SelectionMode::Single);
+    control.register_event(event)?;
+
+    let voice = control.play_event("SFX.Boom")?;
+    control.set_voice_volume(voice, 0.8)?;
+
+    // 驱动音频线程（真实后端或离线渲染）
+    let mut pcm = vec![0.0_f32; 1024 * 2];
+    renderer.render_interleaved(&mut pcm);
+    Ok(())
+}
+```
+
+---
+
+## 核心概念
+
+| 概念 | 说明 |
+| --- | --- |
+| **Asset** | 已解码并重采样到引擎采样率的 PCM 资源；通过 `Arc<AudioBuffer>` 在控制线程与音频线程间零拷贝共享。 |
+| **Event** | 数据驱动的播放规则：包含一组 Clip、选择策略、目标 Bus、音量/音高、循环、并发、优先级、空间参数、淡入淡出和随机化。 |
+| **Clip** | Event 内的可播放资源（`Arc<AudioAsset>` + 权重/音量/音高）。 |
+| **Voice** | 一次实际发声。通过 `VoiceHandle(u64)` 单调 ID 引用，永不重用。0.1 中一个 Event 实例对应一个 Voice。 |
+| **Bus** | 混音路由节点。0.1 使用树形结构（Master → Music / SFX / ...），支持平滑音量、Mute、Solo 和效果器链。 |
+| **Effect** | 实现 `AudioEffect` 的 DSP 单元。`prepare` 在控制线程分配资源，`process` 在音频线程零分配运行。 |
+| **Emitter / Listener** | 空间音频的位置来源。Voice 可绑定 `EmitterId`，监听器由 `set_listener` 更新。 |
+
+---
+
+## 线程模型与实时安全
+
+| 线程 | 拥有/执行 |
+| --- | --- |
+| **Control Thread**（游戏主线程） | 加载/解码资源、注册 Event、创建 Bus、分配 Handle、发送命令、读取 Stats、回收垃圾。 |
+| **Audio Thread**（Godot `_mix` 或 CPAL 回调） | 独占 `EngineRenderer`：消费命令、选 Clip、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
+| **Background（0.2 规划）** | Streaming 预读、后台解码。 |
+
+音频线程规则（已通过代码结构约束）：
+
+- 不使用 `Mutex` / `RwLock`（控制侧状态锁只在 Control Thread 使用）
+- 不分配/释放堆内存（所有 Voice、Bus、Scratch Buffer、Cmd/Garbage 队列在引擎创建时预分配）
+- 不做文件 I/O、日志、格式转换等阻塞操作
+- `Arc` 只做原子引用计数增减；Voice 结束的 `Arc<EventDefinition>` 与失败命令中的 `Box<dyn AudioEffect>` 通过 **garbage 队列** 回收到 Control Thread 释放
+- 命令通过有界无锁 `crossbeam_queue::ArrayQueue` 传递，队列满时由控制侧返回 `EngineError::CommandQueueFull`
+
+更多细节与不变量见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/TESTING.md](docs/TESTING.md)。
+
+---
+
+## 文档导航
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源/Godot 适配层详解 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 从 0.1 到 1.0 的路线图、版本范围与验收标准 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度快照、8 周计划对照、测试证据、已知限制与下一步 |
+| [docs/API.md](docs/API.md) | Rust API 指南、C ABI 参考、Godot GDScript API |
+| [docs/TESTING.md](docs/TESTING.md) | 测试策略、离线渲染验证、实时安全检查清单、手动验收步骤 |
+| [docs/GODOT.md](docs/GODOT.md) | Godot 4.5+ 集成指南、资源属性、Demo 说明、故障排查 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
+
+---
+
+## 0.1 已知限制
+
+以下限制是刻意为之（避免过早复杂化），已列入 0.2+ 路线：
+
+- 资源全部**解码到内存**，尚无 Streaming / 后台预读。
+- 重采样使用**线性插值**（非带限重采样）。
+- Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
+- 尚未实现 RTPC、State、Switch、Snapshot、Send/Return、交互式音乐。
+- DSP 仅包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter；无 Compressor、Reverb、Chorus；无每 Voice 效果链；无动态参数自动化命令。
+- 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
+- Bus 不支持删除，拓扑固定为树形；创建顺序必须保证父 Bus 已存在。
+- Godot 适配层使用**单个全局 AudioStreamPlayer/Playback**；`get_length()` 返回 0；`_mix` 的 `rate_scale` 被忽略；尚未提供 Editor 插件与自定义 Inspector。
+- Godot 4.5+ 内置了 `AudioListener3D`，因此 Kokoro 节点类使用 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`（Autoload 仍为 `AudioManager`，Rust 类为 `KokoroAudioManager`）。
+- Godot 4.7 在退出时若全局 Playback 仍活跃，可能打印 1 个 ObjectDB 泄漏警告；退出前调用 `AudioManager.shutdown()` 并等待一帧即可避免（Demo 冒烟测试已这样做）。
+- 抢占（Steal）时被抢占 Voice 立即停止（不做淡出）；正常 `stop` 支持淡出。
+- 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
+- C ABI 尚未冻结，0.1 阶段以 Rust API 为主。
+
+---
+
+## 许可证
+
+MIT。详见 [LICENSE](LICENSE)。

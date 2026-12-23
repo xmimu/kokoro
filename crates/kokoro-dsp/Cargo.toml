@@ -1,0 +1,12 @@
+[package]
+name = "kokoro-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Realtime-safe DSP building blocks and effects for Kokoro."
+
+[dependencies]
+kokoro-types.workspace = true

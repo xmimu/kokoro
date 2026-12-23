@@ -1,0 +1,280 @@
+use std::f32::consts::PI;
+
+use kokoro_types::{AudioBuffer, AudioConfig};
+
+use crate::{AudioEffect, ParamDesc, ParamKind};
+
+const LOWPASS_PARAMS: &[ParamDesc] = &[
+    ParamDesc {
+        name: "frequency",
+        unit: "Hz",
+        kind: ParamKind::Float {
+            min: 20.0,
+            max: 20_000.0,
+        },
+    },
+    ParamDesc {
+        name: "q",
+        unit: "q",
+        kind: ParamKind::Float {
+            min: 0.1,
+            max: 20.0,
+        },
+    },
+];
+
+const HIGHPASS_PARAMS: &[ParamDesc] = &[
+    ParamDesc {
+        name: "frequency",
+        unit: "Hz",
+        kind: ParamKind::Float {
+            min: 20.0,
+            max: 20_000.0,
+        },
+    },
+    ParamDesc {
+        name: "q",
+        unit: "q",
+        kind: ParamKind::Float {
+            min: 0.1,
+            max: 20.0,
+        },
+    },
+];
+
+/// Kind of second-order filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterKind {
+    /// Passes frequencies below the cutoff and attenuates above it.
+    LowPass,
+    /// Passes frequencies above the cutoff and attenuates below it.
+    HighPass,
+}
+
+/// Second-order RBJ biquad filter (low-pass / high-pass).
+///
+/// Uses a transposed direct form II topology with independent state per
+/// channel. Coefficients are recomputed when the filter is prepared or a
+/// parameter changes.
+pub struct Biquad {
+    kind: FilterKind,
+    frequency: f32,
+    q: f32,
+    sample_rate: u32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 2],
+    z2: [f32; 2],
+    prepared: bool,
+}
+
+impl Biquad {
+    /// Creates a low-pass filter.
+    pub fn low_pass(frequency: f32, q: f32) -> Self {
+        Self::new(FilterKind::LowPass, frequency, q)
+    }
+
+    /// Creates a high-pass filter.
+    pub fn high_pass(frequency: f32, q: f32) -> Self {
+        Self::new(FilterKind::HighPass, frequency, q)
+    }
+
+    /// Creates a filter of the given kind.
+    pub fn new(kind: FilterKind, frequency: f32, q: f32) -> Self {
+        Self {
+            kind,
+            frequency,
+            q,
+            sample_rate: 48_000,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+            prepared: false,
+        }
+    }
+
+    /// Filters kind.
+    pub fn kind(&self) -> FilterKind {
+        self.kind
+    }
+
+    /// Cutoff or center frequency in Hz.
+    pub fn frequency(&self) -> f32 {
+        self.frequency
+    }
+
+    /// Quality factor.
+    pub fn q(&self) -> f32 {
+        self.q
+    }
+
+    /// Sets cutoff frequency in Hz, clamped to `[20, sample_rate * 0.45]`.
+    pub fn set_frequency(&mut self, frequency: f32) {
+        let max = (self.sample_rate as f32 * 0.45).max(20.0);
+        self.frequency = frequency.clamp(20.0, max);
+        if self.prepared {
+            self.update_coefficients();
+        }
+    }
+
+    /// Sets the quality factor, clamped to `[0.1, 20.0]`.
+    pub fn set_q(&mut self, q: f32) {
+        self.q = q.clamp(0.1, 20.0);
+        if self.prepared {
+            self.update_coefficients();
+        }
+    }
+
+    fn update_coefficients(&mut self) {
+        let sample_rate = self.sample_rate.max(1) as f32;
+        let max_frequency = sample_rate * 0.45;
+        let frequency = self.frequency.clamp(10.0, max_frequency);
+        let w0 = 2.0 * PI * frequency / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * self.q.max(0.05));
+
+        let (b0, b1, b2) = match self.kind {
+            FilterKind::LowPass => ((1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5),
+            FilterKind::HighPass => ((1.0 + cos_w0) * 0.5, -(1.0 + cos_w0), (1.0 + cos_w0) * 0.5),
+        };
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+}
+
+impl AudioEffect for Biquad {
+    fn name(&self) -> &'static str {
+        match self.kind {
+            FilterKind::LowPass => "lowpass",
+            FilterKind::HighPass => "highpass",
+        }
+    }
+
+    fn prepare(&mut self, config: &AudioConfig) {
+        self.sample_rate = config.sample_rate;
+        self.update_coefficients();
+        self.reset();
+        self.prepared = true;
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {
+        let channels = buffer.channels() as usize;
+        let stride = buffer.frames();
+        let frames = frames.min(stride);
+        if channels > 2 {
+            debug_assert!(false, "biquad supports at most 2 channels");
+        }
+        let channels = channels.min(2);
+        let data = buffer.samples_mut();
+        for channel in 0..channels {
+            let offset = channel * stride;
+            let z1 = &mut self.z1[channel];
+            let z2 = &mut self.z2[channel];
+            for frame in 0..frames {
+                let x = data[offset + frame];
+                let y = self.b0 * x + *z1;
+                *z1 = self.b1 * x - self.a1 * y + *z2;
+                *z2 = self.b2 * x - self.a2 * y;
+                data[offset + frame] = y;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+
+    fn set_param(&mut self, param: &str, value: f32) -> bool {
+        match param {
+            "frequency" => {
+                self.set_frequency(value);
+                true
+            }
+            "q" => {
+                self.set_q(value);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn params(&self) -> &'static [ParamDesc] {
+        match self.kind {
+            FilterKind::LowPass => LOWPASS_PARAMS,
+            FilterKind::HighPass => HIGHPASS_PARAMS,
+        }
+    }
+}
+
+impl std::fmt::Debug for Biquad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Biquad")
+            .field("kind", &self.kind)
+            .field("frequency", &self.frequency)
+            .field("q", &self.q)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_rms(freq: f32, sample_rate: u32, frames: usize) -> f32 {
+        let mut buffer = AudioBuffer::new(1, frames);
+        for (i, sample) in buffer.channel_mut(0).iter_mut().enumerate() {
+            *sample = (2.0 * PI * freq * i as f32 / sample_rate as f32).sin();
+        }
+        buffer.rms()
+    }
+
+    #[test]
+    fn lowpass_attenuates_high_frequencies() {
+        let config = AudioConfig {
+            sample_rate: 48_000,
+            channels: 1,
+            max_block_size: 4800,
+        };
+        let mut filter = Biquad::low_pass(1_000.0, 0.707);
+        filter.prepare(&config);
+
+        let mut low = AudioBuffer::new(1, 4800);
+        for (i, sample) in low.channel_mut(0).iter_mut().enumerate() {
+            *sample = (2.0 * PI * 200.0 * i as f32 / 48_000.0).sin();
+        }
+        let low_in = low.rms();
+        let frames = low.frames();
+        filter.process(&mut low, frames);
+        let low_out = low.rms();
+
+        filter.reset();
+        let mut high = AudioBuffer::new(1, 4800);
+        for (i, sample) in high.channel_mut(0).iter_mut().enumerate() {
+            *sample = (2.0 * PI * 10_000.0 * i as f32 / 48_000.0).sin();
+        }
+        let high_in = high.rms();
+        let frames = high.frames();
+        filter.process(&mut high, frames);
+        let high_out = high.rms();
+
+        assert!(low_out / low_in > 0.8, "low band should pass");
+        assert!(high_out / high_in < 0.2, "high band should be attenuated");
+        let _ = sine_rms(440.0, 48_000, 100);
+    }
+}

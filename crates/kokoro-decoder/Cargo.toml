@@ -1,0 +1,17 @@
+[package]
+name = "kokoro-decoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Audio decoding (WAV/OGG/FLAC via Symphonia) and resampling for Kokoro."
+
+[dependencies]
+kokoro-types.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hound.workspace = true

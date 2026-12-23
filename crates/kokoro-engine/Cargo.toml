@@ -1,0 +1,22 @@
+[package]
+name = "kokoro-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Realtime audio runtime: control/render split, voices, events, commands and mixing."
+
+[dependencies]
+kokoro-types.workspace = true
+kokoro-dsp.workspace = true
+kokoro-assets.workspace = true
+kokoro-mixer.workspace = true
+kokoro-spatial.workspace = true
+crossbeam-queue.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hound.workspace = true

@@ -1,0 +1,221 @@
+# Kokoro 测试与验证
+
+Kokoro 的核心原则：**音频引擎不能只靠“听起来正常”判断质量**。因此从 0.1 起就建立了无设备依赖的离线渲染测试体系，并把实时安全约束当作可验证的不变量。
+
+---
+
+## 1. 运行测试
+
+```bash
+# 全量测试（推荐）
+cargo test --workspace
+
+# 仅核心运行时
+cargo test -p kokoro-engine
+
+# 仅解码（需要仓库内 testdata/）
+cargo test -p kokoro-decoder
+
+# FFI 端到端
+cargo test -p kokoro-ffi
+
+# 离线示例（不依赖声卡）
+cargo run -p offline-render -- /tmp/kokoro_offline.wav
+
+# 编译检查（含 examples / tests）
+cargo check --workspace --all-targets
+
+# Lint（-D warnings 视为错误）
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 生成 rustdoc
+cargo doc --workspace --no-deps --open
+```
+
+当前基线（2026-12-23）：**44 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning。
+
+---
+
+## 2. 测试矩阵
+
+| 测试目标 | 位置 | 数量 | 重点验证 |
+| --- | --- | ---: | --- |
+| 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、交错化、缩放混音、时间换算、配置校验 |
+| DSP | `crates/kokoro-dsp/src/*.rs` | 7 | 平滑线性 ramp 与重定向、Gain 平滑、Pan 硬左、Biquad 频响、Delay 回声时间、Limiter 限幅 |
+| 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 7 | 内存 WAV、文件 WAV、线性重采样长度/音高/RMS、WAV/OGG/FLAC/立体声 fixture |
+| 资源 | `crates/kokoro-assets/src/lib.rs` | 2 | 加载时重采样、名称映射与卸载 |
+| 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 右向量、声像、behind 判定、衰减模型、Doppler 数学 |
+| Mixer | `crates/kokoro-mixer/src/lib.rs` | 3 | 子 Bus 路由与音量、Mute/Solo、效果链 |
+| 引擎 | `crates/kokoro-engine/tests/engine.rs` | 11 | 见下 |
+| 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
+| 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
+| FFI | `crates/kokoro-ffi/tests/ffi.rs` | 1 | C ABI 创建/加载/注册/播放/渲染/统计/销毁/辅助调用 |
+| 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
+
+### `kokoro-engine` 11 个集成测试覆盖
+
+1. `types_are_send_and_control_is_sync` — `EngineRenderer: Send`，`EngineControl: Send + Sync`（编译期约束）。
+2. `plays_generated_tone_and_finishes` — 440 Hz 正弦播放、峰值、零点数（音高正确性）、左右声道一致、时钟推进、结束后静音、统计计数。
+3. `bus_volume_and_event_gain_stack` — Event/Clip/Bus 增益叠加、平滑预热、Bus Mute。
+4. `weighted_and_random_clip_selection` — 权重为 0 的 Clip 永不选中；随机选择两种 Clip 均会出现。
+5. `concurrency_reject_and_steal_oldest` — Event 并发 `Reject` 与 `StealOldest`。
+6. `global_voice_stealing_prefers_lowest_priority` — 全局 Voice 抢占优先级与同优先级最老；低优先级请求被拒绝。
+7. `pause_resume_and_fade_out` — 暂停输出静音且 Voice 保活、恢复、10ms 淡出后的幅度与结束统计。
+8. `spatial_panning_attenuation_and_moving_emitter` — 右侧声源声像、线性距离衰减（含中心 -3dB 等功率声像期望值）、移动 Emitter 从右到左切换。
+9. `bus_effect_chain_processes_audio` — Master 添加 `Gain(0.25)` 后输出正确缩放。
+10. `interleaved_and_planar_render_match` — 相同输入下 `render_planar` 与 `render_interleaved` 逐样本一致。
+11. `renderer_splits_large_callbacks_deterministically` — 大回调自动切块，时钟与确定性校验（相同随机化配置两次运行结果一致的前提）。
+
+### 确定性说明
+
+- Renderer 的 RNG 使用固定种子，命令与随机化顺序确定。
+- 相同配置、相同命令序列、相同帧数渲染结果确定；`render_planar` / `render_interleaved` 内部切块策略一致。
+- 离线渲染适合做回归基准（可保存 WAV 哈希或样本对比）。
+
+---
+
+## 3. 实时安全验证清单
+
+新增或修改音频线程代码时逐项确认：
+
+- [ ] 新增字段/结构是否在引擎/混音器构造时预分配？
+- [ ] 音频线程路径中是否有 `Vec::push`（未预留容量）、`Box::new`、`String`/`format!`、`collect`、`HashMap` 插入？
+- [ ] 是否在音频线程中调用 `std::sync::Mutex` / `RwLock` / channel 阻塞操作？
+- [ ] 是否在音频线程中 drop `Arc`（可能释放最后引用）或 `Box<dyn AudioEffect>`？——应送入 garbage 队列。
+- [ ] 是否读取文件、访问 Godot API、打印日志或做系统调用？
+- [ ] `AudioEffect::process` 是否只处理 `frames` 指定的帧数，且不分配？
+- [ ] 新命令是否固定大小/移动语义，不携带会在音频线程释放的临时堆对象？
+- [ ] 是否有任何计算依赖当前系统时间而非 `sample_position`？
+
+自动化测试目前覆盖了大部分功能不变量；分配/耗时监控可在 0.2 增加自定义 GlobalAllocator feature 或 `tracing` 采样进一步强化。
+
+---
+
+## 4. 手动验收清单
+
+### 4.1 离线渲染
+
+```bash
+cargo run -p offline-render -- /tmp/kokoro_offline.wav
+```
+
+期望：
+
+- 终端打印加载的 WAV 信息（44,100 Hz → 48,000 Hz，1.00 s）
+- 输出文件存在，约 5 秒，48 kHz 立体声 16-bit
+- 峰值约为 0.95（Master Limiter 生效）
+- 统计中 `sample_position == 240000`、`audio_time_seconds ≈ 5.0`、`dropped_commands == 0`
+- 用播放器试听：音乐循环、周期性 SFX、旋转声源可辨方向变化，结尾淡出
+
+### 4.2 独立播放器（CPAL）
+
+```bash
+cargo run -p standalone-player
+```
+
+期望：
+
+- 打印默认设备格式（如 `48000 Hz, 2 ch`）
+- 播放约 1.2 秒后打印 `Stats: EngineStats { ... }`
+- 无爆音、无断音；停止后程序正常退出
+
+若设备不支持引擎格式：`CpalBackend::start` 会查找匹配配置或返回 `BackendError::ConfigMismatch`；`default_output_audio_config()` 可作为推荐创建配置。
+
+### 4.3 Godot Demo
+
+```bash
+./examples/godot-demo/build.sh
+
+# 自动化冒烟测试（无需图形界面，Dummy 音频 / 真实 CoreAudio 两种驱动）
+godot --headless --path examples/godot-demo -- --smoke-test
+godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
+
+# 或交互运行：用 Godot 4.5+ 打开 examples/godot-demo/project.godot
+```
+
+已在 Godot 4.7.2（macOS）验证：
+
+- `--import` 成功加载 GDExtension（API v4.5 / runtime v4.7.2）。
+- `--headless -- --smoke-test`（Dummy，44100 Hz）：`[SMOKE] RESULT: PASS`。
+- `--display-driver headless --audio-driver CoreAudio -- --smoke-test`（192000 Hz）：`[SMOKE] RESULT: PASS`，无 ObjectDB 泄漏警告。
+- 冒烟测试检查：Autoload 创建、4 个事件注册、Music 循环 Voice 活跃、`SFX.Shoot` 与空间事件播放完成、音频时钟推进、`total_plays`、`dropped_commands == 0`。
+
+手动交互逐项检查：
+
+- [ ] 扩展加载无错误；HUD 显示 Voices / Plays / Audio time / Peak
+- [ ] `R`：Music 循环开始播放
+- [ ] `Space`：枪声随机 Clip + 随机音高/音量；连续按触发并发 `StealOldest`
+- [ ] `F`：在环绕移动的 Emitter 位置播放空间音效，左右声道随位置变化
+- [ ] `M`：Music Bus 静音/恢复
+- [ ] `L`：所有 Voice 淡出停止，HUD `Voices` 回落到 0
+- [ ] 场景切换/重新加载无崩溃
+- [ ] （可选）导出 PCK 后运行，确认 `res://audio/*.wav` 可通过 `FileAccess` 读取（需按 Godot 导出规则包含非资源文件）
+
+### 4.4 压力测试（0.1 收尾待补）
+
+建议用示例或独立测试完成并记录基线：
+
+| 项目 | 目标 |
+| --- | --- |
+| Voice 数量 | 100 / 256 / 512（基础 Mixer，无每 Voice 效果） |
+| Block Size | 64 / 128 / 256 / 512 |
+| Sample Rate | 44.1 kHz / 48 kHz |
+| 长时运行 | ≥ 10 分钟无异常、无持续内存增长 |
+| 高频 Play/Stop | 每秒数百次持续 1 分钟，`active_voices` 正确回落 |
+| 资源卸载 | 注销 Event + Voice 结束后 garbage 释放，内存回落 |
+| Underrun/丢失 | `dropped_commands == 0`（在合理命令速率下） |
+
+可将压测实现为 `#[ignore]` 测试或 `examples/stress-test`，在 CI 夜间任务运行。
+
+---
+
+## 5. FFI 边界测试
+
+`crates/kokoro-ffi/tests/ffi.rs` 验证：
+
+- `kokoro_engine_create(&default)` 返回非空
+- 生成 WAV 字节 → `kokoro_engine_load_asset_bytes` → `register_event` → `play_event` → `render_interleaved`
+- 输出峰值 > 0.4，结束后剩余帧静音
+- `stats` 的 `total_plays`、`completed_voices`、`sample_position`
+- `create_emitter`、`set_listener`、`create_bus`、`set_bus_volume`、`destroy`
+
+后续可补充：空指针/非法 UTF-8/错误码路径、并发控制线程调用、panic 捕获路径。
+
+---
+
+## 6. CI 建议
+
+```yaml
+# 概念示例
+jobs:
+  test:
+    steps:
+      - cargo test --workspace
+      - cargo check --workspace --all-targets
+      - cargo doc --workspace --no-deps
+  godot-build:
+    steps:
+      - cargo build --release -p kokoro-godot
+      # 可选：下载 Godot headless 运行 Demo 脚本验收
+```
+
+注意：
+
+- `kokoro-godot` 需要 Rust 1.94+ 与 Godot 4.5 API 代码生成（cargo 会自动下载 crates.io 依赖）；无需安装 Godot 即可编译动态库。
+- 运行 Godot 自动冒烟测试需要安装 Godot 4.5+；`--headless` 可配合 `--audio-driver CoreAudio` 做真实音频驱动验证（已验证 Godot 4.7.2）。
+- CPAL 测试在无音频设备的 CI 上只做编译检查；声卡播放放在手动/专用 runner。
+
+---
+
+## 7. 测试数据
+
+`testdata/` 中 fixture：
+
+| 文件 | 格式 | 参数 | 用途 |
+| --- | --- | --- | --- |
+| `tone_440_1s.wav` | WAV PCM 16-bit | 44.1 kHz mono 1.0 s | 解码/重采样/引擎管线 |
+| `stereo_tone.wav` | WAV PCM 16-bit | 48 kHz stereo 0.5 s | 立体声解码、独立声道验证 |
+| `tone_440_1s.ogg` | OGG Vorbis | 48 kHz stereo 1.0 s（ffmpeg 内置编码器生成） | OGG 解码 |
+| `tone_440_1s.flac` | FLAC | 44.1 kHz mono 1.0 s | FLAC 解码 |
+
+生成方式：WAV 由 Python 标准库合成；FLAC 由 `ffmpeg -c:a flac` 转码；OGG 由 `ffmpeg -ar 48000 -ac 2 -c:a vorbis -strict -2` 转码（当前 ffmpeg 未带 libvorbis）。如需替换为 libvorbis 音质更好的 fixture，只需保持测试断言范围合理。

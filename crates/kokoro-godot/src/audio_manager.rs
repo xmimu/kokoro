@@ -1,0 +1,610 @@
+use godot::classes::{AudioServer, AudioStream, AudioStreamPlayer, FileAccess, Node};
+use godot::prelude::*;
+use kokoro_dsp::{Biquad, Delay, Gain, Limiter};
+use kokoro_engine::{
+    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl,
+    EventDefinition, LoopMode, PlayOptions, SelectionMode, SpatialSettings, create_engine,
+};
+use kokoro_spatial::{AttenuationModel, SpatialConfig};
+use kokoro_types::{AudioConfig, BusId, EmitterId, VoiceHandle};
+
+use crate::audio_event::{AudioBank, AudioEvent};
+use crate::audio_stream::MiddlewareAudioStream;
+
+/// Global Kokoro audio manager (autoload name: `AudioManager`).
+///
+/// Add this node as an autoload named `AudioManager`:
+///
+/// ```text
+/// [autoload]
+/// AudioManager="*res://addons/kokoro/audio_manager.gd"  # or the scene with this node
+/// ```
+///
+/// In the editor, assign `events` and/or `banks`. On `_ready()` the manager
+/// creates the Kokoro engine, loads all clips and starts the global output
+/// stream. Clips are read through `FileAccess`, so exported projects work as
+/// long as the audio files are included in the PCK (for example via
+/// `Export -> Resources -> Filters to export non-resource files`).
+#[derive(GodotClass)]
+#[class(base=Node, init)]
+pub struct KokoroAudioManager {
+    base: Base<Node>,
+    /// Events registered on startup.
+    #[export]
+    #[init(val = Array::new())]
+    pub events: Array<Gd<AudioEvent>>,
+    /// Banks whose events are registered on startup.
+    #[export]
+    #[init(val = Array::new())]
+    pub banks: Array<Gd<AudioBank>>,
+    control: Option<EngineControl>,
+    player: Option<Gd<AudioStreamPlayer>>,
+    stream: Option<Gd<MiddlewareAudioStream>>,
+}
+
+struct EventData {
+    name: String,
+    clips: Vec<String>,
+    bus: String,
+    volume: f32,
+    pitch: f32,
+    looping: bool,
+    selection: i32,
+    weights: Vec<f32>,
+    priority: i32,
+    max_instances: u32,
+    steal_oldest: bool,
+    spatial: bool,
+    min_distance: f32,
+    max_distance: f32,
+    rolloff: f32,
+    attenuation_model: i32,
+    fade_in_ms: f32,
+    fade_out_ms: f32,
+    volume_randomization: f32,
+    pitch_randomization: f32,
+}
+
+#[godot_api]
+impl INode for KokoroAudioManager {
+    fn ready(&mut self) {
+        let mix_rate = AudioServer::singleton().get_mix_rate();
+        let sample_rate = if mix_rate.is_finite() && mix_rate >= 8_000.0 {
+            mix_rate.round() as u32
+        } else {
+            48_000
+        };
+        let audio = AudioConfig {
+            sample_rate,
+            channels: 2,
+            max_block_size: 512,
+        };
+        let mut config = EngineConfig::new(audio);
+        config.max_voices = 128;
+        config.max_buses = 64;
+
+        let (control, renderer) = match create_engine(config) {
+            Ok(pair) => pair,
+            Err(err) => {
+                godot_error!("Kokoro: failed to create engine: {err}");
+                return;
+            }
+        };
+
+        let mut stream = MiddlewareAudioStream::new_gd();
+        stream.bind_mut().install(renderer);
+
+        let mut player = AudioStreamPlayer::new_alloc();
+        let audio_stream: Gd<AudioStream> = stream.clone().upcast();
+        player.set_stream(&audio_stream);
+        let player_node: Gd<Node> = player.clone().upcast();
+        self.base_mut().add_child(&player_node);
+        player.play();
+
+        self.control = Some(control);
+        self.player = Some(player);
+        self.stream = Some(stream);
+
+        godot_print!(
+            "Kokoro: engine started at {} Hz, {} ch",
+            self.control
+                .as_ref()
+                .map(|c| c.audio_config().sample_rate)
+                .unwrap_or(48_000),
+            2
+        );
+
+        self.register_all_events();
+    }
+
+    fn process(&mut self, _delta: f64) {
+        if let Some(control) = &self.control {
+            control.maintain();
+        }
+    }
+
+    fn exit_tree(&mut self) {
+        self.release_runtime();
+    }
+}
+
+#[godot_api]
+impl KokoroAudioManager {
+    /// Plays an event by name and returns a voice handle (`0` on failure).
+    #[func]
+    fn play_event(&self, name: GString) -> i64 {
+        let Some(control) = &self.control else {
+            return 0;
+        };
+        match control.play_event(&name.to_string()) {
+            Ok(handle) => handle.raw() as i64,
+            Err(err) => {
+                godot_error!("Kokoro: play_event('{}') failed: {err}", name);
+                0
+            }
+        }
+    }
+
+    /// Plays an event at a fixed 3D world position.
+    #[func]
+    fn play_event_at(&self, name: GString, position: Vector3) -> i64 {
+        let Some(control) = &self.control else {
+            return 0;
+        };
+        let options = PlayOptions::new().at_position([position.x, position.y, position.z]);
+        match control.play_event_with(&name.to_string(), options) {
+            Ok(handle) => handle.raw() as i64,
+            Err(err) => {
+                godot_error!("Kokoro: play_event_at('{}') failed: {err}", name);
+                0
+            }
+        }
+    }
+
+    /// Plays an event attached to a spatial emitter previously created with
+    /// [`AudioManager::create_emitter`].
+    #[func]
+    pub(crate) fn play_event_from_emitter(&self, name: GString, emitter_id: i64) -> i64 {
+        let Some(control) = &self.control else {
+            return 0;
+        };
+        if emitter_id <= 0 {
+            godot_error!("Kokoro: play_event_from_emitter expects a positive emitter id");
+            return 0;
+        }
+        let options = PlayOptions::new().on_emitter(EmitterId(emitter_id as u32));
+        match control.play_event_with(&name.to_string(), options) {
+            Ok(handle) => handle.raw() as i64,
+            Err(err) => {
+                godot_error!("Kokoro: play_event_from_emitter('{}') failed: {err}", name);
+                0
+            }
+        }
+    }
+
+    /// Stops a voice with its event's default fade-out.
+    #[func]
+    fn stop(&self, voice: i64) {
+        if let Some(control) = &self.control {
+            let _ = control.stop(VoiceHandle(voice.max(0) as u64));
+        }
+    }
+
+    /// Stops a voice with a custom fade-out time in milliseconds.
+    #[func]
+    fn stop_with_fade(&self, voice: i64, fade_ms: f32) {
+        if let Some(control) = &self.control
+            && let Err(err) = control.stop_with_fade(VoiceHandle(voice.max(0) as u64), fade_ms)
+        {
+            godot_error!("Kokoro: stop_with_fade failed: {err}");
+        }
+    }
+
+    /// Stops all active voices.
+    #[func]
+    fn stop_all(&self) {
+        if let Some(control) = &self.control {
+            let _ = control.stop_all();
+        }
+    }
+
+    /// Pauses a voice.
+    #[func]
+    fn pause(&self, voice: i64) {
+        if let Some(control) = &self.control {
+            let _ = control.pause(VoiceHandle(voice.max(0) as u64));
+        }
+    }
+
+    /// Resumes a paused voice.
+    #[func]
+    fn resume(&self, voice: i64) {
+        if let Some(control) = &self.control {
+            let _ = control.resume(VoiceHandle(voice.max(0) as u64));
+        }
+    }
+
+    /// Sets a voice's user volume.
+    #[func]
+    fn set_voice_volume(&self, voice: i64, volume: f32) {
+        if let Some(control) = &self.control {
+            let _ = control.set_voice_volume(VoiceHandle(voice.max(0) as u64), volume);
+        }
+    }
+
+    /// Sets a voice's pitch multiplier.
+    #[func]
+    fn set_voice_pitch(&self, voice: i64, pitch: f32) {
+        if let Some(control) = &self.control {
+            let _ = control.set_voice_pitch(VoiceHandle(voice.max(0) as u64), pitch);
+        }
+    }
+
+    /// Moves a voice to a fixed world-space position.
+    #[func]
+    fn set_voice_position(&self, voice: i64, position: Vector3) {
+        if let Some(control) = &self.control {
+            let _ = control.set_voice_position(
+                VoiceHandle(voice.max(0) as u64),
+                [position.x, position.y, position.z],
+            );
+        }
+    }
+
+    /// Sets a bus's volume by name. The bus is created on demand.
+    #[func]
+    fn set_bus_volume(&self, bus: GString, volume: f32) {
+        let name = bus.to_string();
+        let bus_id = self.ensure_bus(&name);
+        if let Some(control) = &self.control
+            && let Err(err) = control.set_bus_volume(bus_id, volume)
+        {
+            godot_error!("Kokoro: set_bus_volume('{name}') failed: {err}");
+        }
+    }
+
+    /// Mutes or unmutes a bus by name.
+    #[func]
+    fn set_bus_mute(&self, bus: GString, muted: bool) {
+        let name = bus.to_string();
+        let bus_id = self.ensure_bus(&name);
+        if let Some(control) = &self.control {
+            let _ = control.set_bus_mute(bus_id, muted);
+        }
+    }
+
+    /// Solos or unsolos a bus by name.
+    #[func]
+    fn set_bus_solo(&self, bus: GString, solo: bool) {
+        let name = bus.to_string();
+        let bus_id = self.ensure_bus(&name);
+        if let Some(control) = &self.control {
+            let _ = control.set_bus_solo(bus_id, solo);
+        }
+    }
+
+    /// Allocates a new spatial emitter id.
+    #[func]
+    pub(crate) fn create_emitter(&self) -> i64 {
+        let Some(control) = &self.control else {
+            return 0;
+        };
+        match control.create_emitter() {
+            Ok(id) => id.0 as i64,
+            Err(err) => {
+                godot_error!("Kokoro: create_emitter failed: {err}");
+                0
+            }
+        }
+    }
+
+    /// Updates an emitter's world-space position.
+    #[func]
+    pub(crate) fn set_emitter_position(&self, emitter: i64, position: Vector3) {
+        if let Some(control) = &self.control {
+            let _ = control.set_emitter_position(
+                EmitterId(emitter.max(0) as u32),
+                [position.x, position.y, position.z],
+            );
+        }
+    }
+
+    /// Updates the listener pose (used for spatialization).
+    #[func]
+    pub(crate) fn set_listener(&self, position: Vector3, forward: Vector3, up: Vector3) {
+        if let Some(control) = &self.control {
+            let _ = control.set_listener_pose(
+                [position.x, position.y, position.z],
+                [forward.x, forward.y, forward.z],
+                [up.x, up.y, up.z],
+            );
+        }
+    }
+
+    /// Current audio clock in seconds.
+    #[func]
+    fn audio_time_seconds(&self) -> f64 {
+        self.control
+            .as_ref()
+            .map(|control| control.audio_time_seconds())
+            .unwrap_or(0.0)
+    }
+
+    /// Returns a dictionary with runtime statistics for debug overlays.
+    #[func]
+    fn stats(&self) -> VarDictionary {
+        let mut dict = VarDictionary::new();
+        let Some(control) = &self.control else {
+            return dict;
+        };
+        let stats = control.stats();
+        dict.set("active_voices", stats.active_voices as i64);
+        dict.set("peak_voices", stats.peak_voices as i64);
+        dict.set("total_plays", stats.total_plays as i64);
+        dict.set("completed_voices", stats.completed_voices as i64);
+        dict.set("stolen_voices", stats.stolen_voices as i64);
+        dict.set("rejected_plays", stats.rejected_plays as i64);
+        dict.set("dropped_commands", stats.dropped_commands as i64);
+        dict.set("commands_processed", stats.commands_processed as i64);
+        dict.set("sample_position", stats.sample_position as i64);
+        dict.set("audio_time_seconds", stats.audio_time_seconds);
+        dict.set("master_peak", stats.master_peak as f64);
+        dict
+    }
+
+    /// Adds a smoothed linear gain effect to a bus.
+    #[func]
+    fn add_gain_effect(&self, bus: GString, gain: f32) {
+        let name = bus.to_string();
+        self.add_effect(&name, Box::new(Gain::new(gain)));
+    }
+
+    /// Adds a low-pass biquad filter to a bus.
+    #[func]
+    fn add_lowpass_effect(&self, bus: GString, frequency: f32, q: f32) {
+        let name = bus.to_string();
+        self.add_effect(&name, Box::new(Biquad::low_pass(frequency, q)));
+    }
+
+    /// Adds a high-pass biquad filter to a bus.
+    #[func]
+    fn add_highpass_effect(&self, bus: GString, frequency: f32, q: f32) {
+        let name = bus.to_string();
+        self.add_effect(&name, Box::new(Biquad::high_pass(frequency, q)));
+    }
+
+    /// Adds a feedback delay effect to a bus.
+    #[func]
+    fn add_delay_effect(&self, bus: GString, delay_ms: f32, feedback: f32, mix: f32) {
+        let name = bus.to_string();
+        self.add_effect(&name, Box::new(Delay::new(delay_ms, feedback, mix)));
+    }
+
+    /// Adds a peak limiter to a bus.
+    #[func]
+    fn add_limiter_effect(&self, bus: GString, threshold: f32) {
+        let name = bus.to_string();
+        self.add_effect(&name, Box::new(Limiter::new(threshold)));
+    }
+
+    /// Registers a single [`AudioEvent`] immediately. Useful when events are
+    /// created in GDScript or loaded at runtime.
+    #[func]
+    fn add_event(&mut self, event: Gd<AudioEvent>) {
+        self.register_event_resource(&event);
+    }
+
+    /// Stops the global output stream and releases the engine control.
+    ///
+    /// This is called automatically from `_exit_tree`. Calling it one frame
+    /// before quitting avoids Godot's "leaked ObjectDB instance" warning for
+    /// an active `AudioStreamPlayback` at shutdown.
+    #[func]
+    fn shutdown(&mut self) {
+        self.release_runtime();
+    }
+
+    /// Registers the exported `events` and all `banks` at runtime. Can also be
+    /// called manually after adding a resource in code.
+    #[func]
+    fn reload_events(&mut self) {
+        self.register_all_events();
+    }
+}
+
+impl KokoroAudioManager {
+    fn release_runtime(&mut self) {
+        if let Some(player) = &mut self.player {
+            player.stop();
+            player.set_stream(Gd::<AudioStream>::null_arg());
+        }
+        if let Some(control) = &self.control {
+            let _ = control.stop_all_with_fade(0.0);
+        }
+        self.player = None;
+        self.stream = None;
+        self.control = None;
+    }
+
+    fn add_effect(&self, bus: &str, effect: Box<dyn kokoro_dsp::AudioEffect>) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        let bus_id = self.ensure_bus(bus);
+        if let Err(err) = control.add_bus_effect(bus_id, effect) {
+            godot_error!("Kokoro: add_effect('{bus}') failed: {err}");
+        }
+    }
+
+    fn ensure_bus(&self, name: &str) -> BusId {
+        if name.is_empty() || name == "Master" {
+            return BusId::MASTER;
+        }
+        let Some(control) = &self.control else {
+            return BusId::MASTER;
+        };
+        if let Some(id) = control.bus_id(name) {
+            return id;
+        }
+        match control.create_bus(name, None) {
+            Ok(id) => id,
+            Err(err) => {
+                godot_error!("Kokoro: failed to create bus '{name}': {err}");
+                BusId::MASTER
+            }
+        }
+    }
+
+    fn register_all_events(&self) {
+        let direct_events: Vec<Gd<AudioEvent>> = self.events.iter_shared().collect();
+        for event in &direct_events {
+            self.register_event_resource(event);
+        }
+        let banks: Vec<Gd<AudioBank>> = self.banks.iter_shared().collect();
+        for bank in &banks {
+            let bank_events: Vec<Gd<AudioEvent>> = bank.bind().events.iter_shared().collect();
+            for event in &bank_events {
+                self.register_event_resource(event);
+            }
+        }
+    }
+
+    fn register_event_resource(&self, event: &Gd<AudioEvent>) {
+        let data = {
+            let event = event.bind();
+            EventData {
+                name: event.event_name.to_string(),
+                clips: event
+                    .clips
+                    .as_slice()
+                    .iter()
+                    .map(|path| path.to_string())
+                    .collect(),
+                bus: event.bus.to_string(),
+                volume: event.volume,
+                pitch: event.pitch,
+                looping: event.looping,
+                selection: event.selection_mode,
+                weights: event.clip_weights.as_slice().to_vec(),
+                priority: event.priority,
+                max_instances: event.max_instances.max(0) as u32,
+                steal_oldest: event.steal_oldest,
+                spatial: event.spatial,
+                min_distance: event.min_distance,
+                max_distance: event.max_distance,
+                rolloff: event.rolloff,
+                attenuation_model: event.attenuation_model,
+                fade_in_ms: event.fade_in_ms,
+                fade_out_ms: event.fade_out_ms,
+                volume_randomization: event.volume_randomization,
+                pitch_randomization: event.pitch_randomization,
+            }
+        };
+
+        if data.name.is_empty() {
+            godot_error!("Kokoro: AudioEvent has an empty event_name; skipping");
+            return;
+        }
+        let Some(control) = &self.control else {
+            return;
+        };
+
+        let mut clips = Vec::new();
+        for (index, path) in data.clips.iter().enumerate() {
+            if !FileAccess::file_exists(path) {
+                godot_error!(
+                    "Kokoro: event '{}' clip '{}' not found (is it included in the export?)",
+                    data.name,
+                    path
+                );
+                continue;
+            }
+            let bytes = FileAccess::get_file_as_bytes(path);
+            if bytes.is_empty() {
+                godot_error!(
+                    "Kokoro: event '{}' clip '{}' is empty or unreadable",
+                    data.name,
+                    path
+                );
+                continue;
+            }
+            let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_string());
+            let asset_id =
+                match control.load_asset_bytes(path, bytes.as_slice(), extension.as_deref()) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        godot_error!("Kokoro: failed to decode clip '{}': {err}", path);
+                        continue;
+                    }
+                };
+            let Some(asset) = control.asset(asset_id) else {
+                continue;
+            };
+            let mut clip = ClipDefinition::new(asset);
+            clip.weight = data.weights.get(index).copied().unwrap_or(1.0);
+            clips.push(clip);
+        }
+        if clips.is_empty() {
+            godot_error!(
+                "Kokoro: event '{}' has no usable clips; skipping",
+                data.name
+            );
+            return;
+        }
+
+        let bus = self.ensure_bus(&data.bus);
+        let mut definition = EventDefinition::new(data.name.clone(), bus);
+        definition.clips = clips;
+        definition.volume = data.volume;
+        definition.pitch = data.pitch;
+        definition.loop_mode = if data.looping {
+            LoopMode::Loop
+        } else {
+            LoopMode::Once
+        };
+        definition.selection = match data.selection {
+            0 => SelectionMode::Single,
+            2 => SelectionMode::WeightedRandom,
+            _ => SelectionMode::Random,
+        };
+        definition.priority = data.priority.clamp(0, 255) as u8;
+        definition.concurrency = ConcurrencySettings {
+            max_instances: data.max_instances,
+            mode: if data.steal_oldest {
+                ConcurrencyMode::StealOldest
+            } else {
+                ConcurrencyMode::Reject
+            },
+        };
+        if data.spatial {
+            let attenuation = match data.attenuation_model {
+                1 => AttenuationModel::Linear,
+                2 => AttenuationModel::Exponential {
+                    rolloff: data.rolloff,
+                },
+                3 => AttenuationModel::None,
+                _ => AttenuationModel::InverseDistance {
+                    rolloff: data.rolloff,
+                },
+            };
+            definition.spatial = SpatialSettings {
+                enabled: true,
+                config: SpatialConfig {
+                    min_distance: data.min_distance,
+                    max_distance: data.max_distance,
+                    attenuation,
+                    gain: 1.0,
+                },
+            };
+        }
+        definition.fade_in_ms = data.fade_in_ms;
+        definition.fade_out_ms = data.fade_out_ms;
+        definition.volume_randomization = data.volume_randomization;
+        definition.pitch_randomization = data.pitch_randomization;
+
+        match control.register_event(definition) {
+            Ok(id) => godot_print!("Kokoro: registered event '{}' ({id:?})", data.name),
+            Err(err) => godot_error!("Kokoro: failed to register event '{}': {err}", data.name),
+        }
+    }
+}

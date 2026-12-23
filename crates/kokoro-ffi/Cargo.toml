@@ -1,0 +1,21 @@
+[package]
+name = "kokoro-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "C ABI bindings for the Kokoro audio middleware."
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+kokoro-types.workspace = true
+kokoro-engine.workspace = true
+kokoro-assets.workspace = true
+kokoro-spatial.workspace = true
+
+[dev-dependencies]
+hound.workspace = true

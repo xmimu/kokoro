@@ -1,0 +1,10 @@
+[package]
+name = "offline-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kokoro.workspace = true
+hound.workspace = true
