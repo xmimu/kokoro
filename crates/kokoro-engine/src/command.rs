@@ -92,6 +92,7 @@ pub(crate) enum AudioCommand {
         options: PlayOptions,
         stream: Option<StreamHandle>,
         preselected_clip: Option<usize>,
+        scheduled_at: Option<u64>,
     },
     Stop {
         handle: VoiceHandle,
@@ -141,6 +142,14 @@ pub(crate) enum AudioCommand {
         bus: BusId,
         target: BusId,
         gain: f32,
+    },
+    AddVoiceEffect {
+        handle: VoiceHandle,
+        effect: Box<dyn AudioEffect>,
+    },
+    SeekStream {
+        handle: VoiceHandle,
+        stream: StreamHandle,
     },
     SetBusEffectParam {
         bus: BusId,

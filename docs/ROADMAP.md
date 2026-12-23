@@ -14,7 +14,7 @@
 | 版本 | 代号 | 主题 | 状态 |
 | --- | --- | --- | --- |
 | 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（剩余人工听感） |
-| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 进行中（Streaming MVP / RTPC / Send / Snapshot 完成） |
+| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 核心范围完成（本地提交；长时 Streaming 压测/带限重采样/Layered Container 留作后续） |
 | 0.3.0 | Spatial & Music | 高级空间音频 / 交互式音乐 | 未开始 |
 | 0.4.0 | Authoring Data | AudioEvent / AudioBank / 编译管线 | 未开始 |
 | 0.5.0 | Godot Editor Plugin | 编辑器面板 / Profiler / Preview | 未开始 |
@@ -103,11 +103,16 @@
 - 测试：workspace 由 48 增至 61 tests，全部通过。
 - RTPC / Switch / State：`set_rtpc` / `set_switch` / `set_state` 命令与预分配参数槽位表；`RtpcBinding` 驱动 Voice 的 Gain/Pitch/Pan（平滑）；`ClipDefinition` 的 Switch/State 条件用于 Play 时 Clip 选择；Godot 对应 API 与 `AudioEvent` 属性；Demo 演示 RTPC。
 - Send / Return 与 Snapshot：post-fader Send（预分配槽位、5ms 平滑、目标须先于源创建、Solo 传播）；Control 侧快照保存/恢复 Bus 音量/Mute/Solo 与 Send 增益（5ms 平滑）；Godot `set_bus_send` / `save_snapshot` / `apply_snapshot` / `remove_snapshot`；Demo Reverb Return Bus + Send。
-- Streaming（MVP）：增量 `StreamDecoder`（重采样）+ `AssetSource::Streaming`；每个活跃 Streaming Voice 使用后台解码线程 + `rtrb` 环形缓冲 + 预取（2048 帧）/自动循环；控制侧预选 Streaming Clip，`StreamHandle` 经 garbage 队列停止/join 线程；Voice 支持插值/速率/RPC/淡入淡出/欠载静音；Godot `AudioEvent.streaming` 与 Demo Music Streaming。
-- 测试：workspace 增至 76 tests（Decoder 10、Assets 3、Engine 26 等），全部通过。
-- 尚未同步：C ABI 仍只覆盖 0.1 能力。
+- Streaming（MVP + Seek/异步加载/内存预算）：增量 `StreamDecoder`（重采样）+ `AssetSource::Streaming`；每个活跃 Streaming Voice 使用后台解码线程 + `rtrb` 环形缓冲 + 预取（2048 帧）/自动循环；控制侧预选 Streaming Clip，`StreamHandle` 经 garbage 队列停止/join 线程；Voice 支持插值/速率/RTPC/淡入淡出/欠载静音；`seek_voice` 重建从目标帧预填充的 StreamSession；`LoadMode`、异步加载 `AssetLoadHandle` + `poll_asset_load`、内存预算（`set_memory_budget`/`MemoryBudgetExceeded`）；Godot `AudioEvent.streaming`、`seek_voice` 与 Demo Music Streaming。
+- Event 增强：Sequential / Shuffle 选择、Clip Loop Region、Event Cooldown、Switch/State/RTPC 驱动；Godot/AudioEvent/C ABI 同步。
+- Sample-Accurate Scheduler：`schedule_event*`（绝对采样位置、Block 内精确帧启动）、`schedule_event_after*`、`schedule_event_quantized`（Grid/Beat 边界）。
+- 每 Voice 效果链 + 尾音：`add_voice_effect`、`max_effects_per_voice`、`EffectChain::pop` 归还 garbage、`tail_frames` 驱动 Voice 尾音保持；Godot/C ABI 便捷方法。
+- Snapshot 增强：跟踪并恢复通过 `set_bus_effect_param` 设置的效果器参数（`EffectParamState`）。
+- C ABI 同步：效果器/参数/RTPC/State/Switch/Send/Snapshot/Streaming/Seek/异步加载/内存预算/调度/每 Voice 效果与头文件更新。
+- 压力测试扩展：`stress-test --features` 覆盖 0.2 新功能，256/512 Voice 抽检 PASS，RSS +0.0 MB。
+- 测试：workspace 增至 92 tests（Decoder 10、Assets 4、Engine 40、FFI 2 等），全部通过。
 
-待开始：Streaming 完善（Seek / 异步加载回调 / 内存预算 / 长时压测）/ Scheduler / 每 Voice 效果链 / 重采样改进 / 0.2 压测扩展 / Godot Demo 覆盖。
+尚未覆盖（后续硬化）：10 分钟 Streaming 实时压测、Streaming 循环区域、异步 Future/回调风格 API、Layered/Multi-track/Blend Container、Steal 淡出细化、Bus Meter、带限重采样、RTPC 滤波器映射、动态 DSP Graph、交互式音乐（0.3）。
 
 ### 计划范围
 
@@ -155,11 +160,11 @@
 
 ### 0.2.0 验收标准
 
-- Streaming 播放 10 分钟无明显断音，内存占用受预算控制
-- RTPC 实时驱动音量/音高/声像无 Click；Switch/State 切换正确选择 Clip
-- Streaming / RTPC / Snapshot 在压力测试下稳定，512 Voice 基础混音基准不回退
-- Godot Demo 覆盖 Streaming、RTPC、Snapshot 演示
-- 所有公开 API 有 rustdoc，CHANGELOG 更新
+- [ ] Streaming 播放 10 分钟无明显断音，内存占用受预算控制（已完成预算/Seek/循环测试与短时压力抽检；10 分钟实时验收留作长时测试）
+- [x] RTPC 实时驱动音量/音高/声像无 Click；Switch/State 切换正确选择 Clip
+- [x] Streaming / RTPC / Snapshot 在压力测试下稳定（`--features`），512 Voice 基础混音基准不回退（3s 抽检 RTF 8.68× / Load 11.5%，RSS +0.0 MB）
+- [x] Godot Demo 覆盖 Streaming、RTPC、Snapshot 演示
+- [x] 所有公开 API 有 rustdoc（`cargo doc --workspace --no-deps` 通过），CHANGELOG 更新
 
 ---
 

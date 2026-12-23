@@ -6,14 +6,16 @@ use crossbeam_queue::ArrayQueue;
 use kokoro_dsp::AudioEffect;
 use kokoro_mixer::{Mixer, MixerConfig};
 use kokoro_spatial::Listener;
-use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, VoiceHandle, ms_to_frames};
+use kokoro_types::{
+    AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle, ms_to_frames,
+};
 
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::event::{ConcurrencyMode, EventDefinition, LoopMode, SelectionMode};
 use crate::parameters::{
-    RtpcSlot, StateSlot, SwitchSlot, clip_matches, eval_rtpc_bindings, set_rtpc, set_state,
-    set_switch,
+    EventStateSlot, RtpcSlot, StateSlot, SwitchSlot, clip_matches, eval_rtpc_bindings, set_rtpc,
+    set_state, set_switch, shuffle_step,
 };
 use crate::rng::XorShift64;
 use crate::shared::EngineShared;
@@ -50,6 +52,7 @@ pub struct EngineRenderer {
     rtpcs: Vec<RtpcSlot>,
     switches: Vec<SwitchSlot>,
     states: Vec<StateSlot>,
+    event_states: Vec<EventStateSlot>,
     rng: XorShift64,
 }
 
@@ -68,7 +71,7 @@ impl EngineRenderer {
             max_sends_per_bus: config.max_sends_per_bus,
         });
         let voices = (0..config.max_voices)
-            .map(|_| Voice::inactive(audio.sample_rate))
+            .map(|_| Voice::inactive(audio.sample_rate, config.max_effects_per_voice))
             .collect();
         let emitters = (0..config.max_emitters.max(1))
             .map(|_| EmitterSlot::new())
@@ -76,6 +79,7 @@ impl EngineRenderer {
         let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
         let switches = vec![SwitchSlot::default(); config.max_switches];
         let states = vec![StateSlot::default(); config.max_states];
+        let event_states = vec![EventStateSlot::default(); config.max_event_states];
         let pending_capacity = config.max_commands + config.max_voices + 16;
         Self {
             config,
@@ -93,6 +97,7 @@ impl EngineRenderer {
             rtpcs,
             switches,
             states,
+            event_states,
             rng: XorShift64::new(0x6b6f_6b6f_726f_5f01),
         }
     }
@@ -158,9 +163,10 @@ impl EngineRenderer {
 
         flush_garbage(&mut self.pending_garbage, &self.garbage);
         self.process_commands();
+        let block_start = self.shared.sample_position.load(Ordering::Relaxed);
 
         self.mixer.begin_block(frames);
-        self.render_voices(frames);
+        self.render_voices(frames, block_start);
         self.mixer.process(frames, &mut self.output_scratch);
 
         let peak = self.output_scratch.peak_prefix(frames);
@@ -198,7 +204,15 @@ impl EngineRenderer {
                 options,
                 stream,
                 preselected_clip,
-            } => self.handle_play(handle, event, options, stream, preselected_clip),
+                scheduled_at,
+            } => self.handle_play(
+                handle,
+                event,
+                options,
+                stream,
+                preselected_clip,
+                scheduled_at,
+            ),
             AudioCommand::Stop { handle, fade_ms } => {
                 if let Some(index) = self.find_voice(handle) {
                     self.stop_voice(index, fade_ms);
@@ -265,6 +279,25 @@ impl EngineRenderer {
             AudioCommand::SetBusSend { bus, target, gain } => {
                 let _ = self.mixer.set_bus_send(bus, target, gain);
             }
+            AudioCommand::AddVoiceEffect { handle, effect } => {
+                if let Some(index) = self.find_voice(handle) {
+                    if let Err(effect) = self.voices[index].effects.push(effect) {
+                        self.push_garbage(Garbage::Effect(effect));
+                    }
+                } else {
+                    self.push_garbage(Garbage::Effect(effect));
+                }
+            }
+            AudioCommand::SeekStream { handle, stream } => {
+                if let Some(index) = self.find_voice(handle) {
+                    if let Some(old) = self.voices[index].stream.replace(stream) {
+                        self.push_garbage(Garbage::Stream(old));
+                    }
+                    self.voices[index].reset_stream_state();
+                } else {
+                    self.push_garbage(Garbage::Stream(stream));
+                }
+            }
             AudioCommand::SetBusEffectParam {
                 bus,
                 effect,
@@ -300,9 +333,26 @@ impl EngineRenderer {
         options: PlayOptions,
         stream: Option<StreamHandle>,
         preselected_clip: Option<usize>,
+        scheduled_at: Option<u64>,
     ) {
         let event_id = event.id;
         let priority = options.priority.unwrap_or(event.priority);
+        let now = self.shared.sample_position.load(Ordering::Relaxed);
+        let start_sample = scheduled_at.unwrap_or(0);
+        let trigger_time = scheduled_at.unwrap_or(now).max(now);
+        let state_index = self.ensure_event_state(event_id);
+        if event.cooldown_ms > 0.0
+            && let Some(index) = state_index
+        {
+            let cooldown_frames = ms_to_frames(self.audio.sample_rate, event.cooldown_ms) as u64;
+            let state = &self.event_states[index];
+            if state.has_triggered
+                && trigger_time < state.last_trigger_sample.saturating_add(cooldown_frames)
+            {
+                self.reject_play(event, stream);
+                return;
+            }
+        }
 
         if event.concurrency.max_instances > 0 {
             let active = self
@@ -362,8 +412,18 @@ impl EngineRenderer {
             }
             index
         } else {
-            let Some(index) = select_clip(&event, &mut self.rng, &self.switches, &self.states)
-            else {
+            let selected = {
+                let EngineRenderer {
+                    event_states,
+                    rng,
+                    switches,
+                    states,
+                    ..
+                } = self;
+                let selection_state = state_index.map(|index| &mut event_states[index]);
+                select_clip(&event, rng, switches, states, selection_state)
+            };
+            let Some(index) = selected else {
                 self.reject_play(event, stream);
                 return;
             };
@@ -415,6 +475,27 @@ impl EngineRenderer {
         };
         let (rtpc_gain, rtpc_pitch, rtpc_pan) =
             eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs);
+        let (loop_start, loop_end) = if event.loop_mode == LoopMode::Loop {
+            if let Some(buffer) = clip.asset.decoded_buffer() {
+                let total = buffer.frames() as u64;
+                let start = clip.loop_start_frames.min(total);
+                let end = clip.loop_end_frames.unwrap_or(total).min(total);
+                if start < end {
+                    (start, end)
+                } else {
+                    (0, total)
+                }
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        if let Some(index) = state_index {
+            let state = &mut self.event_states[index];
+            state.last_trigger_sample = trigger_time;
+            state.has_triggered = true;
+        }
         let sample_rate = self.audio.sample_rate;
         let clamp_u32 = |value: usize| value.min(u32::MAX as usize) as u32;
         let init = VoiceInit {
@@ -436,11 +517,33 @@ impl EngineRenderer {
             fade_in_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_in_ms)),
             default_fade_out_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_out_ms)),
             sample_rate,
+            loop_start,
+            loop_end,
+            start_sample,
             stream,
             event,
         };
         self.voices[slot].activate(init);
         self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ensure_event_state(&mut self, event_id: EventId) -> Option<usize> {
+        if let Some(index) = self
+            .event_states
+            .iter()
+            .position(|state| state.active && state.event_id == event_id)
+        {
+            return Some(index);
+        }
+        let index = self.event_states.iter().position(|state| !state.active)?;
+        let state = &mut self.event_states[index];
+        state.active = true;
+        state.event_id = event_id;
+        state.sequence = 0;
+        state.shuffle_offset = 0;
+        state.last_trigger_sample = 0;
+        state.has_triggered = false;
+        Some(index)
     }
 
     fn reject_play(&mut self, event: Arc<EventDefinition>, stream: Option<StreamHandle>) {
@@ -464,6 +567,13 @@ impl EngineRenderer {
         }
         if let Some(event) = event {
             self.push_garbage(Garbage::Event(event));
+        }
+        loop {
+            let effect = self.voices[index].effects.pop();
+            match effect {
+                Some(effect) => self.push_garbage(Garbage::Effect(effect)),
+                None => break,
+            }
         }
         if stolen {
             self.shared.stolen_voices.fetch_add(1, Ordering::Relaxed);
@@ -516,7 +626,7 @@ impl EngineRenderer {
         }
     }
 
-    fn render_voices(&mut self, frames: usize) {
+    fn render_voices(&mut self, frames: usize, block_start: u64) {
         let Self {
             voices,
             voice_scratch,
@@ -543,6 +653,7 @@ impl EngineRenderer {
                 listener,
                 emitters,
                 rtpcs,
+                block_start,
                 voice_scratch,
             );
             let bus = voice.bus;
@@ -554,6 +665,9 @@ impl EngineRenderer {
                 }
                 if let Some(event) = voice.event.take() {
                     queue_garbage(pending_garbage, garbage, Garbage::Event(event));
+                }
+                while let Some(effect) = voice.effects.pop() {
+                    queue_garbage(pending_garbage, garbage, Garbage::Effect(effect));
                 }
                 shared.completed_voices.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -576,6 +690,7 @@ fn select_clip(
     rng: &mut XorShift64,
     switches: &[SwitchSlot],
     states: &[StateSlot],
+    selection_state: Option<&mut EventStateSlot>,
 ) -> Option<usize> {
     let clips = &event.clips;
     if clips.is_empty() {
@@ -631,6 +746,56 @@ fn select_clip(
             clips
                 .iter()
                 .rposition(|clip| clip_matches(clip, switches, states))
+        }
+        SelectionMode::Sequential => {
+            let count = clips
+                .iter()
+                .filter(|clip| clip_matches(clip, switches, states))
+                .count();
+            if count == 0 {
+                return None;
+            }
+            let target = if let Some(state) = selection_state {
+                let target = (state.sequence as usize) % count;
+                state.sequence = state.sequence.wrapping_add(1);
+                target
+            } else {
+                0
+            };
+            clips
+                .iter()
+                .enumerate()
+                .filter(|(_, clip)| clip_matches(clip, switches, states))
+                .nth(target)
+                .map(|(index, _)| index)
+        }
+        SelectionMode::Shuffle => {
+            let count = clips
+                .iter()
+                .filter(|clip| clip_matches(clip, switches, states))
+                .count();
+            if count == 0 {
+                return None;
+            }
+            let target = if let Some(state) = selection_state {
+                if state.sequence % count as u64 == 0 {
+                    state.shuffle_offset = rng.next_bounded(count) as u64;
+                }
+                let step = shuffle_step(count, event.id.0);
+                let position = (state.shuffle_offset as usize
+                    + (state.sequence as usize % count) * step)
+                    % count;
+                state.sequence = state.sequence.wrapping_add(1);
+                position
+            } else {
+                rng.next_bounded(count)
+            };
+            clips
+                .iter()
+                .enumerate()
+                .filter(|(_, clip)| clip_matches(clip, switches, states))
+                .nth(target)
+                .map(|(index, _)| index)
         }
     }
 }

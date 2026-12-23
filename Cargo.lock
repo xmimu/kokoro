@@ -442,6 +442,7 @@ version = "0.1.0"
 dependencies = [
  "hound",
  "kokoro-assets",
+ "kokoro-dsp",
  "kokoro-engine",
  "kokoro-spatial",
  "kokoro-types",

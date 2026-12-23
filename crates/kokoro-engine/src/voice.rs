@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kokoro_assets::AssetSource;
-use kokoro_dsp::SmoothedValue;
+use kokoro_dsp::{EffectChain, SmoothedValue};
 use kokoro_spatial::{Listener, SpatialConfig, spatialize};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 
@@ -56,6 +56,9 @@ pub(crate) struct VoiceInit {
     pub(crate) fade_in_frames: u32,
     pub(crate) default_fade_out_frames: u32,
     pub(crate) sample_rate: u32,
+    pub(crate) loop_start: u64,
+    pub(crate) loop_end: u64,
+    pub(crate) start_sample: u64,
     pub(crate) stream: Option<StreamHandle>,
 }
 
@@ -89,6 +92,11 @@ pub(crate) struct Voice {
     pub(crate) fade_out_frames: u32,
     pub(crate) fade_out_remaining: u32,
     pub(crate) default_fade_out_frames: u32,
+    pub(crate) loop_start: u64,
+    pub(crate) loop_end: u64,
+    pub(crate) start_sample: u64,
+    pub(crate) tail_remaining: u32,
+    pub(crate) effects: EffectChain,
     pub(crate) stream: Option<StreamHandle>,
     pub(crate) stream_cur: [f32; 2],
     pub(crate) stream_next: [f32; 2],
@@ -99,7 +107,7 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    pub(crate) fn inactive(sample_rate: u32) -> Self {
+    pub(crate) fn inactive(sample_rate: u32, max_effects: usize) -> Self {
         Self {
             active: false,
             handle: VoiceHandle(0),
@@ -129,6 +137,11 @@ impl Voice {
             fade_out_frames: 0,
             fade_out_remaining: 0,
             default_fade_out_frames: 0,
+            loop_start: 0,
+            loop_end: 0,
+            start_sample: 0,
+            tail_remaining: 0,
+            effects: EffectChain::new(max_effects),
             stream: None,
             stream_cur: [0.0, 0.0],
             stream_next: [0.0, 0.0],
@@ -169,9 +182,18 @@ impl Voice {
         self.fade_out_frames = 0;
         self.fade_out_remaining = 0;
         self.default_fade_out_frames = init.default_fade_out_frames;
+        self.loop_start = init.loop_start;
+        self.loop_end = init.loop_end;
+        self.start_sample = init.start_sample;
+        self.tail_remaining = 0;
+        self.effects.reset();
         self.stream = init.stream;
-        self.stream_cur = [0.0, 0.0];
-        self.stream_next = [0.0, 0.0];
+        self.reset_stream_state();
+    }
+
+    pub(crate) fn reset_stream_state(&mut self) {
+        self.stream_cur = [0.0; 2];
+        self.stream_next = [0.0; 2];
         self.stream_frac = 0.0;
         self.stream_has_cur = false;
         self.stream_has_next = false;
@@ -236,6 +258,7 @@ struct FrameParams {
 /// Returns `true` when the voice finished (naturally or because its fade-out
 /// completed). The rendered samples are still present in `out` up to the point
 /// where the voice stopped and must be mixed before deactivating the voice.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_voice(
     voice: &mut Voice,
     frames: usize,
@@ -243,6 +266,7 @@ pub(crate) fn render_voice(
     listener: &Listener,
     emitters: &[EmitterSlot],
     rtpcs: &[RtpcSlot],
+    block_start: u64,
     out: &mut AudioBuffer,
 ) -> bool {
     let frames = frames.min(audio.max_block_size).min(out.frames());
@@ -296,11 +320,46 @@ pub(crate) fn render_voice(
         voice.rtpc_pan.set_target(pan);
     }
 
-    match &asset.source {
-        AssetSource::Decoded(buffer) => {
-            render_decoded(voice, buffer, frames, stereo_out, has_rtpc, out)
+    let start_frame = if voice.start_sample > block_start {
+        (voice.start_sample - block_start).min(frames as u64) as usize
+    } else {
+        0
+    };
+    if start_frame >= frames {
+        return false;
+    }
+
+    let source_finished = match &asset.source {
+        AssetSource::Decoded(buffer) => render_decoded(
+            voice,
+            buffer,
+            frames,
+            start_frame,
+            stereo_out,
+            has_rtpc,
+            out,
+        ),
+        AssetSource::Streaming(_) => {
+            render_streaming(voice, frames, start_frame, stereo_out, has_rtpc, out)
         }
-        AssetSource::Streaming(_) => render_streaming(voice, frames, stereo_out, has_rtpc, out),
+    };
+    let tail_frames = voice.effects.tail_frames() as u32;
+    voice.effects.process(out, frames);
+    if !source_finished {
+        return false;
+    }
+    if tail_frames == 0 {
+        return true;
+    }
+    if voice.tail_remaining == 0 {
+        voice.tail_remaining = tail_frames;
+    }
+    if voice.tail_remaining > frames as u32 {
+        voice.tail_remaining -= frames as u32;
+        false
+    } else {
+        voice.tail_remaining = 0;
+        true
     }
 }
 
@@ -308,6 +367,7 @@ fn render_decoded(
     voice: &mut Voice,
     buffer: &AudioBuffer,
     frames: usize,
+    start_frame: usize,
     stereo_out: bool,
     has_rtpc: bool,
     out: &mut AudioBuffer,
@@ -326,17 +386,28 @@ fn render_decoded(
     let src_frames_f = src_frames as f64;
     let mut finished = false;
 
-    for frame in 0..frames {
+    let loop_start_f = voice.loop_start as f64;
+    let loop_end_f = if voice.loop_end > voice.loop_start {
+        (voice.loop_end as f64).min(src_frames_f)
+    } else {
+        src_frames_f
+    };
+    for frame in start_frame..frames {
         if voice.cursor < 0.0 {
             voice.cursor = 0.0;
         }
         if voice.cursor >= src_frames_f {
             if voice.looping {
-                voice.cursor %= src_frames_f;
+                voice.cursor = loop_start_f
+                    + (voice.cursor - loop_start_f) % (loop_end_f - loop_start_f).max(1.0);
             } else {
                 finished = true;
                 break;
             }
+        }
+        if voice.looping && voice.cursor >= loop_end_f {
+            let span = (loop_end_f - loop_start_f).max(1.0);
+            voice.cursor = loop_start_f + (voice.cursor - loop_start_f) % span;
         }
         let i0 = voice.cursor.floor() as usize;
         if i0 >= src_frames {
@@ -393,6 +464,7 @@ fn stream_finished(voice: &Voice) -> bool {
 fn render_streaming(
     voice: &mut Voice,
     frames: usize,
+    start_frame: usize,
     stereo_out: bool,
     has_rtpc: bool,
     out: &mut AudioBuffer,
@@ -402,7 +474,7 @@ fn render_streaming(
     }
     let mut finished = false;
 
-    for frame in 0..frames {
+    for frame in start_frame..frames {
         if voice.stopping && voice.fade_out_remaining == 0 {
             finished = true;
             break;

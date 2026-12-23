@@ -1,3 +1,5 @@
+use kokoro_types::EventId;
+
 use crate::event::{ClipDefinition, RtpcBinding, RtpcTarget};
 
 const SHORT_NAME_MAX: usize = 32;
@@ -26,6 +28,29 @@ impl ShortName {
 
     pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EventStateSlot {
+    pub(crate) active: bool,
+    pub(crate) event_id: EventId,
+    pub(crate) sequence: u64,
+    pub(crate) shuffle_offset: u64,
+    pub(crate) last_trigger_sample: u64,
+    pub(crate) has_triggered: bool,
+}
+
+impl Default for EventStateSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            event_id: EventId(0),
+            sequence: 0,
+            shuffle_offset: 0,
+            last_trigger_sample: 0,
+            has_triggered: false,
+        }
     }
 }
 
@@ -160,4 +185,30 @@ pub(crate) fn clip_matches(
     }) && clip.state_requirements.iter().all(|requirement| {
         state_value(states, &requirement.group) == Some(requirement.state.as_str())
     })
+}
+
+/// Returns a deterministic step coprime to `count` derived from `seed`.
+pub(crate) fn shuffle_step(count: usize, seed: u64) -> usize {
+    if count <= 1 {
+        return 1;
+    }
+    let mut step = ((seed as usize) % count).max(1);
+    loop {
+        if step < count && gcd(step, count) == 1 {
+            return step;
+        }
+        step += 1;
+        if step >= count {
+            step = 1;
+        }
+    }
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
 }

@@ -31,15 +31,16 @@ mod voice;
 
 pub use command::PlayOptions;
 pub use config::{EngineConfig, default_engine_config};
-pub use control::EngineControl;
+pub use control::{AssetLoadHandle, EngineControl};
 pub use error::EngineError;
 pub use event::{
     ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RtpcBinding,
     RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
 };
+pub use kokoro_assets::LoadMode;
 pub use renderer::EngineRenderer;
 pub use shared::EngineStats;
-pub use snapshot::{BusSendState, BusState, Snapshot};
+pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 
 use std::sync::Arc;
 

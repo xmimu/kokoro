@@ -1,9 +1,9 @@
 # Kokoro 开发进度（Progress Snapshot）
 
 > **快照时间**：2026-12-23  
-> **当前版本**：`0.1.0` 基线完成；`0.2.0` 开发中（已完成：DSP 扩展、RTPC / State / Switch、Send / Return / Snapshot、Streaming MVP）  
-> **代码规模**：49 个 Rust 源文件，约 14,500 行（含测试与示例）  
-> **自动化测试**：`76 passed / 0 failed`（`cargo test --workspace`）
+> **当前版本**：`0.1.0` 基线完成；`0.2.0` 核心范围完成（已完成：DSP 扩展、RTPC / State / Switch、Send / Return / Snapshot、Streaming + Seek / 异步加载 / 内存预算、Event 增强、Sample-Accurate 调度、每 Voice 效果链、C ABI 同步）  
+> **代码规模**：50 个 Rust 源文件，约 17,400 行（含测试与示例）  
+> **自动化测试**：`92 passed / 0 failed`（`cargo test --workspace`）
 
 ---
 
@@ -16,13 +16,13 @@
 - 1 个 Godot 4.5+ Demo 工程与 GDExtension 构建脚本（已在 Godot 4.7.2 实测）
 - 4 个测试音频 fixture（WAV / OGG / FLAC / 立体声 WAV）
 - 完整的文档体系（README + 7 篇 docs + CHANGELOG）
-- 48 个自动化测试，覆盖 DSP、解码、资源、Mixer、引擎线程模型、空间音频、FFI、压力测试工具
+- 48 个自动化测试（0.1 基线）；0.2 完成后增至 92 个，覆盖 DSP、解码、资源、Mixer、引擎线程模型、空间音频、FFI、Streaming/Async、调度与压力测试工具
 
 ### 本轮实测命令与结果
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 通过：76 passed，0 failed |
+| `cargo test --workspace` | 通过：92 passed，0 failed |
 | `cargo check --workspace --all-targets` | 通过，无 warning / error |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，0 warning |
 | `cargo run -p offline-render -- /tmp/kokoro_offline.wav` | 成功：加载 44.1 kHz WAV → 重采样 48 kHz；渲染 240,000 帧（5.0 s）；输出 WAV 峰值 0.950（Limiter 生效）；`peak_voices=5`、`total_plays=15`、`dropped_commands=0` |
@@ -36,7 +36,7 @@
 | `cargo run --release -p stress-test -- --mode matrix --markdown` | 通过：Voice × Block × 采样率 48 组全部 PASS；最紧 512 Voice / 192 kHz / Block 64：平均 121.1 µs、p99 143.1 µs、预算 333.3 µs、Load 36.3%、RTF 2.75× |
 | `cargo run --release -p stress-test -- --mode churn ... --seconds 60` | 通过：180,000 次播放/停止，RTF 43.07×，`dropped_commands=0`，RSS +0.1 MB，结束后 `active_voices=0` |
 | `cargo run --release -p stress-test -- --mode long --minutes 10` | 通过：600 秒音频/112,500 Block，RTF 21.70×，598 次 Voice 替换，RSS 7.0→7.2 MB（+0.2 MB），前后半段均值 +0.0 MB |
-| `cargo run --release -p stress-test -- --mode steady ... --spatial / --effects` | 通过：256 Voice 抽检，RTF 19.37× / 21.30×，Load 5.2% / 4.7% |
+| `cargo run --release -p stress-test -- --mode steady ... --features` | 通过：256/512 Voice 抽检，512 Voice 3s Load 11.5%（含 Compressor/Reverb/Chorus + Send + RTPC/Switch/State/Snapshot），RTF 8.68×，RSS +0.0 MB |
 | Godot `--export-pack "macOS"` | 成功：PCK 包含原始 `audio/*.wav`（`importer="keep"`），不再只有导入 `.sample` |
 | Godot `--export-release "macOS" /tmp/kokoro_export/KokoroDemo.app` | 成功：生成完整 `.app`（约 166 MB），包含 `Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib` |
 | 导出应用 `--headless -- --smoke-test` | 成功：`[SMOKE] RESULT: PASS`（44100 Hz） |
@@ -94,15 +94,15 @@
 | `kokoro-types` | 4 | Planar 布局、交错化、混音、ms↔frames、配置校验 |
 | `kokoro-dsp` | 17 | 平滑 ramp、Gain 平滑、Pan 硬左、Biquad 频响、Delay 回声、Limiter 限幅、Compressor 压缩/静音/makeup、Reverb 干声/尾音/reset、Chorus 干声/延迟/无 NaN |
 | `kokoro-decoder` | 10 | 内存/文件 WAV、重采样、OGG/FLAC fixture、增量 StreamDecoder 分块/重采样/与离线一致性 |
-| `kokoro-assets` | 3 | 加载重采样、名称映射与卸载、Streaming 资产注册 |
+| `kokoro-assets` | 4 | 加载重采样、名称映射与卸载、Streaming 资产注册、内存预算 |
 | `kokoro-spatial` | 5 | 右方向、声像、behind、衰减模型、Doppler |
 | `kokoro-mixer` | 4 | 子 Bus 路由、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
-| `kokoro-engine` | 26 | 正弦播放/零点、音量叠加、随机选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销、运行时效果器参数、RTPC、Switch/State、Send/Return、Snapshot、Streaming 播放/循环/停止/条件选择/文件流 |
+| `kokoro-engine` | 40 | 正弦播放/零点、音量叠加、随机/加权/Sequential/Shuffle 选 Clip、并发/抢占、暂停/淡出、空间/移动 Emitter、效果链、Planar/Interleaved 一致、确定性、资产管线、边播边注销、运行时效果器参数、RTPC、Switch/State、Send/Return、Snapshot（含效果参数）、Streaming 播放/循环/停止/条件选择/文件流/Seek、Cooldown、Loop Region、Sample-Accurate 调度、异步加载、内存预算、每 Voice 效果与尾音 |
 | `kokoro-backend` | 1 | 离线渲染 + WAV 往返 + `render_offline_to_wav` |
-| `kokoro-ffi` | 1 | `KokoroEngine` C ABI 端到端离线播放与统计 |
+| `kokoro-ffi` | 2 | `KokoroEngine` C ABI 端到端离线播放/统计；0.2 效果器/参数/RTPC/Send/Snapshot/Streaming/Async/调度/Voice Effect |
 | `kokoro` doctest | 1 | 门面 crate 文档示例编译 |
 | `stress-test` 单元测试 | 4 | TimingStats 分位数/均值/极值、CLI 解析与默认值校验 |
-| **合计** | **76** | 全部通过 |
+| **合计** | **92** | 全部通过 |
 
 ---
 
@@ -200,22 +200,47 @@
   - Voice 渲染支持 Streaming 逐帧插值、播放速率/RTPC Pitch、音量/RTPC Gain/Pan、空间化、淡入淡出与欠载静音重试；所有关键路径音频线程零分配。
 - Godot：`AudioEvent.streaming` 导出属性；`AudioManager` 在 streaming 模式下调用 `load_asset_bytes_streaming`；Demo Music 事件启用 Streaming 并通过 headless smoke。
 - 测试：`cargo test --workspace` 76 passed（Decoder 10、Assets 3、Engine 26 等）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- 尚未支持：Seek、异步加载回调/Future、内存预算策略、长时间 Streaming 压测、C ABI Streaming 接口。
+- 该阶段当时尚未支持 Seek、异步加载回调/Future、内存预算策略、长时间 Streaming 压测、C ABI Streaming 接口；这些已在第五阶段补齐（Seek/异步轮询/内存预算/C ABI）。
 
-仍需同步/待开始：
+### 第五阶段：0.2 完善（Event / 调度 / 每 Voice 效果 / 异步加载 / C ABI）
 
-- C ABI 尚未暴露效果器添加/参数命令、RTPC/State/Switch、Send、Snapshot 与 Streaming 接口。
-- Scheduler / 交互式音乐、每 Voice 效果链、重采样升级、0.2 压测扩展。
+已完成（本地提交）：
+
+- **Streaming 完善**：
+  - `EngineControl::seek_voice(handle, seconds)`：为 Streaming Voice 创建从目标帧预填充的新 `StreamSession`，通过 `AudioCommand::SeekStream` 替换 `StreamHandle` 并重置插值；旧 Stream 经 garbage 停止/join；控制侧维护 `VoiceHandle -> VoiceStream` 映射，Stream 结束自动清理。
+  - `LoadMode::{DecompressOnLoad, Streaming}` 与 `load_asset_file_with_mode` / `load_asset_bytes_with_mode`（资产 + 引擎层）。
+  - 异步加载：`load_asset_file_async` / `load_asset_bytes_async` 返回 `AssetLoadHandle`；后台 `kokoro-asset-load` 线程解码/重采样，`poll_asset_load` 在控制侧注册并返回 `AssetId`；支持错误传播。
+  - 内存预算：`set_memory_budget` / `memory_usage_bytes`（资产 + 引擎层）；`AssetError::MemoryBudgetExceeded`；计数解码 PCM + Streaming 编码字节，`unload` 扣减。
+- **Event 增强**：
+  - `SelectionMode::Sequential`（按合格 Clip 顺序循环）与 `SelectionMode::Shuffle`（随机起点 + 互质步长仿射置换，每轮覆盖全部合格 Clip）；控制侧 Streaming 预选同步支持。
+  - `ClipDefinition::with_loop_region(start_frames, end_frames)` 与 Voice 解码播放回绕（Streaming 暂按整段素材循环）。
+  - `EventDefinition::with_cooldown_ms`（`EventStateSlot` 记录最近触发采样，冷却内拒绝并计入 `rejected_plays`）。
+  - Godot `AudioEvent` 同步支持 `cooldown_ms`、`clip_loop_start_frames`、`clip_loop_end_frames` 与 selection_mode 3/4。
+- **Sample-Accurate 调度**：`schedule_event` / `schedule_event_with` / `schedule_event_id`（绝对采样位置，Block 内前段静音、精确帧启动）；`schedule_event_after` / `_with` 相对延迟；`schedule_event_quantized` 下一 Grid/Beat/Bar 边界；Godot/C ABI 同步。
+- **每 Voice 效果链与尾音**：
+  - `Voice` 预分配 `EffectChain::new(max_effects_per_voice)`（默认 4）；`EngineControl::add_voice_effect` 控制线程 `prepare` 后插入；效果链在 Voice 渲染输出后处理。
+  - `Delay` / `Chorus` / `Reverb` 的 `tail_frames` 驱动 Voice 尾音保持（`tail_remaining`）；Voice 结束/抢占/拒绝时通过 `EffectChain::pop` 逐个归还 garbage，避免音频线程 drop；Voice 重用前重置，测试验证效果不泄漏。
+  - Godot 便捷方法 `add_voice_{gain,lowpass,highpass,delay,limiter,compressor,reverb,chorus}_effect`；C ABI 同步。
+- **Snapshot 增强**：记录通过 `set_bus_effect_param` 设置过的 Bus 效果器参数（`EffectParamState`），`apply_snapshot` 恢复；新增回归测试。
+- **C ABI 同步**：扩展 `KokoroEngineConfig`、`KokoroEventDesc`、`KokoroRtpcBinding`；新增效果器添加/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载轮询、内存预算、调度与每 Voice 效果函数；FFI 测试覆盖扩展路径。
+- **压力测试扩展**：`stress-test --features` 加入 Compressor/Reverb/Chorus、Send/Return、RTPC 绑定与运行时 RTPC/Switch/State/Send/Snapshot 更新；256/512 Voice 抽检 PASS，RSS 无增长。
+- 测试：`cargo test --workspace` 92 passed（Engine 40、Decoder 10、Assets 4、FFI 2 等）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+仍需后续（不阻塞 0.2 核心完成）：
+
+- Streaming 长时（10 分钟）实时压力验收与 Streaming 循环区域；异步 Future/回调风格 API。
+- Event Instance 解耦：Layered / Multi-track / Blend Container；Steal 淡出细化。
+- Backend: 设备切换错误处理、真实设备 CPAL 复测与 Bus Meter；动态 Bus 删除/重建。
+- DSP：带限/多相重采样；动态 DSP Graph；RTPC 滤波器映射。
+- 交互式音乐 / Beat/Bar 段落切换属于 0.3 范围。
 
 ## 7. 下一步（建议顺序）
 
 1. 完成人工听感确认（可选）。
-2. 继续 0.2：
-   - Streaming 完善：Seek、异步加载回调/Future、内存预算、长时压力测试
-   - Scheduler / 交互式音乐
-   - 每 Voice 效果链、改进重采样
-   - C ABI 同步效果器/参数/RTPC/Send/Snapshot/Streaming 接口
-   - 0.2 压测扩展与 Godot Demo 演示
+2. 0.2 收尾（可选硬化）：
+   - Streaming 10 分钟实时压测与 Streaming 循环区域
+   - Layered / Multi-track / Blend Container、Bus Meter、带限重采样
+   - 交互式音乐 / Beat/Bar 段落切换（按路线图进入 0.3）
 3. 0.4/0.5：Bank 编译与 Godot Editor 插件。
 
 ## 8. 维护约定

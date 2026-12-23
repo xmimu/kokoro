@@ -14,6 +14,10 @@ pub enum SelectionMode {
     Random,
     /// Choose a clip randomly with probability proportional to `weight`.
     WeightedRandom,
+    /// Play clips in order, cycling back to the first permanently eligible clip.
+    Sequential,
+    /// Traverse eligible clips in an affine permutation with a new random offset each cycle.
+    Shuffle,
 }
 
 /// Loop behavior of an event.
@@ -172,6 +176,10 @@ pub struct ClipDefinition {
     pub switch_requirements: Vec<SwitchRequirement>,
     /// State conditions that must all match at play time for this clip to be eligible.
     pub state_requirements: Vec<StateRequirement>,
+    /// Loop start in asset frames (applies only when the event is looping).
+    pub loop_start_frames: u64,
+    /// Optional loop end in asset frames; `None` loops to the asset end.
+    pub loop_end_frames: Option<u64>,
 }
 
 impl ClipDefinition {
@@ -184,6 +192,8 @@ impl ClipDefinition {
             pitch: 1.0,
             switch_requirements: Vec::new(),
             state_requirements: Vec::new(),
+            loop_start_frames: 0,
+            loop_end_frames: None,
         }
     }
 
@@ -216,6 +226,13 @@ impl ClipDefinition {
     pub fn with_state(mut self, group: impl Into<String>, state: impl Into<String>) -> Self {
         self.state_requirements
             .push(StateRequirement::new(group, state));
+        self
+    }
+
+    /// Sets a loop region in asset frames (end `None` means asset end).
+    pub fn with_loop_region(mut self, start_frames: u64, end_frames: Option<u64>) -> Self {
+        self.loop_start_frames = start_frames;
+        self.loop_end_frames = end_frames;
         self
     }
 }
@@ -260,6 +277,8 @@ pub struct EventDefinition {
     pub volume_randomization: f32,
     /// Random pitch variation in semitones, uniform in `[-r, +r]`.
     pub pitch_randomization: f32,
+    /// Minimum time between accepted plays of this event in milliseconds (`0` = no cooldown).
+    pub cooldown_ms: f32,
 }
 
 impl EventDefinition {
@@ -282,6 +301,7 @@ impl EventDefinition {
             fade_out_ms: 5.0,
             volume_randomization: 0.0,
             pitch_randomization: 0.0,
+            cooldown_ms: 0.0,
         }
     }
 
@@ -378,6 +398,12 @@ impl EventDefinition {
     /// Sets the target bus.
     pub fn with_bus(mut self, bus: BusId) -> Self {
         self.bus = bus;
+        self
+    }
+
+    /// Sets the minimum time between accepted plays in milliseconds.
+    pub fn with_cooldown_ms(mut self, cooldown_ms: f32) -> Self {
+        self.cooldown_ms = cooldown_ms;
         self
     }
 }

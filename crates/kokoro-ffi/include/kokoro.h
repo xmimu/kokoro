@@ -28,6 +28,9 @@ extern "C" {
 #define KOKORO_ERR_PANIC (-4)
 #define KOKORO_ERR_INVALID (-5)
 
+/* Asynchronous asset load is still pending. */
+#define KOKORO_LOAD_PENDING 1
+
 #define KOKORO_MASTER_BUS 0
 
 typedef struct KokoroEngine KokoroEngine;
@@ -40,7 +43,21 @@ typedef struct KokoroEngineConfig {
     uint32_t max_buses;       /* Maximum mixer buses including master. */
     uint32_t max_emitters;    /* Maximum spatial emitters. */
     uint32_t max_commands;    /* Command queue capacity. */
+    uint32_t max_sends_per_bus; /* Maximum send routes per bus. */
+    uint32_t max_rtpcs;       /* Maximum global RTPC slots. */
+    uint32_t max_switches;    /* Maximum global switch slots. */
+    uint32_t max_states;      /* Maximum global state slots. */
+    uint32_t max_event_states;/* Maximum per-event runtime states. */
 } KokoroEngineConfig;
+
+typedef struct KokoroRtpcBinding {
+    const char* parameter;    /* RTPC name, UTF-8. */
+    uint32_t target;          /* 0 = gain, 1 = pitch, 2 = pan. */
+    float input_min;
+    float input_max;
+    float output_min;
+    float output_max;
+} KokoroRtpcBinding;
 
 typedef struct KokoroEventDesc {
     const char* name;          /* Null-terminated UTF-8 event name. */
@@ -62,6 +79,15 @@ typedef struct KokoroEventDesc {
     float fade_out_ms;         /* Default fade-out time in ms. */
     float volume_randomization;/* Volume randomization in [0, 1]. */
     float pitch_randomization; /* Pitch randomization in semitones. */
+    float cooldown_ms;         /* Minimum time between accepted plays. */
+    const uint64_t* clip_loop_starts; /* Optional per-clip loop starts. */
+    const uint64_t* clip_loop_ends;   /* Optional per-clip loop ends (0 = end). */
+    uint32_t rtpc_binding_count;
+    const KokoroRtpcBinding* rtpc_bindings;
+    const char* const* clip_switch_groups; /* Optional per-clip switch groups. */
+    const char* const* clip_switch_values; /* Optional per-clip switch values. */
+    const char* const* clip_state_groups;  /* Optional per-clip state groups. */
+    const char* const* clip_state_values;  /* Optional per-clip state values. */
 } KokoroEventDesc;
 
 typedef struct KokoroStats {
@@ -127,6 +153,74 @@ int kokoro_engine_set_listener(KokoroEngine* engine,
                                float px, float py, float pz,
                                float fx, float fy, float fz,
                                float ux, float uy, float uz);
+
+int kokoro_engine_add_gain_effect(KokoroEngine* engine, uint32_t bus_id, float gain);
+int kokoro_engine_add_lowpass_effect(KokoroEngine* engine, uint32_t bus_id, float frequency, float q);
+int kokoro_engine_add_highpass_effect(KokoroEngine* engine, uint32_t bus_id, float frequency, float q);
+int kokoro_engine_add_delay_effect(KokoroEngine* engine, uint32_t bus_id, float delay_ms, float feedback, float mix);
+int kokoro_engine_add_limiter_effect(KokoroEngine* engine, uint32_t bus_id, float threshold);
+int kokoro_engine_add_compressor_effect(KokoroEngine* engine, uint32_t bus_id,
+                                        float threshold_db, float ratio,
+                                        float attack_ms, float release_ms);
+int kokoro_engine_add_reverb_effect(KokoroEngine* engine, uint32_t bus_id,
+                                    float room_size, float damping, float wet,
+                                    float dry, float width);
+int kokoro_engine_add_chorus_effect(KokoroEngine* engine, uint32_t bus_id,
+                                    float rate_hz, float depth_ms, float delay_ms,
+                                    float mix);
+int kokoro_engine_set_bus_effect_param(KokoroEngine* engine, uint32_t bus_id,
+                                       const char* effect_name, const char* param_name,
+                                       float value);
+
+int kokoro_engine_set_rtpc(KokoroEngine* engine, const char* name, float value);
+int kokoro_engine_set_switch(KokoroEngine* engine, const char* group, const char* switch_value);
+int kokoro_engine_set_state(KokoroEngine* engine, const char* group, const char* state_name);
+
+int kokoro_engine_set_bus_send(KokoroEngine* engine, uint32_t source_bus,
+                               uint32_t target_bus, float gain);
+int kokoro_engine_save_snapshot(KokoroEngine* engine, const char* name);
+int kokoro_engine_apply_snapshot(KokoroEngine* engine, const char* name);
+int kokoro_engine_remove_snapshot(KokoroEngine* engine, const char* name);
+
+uint64_t kokoro_engine_schedule_event(KokoroEngine* engine, const char* name,
+                                      uint64_t at_sample);
+int kokoro_engine_seek_voice(KokoroEngine* engine, uint64_t voice, float position_seconds);
+
+int kokoro_engine_add_voice_gain_effect(KokoroEngine* engine, uint64_t voice, float gain);
+int kokoro_engine_add_voice_lowpass_effect(KokoroEngine* engine, uint64_t voice,
+                                           float frequency, float q);
+int kokoro_engine_add_voice_highpass_effect(KokoroEngine* engine, uint64_t voice,
+                                            float frequency, float q);
+int kokoro_engine_add_voice_delay_effect(KokoroEngine* engine, uint64_t voice,
+                                         float delay_ms, float feedback, float mix);
+int kokoro_engine_add_voice_limiter_effect(KokoroEngine* engine, uint64_t voice,
+                                           float threshold);
+int kokoro_engine_add_voice_compressor_effect(KokoroEngine* engine, uint64_t voice,
+                                              float threshold_db, float ratio,
+                                              float attack_ms, float release_ms);
+int kokoro_engine_add_voice_reverb_effect(KokoroEngine* engine, uint64_t voice,
+                                          float room_size, float damping, float wet,
+                                          float dry, float width);
+int kokoro_engine_add_voice_chorus_effect(KokoroEngine* engine, uint64_t voice,
+                                          float rate_hz, float depth_ms, float delay_ms,
+                                          float mix);
+
+int kokoro_engine_load_asset_file_streaming(KokoroEngine* engine, const char* path,
+                                            uint64_t* out_asset_id);
+int kokoro_engine_load_asset_bytes_streaming(KokoroEngine* engine, const char* key,
+                                             const uint8_t* data, size_t len,
+                                             const char* extension,
+                                             uint64_t* out_asset_id);
+
+uint64_t kokoro_engine_load_asset_file_async(KokoroEngine* engine, const char* path);
+uint64_t kokoro_engine_load_asset_bytes_async(KokoroEngine* engine, const char* key,
+                                              const uint8_t* data, size_t len,
+                                              const char* extension);
+int kokoro_engine_poll_asset_load(KokoroEngine* engine, uint64_t handle,
+                                  uint64_t* out_asset_id);
+
+void kokoro_engine_set_memory_budget(KokoroEngine* engine, int64_t budget_bytes);
+uint64_t kokoro_engine_memory_usage_bytes(KokoroEngine* engine);
 
 /* Renders `frames` frames of interleaved f32 PCM (frames * channels samples). */
 int kokoro_engine_render_interleaved(KokoroEngine* engine, float* out,

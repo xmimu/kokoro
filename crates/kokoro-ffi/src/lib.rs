@@ -15,9 +15,10 @@ use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, EngineConfig, EngineControl, EngineRenderer, EventDefinition,
-    LoopMode, PlayOptions, SelectionMode, create_engine,
+    LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, create_engine,
 };
 use kokoro_spatial::{AttenuationModel, Listener, SpatialConfig};
 use kokoro_types::{AudioConfig, BusId, EmitterId, VoiceHandle};
@@ -34,6 +35,8 @@ pub const KOKORO_ERR_ENGINE: i32 = -3;
 pub const KOKORO_ERR_PANIC: i32 = -4;
 /// An index or value argument was out of range.
 pub const KOKORO_ERR_INVALID: i32 = -5;
+/// Asynchronous asset load is still pending.
+pub const KOKORO_LOAD_PENDING: i32 = 1;
 
 /// Special parent value used to attach a bus to the master bus.
 pub const KOKORO_MASTER_BUS: u32 = 0;
@@ -56,6 +59,16 @@ pub struct KokoroEngineConfig {
     pub max_emitters: u32,
     /// Command queue capacity.
     pub max_commands: u32,
+    /// Maximum send routes per bus.
+    pub max_sends_per_bus: u32,
+    /// Maximum global RTPC slots.
+    pub max_rtpcs: u32,
+    /// Maximum global switch slots.
+    pub max_switches: u32,
+    /// Maximum global state slots.
+    pub max_states: u32,
+    /// Maximum per-event runtime state slots.
+    pub max_event_states: u32,
 }
 
 impl Default for KokoroEngineConfig {
@@ -68,8 +81,31 @@ impl Default for KokoroEngineConfig {
             max_buses: 64,
             max_emitters: 256,
             max_commands: 1024,
+            max_sends_per_bus: 4,
+            max_rtpcs: 64,
+            max_switches: 64,
+            max_states: 64,
+            max_event_states: 2048,
         }
     }
+}
+
+/// RTPC binding description for [`kokoro_engine_register_event`] (C ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KokoroRtpcBinding {
+    /// RTPC parameter name, null-terminated UTF-8.
+    pub parameter: *const c_char,
+    /// Target: 0 = gain, 1 = pitch, 2 = pan.
+    pub target: u32,
+    /// Lower input bound.
+    pub input_min: f32,
+    /// Upper input bound.
+    pub input_max: f32,
+    /// Output value at lower input bound.
+    pub output_min: f32,
+    /// Output value at upper input bound.
+    pub output_max: f32,
 }
 
 /// Event description for [`kokoro_engine_register_event`] (C ABI).
@@ -115,6 +151,24 @@ pub struct KokoroEventDesc {
     pub volume_randomization: f32,
     /// Pitch randomization in semitones.
     pub pitch_randomization: f32,
+    /// Minimum cooldown between accepted plays in ms.
+    pub cooldown_ms: f32,
+    /// Optional per-clip loop start frames (null = 0).
+    pub clip_loop_starts: *const u64,
+    /// Optional per-clip loop end frames (null or 0 = asset end).
+    pub clip_loop_ends: *const u64,
+    /// Number of RTPC bindings.
+    pub rtpc_binding_count: u32,
+    /// Optional array of RTPC bindings.
+    pub rtpc_bindings: *const KokoroRtpcBinding,
+    /// Optional per-clip switch group C strings (aligned with clips).
+    pub clip_switch_groups: *const *const c_char,
+    /// Optional per-clip switch value C strings (aligned with clips).
+    pub clip_switch_values: *const *const c_char,
+    /// Optional per-clip state group C strings (aligned with clips).
+    pub clip_state_groups: *const *const c_char,
+    /// Optional per-clip state value C strings (aligned with clips).
+    pub clip_state_values: *const *const c_char,
 }
 
 /// Engine statistics snapshot (C ABI).
@@ -209,6 +263,11 @@ pub unsafe extern "C" fn kokoro_engine_create(
         engine_config.max_buses = cfg.max_buses as usize;
         engine_config.max_emitters = cfg.max_emitters as usize;
         engine_config.max_commands = cfg.max_commands as usize;
+        engine_config.max_sends_per_bus = cfg.max_sends_per_bus as usize;
+        engine_config.max_rtpcs = cfg.max_rtpcs as usize;
+        engine_config.max_switches = cfg.max_switches as usize;
+        engine_config.max_states = cfg.max_states as usize;
+        engine_config.max_event_states = cfg.max_event_states as usize;
         match create_engine(engine_config) {
             Ok((control, renderer)) => Box::into_raw(Box::new(KokoroEngine { control, renderer })),
             Err(_) => ptr::null_mut(),
@@ -387,6 +446,36 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
         } else {
             Some(unsafe { std::slice::from_raw_parts(desc.clip_weights, count) })
         };
+        let loop_starts = if desc.clip_loop_starts.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(desc.clip_loop_starts, count) })
+        };
+        let loop_ends = if desc.clip_loop_ends.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(desc.clip_loop_ends, count) })
+        };
+        let switch_groups = if desc.clip_switch_groups.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(desc.clip_switch_groups, count) })
+        };
+        let switch_values = if desc.clip_switch_values.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(desc.clip_switch_values, count) })
+        };
+        let state_groups = if desc.clip_state_groups.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(desc.clip_state_groups, count) })
+        };
+        let state_values = if desc.clip_state_values.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(desc.clip_state_values, count) })
+        };
 
         let mut event = EventDefinition::new(name, BusId(desc.bus_id));
         for (index, raw_id) in asset_ids.iter().enumerate() {
@@ -403,6 +492,36 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
             if let Some(weights) = weights {
                 clip.weight = weights[index];
             }
+            let loop_start = loop_starts.map(|arr| arr[index]).unwrap_or(0);
+            let loop_end = loop_ends.map(|arr| arr[index]).unwrap_or(0);
+            if loop_start > 0 || loop_end > 0 {
+                clip = clip
+                    .with_loop_region(loop_start, if loop_end > 0 { Some(loop_end) } else { None });
+            }
+            if let (Some(groups), Some(values)) = (switch_groups, switch_values)
+                && !groups[index].is_null()
+                && !values[index].is_null()
+            {
+                let Some(group) = (unsafe { cstr(groups[index]) }) else {
+                    return KOKORO_ERR_UTF8;
+                };
+                let Some(value) = (unsafe { cstr(values[index]) }) else {
+                    return KOKORO_ERR_UTF8;
+                };
+                clip = clip.with_switch(group, value);
+            }
+            if let (Some(groups), Some(values)) = (state_groups, state_values)
+                && !groups[index].is_null()
+                && !values[index].is_null()
+            {
+                let Some(group) = (unsafe { cstr(groups[index]) }) else {
+                    return KOKORO_ERR_UTF8;
+                };
+                let Some(value) = (unsafe { cstr(values[index]) }) else {
+                    return KOKORO_ERR_UTF8;
+                };
+                clip = clip.with_state(group, value);
+            }
             event.add_clip(clip);
         }
         event.volume = desc.volume;
@@ -410,6 +529,8 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
         event.selection = match desc.selection_mode {
             0 => SelectionMode::Single,
             2 => SelectionMode::WeightedRandom,
+            3 => SelectionMode::Sequential,
+            4 => SelectionMode::Shuffle,
             _ => SelectionMode::Random,
         };
         event.loop_mode = if desc.loop_mode == 1 {
@@ -441,6 +562,33 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
         event.fade_out_ms = desc.fade_out_ms;
         event.volume_randomization = desc.volume_randomization;
         event.pitch_randomization = desc.pitch_randomization;
+        event.cooldown_ms = desc.cooldown_ms;
+        if desc.rtpc_binding_count > 0 {
+            if desc.rtpc_bindings.is_null() {
+                return KOKORO_ERR_NULL;
+            }
+            let bindings = unsafe {
+                std::slice::from_raw_parts(desc.rtpc_bindings, desc.rtpc_binding_count as usize)
+            };
+            for binding in bindings {
+                let Some(parameter) = (unsafe { cstr(binding.parameter) }) else {
+                    return KOKORO_ERR_UTF8;
+                };
+                let target = match binding.target {
+                    1 => RtpcTarget::Pitch,
+                    2 => RtpcTarget::Pan,
+                    _ => RtpcTarget::Gain,
+                };
+                event.add_rtpc_binding(RtpcBinding::new(
+                    parameter,
+                    target,
+                    binding.input_min,
+                    binding.input_max,
+                    binding.output_min,
+                    binding.output_max,
+                ));
+            }
+        }
 
         match engine.control.register_event(event) {
             Ok(id) => {
@@ -922,6 +1070,661 @@ pub unsafe extern "C" fn kokoro_engine_unregister_event(
             KOKORO_OK
         } else {
             KOKORO_ERR_INVALID
+        }
+    })
+}
+
+fn add_bus_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    make_effect: impl FnOnce() -> Box<dyn kokoro_dsp::AudioEffect>,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        match engine.control.add_bus_effect(BusId(bus_id), make_effect()) {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Adds a Gain effect to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_gain_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    gain: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || Box::new(Gain::new(gain)))
+}
+
+/// Adds a low-pass Biquad to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_lowpass_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    frequency: f32,
+    q: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || Box::new(Biquad::low_pass(frequency, q)))
+}
+
+/// Adds a high-pass Biquad to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_highpass_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    frequency: f32,
+    q: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || Box::new(Biquad::high_pass(frequency, q)))
+}
+
+/// Adds a Delay effect to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_delay_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    delay_ms: f32,
+    feedback: f32,
+    mix: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || {
+        Box::new(Delay::new(delay_ms, feedback, mix))
+    })
+}
+
+/// Adds a peak Limiter to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_limiter_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    threshold: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || Box::new(Limiter::new(threshold)))
+}
+
+/// Adds a Compressor to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_compressor_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    threshold_db: f32,
+    ratio: f32,
+    attack_ms: f32,
+    release_ms: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || {
+        Box::new(Compressor::new(threshold_db, ratio, attack_ms, release_ms))
+    })
+}
+
+/// Adds a Reverb to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_reverb_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    room_size: f32,
+    damping: f32,
+    wet: f32,
+    dry: f32,
+    width: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || {
+        Box::new(
+            Reverb::new(room_size, damping, wet)
+                .with_dry(dry)
+                .with_width(width),
+        )
+    })
+}
+
+/// Adds a Chorus to a bus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_chorus_effect(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    rate_hz: f32,
+    depth_ms: f32,
+    delay_ms: f32,
+    mix: f32,
+) -> i32 {
+    add_bus_effect(engine, bus_id, || {
+        Box::new(Chorus::new(rate_hz, depth_ms, delay_ms, mix))
+    })
+}
+
+/// Updates a bus effect parameter at runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_bus_effect_param(
+    engine: *mut KokoroEngine,
+    bus_id: u32,
+    effect_name: *const c_char,
+    param_name: *const c_char,
+    value: f32,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(effect_name) = (unsafe { cstr(effect_name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        let Some(param_name) = (unsafe { cstr(param_name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine
+            .control
+            .set_bus_effect_param(BusId(bus_id), effect_name, param_name, value)
+        {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Sets a global RTPC value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_rtpc(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    value: f32,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(name) = (unsafe { cstr(name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine.control.set_rtpc(name, value) {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Sets a global switch group value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_switch(
+    engine: *mut KokoroEngine,
+    group: *const c_char,
+    switch_value: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(group) = (unsafe { cstr(group) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        let Some(switch_value) = (unsafe { cstr(switch_value) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine.control.set_switch(group, switch_value) {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Sets a global state group value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_state(
+    engine: *mut KokoroEngine,
+    group: *const c_char,
+    state_name: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(group) = (unsafe { cstr(group) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        let Some(state_name) = (unsafe { cstr(state_name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine.control.set_state(group, state_name) {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Adds or updates a post-fader send between two buses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_bus_send(
+    engine: *mut KokoroEngine,
+    source_bus: u32,
+    target_bus: u32,
+    gain: f32,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        match engine
+            .control
+            .set_bus_send(BusId(source_bus), BusId(target_bus), gain)
+        {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Saves the current mixer state as a named snapshot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_save_snapshot(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(name) = (unsafe { cstr(name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine.control.save_snapshot(name) {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Applies a saved snapshot by name.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_apply_snapshot(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(name) = (unsafe { cstr(name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine.control.apply_snapshot(name) {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Removes a saved snapshot by name.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_remove_snapshot(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Some(name) = (unsafe { cstr(name) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        if engine.control.remove_snapshot(name) {
+            KOKORO_OK
+        } else {
+            KOKORO_ERR_INVALID
+        }
+    })
+}
+
+/// Schedules an event at an absolute sample position. Returns its handle (`0` on error).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_schedule_event(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    at_sample: u64,
+) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return 0;
+        };
+        let Some(name) = (unsafe { cstr(name) }) else {
+            return 0;
+        };
+        engine
+            .control
+            .schedule_event(name, at_sample)
+            .map(|handle| handle.0)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Registers a streaming asset from a file path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_load_asset_file_streaming(
+    engine: *mut KokoroEngine,
+    path: *const c_char,
+    out_asset_id: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_asset_id.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let Some(path) = (unsafe { cstr(path) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        match engine.control.load_asset_file_streaming(path) {
+            Ok(id) => {
+                unsafe { *out_asset_id = id.0 };
+                KOKORO_OK
+            }
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Registers a streaming asset from memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_load_asset_bytes_streaming(
+    engine: *mut KokoroEngine,
+    key: *const c_char,
+    data: *const u8,
+    len: usize,
+    extension: *const c_char,
+    out_asset_id: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_asset_id.is_null() || data.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let Some(key) = (unsafe { cstr(key) }) else {
+            return KOKORO_ERR_UTF8;
+        };
+        let extension = if extension.is_null() {
+            None
+        } else {
+            match unsafe { cstr(extension) } {
+                Some(value) => Some(value),
+                None => return KOKORO_ERR_UTF8,
+            }
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        match engine
+            .control
+            .load_asset_bytes_streaming(key, bytes, extension)
+        {
+            Ok(id) => {
+                unsafe { *out_asset_id = id.0 };
+                KOKORO_OK
+            }
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Starts an asynchronous asset load from file. Returns a handle (`0` on error).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_load_asset_file_async(
+    engine: *mut KokoroEngine,
+    path: *const c_char,
+) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return 0;
+        };
+        let Some(path) = (unsafe { cstr(path) }) else {
+            return 0;
+        };
+        engine
+            .control
+            .load_asset_file_async(path)
+            .map(|handle| handle.raw())
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Starts an asynchronous asset load from memory. Returns a handle (`0` on error).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_load_asset_bytes_async(
+    engine: *mut KokoroEngine,
+    key: *const c_char,
+    data: *const u8,
+    len: usize,
+    extension: *const c_char,
+) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return 0;
+        };
+        if data.is_null() {
+            return 0;
+        }
+        let Some(key) = (unsafe { cstr(key) }) else {
+            return 0;
+        };
+        let extension = if extension.is_null() {
+            None
+        } else {
+            match unsafe { cstr(extension) } {
+                Some(value) => Some(value),
+                None => return 0,
+            }
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        engine
+            .control
+            .load_asset_bytes_async(key, bytes, extension)
+            .map(|handle| handle.raw())
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Polls an asynchronous load.
+///
+/// Returns `KOKORO_OK` and writes the asset id when ready,
+/// `KOKORO_LOAD_PENDING` while still running, or a negative error code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_poll_asset_load(
+    engine: *mut KokoroEngine,
+    handle: u64,
+    out_asset_id: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_asset_id.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        match engine
+            .control
+            .poll_asset_load(kokoro_engine::AssetLoadHandle(handle))
+        {
+            None => KOKORO_LOAD_PENDING,
+            Some(Ok(id)) => {
+                unsafe { *out_asset_id = id.0 };
+                KOKORO_OK
+            }
+            Some(Err(error)) => map_audio_error(error),
+        }
+    })
+}
+
+/// Sets the asset memory budget in bytes. Pass a negative value for unlimited.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_memory_budget(
+    engine: *mut KokoroEngine,
+    budget_bytes: i64,
+) {
+    if let Some(engine) = unsafe { engine_ref(engine) } {
+        engine.control.set_memory_budget(if budget_bytes < 0 {
+            None
+        } else {
+            Some(budget_bytes as usize)
+        });
+    }
+}
+
+/// Returns current counted asset memory usage in bytes (`0` for null engine).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_memory_usage_bytes(engine: *mut KokoroEngine) -> u64 {
+    match unsafe { engine_ref(engine) } {
+        Some(engine) => engine.control.memory_usage_bytes() as u64,
+        None => 0,
+    }
+}
+
+fn add_voice_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    make_effect: impl FnOnce() -> Box<dyn kokoro_dsp::AudioEffect>,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        match engine
+            .control
+            .add_voice_effect(VoiceHandle(voice), make_effect())
+        {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
+        }
+    })
+}
+
+/// Adds a Gain effect to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_gain_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    gain: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || Box::new(Gain::new(gain)))
+}
+
+/// Adds a low-pass Biquad to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_lowpass_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    frequency: f32,
+    q: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || Box::new(Biquad::low_pass(frequency, q)))
+}
+
+/// Adds a high-pass Biquad to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_highpass_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    frequency: f32,
+    q: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || Box::new(Biquad::high_pass(frequency, q)))
+}
+
+/// Adds a Delay effect to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_delay_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    delay_ms: f32,
+    feedback: f32,
+    mix: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || {
+        Box::new(Delay::new(delay_ms, feedback, mix))
+    })
+}
+
+/// Adds a Limiter to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_limiter_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    threshold: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || Box::new(Limiter::new(threshold)))
+}
+
+/// Adds a Compressor to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_compressor_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    threshold_db: f32,
+    ratio: f32,
+    attack_ms: f32,
+    release_ms: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || {
+        Box::new(Compressor::new(threshold_db, ratio, attack_ms, release_ms))
+    })
+}
+
+/// Adds a Reverb to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_reverb_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    room_size: f32,
+    damping: f32,
+    wet: f32,
+    dry: f32,
+    width: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || {
+        Box::new(
+            Reverb::new(room_size, damping, wet)
+                .with_dry(dry)
+                .with_width(width),
+        )
+    })
+}
+
+/// Adds a Chorus to a specific voice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_voice_chorus_effect(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    rate_hz: f32,
+    depth_ms: f32,
+    delay_ms: f32,
+    mix: f32,
+) -> i32 {
+    add_voice_effect(engine, voice, || {
+        Box::new(Chorus::new(rate_hz, depth_ms, delay_ms, mix))
+    })
+}
+
+/// Seeks a streaming voice to `position_seconds` from the source start.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_seek_voice(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    position_seconds: f32,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        match engine
+            .control
+            .seek_voice(VoiceHandle(voice), position_seconds)
+        {
+            Ok(()) => KOKORO_OK,
+            Err(error) => map_audio_error(error),
         }
     })
 }

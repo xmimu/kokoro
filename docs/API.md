@@ -120,13 +120,15 @@ pub struct EngineConfig {
     pub audio: AudioConfig,
     pub max_voices: usize,          // 默认 128
     pub max_buses: usize,           // 默认 64
-    pub max_effects_per_bus: usize, // 默认 8
-    pub max_sends_per_bus: usize,   // 默认 4
-    pub max_commands: usize,        // 默认 1024
-    pub max_emitters: usize,        // 默认 256
-    pub max_rtpcs: usize,           // 默认 64
-    pub max_switches: usize,        // 默认 64
-    pub max_states: usize,          // 默认 64
+    pub max_effects_per_bus: usize,  // 默认 8
+    pub max_sends_per_bus: usize,    // 默认 4
+    pub max_effects_per_voice: usize,// 默认 4
+    pub max_commands: usize,         // 默认 1024
+    pub max_emitters: usize,         // 默认 256
+    pub max_rtpcs: usize,            // 默认 64
+    pub max_switches: usize,         // 默认 64
+    pub max_states: usize,           // 默认 64
+    pub max_event_states: usize,     // 默认 2048（Sequential/Shuffle/Cooldown 状态）
 }
 
 impl EngineConfig {
@@ -165,6 +167,8 @@ pub struct ClipDefinition {
     pub pitch: f32,
     pub switch_requirements: Vec<SwitchRequirement>,
     pub state_requirements: Vec<StateRequirement>,
+    pub loop_start_frames: u64,
+    pub loop_end_frames: Option<u64>,
 }
 impl ClipDefinition {
     pub fn new(asset: Arc<AudioAsset>) -> Self;
@@ -173,6 +177,7 @@ impl ClipDefinition {
     pub fn with_pitch(self, p: f32) -> Self;
     pub fn with_switch(self, group: impl Into<String>, switch: impl Into<String>) -> Self;
     pub fn with_state(self, group: impl Into<String>, state: impl Into<String>) -> Self;
+    pub fn with_loop_region(self, start_frames: u64, end_frames: Option<u64>) -> Self;
 }
 
 pub struct SwitchRequirement { pub group: String, pub switch: String }
@@ -200,7 +205,7 @@ pub struct EventDefinition {
     pub volume: f32,
     pub pitch: f32,
     pub loop_mode: LoopMode,             // Once | Loop
-    pub selection: SelectionMode,        // Single | Random | WeightedRandom
+    pub selection: SelectionMode,        // Single | Random | WeightedRandom | Sequential | Shuffle
     pub concurrency: ConcurrencySettings,
     pub priority: u8,
     pub spatial: SpatialSettings,
@@ -208,6 +213,7 @@ pub struct EventDefinition {
     pub fade_out_ms: f32,                // 默认 5.0
     pub volume_randomization: f32,       // [0,1]
     pub pitch_randomization: f32,        // 半音
+    pub cooldown_ms: f32,                // 0 = 无冷却
 }
 
 pub struct ConcurrencySettings {
@@ -215,7 +221,7 @@ pub struct ConcurrencySettings {
     pub mode: ConcurrencyMode,           // Reject | StealOldest
 }
 pub enum LoopMode { Once, Loop }
-pub enum SelectionMode { Single, Random, WeightedRandom }
+pub enum SelectionMode { Single, Random, WeightedRandom, Sequential, Shuffle }
 pub enum ConcurrencyMode { Reject, StealOldest }
 pub struct SpatialSettings { pub enabled: bool, pub config: SpatialConfig }
 
@@ -234,13 +240,14 @@ impl EventDefinition {
     pub fn with_spatial(self, config: SpatialConfig) -> Self;
     pub fn with_fades(self, fade_in_ms: f32, fade_out_ms: f32) -> Self;
     pub fn with_randomization(self, volume_randomization: f32, pitch_randomization_semitones: f32) -> Self;
+    pub fn with_cooldown_ms(self, cooldown_ms: f32) -> Self;
     pub fn with_bus(self, bus: BusId) -> Self;
     pub fn with_rtpc_binding(self, binding: RtpcBinding) -> Self;
     pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self;
 }
 ```
 
-默认值：`volume=1.0`、`pitch=1.0`、`LoopMode::Once`、`SelectionMode::Random`、`priority=128`、`max_instances=0` + `Reject`、`fade_in_ms=0`、`fade_out_ms=5`、spatial 关闭、随机化为 0。
+默认值：`volume=1.0`、`pitch=1.0`、`LoopMode::Once`、`SelectionMode::Random`、`priority=128`、`max_instances=0` + `Reject`、`fade_in_ms=0`、`fade_out_ms=5`、spatial 关闭、随机化为 0、`cooldown_ms=0`。`Sequential` 按满足 Switch/State 条件的 Clip 顺序循环；`Shuffle` 使用随机起点 + 与 Clip 数互质的步长做仿射置换，每轮覆盖全部合格 Clip。
 
 ### `EngineControl`（Control Thread）
 
@@ -267,10 +274,16 @@ impl EventDefinition {
 | `load_asset_bytes(key, bytes, extension) -> Result<AssetId, EngineError>` | 从内存解码，按 key 缓存 |
 | `load_asset_file_streaming(path) -> Result<AssetId, EngineError>` | 注册文件 Streaming 资产（仅探测元数据，播放时后台解码） |
 | `load_asset_bytes_streaming(key, bytes, extension) -> Result<AssetId, EngineError>` | 从内存注册 Streaming 资产（编码字节保留在 `Arc<[u8]>`） |
+| `load_asset_file_with_mode(path, LoadMode) -> Result<AssetId, EngineError>` | 按 `LoadMode::{DecompressOnLoad, Streaming}` 加载文件 |
+| `load_asset_bytes_with_mode(key, bytes, extension, LoadMode) -> Result<AssetId, EngineError>` | 按 `LoadMode` 加载内存字节 |
+| `load_asset_file_async(path) -> Result<AssetLoadHandle, EngineError>` | 后台解码/重采样文件，返回轮询句柄 |
+| `load_asset_bytes_async(key, bytes, extension) -> Result<AssetLoadHandle, EngineError>` | 后台解码/重采样内存字节 |
+| `poll_asset_load(handle) -> Option<Result<AssetId, EngineError>>` | 轮询异步加载；`None` 表示仍在运行 |
+| `set_memory_budget(Option<usize>)` / `memory_usage_bytes() -> usize` | 设置/查询资产内存预算（解码 PCM + Streaming 编码字节） |
 | `register_asset_buffer(name, buffer, original_sample_rate) -> Result<AssetId, EngineError>` | 注册已解码 PCM |
 | `asset(id) -> Option<Arc<AudioAsset>>` | 获取资产 |
 | `asset_id(name) -> Option<AssetId>` | 按名称/缓存 key 查找 |
-| `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射（已有 Event 仍持有 Arc） |
+| `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射（已有 Event 仍持有 Arc），同步扣减内存预算占用 |
 
 #### Event
 
@@ -292,12 +305,13 @@ impl EventDefinition {
 | `set_bus_mute(bus, muted) -> Result<(), EngineError>` | 静音/取消静音 |
 | `set_bus_solo(bus, solo) -> Result<(), EngineError>` | Solo/取消 Solo |
 | `add_bus_effect(bus, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 自动 `prepare` 后加入效果链 |
-| `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 运行时修改 Bus 效果器参数（名称 1..=32 字节，值需有限；未知效果/参数在音频线程被忽略；总线不存在返回 `BusNotFound`） |
+| `add_voice_effect(handle, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 为指定 Voice 添加每 Voice 效果（自动 `prepare`；Voice 结束后归还 garbage；最多 `max_effects_per_voice` 个） |
+| `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 运行时修改 Bus 效果器参数（名称 1..=32 字节，值需有限；未知效果/参数在音频线程被忽略；总线不存在返回 `BusNotFound`）；控制侧同时记录值供 Snapshot 恢复 |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；target 必须先于 source 创建，Master 不能作为 source，禁止自 Send；gain 0..16 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
-| `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo 与 Send 增益快照（同名覆盖） |
-| `apply_snapshot(name) -> Result<(), EngineError>` | 恢复快照（5ms 平滑；快照外的 Send 会被静音） |
+| `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
+| `apply_snapshot(name) -> Result<(), EngineError>` | 恢复快照（5ms 平滑；快照外的 Send 会被静音；恢复已跟踪的效果器参数） |
 | `remove_snapshot(name) -> bool` | 删除快照 |
 | `snapshot(name) -> Option<Snapshot>` | 查询快照内容 |
 
@@ -325,6 +339,11 @@ impl EventDefinition {
 | `play_event(name) -> Result<VoiceHandle, EngineError>` | 默认选项播放 |
 | `play_event_with(name, PlayOptions) -> Result<VoiceHandle, EngineError>` | 带选项播放 |
 | `play_event_id(EventId, PlayOptions) -> Result<VoiceHandle, EngineError>` | 按 ID 播放 |
+| `schedule_event(name, at_sample) -> Result<VoiceHandle, EngineError>` | 在绝对采样位置开始（Block 内 Sample-Accurate；提前占 Voice 槽位并输出静音） |
+| `schedule_event_with(name, at_sample, PlayOptions)` / `schedule_event_id(id, at_sample, PlayOptions)` | 带选项/按 ID 调度 |
+| `schedule_event_after(name, delay_seconds)` / `schedule_event_after_with(...)` | 相对当前音频时钟延迟调度 |
+| `schedule_event_quantized(name, quantum_frames) -> Result<VoiceHandle, EngineError>` | 调度到当前时钟之后的下一个 Grid/Beat/Bar 边界 |
+| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 重启 Streaming Voice 到源起点后指定秒数（创建预填充的新 StreamSession，重置插值状态；非 Streaming Unknown Voice 返回 `InvalidValue`） |
 | `stop(handle) -> Result<(), EngineError>` | 使用事件默认淡出 |
 | `stop_with_fade(handle, fade_ms) -> Result<(), EngineError>` | 自定义淡出；0 立即 |
 | `stop_immediately(handle) -> Result<(), EngineError>` | 立即停止 |
@@ -337,7 +356,7 @@ impl EventDefinition {
 
 错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`SnapshotNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`、`Stream(String)`。
 
-快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`（位于 `kokoro_engine` 根导出）。
+快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState>, pub effect_params: Vec<EffectParamState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`、`EffectParamState { bus, effect, param, value }`（位于 `kokoro_engine` 根导出）。`effect_params` 记录通过 `set_bus_effect_param` 设置过的参数值。
 
 ### `EngineRenderer`（Audio Thread）
 
@@ -395,7 +414,7 @@ pub trait AudioEffect: Send {
 
 - `FilterKind { LowPass, HighPass }`
 - `SmoothedValue::new(value, sample_rate, smoothing_ms)`，`set_target` / `set_immediate` / `next` / `current` / `is_smoothing`
-- `EffectChain::new(capacity)`，`push -> Result<(), Box<dyn AudioEffect>>`，`prepare` / `reset` / `process(&mut buffer, frames)` / `set_effect_param` / `iter` / `iter_mut` / `tail_frames` / `latency_frames`
+- `EffectChain::new(capacity)`，`push -> Result<(), Box<dyn AudioEffect>>`，`pop -> Option<Box<dyn AudioEffect>>`（音频线程归还 garbage 用，不 drop），`prepare` / `reset` / `process(&mut buffer, frames)` / `set_effect_param` / `iter` / `iter_mut` / `tail_frames` / `latency_frames`
 
 ---
 
@@ -443,6 +462,7 @@ pub struct AudioMetadata {
     pub frames: usize,
     pub duration_seconds: f32,
 }
+pub enum LoadMode { DecompressOnLoad, Streaming }
 pub enum AssetSource {
     Decoded(Arc<AudioBuffer>),
     Streaming(Arc<StreamingSource>),
@@ -473,13 +493,21 @@ impl AssetManager {
     pub fn load_bytes(&mut self, key: &str, bytes: &[u8], extension: Option<&str>) -> Result<AssetId, AssetError>;
     pub fn load_file_streaming(&mut self, path) -> Result<AssetId, AssetError>;
     pub fn load_bytes_streaming(&mut self, key: &str, bytes: &[u8], extension: Option<&str>) -> Result<AssetId, AssetError>;
+    pub fn load_file_with_mode(&mut self, path, mode: LoadMode) -> Result<AssetId, AssetError>;
+    pub fn load_bytes_with_mode(&mut self, key: &str, bytes: &[u8], extension: Option<&str>, mode: LoadMode) -> Result<AssetId, AssetError>;
     pub fn insert_buffer(&mut self, name: Option<String>, buffer: AudioBuffer, original_sample_rate: u32) -> Result<AssetId, AssetError>;
+    pub fn insert_decoded_file(&mut self, path, buffer: AudioBuffer, original_sample_rate: u32) -> Result<AssetId, AssetError>;
+    pub fn set_memory_budget(&mut self, budget_bytes: Option<usize>);
+    pub fn memory_budget(&self) -> Option<usize>;
+    pub fn memory_usage_bytes(&self) -> usize;
     pub fn get(&self, id: AssetId) -> Option<Arc<AudioAsset>>;
     pub fn get_by_name(&self, name: &str) -> Option<AssetId>;
     pub fn unload(&mut self, id: AssetId) -> Option<Arc<AudioAsset>>;
     pub fn clear(&mut self);
 }
 ```
+
+`AssetError`：`Io`、`Decode`、`UnsupportedFormat`、`NoAudioTrack`、`UnsupportedChannels(>2)`、`InvalidSampleRate`、`MemoryBudgetExceeded { used_bytes, requested_bytes, budget_bytes }`。
 
 ---
 
@@ -615,7 +643,18 @@ typedef struct KokoroEngineConfig {
     uint32_t max_buses;       // 64
     uint32_t max_emitters;    // 256
     uint32_t max_commands;    // 1024
+    uint32_t max_sends_per_bus; // 4
+    uint32_t max_rtpcs;       // 64
+    uint32_t max_switches;    // 64
+    uint32_t max_states;      // 64
+    uint32_t max_event_states;// 2048
 } KokoroEngineConfig;
+
+typedef struct KokoroRtpcBinding {
+    const char* parameter;
+    uint32_t target;          // 0 gain / 1 pitch / 2 pan
+    float input_min, input_max, output_min, output_max;
+} KokoroRtpcBinding;
 
 typedef struct KokoroEventDesc {
     const char* name;
@@ -637,20 +676,29 @@ typedef struct KokoroEventDesc {
     float fade_out_ms;
     float volume_randomization;
     float pitch_randomization;
+    float cooldown_ms;
+    const uint64_t* clip_loop_starts;
+    const uint64_t* clip_loop_ends;
+    uint32_t rtpc_binding_count;
+    const KokoroRtpcBinding* rtpc_bindings;
+    const char* const* clip_switch_groups;
+    const char* const* clip_switch_values;
+    const char* const* clip_state_groups;
+    const char* const* clip_state_values;
 } KokoroEventDesc;
 ```
 
 完整函数列表见头文件或 `crates/kokoro-ffi/src/lib.rs`：
 
 - 引擎：`kokoro_engine_config_default`、`kokoro_engine_create`、`kokoro_engine_destroy`
-- 资源：`kokoro_engine_load_asset_file`、`kokoro_engine_load_asset_bytes`
-- Bus：`kokoro_engine_create_bus`、`set_bus_volume/mute/solo`
-- Event：`kokoro_engine_register_event`、`kokoro_engine_unregister_event`
-- 播放：`play_event`、`play_event_at`、`stop`、`stop_all`、`pause`、`resume`、`set_voice_volume/pitch/position`
+- 资源：`kokoro_engine_load_asset_file`、`load_asset_bytes`、`load_asset_file_streaming`、`load_asset_bytes_streaming`、`load_asset_file_async`、`load_asset_bytes_async`、`poll_asset_load`、`set_memory_budget`、`memory_usage_bytes`
+- Bus / 效果：`kokoro_engine_create_bus`、`set_bus_volume/mute/solo`、`set_bus_send`、`add_*_effect`（gain/lowpass/highpass/delay/limiter/compressor/reverb/chorus）、`set_bus_effect_param`、`add_voice_*_effect`、`save_snapshot/apply_snapshot/remove_snapshot`
+- Event：`kokoro_engine_register_event`、`kokoro_engine_unregister_event`、`set_rtpc`、`set_switch`、`set_state`
+- 播放：`play_event`、`play_event_at`、`schedule_event`、`seek_voice`、`stop`、`stop_all`、`pause`、`resume`、`set_voice_volume/pitch/position`
 - 空间：`create_emitter`、`set_emitter_position`、`set_listener`（9 个 float 分量）
 - 渲染与统计：`render_interleaved`、`stats`、`maintain`、`audio_time_seconds`
 
-错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`。
+错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`；异步加载轮询状态 `KOKORO_LOAD_PENDING=1`。
 
 C 侧典型流程：
 
@@ -758,7 +806,7 @@ Features：
 
 ### `AudioEvent`（Resource 导出属性）
 
-`event_name`、`clips: PackedStringArray`、`bus`、`volume`、`pitch`、`looping`、`selection_mode`（0/1/2）、`clip_weights`、`priority`、`max_instances`、`steal_oldest`、`spatial`、`min_distance`、`max_distance`、`rolloff`、`attenuation_model`（0 inverse / 1 linear / 2 exponential / 3 none）、`fade_in_ms`、`fade_out_ms`、`volume_randomization`、`pitch_randomization`、`streaming`（bool，true 时使用后台 Streaming 解码）。
+`event_name`、`clips: PackedStringArray`、`bus`、`volume`、`pitch`、`looping`、`selection_mode`（0 Single / 1 Random / 2 WeightedRandom / 3 Sequential / 4 Shuffle）、`clip_weights`、`priority`、`max_instances`、`steal_oldest`、`spatial`、`min_distance`、`max_distance`、`rolloff`、`attenuation_model`（0 inverse / 1 linear / 2 exponential / 3 none）、`fade_in_ms`、`fade_out_ms`、`volume_randomization`、`pitch_randomization`、`streaming`、`cooldown_ms`、`clip_loop_start_frames`、`clip_loop_end_frames`。AudioManager 另提供 `schedule_event`、`seek_voice` 与 `add_voice_*_effect` 便捷方法。
 
 0.2 新增导出属性（按 Clip 对齐）：`clip_switch_groups`、`clip_switch_values`、`clip_state_groups`、`clip_state_values`（与 `clips` 同索引，空字符串表示无该条件）；RTPC 绑定使用并行数组：`rtpc_parameters`、`rtpc_targets`（0 gain / 1 pitch / 2 pan）、`rtpc_input_min`、`rtpc_input_max`、`rtpc_output_min`、`rtpc_output_max`。
 

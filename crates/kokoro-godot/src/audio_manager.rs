@@ -1,6 +1,6 @@
 use godot::classes::{AudioServer, AudioStream, AudioStreamPlayer, FileAccess, Node};
 use godot::prelude::*;
-use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
+use kokoro_dsp::{AudioEffect, Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl,
     EventDefinition, LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode,
@@ -75,6 +75,9 @@ struct EventData {
     rtpc_output_min: Vec<f32>,
     rtpc_output_max: Vec<f32>,
     streaming: bool,
+    cooldown_ms: f32,
+    clip_loop_start_frames: Vec<i32>,
+    clip_loop_end_frames: Vec<i32>,
 }
 
 #[godot_api]
@@ -157,6 +160,102 @@ impl KokoroAudioManager {
         }
     }
 
+    fn attach_voice_effect(&self, voice: i64, effect: Box<dyn AudioEffect>) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        match control.add_voice_effect(VoiceHandle(voice.max(0) as u64), effect) {
+            Ok(()) => true,
+            Err(err) => {
+                godot_error!("Kokoro: add voice effect failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Adds a Gain effect to a specific voice.
+    #[func]
+    fn add_voice_gain_effect(&self, voice: i64, gain: f32) -> bool {
+        self.attach_voice_effect(voice, Box::new(Gain::new(gain)))
+    }
+
+    /// Adds a low-pass Biquad effect to a specific voice.
+    #[func]
+    fn add_voice_lowpass_effect(&self, voice: i64, frequency: f32, q: f32) -> bool {
+        self.attach_voice_effect(voice, Box::new(Biquad::low_pass(frequency, q)))
+    }
+
+    /// Adds a high-pass Biquad effect to a specific voice.
+    #[func]
+    fn add_voice_highpass_effect(&self, voice: i64, frequency: f32, q: f32) -> bool {
+        self.attach_voice_effect(voice, Box::new(Biquad::high_pass(frequency, q)))
+    }
+
+    /// Adds a Delay effect to a specific voice.
+    #[func]
+    fn add_voice_delay_effect(&self, voice: i64, delay_ms: f32, feedback: f32, mix: f32) -> bool {
+        self.attach_voice_effect(voice, Box::new(Delay::new(delay_ms, feedback, mix)))
+    }
+
+    /// Adds a Limiter effect to a specific voice.
+    #[func]
+    fn add_voice_limiter_effect(&self, voice: i64, threshold: f32) -> bool {
+        self.attach_voice_effect(voice, Box::new(Limiter::new(threshold)))
+    }
+
+    /// Adds a Compressor effect to a specific voice.
+    #[func]
+    fn add_voice_compressor_effect(
+        &self,
+        voice: i64,
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+    ) -> bool {
+        self.attach_voice_effect(
+            voice,
+            Box::new(Compressor::new(threshold_db, ratio, attack_ms, release_ms)),
+        )
+    }
+
+    /// Adds a Reverb effect to a specific voice.
+    #[func]
+    fn add_voice_reverb_effect(
+        &self,
+        voice: i64,
+        room_size: f32,
+        damping: f32,
+        wet: f32,
+        dry: f32,
+        width: f32,
+    ) -> bool {
+        self.attach_voice_effect(
+            voice,
+            Box::new(
+                Reverb::new(room_size, damping, wet)
+                    .with_dry(dry)
+                    .with_width(width),
+            ),
+        )
+    }
+
+    /// Adds a Chorus effect to a specific voice.
+    #[func]
+    fn add_voice_chorus_effect(
+        &self,
+        voice: i64,
+        rate_hz: f32,
+        depth_ms: f32,
+        delay_ms: f32,
+        mix: f32,
+    ) -> bool {
+        self.attach_voice_effect(
+            voice,
+            Box::new(Chorus::new(rate_hz, depth_ms, delay_ms, mix)),
+        )
+    }
+
     /// Plays an event at a fixed 3D world position.
     #[func]
     fn play_event_at(&self, name: GString, position: Vector3) -> i64 {
@@ -168,6 +267,36 @@ impl KokoroAudioManager {
             Ok(handle) => handle.raw() as i64,
             Err(err) => {
                 godot_error!("Kokoro: play_event_at('{}') failed: {err}", name);
+                0
+            }
+        }
+    }
+
+    /// Seeks a streaming voice to a position in seconds from its source start.
+    #[func]
+    fn seek_voice(&self, voice: i64, position_seconds: f32) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        match control.seek_voice(VoiceHandle(voice.max(0) as u64), position_seconds) {
+            Ok(()) => true,
+            Err(err) => {
+                godot_error!("Kokoro: seek_voice failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Schedules an event to start at an absolute sample position.
+    #[func]
+    fn schedule_event(&self, name: GString, at_sample: i64) -> i64 {
+        let Some(control) = &self.control else {
+            return 0;
+        };
+        match control.schedule_event(&name.to_string(), at_sample.max(0) as u64) {
+            Ok(handle) => handle.raw() as i64,
+            Err(err) => {
+                godot_error!("Kokoro: schedule_event('{}') failed: {err}", name);
                 0
             }
         }
@@ -704,6 +833,9 @@ impl KokoroAudioManager {
                 rtpc_output_min: event.rtpc_output_min.as_slice().to_vec(),
                 rtpc_output_max: event.rtpc_output_max.as_slice().to_vec(),
                 streaming: event.streaming,
+                cooldown_ms: event.cooldown_ms,
+                clip_loop_start_frames: event.clip_loop_start_frames.as_slice().to_vec(),
+                clip_loop_end_frames: event.clip_loop_end_frames.as_slice().to_vec(),
             }
         };
 
@@ -768,6 +900,23 @@ impl KokoroAudioManager {
             {
                 clip = clip.with_state(group.clone(), value.clone());
             }
+            let loop_start = data
+                .clip_loop_start_frames
+                .get(index)
+                .copied()
+                .unwrap_or(0)
+                .max(0) as u64;
+            let loop_end = data.clip_loop_end_frames.get(index).copied().unwrap_or(0);
+            if loop_start > 0 || loop_end > 0 {
+                clip = clip.with_loop_region(
+                    loop_start,
+                    if loop_end > 0 {
+                        Some(loop_end as u64)
+                    } else {
+                        None
+                    },
+                );
+            }
             clips.push(clip);
         }
         if clips.is_empty() {
@@ -806,6 +955,8 @@ impl KokoroAudioManager {
         definition.selection = match data.selection {
             0 => SelectionMode::Single,
             2 => SelectionMode::WeightedRandom,
+            3 => SelectionMode::Sequential,
+            4 => SelectionMode::Shuffle,
             _ => SelectionMode::Random,
         };
         definition.priority = data.priority.clamp(0, 255) as u8;
@@ -842,6 +993,7 @@ impl KokoroAudioManager {
         definition.fade_out_ms = data.fade_out_ms;
         definition.volume_randomization = data.volume_randomization;
         definition.pitch_randomization = data.pitch_randomization;
+        definition.cooldown_ms = data.cooldown_ms;
 
         match control.register_event(definition) {
             Ok(id) => godot_print!("Kokoro: registered event '{}' ({id:?})", data.name),

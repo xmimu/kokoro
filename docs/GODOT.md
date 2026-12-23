@@ -104,7 +104,7 @@ func _ready() -> void:
     event.bus = "SFX"
     event.volume = 0.9
     event.pitch = 1.0
-    event.selection_mode = 1          # 0 Single / 1 Random / 2 WeightedRandom
+    event.selection_mode = 1          # 0 Single / 1 Random / 2 WeightedRandom / 3 Sequential / 4 Shuffle
     event.clip_weights = PackedFloat32Array([0.5, 0.5])
     event.max_instances = 4
     event.steal_oldest = true
@@ -138,7 +138,7 @@ func _ready() -> void:
 | `volume` | `float` | `1.0` | 事件线性音量 |
 | `pitch` | `float` | `1.0` | 事件音高 |
 | `looping` | `bool` | `false` | 循环播放 |
-| `selection_mode` | `int` | `1` | `0=Single`，`1=Random`，`2=WeightedRandom` |
+| `selection_mode` | `int` | `1` | `0=Single`，`1=Random`，`2=WeightedRandom`，`3=Sequential`，`4=Shuffle` |
 | `clip_weights` | `PackedFloat32Array` | 空 | WeightedRandom 权重；缺省为 1.0 |
 | `priority` | `int` | `128` | 0–255，越高越不容易被抢占 |
 | `max_instances` | `int` | `0` | 最大并发实例；`0` 不限 |
@@ -158,7 +158,10 @@ func _ready() -> void:
 | `rtpc_targets` | `PackedInt32Array` | 空 | RTPC 目标：0 gain、1 pitch、2 pan |
 | `rtpc_input_min` / `rtpc_input_max` | `PackedFloat32Array` | 空 | RTPC 输入范围 |
 | `rtpc_output_min` / `rtpc_output_max` | `PackedFloat32Array` | 空 | RTPC 输出范围 |
-| `streaming` | `bool` | `false` | 为 `true` 时通过 `load_asset_bytes_streaming` 加载 Clip（后台解码 + 环形缓冲；适合音乐/长音频）。当前 MVP 不支持 Seek。 |
+| `streaming` | `bool` | `false` | 为 `true` 时通过 `load_asset_bytes_streaming` 加载 Clip（后台解码 + 环形缓冲；适合音乐/长音频）。支持 `seek_voice`；Clip 循环区域仅对解码到内存的资产生效。 |
+| `cooldown_ms` | `float` | `0.0` | 同一 Event 两次成功播放之间的最小间隔（ms） |
+| `clip_loop_start_frames` | `PackedInt32Array` | 空 | 按 Clip 对齐的循环起点（帧，0 表示素材开头）；仅解码资产生效 |
+| `clip_loop_end_frames` | `PackedInt32Array` | 空 | 按 Clip 对齐的循环终点（帧，`<=0` 表示素材结尾）；仅解码资产生效 |
 
 ### 4.4 音频文件与导出
 
@@ -186,6 +189,15 @@ AudioManager.set_voice_volume(voice, 0.8)
 AudioManager.set_voice_pitch(voice, 1.2)
 AudioManager.set_voice_position(voice, Vector3(1, 0, 0))
 AudioManager.pause(voice)
+
+# Sample-accurate scheduling / streaming seek
+var beat_voice: int = AudioManager.schedule_event("SFX.Shoot", 48000)
+AudioManager.seek_voice(music_voice, 12.5)
+
+# Per-voice effects
+AudioManager.add_voice_gain_effect(music_voice, 0.8)
+AudioManager.add_voice_lowpass_effect(music_voice, 6000.0, 0.7)
+AudioManager.add_voice_reverb_effect(music_voice, 0.4, 0.5, 0.15, 1.0, 1.0)
 AudioManager.resume(voice)
 AudioManager.stop(voice)                     # 事件默认淡出
 AudioManager.stop_with_fade(voice, 150.0)    # 自定义淡出 ms
@@ -431,7 +443,10 @@ AudioManager (Rust Node, autoload)
 - 仅立体声输出（`AudioServer` 混音率自动匹配；双声道）。
 - 无 Editor 插件/自定义 Inspector/Preview。
 - 无 AudioBank 二进制编译；资源以 `.tres` 或 GDScript 配置。
-- Streaming 已支持 MVP（`AudioEvent.streaming = true`，后台解码 + 环形缓冲，预取与循环）；暂无 Seek、异步加载回调/Future、内存预算控制；每个活跃 Streaming Voice 使用一个后台解码线程。
+- Streaming 已支持 `AudioEvent.streaming = true`（后台解码 + 环形缓冲 + 预取 + 循环 + `seek_voice`）；暂无 Future/回调风格异步加载；每个活跃 Streaming Voice 使用一个后台解码线程。
+- 循环区域（`clip_loop_start_frames` / `clip_loop_end_frames`）目前只作用于解码到内存的资产，Streaming Voice 的循环仍按整段素材循环。
+- 已提供每 Voice 效果便捷方法（gain/lowpass/highpass/delay/limiter/compressor/reverb/chorus）；效果尾音会延长 Voice 生命周期，但跨 Block 的精确尾音长度仍是近似值。
+- Event 已支持 Sequential/Shuffle、Cooldown、Loop Region 与 Sample-Accurate `schedule_event`；Layered/Multi-track Container 与交互式音乐尚未实现。
 - 无 RTPC / State / Switch / Snapshot（0.2 规划）。
 - 无运行时修改效果器参数（效果器在添加时配置）。
 - `set_listener` 只应影响一个 Listener 节点；`KokoroAudioListener3D` 每帧覆盖。

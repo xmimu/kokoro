@@ -84,6 +84,17 @@ pub struct AudioEvent {
     /// Stream clips through a background decoder instead of decoding fully into memory.
     #[export]
     pub streaming: bool,
+    /// Minimum time between accepted plays of this event in milliseconds.
+    #[export]
+    pub cooldown_ms: f32,
+    /// Per-clip loop start frame (aligned with `clips`; 0 = asset start).
+    #[export]
+    #[init(val = PackedInt32Array::default())]
+    pub clip_loop_start_frames: PackedInt32Array,
+    /// Per-clip loop end frame (aligned with `clips`; <= 0 = asset end).
+    #[export]
+    #[init(val = PackedInt32Array::default())]
+    pub clip_loop_end_frames: PackedInt32Array,
     /// Per-clip switch group names (aligned with `clips`; empty = no condition).
     #[export]
     #[init(val = PackedStringArray::default())]

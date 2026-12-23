@@ -90,9 +90,9 @@
 | --- | --- | --- |
 | Control | 游戏主线程 / Godot 主线程 / 宿主线程 | 加载/解码资源、注册 Event、创建 Bus、发送命令、读取统计、回收垃圾 |
 | Audio | Godot `_mix()`、CPAL callback 或离线调用者 | 独占 `EngineRenderer`：消费命令、Voice 管理、混音、DSP、空间化、输出 PCM |
-| Background | 0.2 预留 | Streaming 预读、后台解码、异步加载 |
+| Background | `kokoro-stream-*` / `kokoro-asset-load` 线程 | Streaming 后台解码与预读、异步资产解码/重采样 |
 
-0.1 中只有 Control 与 Audio 两个执行域。
+0.1 中只有 Control 与 Audio 两个执行域；0.2 新增 Background 执行域，但音频线程仍保持零分配/零阻塞。
 
 ### 3.2 关键拆分：`EngineControl` 与 `EngineRenderer`
 
@@ -142,8 +142,9 @@ enum AudioCommand {
 ```rust
 enum Garbage {
     Event(Arc<EventDefinition>),   // Voice 结束后归还
-    Effect(Box<dyn AudioEffect>),  // AddBusEffect 失败时归还
+    Effect(Box<dyn AudioEffect>),  // Effect 添加失败、Voice 结束/抢占时归还
     Name(Arc<str>),                // AddBus 失败时归还
+    Stream(StreamHandle),          // Streaming Voice 结束/被 Seek 替换时归还
 }
 ```
 
@@ -432,7 +433,7 @@ Game Thread                                   Audio Thread
 - 目标 Bus 必须先于源 Bus 创建（`target.id < source.id`，Return Bus 应预先创建），这样在逆序处理时目标会在后续步骤中处理并应用自己的效果链。
 - Master 不能作为 Send 源，禁止自 Send；`set_bus_send` 可新增或更新（5ms 平滑）Send 增益，默认 0..16。
 - Solo 传播同时沿父 Bus 与 Send 目标传播，Solo 源 Bus 时其 Return Bus 保持可听。
-- Snapshot：Control 侧跟踪 Bus 音量/Mute/Solo 与 Send 增益；`save_snapshot(name)` 捕获当前状态，`apply_snapshot(name)` 通过常规 Bus/Send 命令恢复（沿用 5ms 平滑），不在快照中的 Send 会被静音（gain=0）。Snapshot 不包含效果器参数与拓扑变化。
+- Snapshot：Control 侧跟踪 Bus 音量/Mute/Solo、Send 增益与通过 `set_bus_effect_param` 设置过的效果器参数；`save_snapshot(name)` 捕获当前状态，`apply_snapshot(name)` 通过常规 Bus/Send/EffectParam 命令恢复（沿用 5ms 平滑），不在快照中的 Send 会被静音（gain=0）。Snapshot 不包含效果器拓扑变化。
 
 ### 6.5 音量平滑
 
@@ -527,7 +528,10 @@ Arc<EventDefinition> ── Play command ──▶ Audio Thread（只读，不�
 - 支持的容器/编码：WAV、OGG/Vorbis、FLAC、PCM（由 workspace `symphonia` features 启用）。
 - 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。
 - Streaming：`AudioAsset.source` 为 `AssetSource::Streaming`；控制线程在播放时（对含 Streaming Clip 的 Event 在控制侧预选 Clip）创建 `StreamSession`，后台线程使用 `StreamDecoder` 增量解码并以 `rtrb` 环形缓冲推送 stereo 帧。缓冲容量约为 `target_rate / 4`（0.25 秒，2048..65536 帧）。音频线程通过 `StreamHandle` 无锁消费；欠载时输出静音并保留游标，下一块重试。Event 为 `Loop` 时 Producer 在 EOF 自动重新打开源，Voice 无需回绕。Voice 结束后 `StreamHandle` 进入 garbage 队列，控制线程停止并 join 后台线程。
-- Streaming 当前为 MVP：不支持 Seek、异步加载回调/Future、内存预算策略；每个活跃 Streaming Voice 启动一个后台线程（适合音乐/环境等少量并发流）。
+- Streaming Seek：控制侧维护 `VoiceHandle -> VoiceStream { stream_id, source, looping }` 映射；`seek_voice(handle, seconds)` 创建从目标帧开始的新 `StreamSession`（Producer 通过跳过目标帧实现 Seek，循环时按源总帧数取模），发送 `AudioCommand::SeekStream` 替换 Voice 的 `StreamHandle` 并重置插值状态，旧 Stream 经 garbage 队列停止/join。
+- 异步加载：`load_asset_file_async` / `load_asset_bytes_async` 在 `kokoro-asset-load` 线程中完成解码与重采样，通过 mpsc 把结果交给控制线程；控制线程在 `poll_asset_load` 时注册资产并返回 `AssetId`。
+- 内存预算：`AssetManager` 统计解码 PCM 字节与 Streaming 编码字节；`set_memory_budget` 后新资产超过预算返回 `AssetError::MemoryBudgetExceeded`，`unload` 会扣减占用。
+- 每个活跃 Streaming Voice 启动一个后台线程（适合音乐/环境等少量并发流）；暂无 Future/回调风格 API、Streaming 循环区域与 10 分钟 Streaming 长时压测。
 - `AssetManager`：
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。
@@ -536,6 +540,13 @@ Arc<EventDefinition> ── Play command ──▶ Audio Thread（只读，不�
 - `load_asset_bytes` 通过 `Cursor<Vec<u8>>` 支持 Godot `FileAccess` 读到的打包资源，导出后仍可用。
 - `unload_asset` 只移除 AssetManager 中的映射；已经注册的 Event 仍持有 `Arc<AudioAsset>`，已播放的 Voice 仍持有 `Arc<EventDefinition>`，因此不会出现悬垂指针。要真正释放内存需同时注销相关 Event 并等待 Voice 结束。
 - 重采样使用线性插值，低通滤波非带限；后续可替换为高阶重采样器而不影响上层 API。
+
+### 8.1 Event 选择、调度与 Voice 效果
+
+- **Event 运行时状态**：Renderer 预分配 `max_event_states` 个 `EventStateSlot { event_id, sequence, shuffle_offset, last_trigger_sample, has_triggered }`，供 `Sequential` / `Shuffle`、Event Cooldown 使用；控制侧对含 Streaming Clip 的 Event 保留对应镜像状态并负责预选 Clip。
+- **Loop Region**：`ClipDefinition.loop_start_frames` / `loop_end_frames` 在 Voice 渲染解码资产时于 `loop_end_frames` 回绕到 `loop_start_frames`；Streaming 资产暂不支持循环区域，循环为整段素材循环。
+- **Sample-Accurate Scheduler**：`AudioCommand::Play` 可携带 `scheduled_at` 绝对采样位置；Voice 在 Block 开始前计算 `start_frame = scheduled_at - block_start`，在 Block 内前段输出静音并从精确帧开始渲染。`schedule_event_after` / `schedule_event_quantized` 提供相对时间与 Grid/Beat 边界辅助。
+- **每 Voice 效果**：每个 Voice 预分配 `EffectChain::new(max_effects_per_voice)`；`add_voice_effect` 在控制线程 `prepare` 后通过命令插入；渲染来源后对 Voice scratch 运行效果链。有尾音的效果会延长 Voice 生命周期（`tail_remaining` 按 `EffectChain::tail_frames()` 消耗静音尾音），Voice 结束/抢占/被拒绝时效果通过 `EffectChain::pop` 逐个归还 garbage，避免音频线程 drop。Voice 重用前会清空/重置状态，防止效果泄漏。
 
 ---
 
@@ -702,6 +713,7 @@ kokoro/
 │   ├── kokoro-spatial/src/lib.rs
 │   ├── kokoro-mixer/src/lib.rs
 │   ├── kokoro-engine/src/{lib,config,error,event,parameters,snapshot,command,rng,shared,stream,voice,control,renderer}.rs
+│   ├── kokoro-engine/tests/{engine,pipeline,streaming,async_load}.rs
 │   │                              + tests/{engine,pipeline}.rs
 │   ├── kokoro-backend/src/{lib,error,offline,cpal_backend}.rs
 │   ├── kokoro-ffi/src/lib.rs + include/kokoro.h + tests/ffi.rs

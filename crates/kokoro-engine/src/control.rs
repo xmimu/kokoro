@@ -1,10 +1,12 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_queue::ArrayQueue;
-use kokoro_assets::{AssetManager, AudioAsset};
+use kokoro_assets::{AssetError, AssetManager, AudioAsset, LoadMode, StreamingSource};
+use kokoro_decoder::{DecodeError, decode_bytes, decode_file};
 use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
 use kokoro_types::{AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
@@ -13,11 +15,11 @@ use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, SelectionMode};
-use crate::parameters::ShortName;
+use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
 use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats};
-use crate::snapshot::{BusSendState, BusState, Snapshot};
+use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 use crate::stream::{StreamControl, spawn_stream};
 
 #[allow(dead_code)]
@@ -29,6 +31,35 @@ struct BusRecord {
     solo: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ControlSelectionState {
+    sequence: u64,
+    shuffle_offset: u64,
+}
+
+/// Handle for an asynchronous asset load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AssetLoadHandle(pub u64);
+
+impl AssetLoadHandle {
+    /// Returns the raw load handle value.
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+struct AsyncLoadEntry {
+    receiver: Receiver<Result<(AudioBuffer, u32), DecodeError>>,
+    name: String,
+    path: Option<PathBuf>,
+}
+
+struct VoiceStream {
+    stream_id: u64,
+    source: Arc<StreamingSource>,
+    looping: bool,
+}
+
 struct ControlState {
     assets: AssetManager,
     events: HashMap<EventId, Arc<EventDefinition>>,
@@ -37,12 +68,17 @@ struct ControlState {
     bus_names: HashMap<String, BusId>,
     bus_sends: HashMap<(BusId, BusId), f32>,
     snapshots: HashMap<String, Snapshot>,
+    effect_params: HashMap<(BusId, String, String), f32>,
     switches: HashMap<String, String>,
     states: HashMap<String, String>,
+    selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
+    voice_streams: HashMap<VoiceHandle, VoiceStream>,
+    async_loads: HashMap<u64, AsyncLoadEntry>,
     next_event_id: u64,
     next_bus_id: u32,
     next_stream_id: u64,
+    next_load_id: u64,
     emitter_count: u32,
     rng: XorShift64,
 }
@@ -96,12 +132,17 @@ impl EngineControl {
             bus_names,
             bus_sends: HashMap::new(),
             snapshots: HashMap::new(),
+            effect_params: HashMap::new(),
             switches: HashMap::new(),
             states: HashMap::new(),
+            selection_states: HashMap::new(),
             streams: HashMap::new(),
+            voice_streams: HashMap::new(),
+            async_loads: HashMap::new(),
             next_event_id: 1,
             next_bus_id: 1,
             next_stream_id: 1,
+            next_load_id: 1,
             emitter_count: 0,
             rng: XorShift64::new(0x9e37_79b9_7f4a_7c15),
         };
@@ -163,7 +204,9 @@ impl EngineControl {
             if let Garbage::Stream(handle) = item {
                 let id = handle.id;
                 drop(handle);
-                if let Some(control) = self.lock_state().streams.remove(&id) {
+                let mut state = self.lock_state();
+                state.voice_streams.retain(|_, info| info.stream_id != id);
+                if let Some(control) = state.streams.remove(&id) {
                     streams.push(control);
                 }
             }
@@ -207,6 +250,32 @@ impl EngineControl {
     // Assets
     // ------------------------------------------------------------------
 
+    /// Loads an asset file using the requested [`LoadMode`].
+    pub fn load_asset_file_with_mode(
+        &self,
+        path: impl AsRef<Path>,
+        mode: LoadMode,
+    ) -> EngineResult<AssetId> {
+        match mode {
+            LoadMode::DecompressOnLoad => self.load_asset_file(path),
+            LoadMode::Streaming => self.load_asset_file_streaming(path),
+        }
+    }
+
+    /// Loads asset bytes using the requested [`LoadMode`].
+    pub fn load_asset_bytes_with_mode(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+        mode: LoadMode,
+    ) -> EngineResult<AssetId> {
+        match mode {
+            LoadMode::DecompressOnLoad => self.load_asset_bytes(key, bytes, extension),
+            LoadMode::Streaming => self.load_asset_bytes_streaming(key, bytes, extension),
+        }
+    }
+
     /// Loads and decodes an audio file, caching by path.
     pub fn load_asset_file(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
@@ -228,6 +297,124 @@ impl EngineControl {
     ) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
         Ok(state.assets.load_bytes_streaming(key, bytes, extension)?)
+    }
+
+    /// Starts decoding a file on a background thread.
+    ///
+    /// Poll with [`EngineControl::poll_asset_load`] until it returns
+    /// `Some(result)`. The file is decoded and resampled in the background;
+    /// registration into the asset manager happens on the polling control thread.
+    pub fn load_asset_file_async(&self, path: impl AsRef<Path>) -> EngineResult<AssetLoadHandle> {
+        let path = path.as_ref().to_path_buf();
+        let target_rate = self.inner.config.audio.sample_rate;
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread_path = path.clone();
+        std::thread::Builder::new()
+            .name("kokoro-asset-load".to_string())
+            .spawn(move || {
+                let result = decode_file(&thread_path)
+                    .and_then(|decoded| decoded.resampled(target_rate))
+                    .map(|decoded| (decoded.buffer, decoded.sample_rate));
+                let _ = sender.send(result);
+            })
+            .map_err(|err| EngineError::Stream(format!("failed to spawn asset loader: {err}")))?;
+        let mut state = self.lock_state();
+        let id = state.next_load_id;
+        state.next_load_id += 1;
+        state.async_loads.insert(
+            id,
+            AsyncLoadEntry {
+                receiver,
+                name,
+                path: Some(path),
+            },
+        );
+        Ok(AssetLoadHandle(id))
+    }
+
+    /// Starts decoding audio from memory on a background thread.
+    pub fn load_asset_bytes_async(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+    ) -> EngineResult<AssetLoadHandle> {
+        let target_rate = self.inner.config.audio.sample_rate;
+        let name = key.to_string();
+        let data = bytes.to_vec();
+        let extension = extension.map(str::to_string);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("kokoro-asset-load".to_string())
+            .spawn(move || {
+                let result = decode_bytes(&data, extension.as_deref())
+                    .and_then(|decoded| decoded.resampled(target_rate))
+                    .map(|decoded| (decoded.buffer, decoded.sample_rate));
+                let _ = sender.send(result);
+            })
+            .map_err(|err| EngineError::Stream(format!("failed to spawn asset loader: {err}")))?;
+        let mut state = self.lock_state();
+        let id = state.next_load_id;
+        state.next_load_id += 1;
+        state.async_loads.insert(
+            id,
+            AsyncLoadEntry {
+                receiver,
+                name,
+                path: None,
+            },
+        );
+        Ok(AssetLoadHandle(id))
+    }
+
+    /// Polls an asynchronous load. Returns `None` while still running.
+    pub fn poll_asset_load(&self, handle: AssetLoadHandle) -> Option<EngineResult<AssetId>> {
+        let mut state = self.lock_state();
+        let result = match state.async_loads.get(&handle.0) {
+            Some(entry) => entry.receiver.try_recv(),
+            None => {
+                return Some(Err(EngineError::InvalidValue("unknown asset load handle")));
+            }
+        };
+        match result {
+            Ok(load_result) => {
+                let entry = state.async_loads.remove(&handle.0)?;
+                match load_result {
+                    Ok((buffer, sample_rate)) => {
+                        let inserted = if let Some(path) = entry.path {
+                            state.assets.insert_decoded_file(path, buffer, sample_rate)
+                        } else {
+                            state
+                                .assets
+                                .insert_buffer(Some(entry.name), buffer, sample_rate)
+                        };
+                        Some(inserted.map_err(EngineError::from))
+                    }
+                    Err(err) => Some(Err(EngineError::Asset(AssetError::Decode(err)))),
+                }
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                state.async_loads.remove(&handle.0);
+                Some(Err(EngineError::Stream(
+                    "asset load thread disconnected".to_string(),
+                )))
+            }
+        }
+    }
+
+    /// Sets the asset memory budget in bytes (`None` = unlimited).
+    pub fn set_memory_budget(&self, budget_bytes: Option<usize>) {
+        self.lock_state().assets.set_memory_budget(budget_bytes);
+    }
+
+    /// Returns current counted asset memory usage in bytes.
+    pub fn memory_usage_bytes(&self) -> usize {
+        self.lock_state().assets.memory_usage_bytes()
     }
 
     /// Loads and decodes audio from memory, caching by `key`.
@@ -314,6 +501,11 @@ impl EngineControl {
                 "pitch_randomization must be >= 0",
             ));
         }
+        if !event.cooldown_ms.is_finite() || event.cooldown_ms < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "cooldown_ms must be finite and >= 0",
+            ));
+        }
         for clip in &event.clips {
             if !clip.weight.is_finite() || clip.weight < 0.0 {
                 return Err(EngineError::InvalidValue(
@@ -351,6 +543,28 @@ impl EngineControl {
                 if ShortName::new(&requirement.state).is_none() {
                     return Err(EngineError::InvalidValue(
                         "state value must be 1..=32 bytes",
+                    ));
+                }
+            }
+            if let Some(end) = clip.loop_end_frames
+                && clip.loop_start_frames >= end
+            {
+                return Err(EngineError::InvalidValue(
+                    "clip loop_start_frames must be < loop_end_frames",
+                ));
+            }
+            if !clip.asset.is_streaming() && clip.asset.metadata.frames > 0 {
+                let total = clip.asset.metadata.frames as u64;
+                if clip.loop_start_frames >= total {
+                    return Err(EngineError::InvalidValue(
+                        "clip loop_start_frames is outside the asset",
+                    ));
+                }
+                if let Some(end) = clip.loop_end_frames
+                    && end > total
+                {
+                    return Err(EngineError::InvalidValue(
+                        "clip loop_end_frames is outside the asset",
                     ));
                 }
             }
@@ -580,12 +794,26 @@ impl EngineControl {
             })
             .collect();
         sends.sort_by_key(|entry| (entry.source.raw(), entry.target.raw()));
+        let mut effect_params: Vec<EffectParamState> = state
+            .effect_params
+            .iter()
+            .map(|((bus, effect, param), value)| EffectParamState {
+                bus: *bus,
+                effect: effect.clone(),
+                param: param.clone(),
+                value: *value,
+            })
+            .collect();
+        effect_params.sort_by(|a, b| {
+            (a.bus.raw(), &a.effect, &a.param).cmp(&(b.bus.raw(), &b.effect, &b.param))
+        });
         state.snapshots.insert(
             name.to_string(),
             Snapshot {
                 name: name.to_string(),
                 buses,
                 sends,
+                effect_params,
             },
         );
         Ok(())
@@ -655,6 +883,26 @@ impl EngineControl {
                 .bus_sends
                 .insert((entry.source, entry.target), entry.gain);
         }
+        for entry in &snapshot.effect_params {
+            if !state.buses.contains_key(&entry.bus) {
+                continue;
+            }
+            let (Some(effect), Some(param)) =
+                (ShortName::new(&entry.effect), ShortName::new(&entry.param))
+            else {
+                continue;
+            };
+            self.send(AudioCommand::SetBusEffectParam {
+                bus: entry.bus,
+                effect,
+                param,
+                value: entry.value,
+            })?;
+            state.effect_params.insert(
+                (entry.bus, entry.effect.clone(), entry.param.clone()),
+                entry.value,
+            );
+        }
         Ok(())
     }
 
@@ -716,7 +964,26 @@ impl EngineControl {
             effect,
             param,
             value,
-        })
+        })?;
+        self.lock_state().effect_params.insert(
+            (bus, effect_name.to_string(), param_name.to_string()),
+            value,
+        );
+        Ok(())
+    }
+
+    /// Prepares and adds an effect to a specific voice.
+    ///
+    /// The effect is prepared on the calling control thread and inserted into
+    /// the voice's effect chain before the next rendered block. If the voice
+    /// has already finished, the effect is discarded safely.
+    pub fn add_voice_effect(
+        &self,
+        handle: VoiceHandle,
+        mut effect: Box<dyn AudioEffect>,
+    ) -> EngineResult<()> {
+        effect.prepare(&self.inner.config.audio);
+        self.send(AudioCommand::AddVoiceEffect { handle, effect })
     }
 
     /// Convenience helper to update a master bus effect parameter.
@@ -867,7 +1134,7 @@ impl EngineControl {
             };
             event.clone()
         };
-        self.start_event(event, options)
+        self.start_event(event, options, None)
     }
 
     /// Plays an event by id with options.
@@ -880,13 +1147,159 @@ impl EngineControl {
                 .cloned()
                 .ok_or_else(|| EngineError::EventNotFound(format!("{id:?}")))?
         };
-        self.start_event(event, options)
+        self.start_event(event, options, None)
+    }
+
+    /// Schedules an event to start at an absolute sample position.
+    ///
+    /// The voice occupies a slot immediately; it renders silence until the
+    /// audio clock reaches `at_sample` (sample-accurate start within a block).
+    pub fn schedule_event(&self, name: &str, at_sample: u64) -> EngineResult<VoiceHandle> {
+        self.schedule_event_with(name, at_sample, PlayOptions::default())
+    }
+
+    /// Schedules an event with options at an absolute sample position.
+    pub fn schedule_event_with(
+        &self,
+        name: &str,
+        at_sample: u64,
+        options: PlayOptions,
+    ) -> EngineResult<VoiceHandle> {
+        let event = {
+            let state = self.lock_state();
+            let Some(&id) = state.event_names.get(name) else {
+                return Err(EngineError::EventNotFound(name.to_string()));
+            };
+            let Some(event) = state.events.get(&id) else {
+                return Err(EngineError::EventNotFound(name.to_string()));
+            };
+            event.clone()
+        };
+        self.start_event(event, options, Some(at_sample))
+    }
+
+    /// Schedules an event by id at an absolute sample position.
+    pub fn schedule_event_id(
+        &self,
+        id: EventId,
+        at_sample: u64,
+        options: PlayOptions,
+    ) -> EngineResult<VoiceHandle> {
+        let event = {
+            let state = self.lock_state();
+            state
+                .events
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| EngineError::EventNotFound(format!("{id:?}")))?
+        };
+        self.start_event(event, options, Some(at_sample))
+    }
+
+    /// Schedules an event `delay_seconds` after the current audio clock.
+    pub fn schedule_event_after(
+        &self,
+        name: &str,
+        delay_seconds: f32,
+    ) -> EngineResult<VoiceHandle> {
+        self.schedule_event_after_with(name, delay_seconds, PlayOptions::default())
+    }
+
+    /// Schedules an event with options `delay_seconds` after the current audio clock.
+    pub fn schedule_event_after_with(
+        &self,
+        name: &str,
+        delay_seconds: f32,
+        options: PlayOptions,
+    ) -> EngineResult<VoiceHandle> {
+        if !delay_seconds.is_finite() || delay_seconds < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "schedule delay must be finite and >= 0",
+            ));
+        }
+        let delay_frames =
+            (delay_seconds as f64 * self.inner.config.audio.sample_rate as f64).round() as u64;
+        let at_sample = self.sample_position().saturating_add(delay_frames);
+        self.schedule_event_with(name, at_sample, options)
+    }
+
+    /// Schedules an event at the next grid boundary strictly after the current
+    /// audio clock. `quantum_frames` can represent a beat or bar length.
+    pub fn schedule_event_quantized(
+        &self,
+        name: &str,
+        quantum_frames: u64,
+    ) -> EngineResult<VoiceHandle> {
+        if quantum_frames == 0 {
+            return Err(EngineError::InvalidValue(
+                "quantum_frames must be greater than zero",
+            ));
+        }
+        let now = self.sample_position();
+        let at_sample = (now / quantum_frames + 1).saturating_mul(quantum_frames);
+        self.schedule_event(name, at_sample)
+    }
+
+    /// Restarts a streaming voice at `position_seconds` from the start of its source.
+    ///
+    /// Returns `InvalidValue` for non-streaming/unknown voices or invalid
+    /// positions. The new stream is pre-filled before the seek command is sent;
+    /// looping streams continue to loop from the source start after reaching EOF.
+    pub fn seek_voice(&self, handle: VoiceHandle, position_seconds: f32) -> EngineResult<()> {
+        if !position_seconds.is_finite() || position_seconds < 0.0 {
+            return Err(EngineError::InvalidValue(
+                "seek position must be finite and >= 0",
+            ));
+        }
+        let (source, looping, old_stream_id) = {
+            let state = self.lock_state();
+            let Some(info) = state.voice_streams.get(&handle) else {
+                return Err(EngineError::InvalidValue("voice is not a streaming voice"));
+            };
+            (Arc::clone(&info.source), info.looping, info.stream_id)
+        };
+        let target_frame =
+            (position_seconds as f64 * source.target_sample_rate as f64).round() as u64;
+        let new_stream_id = {
+            let mut state = self.lock_state();
+            let id = state.next_stream_id;
+            state.next_stream_id += 1;
+            id
+        };
+        let (new_stream, new_control) =
+            spawn_stream(new_stream_id, Arc::clone(&source), looping, target_frame)
+                .map_err(EngineError::Stream)?;
+        if let Err(err) = self.send(AudioCommand::SeekStream {
+            handle,
+            stream: new_stream,
+        }) {
+            let mut control = Some(new_control);
+            if let Some(control) = control.as_mut() {
+                control.stop_and_join();
+            }
+            return Err(err);
+        }
+        {
+            let mut state = self.lock_state();
+            state.streams.insert(new_stream_id, new_control);
+            state.voice_streams.insert(
+                handle,
+                VoiceStream {
+                    stream_id: new_stream_id,
+                    source,
+                    looping,
+                },
+            );
+        }
+        self.stop_stream(old_stream_id);
+        Ok(())
     }
 
     fn start_event(
         &self,
         event: Arc<EventDefinition>,
         options: PlayOptions,
+        scheduled_at: Option<u64>,
     ) -> EngineResult<VoiceHandle> {
         if !options.volume.is_finite() || options.volume < 0.0 {
             return Err(EngineError::InvalidValue(
@@ -912,6 +1325,7 @@ impl EngineControl {
         let has_streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
         let mut stream = None;
         let mut stream_id_created = None;
+        let mut stream_session = None;
         let mut preselected_clip = None;
         if has_streaming && let Some(index) = self.select_clip_for_play(&event) {
             preselected_clip = Some(index);
@@ -928,10 +1342,11 @@ impl EngineControl {
                     id
                 };
                 let looping = event.loop_mode == crate::event::LoopMode::Loop;
-                let (handle, control) =
-                    spawn_stream(stream_id, streaming, looping).map_err(EngineError::Stream)?;
+                let (handle, control) = spawn_stream(stream_id, streaming.clone(), looping, 0)
+                    .map_err(EngineError::Stream)?;
                 self.lock_state().streams.insert(stream_id, control);
                 stream_id_created = Some(stream_id);
+                stream_session = Some((streaming, looping));
                 stream = Some(handle);
             }
         }
@@ -943,11 +1358,22 @@ impl EngineControl {
             options,
             stream,
             preselected_clip,
+            scheduled_at,
         }) {
             if let Some(id) = stream_id_created {
                 self.stop_stream(id);
             }
             return Err(err);
+        }
+        if let (Some(stream_id), Some((source, looping))) = (stream_id_created, stream_session) {
+            self.lock_state().voice_streams.insert(
+                handle,
+                VoiceStream {
+                    stream_id,
+                    source,
+                    looping,
+                },
+            );
         }
         Ok(handle)
     }
@@ -963,6 +1389,7 @@ impl EngineControl {
             switches,
             states,
             rng,
+            selection_states,
             ..
         } = state;
         match event.selection {
@@ -1015,6 +1442,48 @@ impl EngineControl {
                 clips
                     .iter()
                     .rposition(|clip| control_clip_matches(clip, switches, states))
+            }
+            SelectionMode::Sequential => {
+                let count = clips
+                    .iter()
+                    .filter(|clip| control_clip_matches(clip, switches, states))
+                    .count();
+                if count == 0 {
+                    return None;
+                }
+                let state = selection_states.entry(event.id).or_default();
+                let target = (state.sequence as usize) % count;
+                state.sequence = state.sequence.wrapping_add(1);
+                clips
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, clip)| control_clip_matches(clip, switches, states))
+                    .nth(target)
+                    .map(|(index, _)| index)
+            }
+            SelectionMode::Shuffle => {
+                let count = clips
+                    .iter()
+                    .filter(|clip| control_clip_matches(clip, switches, states))
+                    .count();
+                if count == 0 {
+                    return None;
+                }
+                let state = selection_states.entry(event.id).or_default();
+                if state.sequence % count as u64 == 0 {
+                    state.shuffle_offset = rng.next_bounded(count) as u64;
+                }
+                let step = shuffle_step(count, event.id.0);
+                let position = (state.shuffle_offset as usize
+                    + (state.sequence as usize % count) * step)
+                    % count;
+                state.sequence = state.sequence.wrapping_add(1);
+                clips
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, clip)| control_clip_matches(clip, switches, states))
+                    .nth(position)
+                    .map(|(index, _)| index)
             }
         }
     }

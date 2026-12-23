@@ -135,8 +135,16 @@ cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 
 | 基线（非空间、无效果器） | 22.05× | 120.9 | 128.5 | 139.8 | 4.5 | PASS |
 | `--spatial`（固定 3D 位置） | 19.37× | 137.6 | 163.4 | 175.8 | 5.2 | PASS |
 | `--effects`（SFX 上 Gain + Lowpass） | 21.30× | 125.2 | 131.8 | 144.3 | 4.7 | PASS |
+| `--features`（0.2 新功能：Compressor/Reverb/Chorus + Send + RTPC/Switch/State/Snapshot） | 17.06× | 156.3 | 181.8 | 196.8 | 5.9 | PASS |
 
-结论：当前空间化与 2 个 Bus 效果器的额外开销较小；仍在实时预算的 6% 以内（256 Voice）。
+`--features` 512 Voice 抽检（48 kHz / Block 128 / 3 秒）：
+
+| 配置 | RTF | 平均 µs | p99 µs | Load % | 不变量 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 基线 512 Voice | 9.76× | 273.1 | 322.9 | 10.2 | PASS |
+| `--features` 512 Voice | 8.68× | 307.1 | 333.8 | 11.5 | PASS |
+
+结论：当前空间化、Bus 效果器与 0.2 新功能路径的额外开销可控，512 Voice 下仍低于实时预算的 12%；RSS 增长 +0.0 MB。
 
 ## 6. 总体结论与后续判断
 
@@ -147,7 +155,7 @@ cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 
    - 单 Block 内突发 512+ 命令（例如同一帧加载整关音频）未单独计时；
    - 真实音频设备回调抖动与 Godot 调度开销需结合 Godot/CoreAudio 实机验证；
    - 仅使用合成正弦测试音频，未包含解码/重采样（解码已由 `kokoro-decoder` 测试覆盖，加载耗时应在资源管线中单独评估）；
-   - 未测试每 Voice 效果器或动态 DSP Graph（0.2+ 功能）。
+   - 每 Voice 效果器、Streaming 长时运行与动态 DSP Graph 尚未纳入压测工具（0.2 `--features` 覆盖 Bus 效果器/Send/RTPC/Switch/State/Snapshot；每 Voice 效果器与 Streaming 由集成测试覆盖）。
 5. **复现命令**：
 
 ```bash
@@ -156,4 +164,6 @@ cargo run --release -p stress-test -- --mode churn --voices 256 --block-size 128
 cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 --sample-rate 48000 --minutes 10
 cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5 --spatial
 cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5 --effects
+cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5 --features
+cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 128 --sample-rate 48000 --seconds 3 --features
 ```

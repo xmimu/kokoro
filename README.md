@@ -5,7 +5,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-76%20passing-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-92%20passing-brightgreen)](#测试)
 [![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
 
 ---
@@ -36,7 +36,8 @@
 | 0.2 第一阶段：运行时 Bus 效果器参数 + Compressor / Reverb / Chorus | 已完成（本地） |
 | 0.2 第二阶段：RTPC / State / Switch 参数系统 | 已完成（本地） |
 | 0.2 第三阶段：Send / Return Bus 与 Snapshot | 已完成（本地） |
-| 0.2 第四阶段：Streaming / 后台解码（MVP） | 已完成（本地） |
+| 0.2 第四阶段：Streaming / 后台解码 | 已完成（本地） |
+| 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成（本地） |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
@@ -45,7 +46,7 @@
 | C ABI（FFI） | 已完成 |
 | Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
 | Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
-| 交互式音乐 / Scheduler / 每 Voice 效果链 | 未开始（0.2 后续 / 0.3 规划） |
+| 交互式音乐 / Layered Container / 带限重采样 | 未开始（0.3 规划） |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -134,7 +135,7 @@ kokoro-types
 cargo test --workspace
 ```
 
-当前共 **76 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
+当前共 **92 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
 
 ### 2. 离线渲染（不需要声卡）
 
@@ -284,11 +285,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 以下限制是刻意为之（避免过早复杂化），已列入 0.2+ 路线：
 
-- 资源默认解码到内存；0.2 已支持 Streaming（后台解码线程 + 环形缓冲 + 预取 + 循环），但暂无 Seek、异步加载回调/Future、内存预算与长时间 Streaming 压测。
+- 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API、Streaming 循环区域与 10 分钟长时 Streaming 压测。
 - 重采样使用**线性插值**（非带限重采样）。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
-- 已实现 RTPC / State / Switch、Send/Return Bus、Snapshot 与 Streaming MVP；尚未实现 Seek/异步加载、交互式音乐与每 Voice 效果链。
-- DSP 包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter / Compressor / Reverb / Chorus，支持运行时修改 Bus 效果器参数；仍无每 Voice 效果链、动态 DSP Graph 和滤波器映射。
+- 已实现 RTPC / State / Switch、Send/Return Bus、Snapshot（含效果器参数）、Streaming（含 Seek）、Sequential/Shuffle Clip、Cooldown、循环区域、Sample-Accurate 调度与每 Voice 效果链；尚未实现交互式音乐与 Layered/Multi-track/Blend Container。
+- DSP 包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter / Compressor / Reverb / Chorus，支持 Bus 与每 Voice 效果链、尾音处理与运行时参数修改；仍无动态 DSP Graph、Bus Meter 与滤波器 RTPC 映射。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除，拓扑固定为树形；创建顺序必须保证父 Bus 已存在。
 - Godot 适配层使用**单个全局 AudioStreamPlayer/Playback**；`get_length()` 返回 0；`_mix` 的 `rate_scale` 被忽略；尚未提供 Editor 插件与自定义 Inspector。
@@ -296,7 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Godot 4.7 在退出时若全局 Playback 仍活跃，可能打印 1 个 ObjectDB 泄漏警告；退出前调用 `AudioManager.shutdown()` 并等待一帧即可避免（Demo 冒烟测试已这样做）。
 - 抢占（Steal）时被抢占 Voice 立即停止（不做淡出）；正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
-- C ABI 尚未冻结，0.1 阶段以 Rust API 为主。
+- C ABI 尚未冻结；已同步 0.2 的效果器/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载与每 Voice 效果接口（见 `include/kokoro.h`）。
 
 ---
 

@@ -67,6 +67,15 @@ fn ffi_end_to_end_offline() {
         fade_out_ms: 5.0,
         volume_randomization: 0.0,
         pitch_randomization: 0.0,
+        cooldown_ms: 0.0,
+        clip_loop_starts: ptr::null(),
+        clip_loop_ends: ptr::null(),
+        rtpc_binding_count: 0,
+        rtpc_bindings: ptr::null(),
+        clip_switch_groups: ptr::null(),
+        clip_switch_values: ptr::null(),
+        clip_state_groups: ptr::null(),
+        clip_state_values: ptr::null(),
     };
     let mut event_id = 0u64;
     let rc = unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) };
@@ -116,5 +125,240 @@ fn ffi_end_to_end_offline() {
         unsafe { kokoro_engine_set_bus_volume(engine, bus_id, 0.5) },
         KOKORO_OK
     );
+    unsafe { kokoro_engine_destroy(engine) };
+}
+
+#[test]
+fn ffi_extended_features() {
+    let cfg = kokoro_engine_config_default();
+    let engine = unsafe { kokoro_engine_create(&cfg) };
+    assert!(!engine.is_null());
+
+    let reverb_name = CString::new("Reverb").unwrap();
+    let sfx_name = CString::new("SFX").unwrap();
+    let mut reverb_bus = 0u32;
+    let mut sfx_bus = 0u32;
+    assert_eq!(
+        unsafe { kokoro_engine_create_bus(engine, reverb_name.as_ptr(), 0, &mut reverb_bus) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_create_bus(engine, sfx_name.as_ptr(), 0, &mut sfx_bus) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_set_bus_send(engine, sfx_bus, reverb_bus, 0.25) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_add_gain_effect(engine, 0, 1.0) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_add_compressor_effect(engine, 0, -12.0, 4.0, 5.0, 100.0) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_add_reverb_effect(engine, reverb_bus, 0.5, 0.5, 0.2, 1.0, 1.0) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_add_chorus_effect(engine, sfx_bus, 0.5, 2.0, 12.0, 0.2) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_add_delay_effect(engine, sfx_bus, 120.0, 0.2, 0.1) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_add_limiter_effect(engine, 0, 0.95) },
+        KOKORO_OK
+    );
+
+    let effect = CString::new("gain").unwrap();
+    let param = CString::new("gain").unwrap();
+    assert_eq!(
+        unsafe {
+            kokoro_engine_set_bus_effect_param(engine, 0, effect.as_ptr(), param.as_ptr(), 0.5)
+        },
+        KOKORO_OK
+    );
+
+    let rtpc = CString::new("Speed").unwrap();
+    let group = CString::new("Surface").unwrap();
+    let switch_value = CString::new("Metal").unwrap();
+    let state_group = CString::new("Mode").unwrap();
+    let state_value = CString::new("Idle").unwrap();
+    assert_eq!(
+        unsafe { kokoro_engine_set_rtpc(engine, rtpc.as_ptr(), 0.5) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_set_switch(engine, group.as_ptr(), switch_value.as_ptr()) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_set_state(engine, state_group.as_ptr(), state_value.as_ptr()) },
+        KOKORO_OK
+    );
+
+    let snapshot = CString::new("TestSnapshot").unwrap();
+    assert_eq!(
+        unsafe { kokoro_engine_save_snapshot(engine, snapshot.as_ptr()) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_apply_snapshot(engine, snapshot.as_ptr()) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_remove_snapshot(engine, snapshot.as_ptr()) },
+        KOKORO_OK
+    );
+
+    // Build a small WAV and exercise decoded/streaming/async loading + scheduling.
+    let mut wav = Vec::new();
+    {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(&mut wav);
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for i in 0..4_800 {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+            writer
+                .write_sample((s * 0.5 * i16::MAX as f32) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let key = CString::new("tone").unwrap();
+    let ext = CString::new("wav").unwrap();
+    let mut asset_id = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes(
+                engine,
+                key.as_ptr(),
+                wav.as_ptr(),
+                wav.len(),
+                ext.as_ptr(),
+                &mut asset_id,
+            )
+        },
+        KOKORO_OK
+    );
+
+    let name = CString::new("SFX.Scheduled").unwrap();
+    let ids = [asset_id];
+    let desc = KokoroEventDesc {
+        name: name.as_ptr(),
+        bus_id: sfx_bus,
+        clip_count: 1,
+        asset_ids: ids.as_ptr(),
+        clip_volumes: ptr::null(),
+        clip_pitches: ptr::null(),
+        clip_weights: ptr::null(),
+        volume: 1.0,
+        pitch: 1.0,
+        selection_mode: 0,
+        loop_mode: 0,
+        priority: 128,
+        max_instances: 0,
+        concurrency_mode: 0,
+        spatial_enabled: 0,
+        fade_in_ms: 0.0,
+        fade_out_ms: 5.0,
+        volume_randomization: 0.0,
+        pitch_randomization: 0.0,
+        cooldown_ms: 0.0,
+        clip_loop_starts: ptr::null(),
+        clip_loop_ends: ptr::null(),
+        rtpc_binding_count: 0,
+        rtpc_bindings: ptr::null(),
+        clip_switch_groups: ptr::null(),
+        clip_switch_values: ptr::null(),
+        clip_state_groups: ptr::null(),
+        clip_state_values: ptr::null(),
+    };
+    let mut event_id = 0u64;
+    assert_eq!(
+        unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) },
+        KOKORO_OK
+    );
+    let handle = unsafe { kokoro_engine_schedule_event(engine, name.as_ptr(), 100) };
+    assert!(handle > 0);
+    assert_eq!(
+        unsafe { kokoro_engine_add_voice_gain_effect(engine, handle, 0.5) },
+        KOKORO_OK
+    );
+    let mut pcm = vec![0.0_f32; 256 * 2];
+    assert_eq!(
+        unsafe { kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 256) },
+        256
+    );
+    assert!(pcm.iter().any(|s| s.abs() > 0.01));
+
+    let stream_key = CString::new("stream.wav").unwrap();
+    let mut stream_asset = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes_streaming(
+                engine,
+                stream_key.as_ptr(),
+                wav.as_ptr(),
+                wav.len(),
+                ext.as_ptr(),
+                &mut stream_asset,
+            )
+        },
+        KOKORO_OK
+    );
+    assert!(stream_asset > 0);
+
+    let async_key = CString::new("async.wav").unwrap();
+    let async_handle = unsafe {
+        kokoro_engine_load_asset_bytes_async(
+            engine,
+            async_key.as_ptr(),
+            wav.as_ptr(),
+            wav.len(),
+            ext.as_ptr(),
+        )
+    };
+    assert!(async_handle > 0);
+    let mut async_asset = 0u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let rc = unsafe { kokoro_engine_poll_asset_load(engine, async_handle, &mut async_asset) };
+        if rc == KOKORO_OK {
+            break;
+        }
+        assert_eq!(rc, KOKORO_LOAD_PENDING);
+        assert!(std::time::Instant::now() < deadline, "async load timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(async_asset > 0);
+
+    unsafe { kokoro_engine_set_memory_budget(engine, 1) };
+    let mut rejected_asset = 0u64;
+    let budget_key = CString::new("tone_budget").unwrap();
+    let rc = unsafe {
+        kokoro_engine_load_asset_bytes(
+            engine,
+            budget_key.as_ptr(),
+            wav.as_ptr(),
+            wav.len(),
+            ext.as_ptr(),
+            &mut rejected_asset,
+        )
+    };
+    assert!(rc < 0);
+    unsafe { kokoro_engine_set_memory_budget(engine, -1) };
+    assert!(unsafe { kokoro_engine_memory_usage_bytes(engine) } > 0);
+
     unsafe { kokoro_engine_destroy(engine) };
 }

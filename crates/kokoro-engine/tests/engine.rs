@@ -6,7 +6,7 @@ use kokoro_engine::{
     EventDefinition, LoopMode, PlayOptions, SelectionMode, create_engine,
 };
 use kokoro_spatial::{AttenuationModel, Listener, SpatialConfig};
-use kokoro_types::{AudioBuffer, AudioConfig, BusId};
+use kokoro_types::{AudioBuffer, AudioConfig, BusId, VoiceHandle};
 
 fn config(max_voices: usize) -> EngineConfig {
     let audio = AudioConfig {
@@ -911,4 +911,301 @@ fn snapshots_restore_bus_and_send_state() {
     assert!(control.snapshot("Quiet").is_some());
     assert!(control.remove_snapshot("Quiet"));
     assert!(!control.remove_snapshot("Quiet"));
+}
+
+#[test]
+fn sequential_and_shuffle_clip_selection() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let mut assets = Vec::new();
+    for value in [0.25_f32, 0.5, 0.75] {
+        let id = control
+            .register_asset_buffer(None, dc_buffer(value, 4_800), 48_000)
+            .unwrap();
+        assets.push(control.asset(id).unwrap());
+    }
+    let sequential = EventDefinition::new("SFX.Sequential", BusId::MASTER)
+        .with_clip(ClipDefinition::new(assets[0].clone()))
+        .with_clip(ClipDefinition::new(assets[1].clone()))
+        .with_clip(ClipDefinition::new(assets[2].clone()))
+        .with_selection(SelectionMode::Sequential)
+        .with_fades(0.0, 0.0);
+    register_event(&control, sequential);
+
+    let mut values = Vec::new();
+    for _ in 0..4 {
+        let handle = control.play_event("SFX.Sequential").unwrap();
+        let out = render(&mut renderer, 32);
+        values.push((out.sample(0, 10) * 4.0).round() / 4.0);
+        control.stop_immediately(handle).unwrap();
+        let _ = render(&mut renderer, 16);
+    }
+    assert_eq!(values, vec![0.25, 0.5, 0.75, 0.25]);
+
+    let shuffle = EventDefinition::new("SFX.Shuffle", BusId::MASTER)
+        .with_clip(ClipDefinition::new(assets[0].clone()))
+        .with_clip(ClipDefinition::new(assets[1].clone()))
+        .with_clip(ClipDefinition::new(assets[2].clone()))
+        .with_selection(SelectionMode::Shuffle)
+        .with_fades(0.0, 0.0);
+    register_event(&control, shuffle);
+    let mut shuffled = Vec::new();
+    for _ in 0..3 {
+        let handle = control.play_event("SFX.Shuffle").unwrap();
+        let out = render(&mut renderer, 32);
+        shuffled.push(out.sample(0, 10));
+        control.stop_immediately(handle).unwrap();
+        let _ = render(&mut renderer, 16);
+    }
+    shuffled.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(shuffled.len(), 3);
+    assert!((shuffled[0] - 0.25).abs() < 0.01);
+    assert!((shuffled[1] - 0.5).abs() < 0.01);
+    assert!((shuffled[2] - 0.75).abs() < 0.01);
+}
+
+#[test]
+fn event_cooldown_rejects_rapid_replays() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(0.5, 4_800), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.Cooldown", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0)
+        .with_cooldown_ms(100.0);
+    register_event(&control, event);
+
+    let _ = control.play_event("SFX.Cooldown").unwrap();
+    let _ = render(&mut renderer, 64);
+    let _ = control.play_event("SFX.Cooldown").unwrap();
+    let _ = render(&mut renderer, 64);
+    assert_eq!(control.stats().rejected_plays, 1);
+
+    // 100 ms = 4800 frames; after enough frames the cooldown expires.
+    let _ = render(&mut renderer, 4_800);
+    let _ = control.play_event("SFX.Cooldown").unwrap();
+    let _ = render(&mut renderer, 64);
+    let stats = control.stats();
+    assert_eq!(stats.rejected_plays, 1);
+    assert_eq!(stats.total_plays, 2);
+    assert_eq!(stats.active_voices, 2);
+}
+
+#[test]
+fn clip_loop_region_wraps_at_loop_end() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let data: Vec<f32> = (0..8).map(|i| (i as f32 + 1.0) * 0.1).collect();
+    let asset = control
+        .register_asset_buffer(
+            Some("ramp".into()),
+            AudioBuffer::from_planar(1, 8, data),
+            48_000,
+        )
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.LoopRegion", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc).with_loop_region(2, Some(5)))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+    control.play_event("SFX.LoopRegion").unwrap();
+    let out = render(&mut renderer, 12);
+    let expected = [0.1, 0.2, 0.3, 0.4, 0.5, 0.3, 0.4, 0.5, 0.3, 0.4, 0.5, 0.3];
+    for (frame, expected) in expected.iter().enumerate() {
+        let actual = out.sample(0, frame);
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "frame {frame}: expected {expected}, got {actual}"
+        );
+    }
+
+    // Validate invalid loop regions at registration.
+    let arc = control.asset(control.asset_id("ramp").unwrap()).unwrap();
+    let invalid = EventDefinition::new("SFX.BadLoop", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc).with_loop_region(5, Some(5)))
+        .with_selection(SelectionMode::Single);
+    assert!(matches!(
+        control.register_event(invalid),
+        Err(EngineError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn sample_accurate_schedule_starts_at_exact_frame() {
+    let (control, mut renderer) = create_engine(config(8)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(0.5, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.Scheduled", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+
+    let _handle = control.schedule_event("SFX.Scheduled", 100).unwrap();
+    let first = render(&mut renderer, 64);
+    assert!(first.is_silent(1e-6), "voice started before schedule");
+    assert_eq!(control.stats().active_voices, 1);
+    assert_eq!(control.sample_position(), 64);
+
+    let second = render(&mut renderer, 128);
+    assert!(second.sample(0, 35).abs() < 1e-6);
+    assert!((second.sample(0, 36) - 0.5).abs() < 0.01);
+    assert!((second.sample(0, 99) - 0.5).abs() < 0.01);
+    assert_eq!(control.sample_position(), 192);
+}
+
+#[test]
+fn voice_effects_process_and_clear_on_voice_reuse() {
+    let (control, mut renderer) = create_engine(config(4)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(1.0, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.DC", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+
+    let first = control.play_event("SFX.DC").unwrap();
+    control
+        .add_voice_effect(first, Box::new(kokoro_dsp::Gain::new(0.25)))
+        .unwrap();
+    let out = render(&mut renderer, 64);
+    assert!(
+        (out.sample(0, 32) - 0.25).abs() < 0.01,
+        "voice effect not applied: {}",
+        out.sample(0, 32)
+    );
+    control.stop_immediately(first).unwrap();
+    let _ = render(&mut renderer, 16);
+
+    // Reusing the slot must not inherit the previous voice's effect chain.
+    let _second = control.play_event("SFX.DC").unwrap();
+    let out = render(&mut renderer, 64);
+    assert!(
+        (out.sample(0, 32) - 1.0).abs() < 0.02,
+        "voice effect leaked into reused slot: {}",
+        out.sample(0, 32)
+    );
+
+    // Unknown handles simply discard the effect safely.
+    control
+        .add_voice_effect(VoiceHandle(99_999), Box::new(kokoro_dsp::Gain::new(0.1)))
+        .unwrap();
+    let _ = render(&mut renderer, 16);
+    assert_eq!(control.stats().dropped_commands, 0);
+}
+
+#[test]
+fn snapshot_restores_bus_effect_params() {
+    let (control, mut renderer) = create_engine(config(4)).unwrap();
+    control
+        .add_bus_effect(BusId::MASTER, Box::new(kokoro_dsp::Gain::new(0.25)))
+        .unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(1.0, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.DC", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+    control
+        .set_master_effect_param("gain", "gain", 0.25)
+        .unwrap();
+    control.save_snapshot("FX").unwrap();
+    let snapshot = control.snapshot("FX").unwrap();
+    assert!(snapshot.effect_params.iter().any(|entry| {
+        entry.bus == BusId::MASTER
+            && entry.effect == "gain"
+            && entry.param == "gain"
+            && (entry.value - 0.25).abs() < 1e-6
+    }));
+
+    control.play_event("SFX.DC").unwrap();
+    let out = render(&mut renderer, 512);
+    assert!((out.sample(0, 500) - 0.25).abs() < 0.02);
+
+    control
+        .set_master_effect_param("gain", "gain", 1.0)
+        .unwrap();
+    let out = render(&mut renderer, 512);
+    assert!((out.sample(0, 500) - 1.0).abs() < 0.02);
+
+    control.apply_snapshot("FX").unwrap();
+    let out = render(&mut renderer, 512);
+    assert!(
+        (out.sample(0, 500) - 0.25).abs() < 0.02,
+        "snapshot did not restore effect param: {}",
+        out.sample(0, 500)
+    );
+}
+
+#[test]
+fn voice_effect_tail_keeps_voice_alive_after_source_end() {
+    let (control, mut renderer) = create_engine(config(4)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(0.5, 48), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.Tail", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+    let handle = control.play_event("SFX.Tail").unwrap();
+    control
+        .add_voice_effect(
+            handle,
+            Box::new(kokoro_dsp::Delay::with_max_delay(10.0, 0.25, 1.0, 10.0)),
+        )
+        .unwrap();
+    let mut out = render(&mut renderer, 64);
+    assert_eq!(control.stats().active_voices, 1);
+    for _ in 0..200 {
+        renderer.render_planar(&mut out);
+        control.maintain();
+        if control.stats().active_voices == 0 {
+            break;
+        }
+    }
+    let stats = control.stats();
+    assert_eq!(stats.active_voices, 0);
+    assert_eq!(stats.completed_voices, 1);
+    assert_eq!(stats.dropped_commands, 0);
+}
+
+#[test]
+fn schedule_after_and_quantized_helpers() {
+    let (control, mut renderer) = create_engine(config(4)).unwrap();
+    let asset = control
+        .register_asset_buffer(None, dc_buffer(0.5, 48_000), 48_000)
+        .unwrap();
+    let arc = control.asset(asset).unwrap();
+    let event = EventDefinition::new("SFX.Grid", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc))
+        .with_selection(SelectionMode::Single)
+        .with_fades(0.0, 0.0);
+    register_event(&control, event);
+
+    // Current sample position is 0; the next 64-frame grid boundary is 64.
+    let _ = control.schedule_event_quantized("SFX.Grid", 64).unwrap();
+    let first = render(&mut renderer, 64);
+    assert!(first.is_silent(1e-6));
+    let second = render(&mut renderer, 64);
+    assert!((second.sample(0, 0) - 0.5).abs() < 0.01);
+
+    let handle = control.schedule_event_after("SFX.Grid", 0.01).unwrap();
+    assert!(handle.raw() > 0);
+    let _ = render(&mut renderer, 64);
 }

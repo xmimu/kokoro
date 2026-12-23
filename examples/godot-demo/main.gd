@@ -105,6 +105,8 @@ func _run_smoke_test() -> void:
 	manager.save_snapshot("Smoke")
 	manager.apply_snapshot("Smoke")
 	manager.remove_snapshot("Smoke")
+	var voice_fx_ok: bool = manager.add_voice_lowpass_effect(music_voice, 8000.0, 0.7)
+	var seek_ok: bool = manager.seek_voice(music_voice, 0.0)
 	await get_tree().create_timer(0.4).timeout
 	var stats_music: Dictionary = manager.stats()
 	print("[SMOKE] after music: ", stats_music)
@@ -131,6 +133,9 @@ func _run_smoke_test() -> void:
 		ok = false
 	if int(stats_sfx.get("dropped_commands", 0)) != 0:
 		print("[SMOKE] FAIL: dropped commands > 0")
+		ok = false
+	if not voice_fx_ok or not seek_ok:
+		print("[SMOKE] FAIL: voice effect or seek failed")
 		ok = false
 	print("[SMOKE] RESULT: ", "PASS" if ok else "FAIL")
 

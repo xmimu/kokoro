@@ -30,6 +30,7 @@ struct Options {
     warmup_seconds: f64,
     spatial: bool,
     effects: bool,
+    extended_features: bool,
     markdown: bool,
     no_assert: bool,
     max_rss_growth_mb: f64,
@@ -49,6 +50,7 @@ impl Default for Options {
             warmup_seconds: 0.25,
             spatial: false,
             effects: false,
+            extended_features: false,
             markdown: false,
             no_assert: false,
             max_rss_growth_mb: 32.0,
@@ -121,6 +123,8 @@ Options:
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
+  --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
+                                     RTPC binding and periodically update RTPC/switch/state/snapshot
   --max-rss-growth-mb <mb>           Allowed RSS growth (default: 32)
   --markdown                         Print matrix as a Markdown table
   --no-assert                        Print invariant failures but exit 0
@@ -225,6 +229,7 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
             }
             "--spatial" => options.spatial = true,
             "--effects" => options.effects = true,
+            "--features" => options.extended_features = true,
             "--markdown" => options.markdown = true,
             "--no-assert" => options.no_assert = true,
             other => return Err(format!("unknown argument '{other}'")),
@@ -348,9 +353,43 @@ fn setup_engine(
         .with_max_commands(max_commands);
     let (control, renderer) = create_engine(config).map_err(|err| err.to_string())?;
 
-    let sfx = control
-        .create_bus("SFX", None)
-        .map_err(|err| format!("create SFX bus: {err}"))?;
+    let sfx = if options.extended_features {
+        let reverb = control
+            .create_bus("Reverb", None)
+            .map_err(|err| format!("create Reverb bus: {err}"))?;
+        let sfx = control
+            .create_bus("SFX", None)
+            .map_err(|err| format!("create SFX bus: {err}"))?;
+        control
+            .set_bus_send(sfx, reverb, 0.25)
+            .map_err(|err| format!("set send: {err}"))?;
+        control
+            .add_bus_effect(
+                BusId::MASTER,
+                Box::new(Compressor::new(-14.0, 3.0, 8.0, 150.0)),
+            )
+            .map_err(|err| format!("add Compressor: {err}"))?;
+        control
+            .add_bus_effect(reverb, Box::new(Reverb::new(0.45, 0.5, 0.15)))
+            .map_err(|err| format!("add Reverb: {err}"))?;
+        control
+            .add_bus_effect(sfx, Box::new(Chorus::new(0.4, 2.0, 10.0, 0.2)))
+            .map_err(|err| format!("add Chorus: {err}"))?;
+        control
+            .set_switch("Surface", "Metal")
+            .map_err(|err| format!("set switch: {err}"))?;
+        control
+            .set_state("Mode", "Active")
+            .map_err(|err| format!("set state: {err}"))?;
+        control
+            .set_rtpc("BenchEnergy", 0.5)
+            .map_err(|err| format!("set rtpc: {err}"))?;
+        sfx
+    } else {
+        control
+            .create_bus("SFX", None)
+            .map_err(|err| format!("create SFX bus: {err}"))?
+    };
     if options.effects {
         control
             .add_bus_effect(sfx, Box::new(Gain::new(0.9)))
@@ -395,11 +434,77 @@ fn setup_engine(
             gain: 1.0,
         });
     }
+    if options.extended_features {
+        event = event.with_rtpc_binding(RtpcBinding::new(
+            "BenchEnergy",
+            RtpcTarget::Gain,
+            0.0,
+            1.0,
+            0.8,
+            1.0,
+        ));
+    }
     control
         .register_event(event)
         .map_err(|err| format!("register event: {err}"))?;
 
     Ok((control, renderer))
+}
+
+fn exercise_features(options: &Options, control: &EngineControl, block: usize) -> usize {
+    if !options.extended_features {
+        return 0;
+    }
+    let mut errors = 0usize;
+    if block.is_multiple_of(8) {
+        let value = 0.5 + 0.5 * ((block / 8) as f32 * 0.1).sin();
+        if control.set_rtpc("BenchEnergy", value).is_err() {
+            errors += 1;
+        }
+    }
+    if block.is_multiple_of(32) {
+        let surface = if (block / 32).is_multiple_of(2) {
+            "Metal"
+        } else {
+            "Wood"
+        };
+        if control.set_switch("Surface", surface).is_err() {
+            errors += 1;
+        }
+    }
+    if block.is_multiple_of(64) {
+        let mode = if (block / 64).is_multiple_of(2) {
+            "Active"
+        } else {
+            "Idle"
+        };
+        if control.set_state("Mode", mode).is_err() {
+            errors += 1;
+        }
+    }
+    if block.is_multiple_of(128) {
+        let gain = if (block / 128).is_multiple_of(2) {
+            0.25
+        } else {
+            0.0
+        };
+        if let (Some(sfx), Some(reverb)) = (control.bus_id("SFX"), control.bus_id("Reverb")) {
+            if control.set_bus_send(sfx, reverb, gain).is_err() {
+                errors += 1;
+            }
+        } else {
+            errors += 1;
+        }
+    }
+    if block.is_multiple_of(512) {
+        if control.save_snapshot("bench").is_err() {
+            errors += 1;
+        }
+        if control.apply_snapshot("bench").is_err() {
+            errors += 1;
+        }
+    }
+    errors
 }
 
 fn play_options(options: &Options, index: usize) -> PlayOptions {
@@ -691,8 +796,10 @@ fn run_steady(
     }
     let mut timing = TimingStats::new(collect_samples, blocks);
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+    let mut command_errors = 0usize;
 
     for block in 0..blocks {
+        command_errors += exercise_features(options, &control, block);
         let start = Instant::now();
         renderer.render_interleaved(&mut scratch);
         black_box(&scratch[..]);
@@ -712,6 +819,10 @@ fn run_steady(
 
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let mut checks = Checks::new();
+    checks.check(
+        command_errors == 0,
+        format!("feature command errors = {command_errors}"),
+    );
     checks.check(
         stats_before_stop.dropped_commands == 0,
         format!(
@@ -849,6 +960,7 @@ fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
 
     for block in 0..blocks {
+        command_errors += exercise_features(options, &control, block);
         if pending.len() >= lifetime
             && let Some(handles) = pending.pop_front()
         {
@@ -1045,6 +1157,7 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
 
     for block in 0..blocks {
+        command_errors += exercise_features(options, &control, block);
         if block > 0 && block % replace_interval == 0 {
             if let Some(old) = handles.pop_front()
                 && control.stop_immediately(old).is_err()

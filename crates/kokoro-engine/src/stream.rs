@@ -50,6 +50,7 @@ pub(crate) fn spawn_stream(
     id: u64,
     source: Arc<StreamingSource>,
     looping: bool,
+    start_frame: u64,
 ) -> Result<(StreamHandle, StreamControl), String> {
     let decoder = StreamDecoder::open(&source.source, source.target_sample_rate)
         .map_err(|err| err.to_string())?;
@@ -79,6 +80,7 @@ pub(crate) fn spawn_stream(
                     finished: thread_finished,
                     ready: thread_ready,
                     prefill,
+                    skip_frames: start_frame,
                 },
             );
         })
@@ -117,6 +119,7 @@ struct ProducerFlags {
     finished: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     prefill: usize,
+    skip_frames: u64,
 }
 
 fn producer_loop(
@@ -131,9 +134,11 @@ fn producer_loop(
         finished,
         ready,
         prefill,
+        mut skip_frames,
     } = flags;
     let target_rate = source.target_sample_rate;
     let mut pushed_frames = 0usize;
+    let mut file_frames = 0u64;
     'producer: loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -142,9 +147,13 @@ fn producer_loop(
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
                 if looping {
+                    if file_frames > 0 {
+                        skip_frames %= file_frames;
+                    }
                     match StreamDecoder::open(&source.source, target_rate) {
                         Ok(next) => {
                             decoder = next;
+                            file_frames = 0;
                             continue;
                         }
                         Err(_) => break,
@@ -156,7 +165,20 @@ fn producer_loop(
         };
 
         let channels = chunk.channels as usize;
-        for frame in 0..chunk.frames {
+        let mut start_frame = 0usize;
+        if skip_frames > 0 {
+            let frames = chunk.frames as u64;
+            file_frames = file_frames.saturating_add(frames);
+            if skip_frames >= frames {
+                skip_frames -= frames;
+                continue;
+            }
+            start_frame = skip_frames as usize;
+            skip_frames = 0;
+        } else {
+            file_frames = file_frames.saturating_add(chunk.frames as u64);
+        }
+        for frame in start_frame..chunk.frames {
             let left = chunk.channel(0)[frame];
             let right = if channels >= 2 {
                 chunk.channel(1)[frame]

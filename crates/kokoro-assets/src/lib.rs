@@ -27,6 +27,18 @@ pub enum AssetError {
     /// The engine configuration has an invalid sample rate.
     #[error("invalid target sample rate: {0}")]
     InvalidSampleRate(u32),
+    /// Loading this asset would exceed the configured memory budget.
+    #[error(
+        "memory budget exceeded: used {used_bytes} + requested {requested_bytes} > budget {budget_bytes} bytes"
+    )]
+    MemoryBudgetExceeded {
+        /// Bytes currently used by registered assets.
+        used_bytes: usize,
+        /// Bytes requested by this asset.
+        requested_bytes: usize,
+        /// Configured budget in bytes.
+        budget_bytes: usize,
+    },
 }
 
 /// Immutable metadata of a decoded asset.
@@ -42,6 +54,15 @@ pub struct AudioMetadata {
     pub frames: usize,
     /// Duration in seconds.
     pub duration_seconds: f32,
+}
+
+/// How an asset should be loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoadMode {
+    /// Decode and resample the entire asset into memory.
+    DecompressOnLoad,
+    /// Keep the encoded source and decode on background threads during playback.
+    Streaming,
 }
 
 /// How an asset produces audio.
@@ -118,6 +139,8 @@ pub struct AssetManager {
     assets: HashMap<AssetId, Arc<AudioAsset>>,
     by_name: HashMap<String, AssetId>,
     by_path: HashMap<PathBuf, AssetId>,
+    memory_budget: Option<usize>,
+    memory_usage_bytes: usize,
 }
 
 impl AssetManager {
@@ -129,7 +152,41 @@ impl AssetManager {
             assets: HashMap::new(),
             by_name: HashMap::new(),
             by_path: HashMap::new(),
+            memory_budget: None,
+            memory_usage_bytes: 0,
         }
+    }
+
+    /// Sets a memory budget in bytes for registered assets (`None` = unlimited).
+    ///
+    /// The budget counts decoded PCM buffers and encoded Streaming byte sources.
+    /// Existing assets are not evicted; new loads that would exceed the budget
+    /// fail with [`AssetError::MemoryBudgetExceeded`].
+    pub fn set_memory_budget(&mut self, budget_bytes: Option<usize>) {
+        self.memory_budget = budget_bytes;
+    }
+
+    /// Returns the configured memory budget, if any.
+    pub fn memory_budget(&self) -> Option<usize> {
+        self.memory_budget
+    }
+
+    /// Returns the current memory usage in bytes counted against the budget.
+    pub fn memory_usage_bytes(&self) -> usize {
+        self.memory_usage_bytes
+    }
+
+    fn check_budget(&self, requested_bytes: usize) -> Result<(), AssetError> {
+        if let Some(budget) = self.memory_budget
+            && self.memory_usage_bytes.saturating_add(requested_bytes) > budget
+        {
+            return Err(AssetError::MemoryBudgetExceeded {
+                used_bytes: self.memory_usage_bytes,
+                requested_bytes,
+                budget_bytes: budget,
+            });
+        }
+        Ok(())
     }
 
     /// Target sample rate for stored buffers.
@@ -150,6 +207,32 @@ impl AssetManager {
     /// Returns `true` when no assets are registered.
     pub fn is_empty(&self) -> bool {
         self.assets.is_empty()
+    }
+
+    /// Loads a file using the requested [`LoadMode`].
+    pub fn load_file_with_mode(
+        &mut self,
+        path: impl AsRef<Path>,
+        mode: LoadMode,
+    ) -> Result<AssetId, AssetError> {
+        match mode {
+            LoadMode::DecompressOnLoad => self.load_file(path),
+            LoadMode::Streaming => self.load_file_streaming(path),
+        }
+    }
+
+    /// Loads encoded bytes using the requested [`LoadMode`].
+    pub fn load_bytes_with_mode(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+        mode: LoadMode,
+    ) -> Result<AssetId, AssetError> {
+        match mode {
+            LoadMode::DecompressOnLoad => self.load_bytes(key, bytes, extension),
+            LoadMode::Streaming => self.load_bytes_streaming(key, bytes, extension),
+        }
     }
 
     /// Loads an audio file from disk, caching by canonical path.
@@ -228,6 +311,31 @@ impl AssetManager {
         Ok(id)
     }
 
+    /// Registers an already-decoded file buffer under its canonical path.
+    ///
+    /// Used by asynchronous loading; the buffer is assumed to be at the manager's
+    /// target sample rate (or is resampled in place).
+    pub fn insert_decoded_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        buffer: AudioBuffer,
+        original_sample_rate: u32,
+    ) -> Result<AssetId, AssetError> {
+        let path = path.as_ref();
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(&id) = self.by_path.get(&key) {
+            return Ok(id);
+        }
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| key.to_string_lossy().into_owned());
+        let id = self.insert_decoded(Some(name.clone()), buffer, original_sample_rate)?;
+        self.by_name.insert(name, id);
+        self.by_path.insert(key, id);
+        Ok(id)
+    }
+
     /// Registers an already-decoded buffer, resampling it if necessary.
     ///
     /// Useful for generated audio or tests.
@@ -263,6 +371,8 @@ impl AssetManager {
         };
         let frames = buffer.frames();
         let channels = buffer.channels();
+        let bytes = buffer.len() * std::mem::size_of::<f32>();
+        self.check_budget(bytes)?;
         let metadata = AudioMetadata {
             original_sample_rate,
             sample_rate: self.target_sample_rate,
@@ -278,6 +388,7 @@ impl AssetManager {
             metadata,
             source: AssetSource::Decoded(Arc::new(buffer)),
         });
+        self.memory_usage_bytes = self.memory_usage_bytes.saturating_add(bytes);
         self.assets.insert(id, asset);
         Ok(id)
     }
@@ -291,6 +402,11 @@ impl AssetManager {
             return Err(AssetError::InvalidSampleRate(self.target_sample_rate));
         }
         let decoder = StreamDecoder::open(&source, self.target_sample_rate)?;
+        let bytes = match &source {
+            StreamSource::File(_) => 0,
+            StreamSource::Bytes { data, .. } => data.len(),
+        };
+        self.check_budget(bytes)?;
         let original_sample_rate = decoder.source_sample_rate();
         let channels = decoder.channels();
         let frames = decoder.estimated_target_frames().unwrap_or(0) as usize;
@@ -317,6 +433,7 @@ impl AssetManager {
                 target_sample_rate: self.target_sample_rate,
             })),
         });
+        self.memory_usage_bytes = self.memory_usage_bytes.saturating_add(bytes);
         self.assets.insert(id, asset);
         Ok(id)
     }
@@ -337,6 +454,14 @@ impl AssetManager {
     /// own `Arc` clone, so playback stays valid until they finish.
     pub fn unload(&mut self, id: AssetId) -> Option<Arc<AudioAsset>> {
         let asset = self.assets.remove(&id)?;
+        let bytes = match &asset.source {
+            AssetSource::Decoded(buffer) => buffer.len() * std::mem::size_of::<f32>(),
+            AssetSource::Streaming(source) => match &source.source {
+                StreamSource::File(_) => 0,
+                StreamSource::Bytes { data, .. } => data.len(),
+            },
+        };
+        self.memory_usage_bytes = self.memory_usage_bytes.saturating_sub(bytes);
         if let Some(name) = &asset.name {
             self.by_name.remove(name.as_ref());
         }
@@ -349,6 +474,7 @@ impl AssetManager {
         self.assets.clear();
         self.by_name.clear();
         self.by_path.clear();
+        self.memory_usage_bytes = 0;
     }
 }
 
@@ -408,6 +534,28 @@ mod tests {
         assert_eq!(asset.metadata.sample_rate, 48_000);
         assert_eq!(asset.metadata.channels, 1);
         assert_eq!(manager.get_by_name("stream.wav"), Some(id));
+    }
+
+    #[test]
+    fn enforces_memory_budget() {
+        let mut manager = AssetManager::new(48_000);
+        manager.set_memory_budget(Some(500));
+        let buffer = make_sine(100, 48_000); // 400 bytes
+        let id = manager
+            .insert_buffer(Some("small".into()), buffer, 48_000)
+            .unwrap();
+        assert_eq!(manager.memory_usage_bytes(), 400);
+        let too_big = make_sine(100, 48_000);
+        assert!(matches!(
+            manager.insert_buffer(Some("big".into()), too_big, 48_000),
+            Err(AssetError::MemoryBudgetExceeded { .. })
+        ));
+        manager.unload(id);
+        assert_eq!(manager.memory_usage_bytes(), 0);
+        manager.set_memory_budget(None);
+        manager
+            .insert_buffer(Some("unlimited".into()), make_sine(1_000, 48_000), 48_000)
+            .unwrap();
     }
 
     #[test]

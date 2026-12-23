@@ -218,7 +218,43 @@ Rust audio middleware with a Godot 4 adapter).
   - 8 new tests (3 decoder stream, 1 assets streaming, 4 engine streaming);
     total workspace tests: 76 passed.
   - C ABI still covers only 0.1 functionality. Streaming MVP does not yet
-    include seek, async load callbacks/futures or memory-budget policies.
+    include seek, async load callbacks/futures or memory-budget policies
+    (completed in stage 5 below).
+- 0.2 stage 5: event/scheduler/voice-effect/async/C ABI completion:
+  - Streaming: `EngineControl::seek_voice` restarts a streaming voice at a
+    target frame using a prefilled replacement StreamSession, `SeekStream`
+    command, old stream returned through garbage; control-side voice-stream
+    mapping; `LoadMode::{DecompressOnLoad, Streaming}` and
+    `load_*_with_mode`; async loading via `AssetLoadHandle` +
+    `load_asset_file_async` / `load_asset_bytes_async` / `poll_asset_load`;
+    memory budget via `set_memory_budget` / `memory_usage_bytes` and
+    `AssetError::MemoryBudgetExceeded`.
+  - Events: `SelectionMode::{Sequential, Shuffle}` (affine permutation with
+    random offset per cycle), clip loop regions (`with_loop_region`), event
+    cooldown (`with_cooldown_ms`), event state slots and cooldown accounting.
+  - Scheduling: `schedule_event*` with sample-accurate in-block start,
+    `schedule_event_after*`, `schedule_event_quantized` next-grid helper.
+  - Per-voice effects: preallocated `EffectChain` per voice
+    (`max_effects_per_voice`), `add_voice_effect`, effect tail frames keep
+    voices alive, `EffectChain::pop` returns effects through garbage; Godot
+    `add_voice_*_effect` convenience methods.
+  - Snapshot tracks and restores effect parameters set via
+    `set_bus_effect_param` (`EffectParamState`).
+  - C ABI parity: config/event/RTPC descriptors extended; effect add/param,
+    RTPC/state/switch, send/snapshot, streaming/seek, async load polling,
+    memory budget, scheduling, per-voice effects and header declarations.
+  - Stress test `--features` exercises 0.2 DSP/send/RTPC/switch/state/snapshot;
+    512 voices @ 48 kHz / block 128 (3 s) passed with RTF 8.68x, load 11.5%,
+    RSS +0.0 MB.
+  - Godot `AudioEvent` supports cooldown/loop regions/selection modes 3/4;
+    manager exposes `schedule_event`, `seek_voice` and per-voice effect
+    methods; headless smoke PASS with streaming music.
+  - 16 new tests (8 engine, 2 streaming, 4 async load, 1 assets budget,
+    1 FFI extended) -> total workspace tests: 92 passed.
+  - Remaining limitations: 10-minute realtime streaming soak, streaming loop
+    regions, Future/callback async style, layered/multi-track containers,
+    steal fade refinement, bus meters, band-limited resampling, dynamic DSP
+    graph, RTPC-to-filter mapping, interactive music (0.3).
 - Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =

@@ -98,6 +98,12 @@ impl EffectChain {
         Ok(())
     }
 
+    /// Removes and returns the last effect without dropping it on the caller's
+    /// thread. Useful for returning effects through a garbage queue.
+    pub fn pop(&mut self) -> Option<Box<dyn AudioEffect>> {
+        self.effects.pop()
+    }
+
     /// Returns the number of effects in the chain.
     pub fn len(&self) -> usize {
         self.effects.len()

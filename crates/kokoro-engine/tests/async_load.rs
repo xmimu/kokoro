@@ -1,0 +1,122 @@
+use std::f32::consts::PI;
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
+use kokoro_engine::{
+    ClipDefinition, EngineConfig, EngineError, EventDefinition, SelectionMode, create_engine,
+};
+use kokoro_types::{AudioBuffer, AudioConfig, BusId};
+
+fn audio_config() -> AudioConfig {
+    AudioConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        max_block_size: 256,
+    }
+}
+
+fn wav_bytes() -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for frame in 0..4_800 {
+            let sample = 0.5 * (2.0 * PI * 440.0 * frame as f32 / 48_000.0).sin();
+            writer
+                .write_sample((sample * i16::MAX as f32) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    cursor.into_inner()
+}
+
+fn wait_load(
+    control: &kokoro_engine::EngineControl,
+    handle: kokoro_engine::AssetLoadHandle,
+) -> Result<kokoro_types::AssetId, EngineError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(result) = control.poll_asset_load(handle) {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "async load did not complete");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn loads_asset_file_asynchronously() {
+    let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let path = std::env::temp_dir().join(format!("kokoro_async_load_{}.wav", std::process::id()));
+    std::fs::write(&path, wav_bytes()).unwrap();
+
+    let handle = control.load_asset_file_async(&path).unwrap();
+    let asset_id = wait_load(&control, handle).unwrap();
+    let asset = control.asset(asset_id).unwrap();
+    assert_eq!(asset.metadata.sample_rate, 48_000);
+    assert_eq!(asset.metadata.channels, 1);
+    assert_eq!(asset.frames(), 4_800);
+
+    let event = EventDefinition::new("Async.Tone", BusId::MASTER)
+        .with_clip(ClipDefinition::new(asset))
+        .with_selection(SelectionMode::Single);
+    control.register_event(event).unwrap();
+    control.play_event("Async.Tone").unwrap();
+    let mut out = AudioBuffer::new(2, 4_800);
+    renderer.render_planar(&mut out);
+    assert!(out.peak() > 0.4);
+    assert_eq!(control.stats().completed_voices, 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn loads_asset_bytes_asynchronously() {
+    let (control, _renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let bytes = wav_bytes();
+    let handle = control
+        .load_asset_bytes_async("async_bytes.wav", &bytes, Some("wav"))
+        .unwrap();
+    let asset_id = wait_load(&control, handle).unwrap();
+    let asset = control.asset(asset_id).unwrap();
+    assert_eq!(asset.frames(), 4_800);
+    assert_eq!(control.asset_id("async_bytes.wav"), Some(asset_id));
+}
+
+#[test]
+fn async_load_reports_missing_file() {
+    let (control, _renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let handle = control
+        .load_asset_file_async("/definitely/missing/kokoro_async.wav")
+        .unwrap();
+    let result = wait_load(&control, handle);
+    assert!(matches!(result, Err(EngineError::Asset(_))));
+}
+
+#[test]
+fn engine_memory_budget_limits_registration() {
+    let (control, _renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    control.set_memory_budget(Some(300));
+    let buffer = AudioBuffer::from_planar(1, 100, vec![0.1; 100]); // 400 bytes
+    let result = control.register_asset_buffer(Some("too_big".into()), buffer, 48_000);
+    assert!(matches!(result, Err(EngineError::Asset(_))));
+    assert_eq!(control.memory_usage_bytes(), 0);
+
+    control.set_memory_budget(Some(1_000));
+    let id = control
+        .register_asset_buffer(
+            Some("fits".into()),
+            AudioBuffer::from_planar(1, 100, vec![0.1; 100]),
+            48_000,
+        )
+        .unwrap();
+    assert_eq!(control.memory_usage_bytes(), 400);
+    control.unload_asset(id);
+    assert_eq!(control.memory_usage_bytes(), 0);
+    control.set_memory_budget(None);
+}
