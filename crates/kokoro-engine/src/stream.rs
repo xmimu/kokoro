@@ -1,267 +1,345 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
-
+//! Engine-local stream scheduler. Workers own decoders; control and workers share the job mutex.
+//! Each dispatch reads at most one chunk; the renderer owns the consumer alone.
+use crate::EngineError;
 use kokoro_assets::StreamingSource;
 use kokoro_decoder::StreamDecoder;
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-/// One stereo frame queued between the background decoder and the audio thread.
+const CHUNK: usize = 1024;
+const PREFILL: usize = 2048;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamFrame {
-    pub(crate) left: f32,
-    pub(crate) right: f32,
+    pub left: f32,
+    pub right: f32,
 }
 
-/// Audio-thread half of a streaming session.
 pub(crate) struct StreamHandle {
-    pub(crate) id: u64,
-    pub(crate) consumer: Consumer<StreamFrame>,
-    pub(crate) finished: Arc<AtomicBool>,
-    pub(crate) failed: Arc<AtomicBool>,
+    pub id: u64,
+    pub consumer: Consumer<StreamFrame>,
+    pub finished: Arc<AtomicBool>,
+    pub failed: Arc<AtomicBool>,
 }
 
-/// Control-side thread ownership for a streaming session.
+impl StreamHandle {
+    pub fn preparing(&self) -> bool {
+        !self.finished.load(Ordering::Acquire)
+            && self.consumer.slots() < PREFILL.min(self.consumer.buffer().capacity())
+    }
+}
+
+struct Flags {
+    stopped: AtomicBool,
+    paused: AtomicBool,
+}
+
 pub(crate) struct StreamControl {
-    paused: Arc<AtomicBool>,
-    pub(crate) stop: Arc<AtomicBool>,
-    pub(crate) join: Option<JoinHandle<()>>,
+    flags: Arc<Flags>,
+    scheduler: Arc<Scheduler>,
+    _permit: Arc<Permit>,
 }
-
 impl StreamControl {
-    pub(crate) fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
+    pub fn is_paused(&self) -> bool {
+        self.flags.paused.load(Ordering::Acquire)
     }
-
-    pub(crate) fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
-        if !paused && let Some(join) = &self.join {
-            join.thread().unpark();
-        }
-    }
-
-    pub(crate) fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            join.thread().unpark();
-            let _ = join.join();
-        }
+    pub fn set_paused(&self, value: bool) {
+        self.flags.paused.store(value, Ordering::Release);
+        self.scheduler.wake.notify_all();
     }
 }
-
 impl Drop for StreamControl {
     fn drop(&mut self) {
-        self.stop_and_join();
+        self.flags.stopped.store(true, Ordering::Release);
+        self.scheduler.wake.notify_all();
     }
 }
 
-const CHUNK_FRAMES: usize = 1024;
-const RING_SECONDS_DIVISOR: usize = 4;
-const MAX_RING_FRAMES: usize = 65_536;
-
-/// Starts a background decoder thread filling a lock-free ring buffer.
-///
-/// Returns the audio-thread consumer handle and the control-side thread
-/// ownership. Waits until the first frames are queued (or the producer fails)
-/// so playback starts without an initial underrun.
-pub(crate) fn spawn_stream(
-    id: u64,
-    source: Arc<StreamingSource>,
-    looping: bool,
-    start_frame: u64,
-) -> Result<(StreamHandle, StreamControl), String> {
-    let decoder = StreamDecoder::open(&source.source, source.target_sample_rate)
-        .map_err(|err| err.to_string())?;
-    let target_rate = source.target_sample_rate.max(1) as usize;
-    let capacity = (target_rate / RING_SECONDS_DIVISOR).clamp(2048, MAX_RING_FRAMES);
-    let prefill = 2048.min(capacity);
-    let (producer, consumer) = RingBuffer::<StreamFrame>::new(capacity);
-    let stop = Arc::new(AtomicBool::new(false));
-    let paused = Arc::new(AtomicBool::new(false));
-    let thread_paused = paused.clone();
-    let finished = Arc::new(AtomicBool::new(false));
-    let (ready, startup) = mpsc::sync_channel(1);
-    let failed = Arc::new(AtomicBool::new(false));
-
-    let thread_stop = Arc::clone(&stop);
-    let thread_finished = Arc::clone(&finished);
-    let thread_failed = Arc::clone(&failed);
-    let thread_source = Arc::clone(&source);
-
-    let join = thread::Builder::new()
-        .name(format!("kokoro-stream-{id}"))
-        .spawn(move || {
-            producer_loop(
-                decoder,
-                producer,
-                thread_source,
-                looping,
-                ProducerFlags {
-                    paused: thread_paused,
-                    // Refill in batches. A 1/64 ring interval leaves room for
-                    // pitch up to 16x; only the worker ever parks or wakes.
-                    retry: Duration::from_secs_f64(
-                        (capacity as f64 / target_rate as f64 / 64.0).min(0.004),
-                    ),
-                    stop: thread_stop,
-                    finished: thread_finished,
-                    ready,
-                    failed: thread_failed,
-                    prefill,
-                    skip_frames: start_frame,
-                },
-            );
-        })
-        .map_err(|err| err.to_string())?;
-
-    let status = startup.recv_timeout(Duration::from_secs(5));
-    if status != Ok(true) || failed.load(Ordering::Acquire) {
-        stop.store(true, Ordering::Release);
-        join.thread().unpark();
-        let _ = join.join();
-        if status == Err(mpsc::RecvTimeoutError::Timeout) {
-            return Err("timed out while starting stream".to_string());
-        }
-        return Err("failed to decode initial stream chunk".to_string());
-    }
-
-    Ok((
-        StreamHandle {
-            id,
-            consumer,
-            finished,
-            failed,
-        },
-        StreamControl {
-            paused,
-            stop,
-            join: Some(join),
-        },
-    ))
-}
-
-struct ProducerFlags {
-    paused: Arc<AtomicBool>,
-    retry: Duration,
-    stop: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<bool>,
-    failed: Arc<AtomicBool>,
-    prefill: usize,
-    skip_frames: u64,
-}
-
-struct Completion {
-    finished: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
-}
-impl Drop for Completion {
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.failed.store(true, Ordering::Release);
-        }
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Job {
+    producer: Producer<StreamFrame>,
+    source: Arc<StreamingSource>,
+    decoder: Option<StreamDecoder>,
+    looping: bool,
+    skip: u64,
+    file_frames: u64,
+    finished: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    flags: Arc<Flags>,
+    startup: Option<mpsc::SyncSender<Result<(), String>>>,
+    _permit: Arc<Permit>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
         self.finished.store(true, Ordering::Release);
     }
 }
 
-fn producer_loop(
-    mut decoder: StreamDecoder,
-    mut producer: Producer<StreamFrame>,
-    source: Arc<StreamingSource>,
-    looping: bool,
-    flags: ProducerFlags,
-) {
-    let ProducerFlags {
-        paused,
-        retry,
-        stop,
-        finished,
-        ready,
-        failed,
-        prefill,
-        mut skip_frames,
-    } = flags;
-    let target_rate = source.target_sample_rate;
-    let _completion = Completion {
-        finished: finished.clone(),
-        failed: failed.clone(),
-    };
-    let mut pushed_frames = 0usize;
-    let mut file_frames = 0u64;
-    'producer: loop {
-        if stop.load(Ordering::Acquire) {
-            break;
+impl Job {
+    fn signal(&mut self, result: Result<(), String>) {
+        if let Some(sender) = self.startup.take() {
+            let _ = sender.send(result);
         }
-        let chunk = match decoder.read_chunk(CHUNK_FRAMES) {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => {
-                if looping && file_frames > 0 {
-                    skip_frames %= file_frames;
-                    match StreamDecoder::open(&source.source, target_rate) {
-                        Ok(next) => {
-                            decoder = next;
-                            file_frames = 0;
-                            continue;
-                        }
-                        Err(_) => {
-                            failed.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                }
-                break;
+    }
+    /// Return true to put this session back in the scheduler.
+    fn step(&mut self, capacity: usize) -> Result<bool, String> {
+        if self.decoder.is_none() {
+            self.decoder = Some(
+                StreamDecoder::open(&self.source.source, self.source.target_sample_rate)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let free = self.producer.slots();
+        if free == 0 {
+            return Ok(true);
+        }
+        let Some(chunk) = self
+            .decoder
+            .as_mut()
+            .unwrap()
+            .read_chunk(free.min(CHUNK))
+            .map_err(|e| e.to_string())?
+        else {
+            if self.looping && self.file_frames > 0 {
+                self.skip %= self.file_frames;
+                self.file_frames = 0;
+                self.decoder = None;
+                return Ok(true);
             }
-            Err(_) => {
-                failed.store(true, Ordering::Release);
-                break;
-            }
+            return Ok(false);
         };
+        self.file_frames += chunk.frames as u64;
+        let skip = self.skip.min(chunk.frames as u64) as usize;
+        self.skip -= skip as u64;
+        let left = chunk.channel(0);
+        let right = chunk.channel(usize::from(chunk.channels > 1));
+        for i in skip..chunk.frames {
+            self.producer
+                .push(StreamFrame {
+                    left: left[i],
+                    right: right[i],
+                })
+                .expect("single producer reserved the chunk");
+        }
+        if capacity - self.producer.slots() >= PREFILL {
+            self.signal(Ok(()));
+        }
+        Ok(true)
+    }
+}
 
-        let channels = chunk.channels as usize;
-        let mut start_frame = 0usize;
-        if skip_frames > 0 {
-            let frames = chunk.frames as u64;
-            file_frames = file_frames.saturating_add(frames);
-            if skip_frames >= frames {
-                skip_frames -= frames;
+struct Scheduler {
+    jobs: Mutex<Vec<Job>>,
+    wake: Condvar,
+    stopping: AtomicBool,
+    capacity: usize,
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl Scheduler {
+    fn take(&self) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.stopping.load(Ordering::Acquire) {
+                return None;
+            }
+            // Ties go to the oldest dispatch. Never hold the scheduler mutex
+            // across I/O. Full rings are checked periodically without asking
+            // the real-time consumer to signal a condition variable.
+            let candidate = jobs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, job)| {
+                    if job.flags.stopped.load(Ordering::Acquire) {
+                        return Some((index, usize::MAX));
+                    }
+                    let free = job.producer.slots();
+                    // Round-robin within urgency bands. A long seek can stay
+                    // empty for many chunks and must not starve live streams.
+                    let buffered = self.capacity - free;
+                    let urgency = if buffered < PREFILL {
+                        2
+                    } else if buffered < self.capacity / 2 {
+                        1
+                    } else {
+                        0
+                    };
+                    (!job.flags.paused.load(Ordering::Acquire) && free > 0)
+                        .then_some((index, urgency))
+                })
+                .min_by_key(|(_, priority)| usize::MAX - priority);
+            if let Some((index, _)) = candidate {
+                return Some(jobs.remove(index));
+            }
+            jobs = if jobs.is_empty() {
+                self.wake.wait(jobs).unwrap_or_else(|e| e.into_inner())
+            } else {
+                self.wake
+                    .wait_timeout(jobs, Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            };
+        }
+    }
+    fn run(&self) {
+        while let Some(mut job) = self.take() {
+            if job.flags.stopped.load(Ordering::Acquire) {
                 continue;
             }
-            start_frame = skip_frames as usize;
-            skip_frames = 0;
-        } else {
-            file_frames = file_frames.saturating_add(chunk.frames as u64);
-        }
-        for frame in start_frame..chunk.frames {
-            let left = chunk.channel(0)[frame];
-            let right = if channels >= 2 {
-                chunk.channel(1)[frame]
-            } else {
-                left
-            };
-            let stream_frame = StreamFrame { left, right };
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    break 'producer;
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.step(self.capacity)))
+                    .unwrap_or_else(|_| Err("stream decoder panicked".into()));
+            match result {
+                Ok(true) => {
+                    let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    jobs.push(job);
+                    self.wake.notify_one();
                 }
-                if paused.load(Ordering::Acquire) {
-                    thread::park();
-                    continue;
+                Ok(false) => {
+                    job.finished.store(true, Ordering::Release);
+                    let any = job.producer.slots() < self.capacity;
+                    job.signal(if any {
+                        Ok(())
+                    } else {
+                        Err("no samples at stream start".into())
+                    });
                 }
-                match producer.push(stream_frame) {
-                    Ok(()) => break,
-                    Err(_) => thread::park_timeout(retry),
+                Err(err) => {
+                    job.failed.store(true, Ordering::Release);
+                    job.finished.store(true, Ordering::Release);
+                    job.signal(Err(err));
                 }
-            }
-            pushed_frames += 1;
-            if pushed_frames == prefill {
-                let _ = ready.send(true);
             }
         }
     }
-    finished.store(true, Ordering::Release);
-    // Short streams must publish EOF before the caller can start playback.
-    if pushed_frames < prefill {
-        let _ = ready.send(pushed_frames > 0);
+}
+
+pub(crate) struct StreamManager {
+    scheduler: Arc<Scheduler>,
+    workers: Vec<JoinHandle<()>>,
+}
+impl StreamManager {
+    pub fn new(rate: u32, limit: usize) -> Result<Self, String> {
+        let scheduler = Arc::new(Scheduler {
+            jobs: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            capacity: (rate as usize / 4).clamp(PREFILL, 65536),
+            limit,
+            used: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut manager = Self {
+            scheduler,
+            workers: Vec::new(),
+        };
+        for i in 0..limit.min(2) {
+            let scheduler = manager.scheduler.clone();
+            manager.workers.push(
+                thread::Builder::new()
+                    .name(format!("kokoro-stream-{i}"))
+                    .spawn(move || scheduler.run())
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(manager)
+    }
+    pub fn usage(&self) -> (usize, usize) {
+        let count = self.scheduler.used.load(Ordering::Acquire);
+        (
+            count,
+            count * self.scheduler.capacity * std::mem::size_of::<StreamFrame>(),
+        )
+    }
+    pub fn open(
+        &self,
+        id: u64,
+        source: Arc<StreamingSource>,
+        looping: bool,
+        start_frame: u64,
+        wait: bool,
+    ) -> Result<(StreamHandle, StreamControl), EngineError> {
+        let scheduler = &self.scheduler;
+        scheduler
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < scheduler.limit).then_some(n + 1)
+            })
+            .map_err(|_| EngineError::CapacityExceeded("stream sessions"))?;
+        let permit = Arc::new(Permit(scheduler.used.clone()));
+        let (producer, consumer) = RingBuffer::new(scheduler.capacity);
+        let flags = Arc::new(Flags {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        });
+        let finished = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let owner = StreamControl {
+            flags: flags.clone(),
+            scheduler: scheduler.clone(),
+            _permit: permit.clone(),
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        scheduler
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Job {
+                producer,
+                source,
+                decoder: None,
+                looping,
+                skip: start_frame,
+                file_frames: 0,
+                finished: finished.clone(),
+                failed: failed.clone(),
+                flags,
+                startup: wait.then_some(tx),
+                _permit: permit,
+            });
+        scheduler.wake.notify_one();
+        if wait {
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|err| EngineError::Stream(err.to_string()))?
+                .map_err(EngineError::Stream)?;
+        }
+        Ok((
+            StreamHandle {
+                id,
+                consumer,
+                finished,
+                failed,
+            },
+            owner,
+        ))
+    }
+}
+impl Drop for StreamManager {
+    fn drop(&mut self) {
+        {
+            let _guard = self
+                .scheduler
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.scheduler.stopping.store(true, Ordering::Release);
+            self.scheduler.wake.notify_all();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }

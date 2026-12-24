@@ -9,17 +9,22 @@ use rtrb::{Consumer, Producer};
 
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
-use crate::event::{ConcurrencyMode, EventDefinition, LoopMode};
+use crate::event::{LoopMode, RegisteredEvent};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
 use crate::rng::XorShift64;
 use crate::shared::{EngineShared, Notifications, VoiceEvent, VoiceEventKind, VoiceRejectReason};
 use crate::stream::StreamHandle;
 use crate::voice::{EmitterSlot, SpatialPosition, Voice, VoiceInit, render_voice};
+use crate::{InstanceState, instance::InstanceData};
+use crate::{LatePolicy, logic};
 
 /// Objects that must be dropped on the control thread.
 #[allow(dead_code)]
 pub(crate) enum Garbage {
-    Event(Arc<EventDefinition>),
+    Mix(Box<crate::control::mix::MixUpdate>),
+    Poses(Box<[(EmitterId, [f32; 3])]>),
+    Event(Arc<RegisteredEvent>),
+    Instance(Box<InstanceData>),
     Effect(Box<dyn AudioEffect>),
     Name(Arc<str>),
     Stream(StreamHandle),
@@ -40,9 +45,15 @@ pub struct EngineRenderer {
     events: Notifications,
     mixer: Mixer,
     voices: Vec<Voice>,
+    pending_count: usize,
+    starts: Vec<(u64, VoiceHandle, usize)>,
+    segment_scratch: AudioBuffer,
+    // (peak, sum of segment mean squares weighted by segment duration)
+    block_meters: Vec<(f32, f64)>,
     voice_scratch: AudioBuffer,
     output_scratch: AudioBuffer,
     listener: Listener,
+    attenuation_position: Option<[f32; 3]>,
     emitters: Vec<EmitterSlot>,
     rtpcs: Vec<RtpcSlot>,
     retirement_reserve: usize,
@@ -64,15 +75,17 @@ impl EngineRenderer {
             max_effects_per_bus: config.max_effects_per_bus,
             max_sends_per_bus: config.max_sends_per_bus,
         });
-        let voices = (0..config.max_voices)
+        let voices = (0..config.max_voices * 2)
             .map(|_| Voice::inactive(audio.sample_rate, config.max_effects_per_voice))
             .collect();
         let emitters = (0..config.max_emitters.max(1))
             .map(|_| EmitterSlot::new())
             .collect();
         let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
-        let retirement_reserve = config.max_voices * (config.max_effects_per_voice + 2);
+        let retirement_reserve = config.retirement_reserve();
         Self {
+            starts: Vec::with_capacity(config.max_voices),
+            block_meters: vec![(0., 0.); config.max_buses],
             config,
             audio,
             commands,
@@ -84,9 +97,12 @@ impl EngineRenderer {
             garbage,
             mixer,
             voices,
+            pending_count: 0,
+            segment_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             voice_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             output_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             listener: Listener::default(),
+            attenuation_position: None,
             emitters,
             rtpcs,
             retirement_reserve,
@@ -155,11 +171,63 @@ impl EngineRenderer {
 
         self.process_commands();
         let block_start = self.shared.sample_position.load(Ordering::Relaxed);
+        let first = self.config.max_voices;
+        if self.pending_count > 0 {
+            let missed = logic::collect_starts(
+                &mut self.voices[first..],
+                block_start,
+                block_start + frames as u64,
+                &mut self.starts,
+            );
+            if missed != 0 {
+                self.shared.late_plays.fetch_add(missed, Ordering::Relaxed);
+            }
+        }
 
-        self.mixer.begin_block(frames);
-        self.render_voices(frames, block_start);
-        self.mixer.process(frames, &mut self.output_scratch);
-
+        let mut offset = 0;
+        while offset < frames {
+            let now = block_start + offset as u64;
+            let mut count = frames - offset;
+            if let Some(&(at, _, index)) = self.starts.last() {
+                if at <= now {
+                    self.starts.pop();
+                    self.activate_scheduled(first + index, now);
+                    continue;
+                }
+                count = (at - now) as usize;
+            }
+            self.mixer.begin_block(count);
+            self.render_voices(count, now);
+            if count == frames {
+                self.mixer.process(count, &mut self.output_scratch);
+            } else {
+                self.mixer.process(count, &mut self.segment_scratch);
+                self.output_scratch
+                    .copy_prefix_into_at(offset, &self.segment_scratch, count);
+            }
+            for index in 0..self.mixer.active_bus_count() {
+                let Some(mut level) = self.mixer.meter(BusId(index as u32)) else {
+                    continue;
+                };
+                if count != frames {
+                    let (peak, power) = &mut self.block_meters[index];
+                    if offset == 0 {
+                        *peak = 0.;
+                        *power = 0.;
+                    }
+                    *peak = peak.max(level.peak);
+                    *power += f64::from(level.rms).powi(2) * count as f64;
+                    if offset + count < frames {
+                        continue;
+                    }
+                    level.peak = *peak;
+                    level.rms = (*power / frames as f64).sqrt() as f32;
+                }
+                let bits = (u64::from(level.peak.to_bits()) << 32) | u64::from(level.rms.to_bits());
+                self.shared.meters[index].store(bits, Ordering::Relaxed);
+            }
+            offset += count;
+        }
         let peak = self.output_scratch.peak_prefix(frames);
         self.shared
             .master_peak_bits
@@ -170,13 +238,20 @@ impl EngineRenderer {
         self.shared
             .last_block_frames
             .store(frames as u32, Ordering::Relaxed);
+        self.shared
+            .scheduled_voices
+            .store(self.pending_count as u32, Ordering::Relaxed);
+        self.shared.publish();
     }
 
     fn process_commands(&mut self) {
         let mut processed = 0u64;
         // Bound both work and ownership transfers. One command can retire all
         // voices; keep a second reserve for voices finishing in this block.
-        let budget = self.commands.slots().min(self.config.max_commands);
+        let budget = self
+            .commands
+            .slots()
+            .min(self.config.max_commands + self.config.lifecycle_reserve());
         for _ in 0..budget {
             if self.garbage.slots() < self.retirement_reserve * 2 + 1 {
                 break;
@@ -196,6 +271,75 @@ impl EngineRenderer {
 
     fn handle_command(&mut self, command: AudioCommand) {
         match command {
+            AudioCommand::SetAttenuationPosition(position) => self.attenuation_position = position,
+            AudioCommand::EmitterBatch(updates) => {
+                for &(id, p) in updates.iter() {
+                    self.set_emitter_position(id, p);
+                }
+                self.push_garbage(Garbage::Poses(updates));
+            }
+            AudioCommand::SetUserGain(bus, gain) => {
+                let _ = self.mixer.set_user_gain(bus, gain);
+            }
+            AudioCommand::SetMix(update) => {
+                for &(id, gain) in &update.gains {
+                    let _ = self.mixer.set_mix_gain(id, gain, update.fade_ms);
+                }
+                self.push_garbage(Garbage::Mix(update));
+            }
+            AudioCommand::DestroyObject(id) => {
+                for i in 0..self.voices.len() {
+                    if self.voices[i]
+                        .instance
+                        .as_ref()
+                        .is_some_and(|v| v.ticket.object == id)
+                    {
+                        self.stop_voice(i, Some(0.0));
+                    }
+                }
+            }
+            AudioCommand::StopInstance(id) => {
+                for i in 0..self.voices.len() {
+                    if self.voices[i]
+                        .instance
+                        .as_ref()
+                        .is_some_and(|v| v.ticket.id == id)
+                    {
+                        self.stop_voice(i, None);
+                    }
+                }
+            }
+            AudioCommand::ObjectImportance(id, bias) => {
+                for v in &mut self.voices {
+                    if let Some(ctx) = &mut v.instance
+                        && ctx.ticket.object == id
+                    {
+                        ctx.importance = bias;
+                        v.priority =
+                            (i32::from(v.base_priority) + i32::from(bias)).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            AudioCommand::ObjectRtpc(id, name, value) => {
+                for ctx in self
+                    .voices
+                    .iter_mut()
+                    .filter_map(|v| v.instance.as_mut())
+                    .filter(|v| v.ticket.object == id)
+                {
+                    ctx.update(name, value, false);
+                }
+            }
+            AudioCommand::InstanceRtpc(id, name, value) => {
+                for ctx in self
+                    .voices
+                    .iter_mut()
+                    .filter_map(|v| v.instance.as_mut())
+                    .filter(|v| v.ticket.id == id)
+                {
+                    ctx.update(name, value, true);
+                }
+            }
             AudioCommand::ApplySnapshot(snapshot) => {
                 for entry in &snapshot.buses {
                     let _ = self.mixer.set_bus_volume(entry.bus, entry.volume);
@@ -252,17 +396,20 @@ impl EngineRenderer {
             AudioCommand::Play {
                 handle,
                 event,
+                instance,
                 options,
                 stream,
                 preselected_clip,
                 scheduled_at,
+                late,
             } => self.handle_play(
                 handle,
                 event,
                 options,
                 stream,
                 preselected_clip,
-                scheduled_at,
+                scheduled_at.map(|at| (at, late)),
+                instance,
             ),
             AudioCommand::Stop { handle, fade_ms } => {
                 if let Some(index) = self.find_voice(handle) {
@@ -373,103 +520,77 @@ impl EngineRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_play(
         &mut self,
         handle: VoiceHandle,
-        event: Arc<EventDefinition>,
+        event: Arc<RegisteredEvent>,
         options: PlayOptions,
         stream: Option<StreamHandle>,
         preselected_clip: Option<usize>,
-        scheduled_at: Option<u64>,
+        scheduled_at: Option<(u64, LatePolicy)>,
+        instance: Option<Box<InstanceData>>,
     ) {
-        let event_id = event.id;
-        let priority = options.priority.unwrap_or(event.priority);
+        let base_priority = options.priority.unwrap_or(event.priority);
+        let priority = (i32::from(base_priority)
+            + instance.as_ref().map_or(0, |v| i32::from(v.importance)))
+        .clamp(0, 255) as u8;
         let now = self.shared.sample_position.load(Ordering::Relaxed);
-        let start_sample = scheduled_at.unwrap_or(now).max(now);
-        let trigger_time = start_sample;
+        let start_sample = scheduled_at.map_or(now, |(at, _)| at);
         // Validate the new source before stopping any existing voice.
         let Some(clip_index) = preselected_clip.filter(|index| *index < event.clips.len()) else {
-            self.reject_play(handle, event, stream, VoiceRejectReason::Conditions);
+            self.reject_play(
+                handle,
+                event,
+                stream,
+                instance,
+                VoiceRejectReason::Conditions,
+            );
             return;
         };
+        let preparing = instance.is_some() && stream.as_ref().is_some_and(StreamHandle::preparing);
+        let pending = scheduled_at.is_some() || preparing;
         let available = match &event.clips[clip_index].asset.source {
             kokoro_assets::AssetSource::Decoded(buffer) => !buffer.is_empty(),
             kokoro_assets::AssetSource::Streaming(_) => {
-                stream.as_ref().is_some_and(|s| s.consumer.slots() > 0)
+                preparing
+                    || stream.as_ref().is_some_and(|s| {
+                        !s.failed.load(Ordering::Acquire) && s.consumer.slots() > 0
+                    })
             }
         };
         if !available {
-            self.reject_play(handle, event, stream, VoiceRejectReason::SourceUnavailable);
+            self.reject_play(
+                handle,
+                event,
+                stream,
+                instance,
+                VoiceRejectReason::SourceUnavailable,
+            );
             return;
         }
-        if let Some(state) = &event.playback_state {
-            let cooldown_frames = ms_to_frames(self.audio.sample_rate, event.cooldown_ms) as u64;
-            if (state.triggered.load(Ordering::Relaxed)
-                && trigger_time
-                    < state
-                        .last_trigger
-                        .load(Ordering::Relaxed)
-                        .saturating_add(cooldown_frames))
-                || self.voices.iter().any(|voice| {
-                    voice.active
-                        && !voice.has_started
-                        && voice.event_id == event_id
-                        && trigger_time.abs_diff(voice.start_sample) < cooldown_frames
-                })
-            {
-                self.reject_play(handle, event, stream, VoiceRejectReason::Cooldown);
-                return;
-            }
-        }
-
-        if event.concurrency.max_instances > 0 {
-            let active = self
-                .voices
-                .iter()
-                .filter(|voice| voice.active && voice.event_id == event_id)
-                .count() as u32;
-            if active >= event.concurrency.max_instances {
-                match event.concurrency.mode {
-                    ConcurrencyMode::Reject => {
-                        self.reject_play(handle, event, stream, VoiceRejectReason::Concurrency);
-                        return;
-                    }
-                    ConcurrencyMode::StealOldest => {
-                        if let Some(index) = self
-                            .voices
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, voice)| voice.active && voice.event_id == event_id)
-                            .min_by_key(|(_, voice)| voice.handle.0)
-                            .map(|(index, _)| index)
-                        {
-                            self.deactivate_voice(index, true);
-                        }
-                    }
-                }
-            }
-        }
-
-        let slot = if let Some(index) = self.voices.iter().position(|voice| !voice.active) {
-            index
-        } else {
-            let victim = self
-                .voices
-                .iter()
-                .enumerate()
-                .filter(|(_, voice)| voice.active)
-                .min_by_key(|(_, voice)| (voice.priority, voice.handle.0))
-                .map(|(index, voice)| (index, voice.priority));
-            let Some((victim_index, victim_priority)) = victim else {
-                self.reject_play(handle, event, stream, VoiceRejectReason::Priority);
-                return;
+        let real = self.config.max_voices;
+        let slot = if pending {
+            let Some(i) = self.voices[real..].iter().position(|v| !v.active) else {
+                return self.reject_play(
+                    handle,
+                    event,
+                    stream,
+                    instance,
+                    VoiceRejectReason::ScheduleCapacity,
+                );
             };
-            if victim_priority <= priority {
-                self.deactivate_voice(victim_index, true);
-                victim_index
-            } else {
-                self.reject_play(handle, event, stream, VoiceRejectReason::Priority);
-                return;
+            real + i
+        } else {
+            match logic::admit(
+                &self.voices[..real],
+                &event,
+                priority,
+                now,
+                self.audio.sample_rate,
+            ) {
+                Ok(index) => index,
+                Err(reason) => return self.reject_play(handle, event, stream, instance, reason),
             }
         };
 
@@ -514,7 +635,7 @@ impl EngineRenderer {
             SpatialPosition::None
         };
         let (rtpc_gain, rtpc_pitch, rtpc_pan) =
-            eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs);
+            eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs, instance.as_deref());
         let (loop_start, loop_end) = if event.loop_mode == LoopMode::Loop {
             if let Some(buffer) = clip.asset.decoded_buffer() {
                 let total = buffer.frames() as u64;
@@ -535,6 +656,8 @@ impl EngineRenderer {
         let clamp_u32 = |value: usize| value.min(u32::MAX as usize) as u32;
         let init = VoiceInit {
             handle,
+            instance,
+            base_priority,
             clip_index,
             base_gain,
             initial_volume,
@@ -558,18 +681,114 @@ impl EngineRenderer {
             stream,
             event,
         };
+        if self.voices[slot].active {
+            self.deactivate_voice(slot, true);
+        }
         self.voices[slot].activate(init);
-        self.events.notify(handle, VoiceEventKind::Started);
-        self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
+        if let Some(ctx) = &self.voices[slot].instance {
+            ctx.ticket.transition(if pending {
+                InstanceState::Scheduled
+            } else {
+                InstanceState::Playing
+            });
+        }
+        if pending {
+            self.voices[slot].late = scheduled_at.map(|(_, policy)| policy);
+            self.pending_count += 1;
+            self.events.notify(handle, VoiceEventKind::Scheduled);
+        } else {
+            self.events.notify(handle, VoiceEventKind::Started);
+            self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn activate_scheduled(&mut self, index: usize, now: u64) {
+        let voice = &self.voices[index];
+        let handle = voice.handle;
+        let event = voice.event.as_ref().expect("pending event");
+        // Assess lateness when the source can actually start, including after
+        // Pause/Resume or asynchronous prefill. Check EOF before any steal.
+        let elapsed = now.saturating_sub(voice.start_sample);
+        let mut cursor = None;
+        if elapsed > 0
+            && let Some(policy) = voice.late
+        {
+            self.shared.late_plays.fetch_add(1, Ordering::Relaxed);
+            if policy == LatePolicy::CatchUp {
+                let (_, pitch, _) = eval_rtpc_bindings(
+                    &event.rtpc_bindings,
+                    &self.rtpcs,
+                    voice.instance.as_deref(),
+                );
+                cursor = Some(
+                    elapsed as f64
+                        * (voice.base_pitch * voice.pitch_factor * pitch).clamp(0.01, 16.0) as f64,
+                );
+            }
+        }
+        let admission = if voice.stream.as_ref().is_some_and(|s| {
+            s.failed.load(Ordering::Acquire)
+                || (s.finished.load(Ordering::Acquire) && s.consumer.slots() == 0)
+        }) {
+            Err(VoiceRejectReason::SourceUnavailable)
+        } else if cursor.is_some_and(|pos| {
+            event.loop_mode == LoopMode::Once
+                && pos >= event.clips[voice.clip_index].asset.frames() as f64
+        }) || voice.late == Some(LatePolicy::Skip)
+            && (now > voice.start_sample
+                || voice.stream.as_ref().is_some_and(StreamHandle::preparing))
+        {
+            Err(VoiceRejectReason::MissedStart)
+        } else {
+            logic::admit(
+                &self.voices[..self.config.max_voices],
+                event,
+                voice.priority,
+                now,
+                self.audio.sample_rate,
+            )
+        };
+        match admission {
+            Ok(target) => {
+                if let Some(cursor) = cursor {
+                    self.voices[index].catch_up(cursor, elapsed);
+                }
+                if self.voices[target].active {
+                    self.deactivate_voice(target, true);
+                }
+                self.voices.swap(index, target);
+                self.pending_count -= 1;
+                self.voices[target].start_sample = now;
+                if let Some(ctx) = &self.voices[target].instance {
+                    ctx.ticket.transition(InstanceState::Playing);
+                }
+                self.events.notify(handle, VoiceEventKind::Started);
+                self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(reason) => {
+                self.shared.rejected_plays.fetch_add(1, Ordering::Relaxed);
+                if let Some(ctx) = &self.voices[index].instance {
+                    ctx.ticket.transition(InstanceState::Rejected);
+                }
+                self.events
+                    .notify_reason(handle, VoiceEventKind::Rejected, Some(reason));
+                self.retire(index);
+            }
+        }
     }
 
     fn reject_play(
         &mut self,
         handle: VoiceHandle,
-        event: Arc<EventDefinition>,
+        event: Arc<RegisteredEvent>,
         stream: Option<StreamHandle>,
+        instance: Option<Box<InstanceData>>,
         reason: VoiceRejectReason,
     ) {
+        if let Some(ctx) = instance {
+            ctx.ticket.transition(InstanceState::Rejected);
+            self.push_garbage(Garbage::Instance(ctx));
+        }
         self.events
             .notify_reason(handle, VoiceEventKind::Rejected, Some(reason));
         self.shared.rejected_plays.fetch_add(1, Ordering::Relaxed);
@@ -580,11 +799,18 @@ impl EngineRenderer {
     }
 
     fn deactivate_voice(&mut self, index: usize, stolen: bool) {
-        let voice = &mut self.voices[index];
+        let voice = &self.voices[index];
         if !voice.active {
             return;
         }
-        voice.active = false;
+        if index >= self.config.max_voices {
+            if let Some(ctx) = &voice.instance {
+                ctx.ticket.transition(InstanceState::Cancelled);
+            }
+            self.events.notify(voice.handle, VoiceEventKind::Cancelled);
+            self.retire(index);
+            return;
+        }
         if voice
             .stream
             .as_ref()
@@ -593,16 +819,32 @@ impl EngineRenderer {
             self.events
                 .notify(voice.handle, VoiceEventKind::StreamFailed);
         }
-        self.events.notify(
-            voice.handle,
-            if stolen {
-                VoiceEventKind::Stolen
-            } else {
-                VoiceEventKind::Finished
-            },
-        );
+        let (state, kind) = if stolen {
+            self.shared.stolen_voices.fetch_add(1, Ordering::Relaxed);
+            (InstanceState::Stolen, VoiceEventKind::Stolen)
+        } else {
+            self.shared.completed_voices.fetch_add(1, Ordering::Relaxed);
+            (InstanceState::Finished, VoiceEventKind::Finished)
+        };
+        // A concurrent poller must already see the corresponding ticket state.
+        if let Some(ctx) = &voice.instance {
+            ctx.ticket.transition(state);
+        }
+        self.events.notify(voice.handle, kind);
+        self.retire(index);
+    }
+
+    fn retire(&mut self, index: usize) {
+        if index >= self.config.max_voices {
+            self.pending_count -= 1;
+        }
+        let voice = &mut self.voices[index];
+        voice.active = false;
         let stream = voice.stream.take();
         let event = voice.event.take();
+        if let Some(ctx) = voice.instance.take() {
+            self.push_garbage(Garbage::Instance(ctx));
+        }
         if let Some(stream) = stream {
             self.push_garbage(Garbage::Stream(stream));
         }
@@ -615,11 +857,6 @@ impl EngineRenderer {
                 Some(effect) => self.push_garbage(Garbage::Effect(effect)),
                 None => break,
             }
-        }
-        if stolen {
-            self.shared.stolen_voices.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.shared.completed_voices.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -668,8 +905,8 @@ impl EngineRenderer {
     }
 
     fn render_voices(&mut self, frames: usize, block_start: u64) {
-        let mut active_count = 0u32;
-        for index in 0..self.voices.len() {
+        let mut active_count = self.pending_count as u32;
+        for index in 0..self.config.max_voices {
             let voice = &mut self.voices[index];
             if !voice.active {
                 continue;
@@ -679,6 +916,7 @@ impl EngineRenderer {
                 frames,
                 &self.audio,
                 &self.listener,
+                self.attenuation_position.unwrap_or(self.listener.position),
                 &self.emitters,
                 &self.rtpcs,
                 block_start,
@@ -716,6 +954,11 @@ impl EngineRenderer {
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
         self.shared.renderer_alive.store(false, Ordering::Release);
+        // A control handle can outlive its renderer. Release queued instance
+        // tickets now, even if the producer end remains alive.
+        while let Ok(command) = self.commands.pop() {
+            drop(command);
+        }
     }
 }
 
@@ -736,7 +979,7 @@ mod tests {
                 Some("wav"),
             )
             .unwrap();
-        let definition = EventDefinition::new("tone", BusId::MASTER)
+        let definition = crate::EventDefinition::new("tone", BusId::MASTER)
             .with_clip(crate::ClipDefinition::new(control.asset(id).unwrap()));
         let event = control.register_event(definition).unwrap();
         let (mut producer, consumer) = rtrb::RingBuffer::new(2);
@@ -756,10 +999,11 @@ mod tests {
         };
         renderer.handle_play(
             VoiceHandle(1),
-            control.event(event).unwrap(),
+            control.registered_event(event).unwrap(),
             PlayOptions::default(),
             Some(stream),
             Some(0),
+            None,
             None,
         );
         renderer.render_block(1);

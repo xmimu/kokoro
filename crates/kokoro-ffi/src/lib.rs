@@ -11,6 +11,9 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod middleware;
+pub use middleware::*;
+
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1170,8 +1173,14 @@ pub unsafe extern "C" fn kokoro_engine_stats(
         if out_stats.is_null() {
             return KOKORO_ERR_NULL;
         }
-        let stats = engine.control.stats();
-        let out = KokoroStats {
+        unsafe { *out_stats = engine.control.stats().into() };
+        KOKORO_OK
+    })
+}
+
+impl From<kokoro_engine::EngineStats> for KokoroStats {
+    fn from(stats: kokoro_engine::EngineStats) -> Self {
+        Self {
             active_voices: stats.active_voices,
             peak_voices: stats.peak_voices,
             sample_position: stats.sample_position,
@@ -1184,10 +1193,8 @@ pub unsafe extern "C" fn kokoro_engine_stats(
             audio_time_seconds: stats.audio_time_seconds,
             master_peak: stats.master_peak,
             last_block_frames: stats.last_block_frames,
-        };
-        unsafe { *out_stats = out };
-        KOKORO_OK
-    })
+        }
+    }
 }
 
 /// Drains audio-thread garbage on the control thread.
@@ -1243,6 +1250,8 @@ pub unsafe extern "C" fn kokoro_engine_poll_voice_event(
             EffectAdded => 4,
             EffectRejected => 5,
             StreamFailed => 6,
+            Scheduled => 7,
+            Cancelled => 8,
         };
         unsafe {
             *out = KokoroVoiceEvent {

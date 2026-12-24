@@ -130,7 +130,7 @@ func _ready() -> void:
     manager.add_event(event)
 ```
 
-`add_event(event)` 会立即加载 Clip 并注册事件。
+`add_event(event)` 立即注册一个事件，返回 `bool`，同路径同模式复用缓存。它不会自动把资源追加到导出的 `events` 数组。
 
 ### 4.2 在编辑器中配置资源
 
@@ -139,16 +139,17 @@ func _ready() -> void:
   - `events: Array[AudioEvent]`
   - `banks: Array[AudioBank]`
 - 场景加载时 `KokoroAudioManager._ready()` 会自动加载它们。
-- 运行时修改后可以调用 `AudioManager.reload_events()` 重新注册。
-- 重新加载会逐个替换同名事件，保留逻辑 ID、并发计数与已有冷却记录，重新开始选片序列。存量 Voice 继续使用旧定义。Emitter 节点退出场景会释放 ID；队列满时由 Manager 后续帧重试。Bus 创建失败会终止当前操作，不会回退修改 Master。
+- `AudioManager.reload_events()` 重读导出的 `events` 和 `banks`，包括相同路径的新字节。**检查返回值**：`false` 表示素材与事件整批未发布。已按需创建的 Bus 会保留，未列出的旧事件仍已注册。读取和解码在调用侧执行，大批量重载建议安排在加载场景中。
+- 同名替换保留事件 ID、并发组与已有冷却记录，重新开始选片序列。存量 Voice 继续使用旧定义和旧素材。重复事件名、损坏 Clip、同键模式冲突或并行数组长度不匹配都会阻止整批提交。每 Clip 的可选数组留空或与 `clips` 对齐；Switch/State 的组和值成对填写，RTPC 属性与参数名对齐。
+- Emitter 节点退出时释放 ID；队列满时 Manager 在后续帧重试。Bus 创建失败会终止当前操作，不会回退修改 Master。
 
-> 提示：GDExtension 自定义 Resource 在编辑器中可能没有自定义 Inspector 和类型下拉；若无法直接创建，可先用 GDScript `AudioEvent.new()` 创建并通过 `ResourceSaver.save()` 保存，或等待 0.5 的 Editor 插件。
+> 提示：GDExtension 自定义 Resource 在编辑器中可能没有自定义 Inspector 和类型下拉；若无法直接创建，可先用 GDScript `AudioEvent.new()` 创建并通过 `ResourceSaver.save()` 保存，或等待[路线图](ROADMAP.md)中的 Editor 插件。
 
 ### 4.3 `AudioEvent` 属性表
 
 | 属性 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `event_name` | `String` | `""` | 唯一事件名，例如 `SFX.Gun.Fire`；为空会被跳过 |
+| `event_name` | `String` | `""` | 唯一事件名，例如 `SFX.Gun.Fire`；为空时注册失败 |
 | `clips` | `PackedStringArray` | 空 | 音频文件路径（`res://` / `user://`），支持 WAV / OGG / FLAC |
 | `bus` | `String` | `"Master"` | 目标 Bus 名称；空或 `"Master"` 使用主总线；不存在的 Bus 会按需创建 |
 | `volume` | `float` | `1.0` | 事件线性音量 |
@@ -459,11 +460,32 @@ AudioManager (Rust Node, autoload)
 - 仅立体声输出（`AudioServer` 混音率自动匹配；双声道）。
 - 无 Editor 插件/自定义 Inspector/Preview。
 - 无 AudioBank 二进制编译；资源以 `.tres` 或 GDScript 配置。
-- Streaming 已支持 `AudioEvent.streaming = true`（后台解码 + 环形缓冲 + 预取 + 循环 + `seek_voice`）；暂无 Future/回调风格异步加载；每个活跃 Streaming Voice 使用一个后台解码线程。
+- Streaming 使用最多两条共享工作线程，每路独立环形缓冲。`play_event` 和 `seek_voice` 等待预填充；`post_event` 异步预读。
 - 循环区域（`clip_loop_start_frames` / `clip_loop_end_frames`）目前只作用于解码到内存的资产，Streaming Voice 的循环仍按整段素材循环。
 - 已提供每 Voice 效果便捷方法（gain/lowpass/highpass/delay/limiter/compressor/reverb/chorus）；效果尾音会延长 Voice 生命周期，但跨 Block 的精确尾音长度仍是近似值。
 - Event 已支持 Sequential/Shuffle、Cooldown、Loop Region 与 Sample-Accurate `schedule_event`；Layered/Multi-track Container 与交互式音乐尚未实现。
-- 无 RTPC / State / Switch / Snapshot（0.2 规划）。
-- 无运行时修改效果器参数（效果器在添加时配置）。
+- 已支持 RTPC / State / Switch、Snapshot、混音层和运行时 Bus 效果器改参。单个实例目前只驱动一个音源。
 - `set_listener` 只应影响一个 Listener 节点；`KokoroAudioListener3D` 每帧覆盖。
 - 热重载（`reloadable = true`）未做深度验证；生产构建建议关闭热重载或固定库版本。
+
+## 对象、预约与混音接口
+
+```gdscript
+# 已注册 SFX.Footstep，事件按 Surface 选片并用 Speed 驱动增益。
+var actor := AudioManager.create_audio_object()
+if actor > 0:
+    AudioManager.set_object_switch(actor, "Surface", "Metal")
+    AudioManager.set_object_rtpc(actor, "Speed", 0.6)
+    AudioManager.set_object_importance(actor, 20)
+    var instance := AudioManager.post_event("SFX.Footstep", actor, 0)
+    if instance > 0:
+        AudioManager.set_instance_parameter(instance, "Speed", 0.8)
+```
+
+`post_event` 第三个参数是 Emitter ID，0 表示不绑定。返回值为实例 ID，用 `stop_instance(instance)` 停止；旧 `play_event` 返回 Voice ID，用 `try_stop(voice)`。两类数字不能混用。角色离场时调用 `destroy_audio_object(actor)`，同时停止其所有实例，发声点自行管理。布尔返回值表示提交结果；`try_stop` / `try_stop_all` 返回 false 时检查引擎状态，在后续帧重试。旧 `stop` 等入口失败会打印错误。
+
+- `clear_object_switch(actor, group)`、`clear_object_rtpc(actor, name)` 和 `clear_instance_parameter(instance, name)` 清除覆盖。Switch 在下一次选片时生效，RTPC 同时影响当前实例。
+- `schedule_event_with_policy(name, at_sample, policy, grid)`：绝对帧；策略 0 立即、1 跳过、2 内存音频追赶、3 移到下一网格（`grid > 0`）。`poll_voice_event()` 可观察 `Scheduled`、`Started`、`Rejected`、`Cancelled` 等结果。
+- `set_user_volume("Music", 0.4)` 设置玩家偏好。`var layer := AudioManager.push_mix_state("Music", -6.0, 80.0)` 在 80ms 内压低音乐，`set_mix_weight(layer, 0.5, 50.0)` 调整权重，`pop_mix_state(layer, 120.0)` 移除此层。返回 0 表示创建失败。快照不覆盖这两类设置。
+- `set_attenuation_position(player.global_position)` 使用玩家位置计算距离，摄像机仍控制方向。`follow_listener_for_attenuation()` 恢复默认。
+- `bus_meter("Master")` 返回最近内部块的 `peak` / `rms`，未知 Bus 返回空字典。`stats()` 补充 `block_number`、`scheduled_voices`、`late_plays`、`stream_sessions` 和 `stream_buffer_bytes`。Manager 每帧自动维护回收队列。

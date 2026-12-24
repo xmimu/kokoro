@@ -34,6 +34,26 @@ int main(void) {
     uint32_t emitter = 0;
     assert(kokoro_engine_create_emitter(engine, &emitter) == KOKORO_OK);
     assert(kokoro_engine_destroy_emitter(engine, emitter) == KOKORO_OK);
+    uint64_t object = kokoro_engine_create_audio_object(engine);
+    assert(object && kokoro_engine_set_object_switch(engine, object, "Floor", "Stone") == KOKORO_OK);
+    assert(kokoro_engine_set_object_rtpc(engine, object, "Speed", 0.5f) == KOKORO_OK);
+    uint64_t instance = kokoro_engine_post_event(engine, desc.name, object, 0, &voice);
+    assert(instance && voice);
+    assert(kokoro_engine_set_user_volume(engine, 0, 0.5f) == KOKORO_OK);
+    uint64_t mix = kokoro_engine_push_mix_state(engine, 0, -6.0f, 0.0f);
+    assert(mix && kokoro_engine_set_mix_weight(engine, mix, 0.5f, 0.0f) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(engine, pcm, 256) == 256);
+    float peak, rms;
+    assert(kokoro_engine_bus_meter(engine, 0, &peak, &rms) == KOKORO_OK && peak >= rms && rms > 0.0f);
+    KokoroBlockStats block;
+    assert(kokoro_engine_block_stats(engine, &block) == KOKORO_OK);
+    assert(block.block_number > 0 && block.stats.active_voices >= block.scheduled_voices);
+    assert(kokoro_engine_clear_object_switch(engine, object, "Floor") == KOKORO_OK);
+    assert(kokoro_engine_clear_object_rtpc(engine, object, "Speed") == KOKORO_OK);
+    assert(kokoro_engine_clear_instance_parameter(engine, instance, "Speed") == KOKORO_OK);
+    assert(kokoro_engine_pop_mix_state(engine, mix, 5.0f) == KOKORO_OK);
+    assert(kokoro_engine_stop_instance(engine, instance) == KOKORO_OK);
+    assert(kokoro_engine_destroy_audio_object(engine, object) == KOKORO_OK);
     kokoro_engine_destroy(engine);
     return 0;
 }

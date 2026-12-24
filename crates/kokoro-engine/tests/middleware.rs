@@ -1,0 +1,533 @@
+use kokoro_dsp::Delay;
+use kokoro_engine::*;
+use kokoro_types::{AudioBuffer, AudioConfig, BusId};
+
+fn engine(voices: usize) -> (EngineControl, EngineRenderer) {
+    create_engine(
+        EngineConfig::new(AudioConfig {
+            channels: 1,
+            ..AudioConfig::default()
+        })
+        .with_max_voices(voices),
+    )
+    .unwrap()
+}
+fn clip(c: &EngineControl, value: f32, frames: usize) -> ClipDefinition {
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, frames, vec![value; frames]),
+            48000,
+        )
+        .unwrap();
+    ClipDefinition::new(c.asset(id).unwrap())
+}
+fn output(r: &mut EngineRenderer, count: usize) -> Vec<f32> {
+    let mut data = vec![0.; count];
+    r.render_interleaved(&mut data);
+    data
+}
+
+#[test]
+fn cancellation_of_future_replacement_keeps_old_loop_and_sends_no_false_start() {
+    let (c, mut r) = engine(1);
+    c.register_event(
+        EventDefinition::new("music", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 10))
+            .with_loop_mode(LoopMode::Loop)
+            .with_concurrency(1, ConcurrencyMode::StealOldest),
+    )
+    .unwrap();
+    let first = c.play_event("music").unwrap();
+    output(&mut r, 1);
+    let future = c.schedule_event("music", 128).unwrap();
+    assert_eq!(output(&mut r, 64), [0.5; 64]);
+    c.stop(future).unwrap();
+    assert_eq!(output(&mut r, 128), [0.5; 128]);
+    assert_eq!(c.stats().stolen_voices, 0);
+    assert_eq!(c.stats().total_plays, 1);
+    assert!(
+        std::iter::from_fn(|| c.poll_voice_event())
+            .all(|e| e.kind != VoiceEventKind::Started || e.handle == first)
+    );
+}
+
+#[test]
+fn scheduled_steal_is_sample_accurate_and_block_independent() {
+    for chunk in [1, 64, 257] {
+        let (c, mut r) = engine(1);
+        for (name, level) in [("a", 0.25), ("b", 0.75)] {
+            c.register_event(
+                EventDefinition::new(name, BusId::MASTER).with_clip(clip(&c, level, 300)),
+            )
+            .unwrap();
+        }
+        c.play_event("a").unwrap();
+        c.schedule_event("b", 73).unwrap();
+        let mut pcm = vec![0.0; 257];
+        for slice in pcm.chunks_mut(chunk) {
+            r.render_interleaved(slice);
+        }
+        assert_eq!(pcm[..73], [0.25; 73]);
+        assert_eq!(pcm[73..], [0.75; 184]);
+    }
+}
+
+#[test]
+fn muted_and_solo_excluded_buses_do_not_replay_stale_delay() {
+    for solo in [false, true] {
+        let (c, mut r) = engine(1);
+        let bus = c.create_bus("wet", None).unwrap();
+        let other = c.create_bus("other", None).unwrap();
+        c.register_event(EventDefinition::new("impulse", bus).with_clip(clip(&c, 0.5, 1)))
+            .unwrap();
+        c.add_bus_effect(bus, Box::new(Delay::new(1., 0., 1.)))
+            .unwrap();
+        c.play_event("impulse").unwrap();
+        output(&mut r, 1);
+        let silence = |value| {
+            if solo {
+                c.set_bus_solo(other, value)
+            } else {
+                c.set_bus_mute(bus, value)
+            }
+        };
+        silence(true).unwrap();
+        assert_eq!(output(&mut r, 128), [0.; 128]);
+        silence(false).unwrap();
+        assert_eq!(output(&mut r, 64), [0.; 64]);
+    }
+}
+
+#[test]
+fn reverse_creation_order_send_and_cycle_rejection() {
+    let (c, mut r) = engine(1);
+    let source = c.create_bus("source", None).unwrap();
+    let ret = c.create_bus("return", None).unwrap();
+    c.set_bus_send(source, ret, 0.5).unwrap();
+    assert!(c.set_bus_send(ret, source, 1.).is_err());
+    c.register_event(EventDefinition::new("dry", source).with_clip(clip(&c, 0.5, 100)))
+        .unwrap();
+    c.play_event("dry").unwrap();
+    assert_eq!(output(&mut r, 64), [0.75; 64]);
+}
+
+#[test]
+fn continuous_updates_cannot_crowd_out_stop() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_commands(4)).unwrap();
+    c.register_event(
+        EventDefinition::new("loop", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 16))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let h = c.play_event("loop").unwrap();
+    r.render_block(1);
+    for n in 1..=4 {
+        c.set_master_volume(n as f32 / 4.).unwrap();
+    }
+    c.stop_immediately(h).unwrap();
+    r.render_block(1);
+    assert_eq!(c.stats().active_voices, 0);
+}
+
+#[test]
+fn meter_covers_early_segments_and_missed_start_preserves_old_voice() {
+    let (c, mut r) = engine(1);
+    let object = c.create_audio_object().unwrap();
+    for (name, value) in [("old", 1.), ("quiet", 0.), ("late", 0.5)] {
+        c.register_event(EventDefinition::new(name, BusId::MASTER).with_clip(clip(&c, value, 16)))
+            .unwrap();
+    }
+    c.play_event("old").unwrap();
+    c.schedule_event("quiet", 4).unwrap();
+    r.render_block(16);
+    let meter = c.bus_meter(BusId::MASTER).unwrap();
+    assert_eq!((meter.peak, meter.rms), (1., 0.5));
+    let t = c
+        .schedule_instance(
+            "late",
+            object,
+            EventParameters::default(),
+            17,
+            LatePolicy::CatchUp,
+        )
+        .unwrap();
+    c.pause(t.voice).unwrap();
+    r.render_block(24);
+    assert_eq!(t.state(), InstanceState::Scheduled);
+    c.play_event("old").unwrap();
+    c.resume(t.voice).unwrap();
+    assert_eq!(output(&mut r, 4), [1.; 4]);
+    assert_eq!(t.state(), InstanceState::Rejected);
+    assert_eq!(c.stats().late_plays, 1);
+}
+
+#[test]
+fn tickets_survive_notification_loss_and_renderer_shutdown() {
+    let (c, mut r) = create_engine(
+        EngineConfig::default()
+            .with_max_commands(2)
+            .with_max_voices(1),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(EventDefinition::new("tone", BusId::MASTER).with_clip(clip(&c, 0.5, 1)))
+        .unwrap();
+    for _ in 0..64 {
+        let ticket = c
+            .post_event("tone", actor, EventParameters::default())
+            .unwrap();
+        r.render_block(1);
+        assert_eq!(ticket.state(), InstanceState::Finished);
+        c.maintain();
+    }
+    assert!(c.stats().dropped_notifications > 0);
+    let future = c
+        .schedule_instance(
+            "tone",
+            actor,
+            EventParameters::default(),
+            1024,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    let more = c
+        .schedule_instance(
+            "tone",
+            actor,
+            EventParameters::default(),
+            2048,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(more.state(), InstanceState::Rejected);
+    c.stop_instance(future.id).unwrap();
+    r.render_block(1);
+    assert_eq!(future.state(), InstanceState::Cancelled);
+    let queued = c
+        .post_event("tone", actor, EventParameters::default())
+        .unwrap();
+    drop(r);
+    assert_eq!(queued.state(), InstanceState::Cancelled);
+}
+
+#[test]
+fn stats_snapshots_share_a_completed_block_across_threads() {
+    let (c, mut r) = engine(1);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            for _ in 0..5000 {
+                r.render_block(7);
+            }
+        });
+        loop {
+            let stats = c.stats();
+            assert_eq!(stats.sample_position, stats.block_number * 7);
+            if worker.is_finished() {
+                break;
+            }
+        }
+    });
+    assert_eq!(c.stats().block_number, 5000);
+}
+
+#[test]
+fn late_arrivals_are_explicit_and_observable() {
+    let (c, mut r) = engine(4);
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 8, vec![0., 1., 2., 3., 4., 5., 6., 7.]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("cue", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+    )
+    .unwrap();
+    r.render_block(5);
+    for policy in [
+        LatePolicy::Skip,
+        LatePolicy::CatchUp,
+        LatePolicy::NextGrid(8),
+    ] {
+        c.schedule_event_with_policy("cue", 3, PlayOptions::default(), policy)
+            .unwrap();
+    }
+    assert_eq!(output(&mut r, 7), [2., 3., 4., 5., 7., 9., 3.]);
+    assert_eq!(c.stats().late_plays, 3);
+    assert_eq!(c.stats().rejected_plays, 1);
+}
+
+#[test]
+fn object_parameters_and_instances_are_isolated() {
+    let (c, mut r) = engine(4);
+    let a = c.create_audio_object().unwrap();
+    let b = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("step", BusId::MASTER)
+            .with_clip(clip(&c, 1., 4096).with_switch("floor", "metal"))
+            .with_clip(clip(&c, 0.5, 4096).with_switch("floor", "wood"))
+            .with_rtpc_binding(RtpcBinding::new("speed", RtpcTarget::Gain, 0., 1., 0., 1.))
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    c.set_switch("floor", "metal").unwrap();
+    c.set_rtpc("speed", 0.1).unwrap();
+    c.set_object_switch(b, "floor", "wood").unwrap();
+    c.set_object_rtpc(a, "speed", 0.25).unwrap();
+    c.set_object_rtpc(b, "speed", 0.5).unwrap();
+    let first = c.post_event("step", a, EventParameters::default()).unwrap();
+    let second = c
+        .post_event("step", b, EventParameters::default().with_rtpc("speed", 1.))
+        .unwrap();
+    assert_eq!(first.state(), InstanceState::Submitted);
+    assert_eq!(output(&mut r, 1), [0.75]);
+    assert_eq!(second.state(), InstanceState::Playing);
+    c.set_object_rtpc(b, "speed", 0.).unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.75);
+    c.clear_instance_parameter(second.id, "speed").unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.25);
+    c.set_instance_parameter(first.id, "speed", 1.).unwrap();
+    assert_eq!(output(&mut r, 256)[255], 1.);
+    c.destroy_audio_object(a).unwrap();
+    r.render_block(8);
+    assert_eq!(first.state(), InstanceState::Finished);
+    assert_eq!(second.state(), InstanceState::Playing);
+    assert!(c.post_event("step", a, EventParameters::default()).is_err());
+    c.stop_instance(second.id).unwrap();
+    r.render_block(8);
+    assert_eq!(second.state(), InstanceState::Finished);
+}
+
+#[test]
+fn object_importance_and_instance_switch_override() {
+    let (c, mut r) = engine(1);
+    c.register_event(
+        EventDefinition::new("a", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 2048).with_switch("s", "A")),
+    )
+    .unwrap();
+    let a = c.create_audio_object().unwrap();
+    let b = c.create_audio_object().unwrap();
+    c.set_object_switch(a, "s", "B").unwrap();
+    let p = EventParameters::default().with_switch("s", "A");
+    let first = c.post_event("a", a, p.clone()).unwrap();
+    c.set_object_importance(a, 100).unwrap();
+    let other = c.post_event("a", b, p).unwrap();
+    assert_eq!(output(&mut r, 32)[0], 0.5);
+    assert_eq!(first.state(), InstanceState::Playing);
+    assert_eq!(other.state(), InstanceState::Rejected);
+}
+
+#[test]
+fn mix_layers_and_player_preferences_survive_snapshot() {
+    let (c, mut r) = engine(1);
+    let m = BusId::MASTER;
+    c.register_event(EventDefinition::new("dc", m).with_clip(clip(&c, 1., 4096)))
+        .unwrap();
+    c.save_snapshot("base").unwrap();
+    c.set_user_volume(m, 0.2).unwrap();
+    let a = c.push_mix_state(&[(m, -6.)], 0.).unwrap();
+    let b = c.push_mix_state(&[(m, -12.)], 0.).unwrap();
+    c.set_mix_weight(b, 0.5, 0.).unwrap();
+    c.apply_snapshot("base").unwrap();
+    c.play_event("dc").unwrap();
+    assert!((output(&mut r, 256)[255] - 0.2 * 10.0f32.powf(-0.6)).abs() < 1e-5);
+    c.pop_mix_state(a, 0.).unwrap();
+    let pcm = output(&mut r, 64);
+    assert!((pcm[0] - 0.2 * 10.0f32.powf(-0.3)).abs() < 1e-5);
+    assert!((c.bus_meter(m).unwrap().rms - pcm[0]).abs() < 1e-6);
+    c.pop_mix_state(b, 5.).unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.2);
+    c.set_volume_slider(m, 0., 60.).unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.);
+}
+
+#[test]
+fn camera_pan_and_avatar_distance_are_independent() {
+    let listener = kokoro_spatial::Listener::default();
+    let spatial = kokoro_spatial::spatialize_from(
+        &listener,
+        [9., 0., 0.],
+        [10., 0., 0.],
+        &Default::default(),
+    );
+    assert_eq!(spatial.distance, 1.);
+    assert_eq!(spatial.pan, 1.);
+    assert_eq!(spatial.gain, 1.);
+    let (c, mut r) = engine(1);
+    c.set_attenuation_position(Some([9., 0., 0.])).unwrap();
+    c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 1., 500)))
+        .unwrap();
+    c.play_event_with("x", PlayOptions::new().at_position([10., 0., 0.]))
+        .unwrap();
+    assert_eq!(output(&mut r, 1)[0], 1.0);
+}
+
+fn wav(level: i16) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut bytes,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..4800 {
+        writer.write_sample(level).unwrap();
+    }
+    writer.finalize().unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn reload_publishes_asset_and_definition_together_and_rolls_back_on_error() {
+    let (c, mut r) = engine(4);
+    let id = c.load_asset_bytes("a", &wav(16384), Some("wav")).unwrap();
+    let event = |a| EventDefinition::new("sound", BusId::MASTER).with_clip(ClipDefinition::new(a));
+    let eid = c.register_event(event(c.asset(id).unwrap())).unwrap();
+    c.play_event("sound").unwrap();
+    assert_eq!(output(&mut r, 1), [0.5]);
+    for invalid in [true, false] {
+        let mut update = c.begin_bank_update();
+        let fresh = update
+            .load_bytes("a", &wav(8192), Some("wav"), LoadMode::DecompressOnLoad)
+            .unwrap();
+        assert_eq!(fresh.id, id);
+        assert_eq!(fresh.revision, 2);
+        update.add_event(event(fresh)).unwrap();
+        if invalid {
+            update
+                .add_event(EventDefinition::new("empty", BusId::MASTER))
+                .unwrap();
+            assert!(c.commit_bank_update(update).is_err());
+            assert_eq!(c.asset(id).unwrap().revision, 1);
+            assert_eq!(c.event(eid).unwrap().clips[0].asset.revision, 1);
+        } else {
+            assert_eq!(c.commit_bank_update(update).unwrap(), [eid]);
+        }
+    }
+    c.play_event("sound").unwrap();
+    assert_eq!(output(&mut r, 1), [0.75]);
+    assert!(
+        c.reload_asset_bytes("a", &[1, 2], None, LoadMode::DecompressOnLoad)
+            .is_err()
+    );
+    assert_eq!(c.asset(id).unwrap().revision, 2);
+}
+
+#[test]
+fn stale_or_over_budget_bank_cannot_overwrite_current_content() {
+    let (c, mut r) = engine(1);
+    let id = c
+        .load_asset_bytes("asset", &wav(8192), Some("wav"))
+        .unwrap();
+    let def =
+        |asset| EventDefinition::new("cue", BusId::MASTER).with_clip(ClipDefinition::new(asset));
+    c.register_event(def(c.asset(id).unwrap())).unwrap();
+    let stage = || {
+        let mut update = c.begin_bank_update();
+        let asset = update
+            .load_bytes(
+                "asset",
+                &wav(16384),
+                Some("wav"),
+                LoadMode::DecompressOnLoad,
+            )
+            .unwrap();
+        update.add_event(def(asset)).unwrap();
+        update
+    };
+    let stale = stage();
+    c.replace_event(def(c.asset(id).unwrap())).unwrap();
+    assert!(c.commit_bank_update(stale).is_err());
+    let over = stage();
+    c.set_memory_budget(Some(4800 * 4));
+    assert!(matches!(
+        c.commit_bank_update(over),
+        Err(EngineError::Asset(_))
+    ));
+    assert_eq!(c.asset(id).unwrap().revision, 1);
+    c.play_event("cue").unwrap();
+    assert_eq!(output(&mut r, 1), [0.25]);
+}
+
+#[test]
+fn parked_sessions_do_not_starve_new_streams_or_leak_on_renderer_drop() {
+    let (c, mut r) = engine(4);
+    c.configure_streams(4).unwrap();
+    let asset = c
+        .load_asset_bytes_streaming("music", &wav(8192), Some("wav"))
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("music", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let voice = c.play_event("music").unwrap();
+        c.pause(voice).unwrap();
+    }
+    let voice = c.play_event("music").unwrap();
+    assert_eq!(output(&mut r, 4), [0.25; 4]);
+    assert!(matches!(
+        c.seek_voice(voice, 0.01),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    assert_eq!(output(&mut r, 4), [0.25; 4]);
+    assert_eq!(c.stream_usage().0, 4);
+    drop(r);
+    c.maintain();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while c.stream_usage().0 != 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn scoped_streams_are_prepared_by_bounded_workers() {
+    let (c, mut r) = engine(4);
+    c.configure_streams(1).unwrap();
+    let asset = c
+        .load_asset_bytes_streaming("s", &wav(16384), Some("wav"))
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("s", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let object = c.create_audio_object().unwrap();
+    let ticket = c
+        .post_event("s", object, EventParameters::default())
+        .unwrap();
+    assert!(matches!(
+        c.post_event("s", object, EventParameters::default()),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while ticket.state() != InstanceState::Playing {
+        assert!(std::time::Instant::now() < end);
+        r.render_block(1);
+        std::thread::yield_now();
+    }
+    assert_eq!(output(&mut r, 1), [0.5]);
+    c.destroy_audio_object(object).unwrap();
+    r.render_block(1);
+    assert_eq!(c.stats().active_voices, 0);
+    c.maintain();
+    while c.stream_usage().0 != 0 {
+        assert!(std::time::Instant::now() < end);
+        std::thread::yield_now();
+    }
+}

@@ -61,7 +61,7 @@ pub enum MixerError {
     UnknownBus(BusId),
     /// The master bus cannot be added or removed.
     MasterBusProtected,
-    /// A send route is invalid (master source, self target or target created later).
+    /// A send route is invalid (master source, self target or routing cycle).
     InvalidSend {
         /// Source bus.
         source: BusId,
@@ -113,6 +113,9 @@ struct BusSlot {
     name: Option<Arc<str>>,
     parent: Option<BusId>,
     volume: SmoothedValue,
+    user_gain: SmoothedValue,
+    mix_gain: SmoothedValue,
+    meter: BusMeter,
     muted: bool,
     solo: bool,
     audible: bool,
@@ -133,6 +136,9 @@ impl BusSlot {
             name: None,
             parent: None,
             volume: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
+            user_gain: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
+            mix_gain: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
+            meter: BusMeter::default(),
             muted: false,
             solo: false,
             audible: false,
@@ -147,6 +153,15 @@ impl BusSlot {
 pub struct Mixer {
     config: MixerConfig,
     buses: Vec<BusSlot>,
+    order: Vec<usize>,
+    marked: Vec<bool>,
+}
+
+/// Levels at the bus output after effects, user gain and mute.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BusMeter {
+    pub peak: f32,
+    pub rms: f32,
 }
 
 impl Mixer {
@@ -169,7 +184,14 @@ impl Mixer {
             master.parent = None;
             master.audible = true;
         }
-        Self { config, buses }
+        let mut order = Vec::with_capacity(max_buses);
+        order.push(0);
+        Self {
+            config,
+            buses,
+            order,
+            marked: vec![false; max_buses],
+        }
     }
 
     /// Mixer configuration.
@@ -184,7 +206,7 @@ impl Mixer {
 
     /// Number of active buses.
     pub fn active_bus_count(&self) -> usize {
-        self.buses.iter().filter(|b| b.active).count()
+        self.order.len()
     }
 
     /// Number of allocated bus slots.
@@ -193,6 +215,14 @@ impl Mixer {
     }
 
     fn find_index(&self, bus: BusId) -> Option<usize> {
+        let index = bus.raw() as usize;
+        if self
+            .buses
+            .get(index)
+            .is_some_and(|s| s.active && s.id == bus)
+        {
+            return Some(index);
+        }
         self.buses
             .iter()
             .position(|slot| slot.active && slot.id == bus)
@@ -247,7 +277,30 @@ impl Mixer {
             send.gain.set_immediate(0.0);
         }
         slot.scratch.clear();
+        self.order.push(index);
         Ok(())
+    }
+
+    /// Independent player preference, intentionally outside snapshots.
+    pub fn set_user_gain(&mut self, bus: BusId, gain: f32) -> Result<(), MixerError> {
+        self.slot_mut(bus)?.user_gain.set_target(gain);
+        Ok(())
+    }
+
+    /// Aggregate gain from concurrently active mix states.
+    pub fn set_mix_gain(&mut self, bus: BusId, gain: f32, fade_ms: f32) -> Result<(), MixerError> {
+        let ramp = &mut self.slot_mut(bus)?.mix_gain;
+        ramp.set_smoothing_ms(fade_ms);
+        if fade_ms == 0.0 {
+            ramp.set_immediate(gain);
+        } else {
+            ramp.set_target(gain);
+        }
+        Ok(())
+    }
+
+    pub fn meter(&self, bus: BusId) -> Option<BusMeter> {
+        self.find_index(bus).map(|i| self.buses[i].meter)
     }
 
     /// Sets the target volume of a bus (smoothed over 5 ms).
@@ -287,10 +340,8 @@ impl Mixer {
 
     /// Adds or updates a post-fader send from `bus` to `target`.
     ///
-    /// The target bus must have been created before the source bus so it is
-    /// processed later in the fixed mixing order (use a return bus created
-    /// before its source buses). Master cannot be a source and self-sends are
-    /// rejected. The send gain is smoothed over 5 ms.
+    /// Parent and send edges must form an acyclic graph. Creation order is
+    /// independent of the cached processing order. Gain updates are smoothed.
     pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError> {
         if bus == BusId::MASTER || bus == target {
             return Err(MixerError::InvalidSend {
@@ -304,12 +355,6 @@ impl Mixer {
         let Some(target_index) = self.find_index(target) else {
             return Err(MixerError::UnknownBus(target));
         };
-        if target_index >= index {
-            return Err(MixerError::InvalidSend {
-                source: bus,
-                target,
-            });
-        }
         let gain = gain.clamp(0.0, 16.0);
         let slot = &mut self.buses[index];
         if let Some(send) = slot
@@ -320,16 +365,52 @@ impl Mixer {
             send.gain.set_target(gain);
             return Ok(());
         }
-        let max_sends = slot.sends.len();
-        for i in 0..max_sends {
-            if !slot.sends[i].active {
-                slot.sends[i].active = true;
-                slot.sends[i].target = target;
-                slot.sends[i].gain.set_immediate(gain);
-                return Ok(());
+        let free = slot
+            .sends
+            .iter()
+            .position(|s| !s.active)
+            .ok_or(MixerError::TooManySends(bus))?;
+        let from = self.order.iter().position(|i| *i == index).unwrap();
+        let to = self.order.iter().position(|i| *i == target_index).unwrap();
+        if to > from {
+            // Incremental topological sort. Move the target and its downstream
+            // dependencies before the source, preserving all other edge orders.
+            self.marked.fill(false);
+            self.marked[target_index] = true;
+            for &i in self.order[from..=to].iter().rev() {
+                if !self.marked[i] {
+                    continue;
+                }
+                if i == index {
+                    return Err(MixerError::InvalidSend {
+                        source: bus,
+                        target,
+                    });
+                }
+                let slot = &self.buses[i];
+                for dest in slot
+                    .parent
+                    .into_iter()
+                    .chain(slot.sends.iter().filter(|s| s.active).map(|s| s.target))
+                {
+                    if let Some(j) = self.find_index(dest) {
+                        self.marked[j] = true;
+                    }
+                }
+            }
+            let mut insert = from;
+            for i in from..=to {
+                if self.marked[self.order[i]] {
+                    self.order[insert..=i].rotate_right(1);
+                    insert += 1;
+                }
             }
         }
-        Err(MixerError::TooManySends(bus))
+        let send = &mut self.buses[index].sends[free];
+        send.active = true;
+        send.target = target;
+        send.gain.set_immediate(gain);
+        Ok(())
     }
 
     /// Returns the current gain of a send route, if configured.
@@ -482,7 +563,7 @@ impl Mixer {
                     self.buses[index].audible = true;
                 }
             }
-            for index in (0..self.buses.len()).rev() {
+            for &index in self.order.iter().rev() {
                 if !self.buses[index].active || !self.buses[index].audible {
                     continue;
                 }
@@ -503,7 +584,7 @@ impl Mixer {
         }
 
         let channels = self.config.audio.channels as usize;
-        for index in (0..self.buses.len()).rev() {
+        for &index in self.order.iter().rev() {
             if !self.buses[index].active {
                 continue;
             }
@@ -511,21 +592,13 @@ impl Mixer {
             let effective = self.buses[index].audible && !self.buses[index].muted;
             let is_master = self.buses[index].id == BusId::MASTER;
 
-            if !effective {
-                let volume = &mut self.buses[index].volume;
-                for _ in 0..frames {
-                    volume.next();
-                }
-                continue;
-            }
-
             {
                 let slot = &mut self.buses[index];
                 let volume = &mut slot.volume;
                 let scratch = &mut slot.scratch;
                 let stride = scratch.frames();
                 for frame in 0..frames {
-                    let gain = volume.next();
+                    let gain = volume.next() * slot.mix_gain.next();
                     if gain != 1.0 {
                         for channel in 0..channels {
                             let idx = channel * stride + frame;
@@ -534,37 +607,53 @@ impl Mixer {
                     }
                 }
                 slot.effects.process(scratch, frames);
+                // Mute/Solo gate post-FX output. The chain and all ramps keep
+                // advancing so time-dependent effects never replay stale audio.
+                let mut peak = 0.0_f32;
+                let mut sum = 0.0_f64;
+                for frame in 0..frames {
+                    let user = slot.user_gain.next();
+                    for channel in 0..channels {
+                        let sample = scratch.sample_mut(channel, frame);
+                        *sample = if effective { *sample * user } else { 0.0 };
+                        peak = peak.max(sample.abs());
+                        sum += f64::from(*sample).powi(2);
+                    }
+                }
+                slot.meter = BusMeter {
+                    peak,
+                    rms: (sum / (frames * channels).max(1) as f64).sqrt() as f32,
+                };
             }
 
             if is_master {
                 let slot = &self.buses[index];
                 out.copy_prefix_from(&slot.scratch, frames);
             } else {
-                let (left, right) = self.buses.split_at_mut(index);
                 if let Some(parent_id) = parent_id
-                    && let Some(parent_index) = find_bus_index(left, parent_id)
+                    && let Some(parent_index) = self.find_index(parent_id)
                 {
-                    debug_assert!(parent_index < index);
-                    left[parent_index].scratch.add_prefix_from_scaled(
-                        &right[0].scratch,
-                        frames,
-                        1.0,
-                    );
+                    let [parent, source] = self
+                        .buses
+                        .get_disjoint_mut([parent_index, index])
+                        .expect("validated parent edge");
+                    parent
+                        .scratch
+                        .add_prefix_from_scaled(&source.scratch, frames, 1.0);
                 }
-                let BusSlot { scratch, sends, .. } = &mut right[0];
-                let source_stride = scratch.frames();
-                let source_data = scratch.samples();
-                for send in sends.iter_mut() {
+                for s in 0..self.buses[index].sends.len() {
+                    let send = &self.buses[index].sends[s];
                     if !send.active {
                         continue;
                     }
-                    let Some(target_index) = find_bus_index(left, send.target) else {
-                        for _ in 0..frames {
-                            send.gain.next();
-                        }
-                        continue;
-                    };
-                    let target = &mut left[target_index];
+                    let target_index = self.find_index(send.target).expect("validated send target");
+                    let [source, target] = self
+                        .buses
+                        .get_disjoint_mut([index, target_index])
+                        .expect("validated send edge");
+                    let send = &mut source.sends[s];
+                    let source_stride = source.scratch.frames();
+                    let source_data = source.scratch.samples();
                     let target_stride = target.scratch.frames();
                     for frame in 0..frames {
                         let gain = send.gain.next();
@@ -581,10 +670,6 @@ impl Mixer {
             }
         }
     }
-}
-
-fn find_bus_index(slots: &[BusSlot], bus: BusId) -> Option<usize> {
-    slots.iter().position(|slot| slot.active && slot.id == bus)
 }
 
 #[cfg(test)]

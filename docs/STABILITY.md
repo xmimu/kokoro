@@ -18,7 +18,13 @@ A successful playback submission means the command was queued. Poll
 `poll_voice_event`) for admission, rejection, completion, stealing and effect
 insertion results. Rejections include a reason. The notification queue is bounded;
 `dropped_notifications` reports overflow. `stream_underruns` counts affected voice
-blocks. Streaming decoder failures produce `StreamFailed` notifications.
+render segments. Decoder failures during playback produce `StreamFailed`;
+preparation failure can reject an instance with `SourceUnavailable`.
+
+Rust `post_event` and `schedule_instance` return a cloneable ticket with an
+atomic `state()`. Its terminal state survives notification loss. Dropping the
+ticket does not stop playback. Object destruction cancels pending plays and
+stops live instances. Emitter removal only detaches spatial tracking.
 
 Emitter IDs are monotonic and never recycled. `destroy_emitter` releases the
 slot and detaches existing voices at the emitter's last known position, falling
@@ -35,7 +41,8 @@ their own endpoints with separate mutexes. A suspended control caller cannot
 leave a reserved, unpublished slot that the audio thread must wait for.
 
 Each block processes at most the command count observed at its start, capped by
-`max_commands`. Producers cannot extend that batch indefinitely. Garbage storage
+`max_commands + min(max_commands / 4, max_voices + 1)`. Only lifecycle commands
+can use the extra slots. They preserve FIFO order and can still fail. Garbage storage
 is preallocated with reserves for both a command retiring every voice and every
 remaining voice ending in the current block, including per-voice effects.
 When this headroom is unavailable, the renderer pauses command consumption while
@@ -43,12 +50,18 @@ continuing audio. It never grows the garbage buffer or frees its payloads there.
 The host must keep calling `maintain()`; submissions may return `CommandQueueFull`
 until maintenance and subsequent render blocks drain the backlog.
 
+`stats()` reads the last completed internal block without reclaiming objects.
+The writer publishes alternate atomic buffers and only readers retry. Command
+drops are read live. Bus peak and RMS are published together per bus, aggregated
+across all its sub-blocks. `CpalStream::error_count()` tracks device errors.
+
 Effect `process`, `set_param`, `reset`, `tail_frames` and `latency_frames` must
 obey realtime constraints. Prepare and destroy effects on control threads.
 Destroy renderers/backends outside active audio callbacks.
 
 `tests/realtime.rs` detects allocation, reallocation and deallocation on the
-rendering thread, including bus creation, snapshots, streaming, seek, emitter removal, effect retirement and a
+rendering thread, including bus creation, snapshots, streaming, seek, batched poses,
+mix states, dense scheduled starts, object destruction, effect retirement and a
 deliberately stalled garbage consumer. This verifies the covered built-in paths;
 custom effects remain responsible for their own realtime behavior.
 
@@ -77,15 +90,22 @@ rejected by the renderer. Selection and RNG changes commit only on enqueue.
 Opening a stream and waiting for prefill happen outside the registry lock. The
 definition, emitter and selection are checked again before publication. When the
 selection keeps changing, the caller gets a stream error after three opens.
-The caller still waits synchronously for prefill. A paused producer parks and
-is woken by resume or shutdown on a control thread. When an active stream fills
-the ring, its producer uses a bounded timed park to batch refills.
+Legacy plays and Seek wait up to five seconds for prefill. Scoped plays submit
+asynchronously. Up to two workers per engine schedule sessions by buffer level,
+skipping paused and full rings. A session holds a permit through retirement;
+the default limit is `max_voices + 1`. Seek needs a spare permit while both
+sessions are alive. `stream_usage()` reports permits and PCM ring payload bytes.
 Admission rejects empty decoded sources before stealing a voice.
 
 `max_event_states` limits registered stateful events. Unregistering releases the
 registration slot. Replacing a definition preserves its ID, concurrency group
 and existing cooldown history while restarting clip sequencing. Existing voices
-keep their old definition. Cooldown also checks pending scheduled starts.
+keep their old definition. Pending starts use a separate pool of `max_voices`
+slots. Only at onset do they compete for concurrency, cooldown and render slots.
+`Scheduled` is followed by admission (`Started`), cancellation (`Cancelled`),
+or rejection. `active_voices` includes `scheduled_voices`; `total_plays` counts
+only admissions. The late policies are immediate, skip, decoded catch-up at the
+current rate and next grid. A pending play never steals ahead of its deadline.
 
 ## Mixer transactions and effect identity
 
@@ -101,12 +121,20 @@ together at a block boundary; a failed enqueue changes neither audio state nor
 the control mirror. Snapshot parameters are keyed by effect instance, including
 built-in constructor defaults. Absent sends are removed and release their slots.
 Existing send gains retain smoothing. Snapshots do not change effect topology.
+User volume and weighted dB layers live outside snapshots. Parent and Send edges
+must form an acyclic graph. Mute and Solo gate post-effect output; delay history,
+filter transitions and gain ramps continue to advance.
 
 ## Asset loading and budget scope
 
 Cache hits must match the requested loading mode. Conflicts return
 `AssetError::LoadModeMismatch`; unload the registry entry or use a different key
 to request another mode. Unloading a shadowed name preserves its newer mapping.
+Explicit `reload_asset_bytes` replaces a cache revision while retaining its ID.
+Use a `BankUpdate` to replace assets and event definitions together. Stale builds,
+invalid references and failed validations preserve the prior registry. The budget
+must cover overlapping payloads at commit. Staging and decoder scratch can raise
+peak RSS before publication. Godot can create empty buses outside this transaction.
 
 Async decoding uses two lazily created workers and at most 16 outstanding load
 handles per engine. `cancel_asset_load` removes queued work, cooperatively cancels

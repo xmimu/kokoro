@@ -261,11 +261,42 @@ impl EventDefinition {
 | `audio_config(&self) -> AudioConfig` | 音频格式 |
 | `maintain(&self)` | 回收音频线程返回的 garbage |
 | `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
-| `stats(&self) -> EngineStats` | 统计快照（同时回收 garbage） |
+| `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()` |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
 
-`EngineStats` 字段：`active_voices`、`peak_voices`、`total_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。
+`EngineStats` 字段：`block_number`、`active_voices`、`scheduled_voices`、`peak_voices`、`total_plays`、`late_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`dropped_notifications`、`stream_underruns`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。`active_voices - scheduled_voices` 是已占用的渲染槽数，最大 `max_voices`。等待池另有 `max_voices` 个槽。
+
+#### 对象和事件实例
+
+```rust
+// 假定 Footstep 已注册，绑定了 Speed 参数。
+let actor = control.create_audio_object()?;
+control.set_object_switch(actor, "Surface", "Metal")?;
+control.set_object_rtpc(actor, "Speed", 0.4)?;
+let step = control.post_event("Footstep", actor,
+    EventParameters::default().with_rtpc("Speed", 0.8))?;
+control.clear_instance_parameter(step.id, "Speed")?; // 回落到角色当前值
+control.stop_instance(step.id)?;
+control.destroy_audio_object(actor)?;
+```
+
+- `post_event(name, object, parameters)` 与 `schedule_instance(name, object, parameters, at_sample, policy)` 返回 `Result<EventInstance, EngineError>`。`EventParameters` 支持 `with_switch`、`with_rtpc`、`with_options(PlayOptions)`。流预读异步进行。
+- 票据含 `id: EventInstanceId`、`object: AudioObjectId`、`voice: VoiceHandle`。`state()` 返回 `Submitted / Scheduled / Playing / Finished / Stolen / Rejected / Cancelled`；暂停、停止淡出和尾音仍可能显示 `Playing`。票据可克隆，通知队列溢出不影响终态。通过 `voice` 调用已有 Pause/Seek/效果接口。
+- `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复全局值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
+- `set_emitter_positions(iter)` 接受 `(EmitterId, [f32; 3])` 批次；同 ID 取最后值。`set_attenuation_position(Some(position))` 单独指定距离参考点，传 `None` 跟随 Listener。
+
+#### 混音与资源发布
+
+| 方法 | 语义 |
+| --- | --- |
+| `set_user_volume(bus, gain)` / `set_volume_slider(bus, value, range_db)` | 线性用户增益或 dB 滑杆，输入 0..1，零为静音，范围 0..144 dB，快照不覆盖 |
+| `push_mix_state(&[(bus, db)], fade_ms)` | 新增权重 1 的层，返回 `MixStateId`。每 Bus 一项，偏移 -144..24 dB |
+| `set_mix_weight(id, weight, fade_ms)` / `pop_mix_state(id, fade_ms)` | 权重 0..1，按 dB 加权求和，合成目标按线性增益淡化，0ms 立即生效 |
+| `bus_meter(bus) -> Option<BusMeter>` | 最近内部块的门控后 `peak` / `rms`，含全部起播子段 |
+| `configure_streams(limit)` / `stream_usage()` | 首次开流前配置会话上限，默认 `max_voices+1`；查询 `(已占许可数, PCM 环字节数)`。Seek 需额外许可 |
+| `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
+| `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 
 #### 资源
 
@@ -313,7 +344,7 @@ impl EventDefinition {
 | `set_bus_effect_param_at(bus, index, param_name, value) -> Result<(), EngineError>` | 按插入索引独立控制同类型效果器实例 |
 | `remove_bus_send(source, target) -> Result<(), EngineError>` | 删除 Send 并释放路由槽位 |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
-| `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；target 必须先于 source 创建，Master 不能作为 source，禁止自 Send；gain 0..16 |
+| `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；禁止环路、Master 作为源、自 Send；gain 0..16 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
 | `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子快照命令，在 Block 边界整体恢复；已有增益沿用 5ms 平滑；快照外的 Send 被删除并释放槽位 |
@@ -344,7 +375,8 @@ impl EventDefinition {
 | `play_event(name) -> Result<VoiceHandle, EngineError>` | 默认选项播放 |
 | `play_event_with(name, PlayOptions) -> Result<VoiceHandle, EngineError>` | 带选项播放 |
 | `play_event_id(EventId, PlayOptions) -> Result<VoiceHandle, EngineError>` | 按 ID 播放 |
-| `schedule_event(name, at_sample) -> Result<VoiceHandle, EngineError>` | 在绝对采样位置开始（Block 内 Sample-Accurate；提前占 Voice 槽位并输出静音） |
+| `schedule_event(name, at_sample) -> Result<VoiceHandle, EngineError>` | 预约绝对采样帧，等待时不抢占；迟到默认立即播放 |
+| `schedule_event_with_policy(name, at_sample, options, policy)` | `LatePolicy::{PlayImmediately, Skip, CatchUp, NextGrid(q)}`。CatchUp 仅支持内存 PCM，`q` 为正帧数。等待时发 Scheduled，取消发 Cancelled；到点才可能 Started 或 Rejected |
 | `schedule_event_with(name, at_sample, PlayOptions)` / `schedule_event_id(id, at_sample, PlayOptions)` | 带选项/按 ID 调度 |
 | `schedule_event_after(name, delay_seconds)` / `schedule_event_after_with(...)` | 相对当前音频时钟延迟调度 |
 | `schedule_event_quantized(name, quantum_frames) -> Result<VoiceHandle, EngineError>` | 调度到当前时钟之后的下一个 Grid/Beat/Bar 边界 |
@@ -385,7 +417,7 @@ impl EngineRenderer {
 ```
 
 - `render_planar` / `render_interleaved` 自动按 `max_block_size` 切块。
-- 每次 `render_block` 的顺序：检查回收余量与命令数 → 有界处理命令 → Mixer begin → 渲染 Voice → Mixer process → 更新原子统计/时钟。待回收对象直接发送到独立的 SPSC 队列。
+- 每次 `render_block` 的顺序：检查余量 → 有界消费命令 → 收集到期项 → 按预约起点分段接纳、渲染和混音 → 发布整块统计。回收使用独立 SPSC 队列。
 
 ---
 
@@ -607,6 +639,8 @@ impl Mixer {
 
 ## 8. `kokoro-backend`
 
+`CpalStream::error_count()` 返回当前输出流累计收到的后端错误数，供宿主线程轮询。设备重开由宿主决定。
+
 ```rust
 pub fn render_offline(renderer: &mut EngineRenderer, frames: usize) -> AudioBuffer;
 pub fn render_offline_to_wav(renderer: &mut EngineRenderer, frames: usize, path) -> Result<AudioBuffer, BackendError>;
@@ -638,6 +672,10 @@ impl CpalStream {
 ---
 
 ## 9. `kokoro-ffi`（C ABI）
+
+`kokoro_engine_block_stats(engine, &block)` 一次读取 `KokoroBlockStats`，包含兼容的 `stats` 及 `block_number`、`scheduled_voices`、`late_plays`。`kokoro_engine_clear_object_switch`、`kokoro_engine_clear_object_rtpc`、`kokoro_engine_clear_instance_parameter` 可解除对应的局部覆盖。
+
+新增接口保持原有 C 结构布局。以 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 为准，调用示例见 [header.c](../crates/kokoro-ffi/tests/header.c)。`kokoro_engine_post_event` 返回实例 ID，可选 `out_voice` 接收 Voice ID。`kokoro_engine_schedule_event_with_policy` 的 0..3 依次对应立即、跳过、追赶、下一网格。C 的 `push_mix_state` 每层接受一条 Bus。新句柄接口失败返回 0，可查 `kokoro_last_handle_error()`。控制侧须周期调用 `kokoro_engine_maintain`。
 
 头文件：`crates/kokoro-ffi/include/kokoro.h`。核心结构：
 
@@ -786,7 +824,7 @@ Features：
 | `set_bus_volume(bus: String, volume: float)` | void | 按名称设置 Bus 音量（按需创建） |
 | `set_bus_mute(bus: String, muted: bool)` | void | 静音 |
 | `set_bus_solo(bus: String, solo: bool)` | void | Solo |
-| `set_bus_send(source: String, target: String, gain: float)` | void | 按名称添加/更新 Send（目标 Return Bus 应先创建；两者都新建时先建 target） |
+| `set_bus_send(source: String, target: String, gain: float)` | void | 按名称添加/更新无环 Send，允许先建源 Bus |
 | `save_snapshot(name: String)` | void | 保存 Bus/Send 快照 |
 | `apply_snapshot(name: String)` | void | 恢复快照 |
 | `remove_snapshot(name: String)` | void | 删除快照 |
@@ -798,8 +836,8 @@ Features：
 | `set_listener(position: Vector3, forward: Vector3, up: Vector3)` | void | 更新 Listener |
 | `audio_time_seconds() -> float` | 秒 | 音频时钟 |
 | `stats() -> Dictionary` | 统计 | `active_voices` / `peak_voices` / `total_plays` / `completed_voices` / `stolen_voices` / `rejected_plays` / `dropped_commands` / `commands_processed` / `sample_position` / `audio_time_seconds` / `master_peak` |
-| `add_event(event: AudioEvent)` | void | 立即注册事件 |
-| `reload_events()` | void | 重新遍历 `events` / `banks` |
+| `add_event(event: AudioEvent)` | bool | 立即注册事件，复用同模式缓存 |
+| `reload_events()` | bool | 重读 `events` / `banks` 的音频字节并批量提交。对象、实例和动态混音接口见 [Godot 指南](GODOT.md) |
 | `shutdown()` | void | 停止全局流并释放引擎；退出前调用可避免 Playback 泄漏警告 |
 | `add_gain_effect(bus, gain)` | void | 添加 Gain |
 | `add_lowpass_effect(bus, frequency, q)` | void | 添加低通 |

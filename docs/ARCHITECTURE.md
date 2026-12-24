@@ -1,8 +1,10 @@
 # Kokoro 架构设计
 
-本文档描述 Kokoro 0.1 的总体架构、线程模型、核心数据结构和关键决策。目标读者是后续维护者与希望深入集成 Kokoro 的开发者。
+本文档描述 Kokoro 当前 Runtime 的总体架构、线程模型、核心数据结构和关键决策。目标读者是后续维护者与希望深入集成 Kokoro 的开发者。
 
 稳定性修订后的并发、容量、生命周期与加载预算契约见 [STABILITY.md](STABILITY.md)。下文的 0.1 数据结构示意保留演进背景。
+
+对象与实例的生命周期、参数作用域、采样调度和设计依据见 [中间件设计](MIDDLEWARE.md)。本文描述当前实现，第 14 节标明 [0.4 虚拟化提案](VOICE_MANAGEMENT.md) 的迁移边界。术语见 [CONTEXT.md](../CONTEXT.md)。
 
 ---
 
@@ -94,7 +96,7 @@
 | Audio | Godot `_mix()`、CPAL callback 或离线调用者 | 独占 `EngineRenderer`：消费命令、Voice 管理、混音、DSP、空间化、输出 PCM |
 | Background | `kokoro-stream-*` / `kokoro-loader-*` 线程 | Streaming 后台解码与预读、异步资产解码/重采样 |
 
-0.1 中只有 Control 与 Audio 两个执行域；0.2 新增 Background 执行域，但音频线程仍保持零分配/零阻塞。
+Audio Logic 当前按职责拆分：控制侧负责内容选择、对象参数编译、路由校验与混音合成；`logic.rs` 提供到期项收集与接纳判断，运行在 Renderer 上下文。没有额外的逻辑线程。后续低频估值与空间排序放在回调外。
 
 ### 3.2 关键拆分：`EngineControl` 与 `EngineRenderer`
 
@@ -114,11 +116,13 @@ let (control, renderer) = kokoro::create_engine(config)?;
 
 ### 3.3 命令队列
 
-命令、回收和通知分别使用 `rtrb` 单生产者单消费者（SPSC）环形队列，命令容量为 `max_commands`。控制端用三个独立互斥锁串行访问各自的端点，音频端独占对应端点，不获取这些锁。
+命令、回收和通知分别使用 `rtrb` SPSC 环。普通命令容量为 `C=max_commands`，同一 FIFO 另为停止、暂停/恢复和销毁预留 `P=min(C/4, max_voices+1)`。控制端分别串行访问三个端点，音频端独占对应端点。以下为命令示意，完整类型见 [command.rs](../crates/kokoro-engine/src/command.rs)。
 
 ```rust
 enum AudioCommand {
-    Play { handle, event: Arc<EventDefinition>, options: PlayOptions },
+    Play { handle, event: Arc<RegisteredEvent>, instance, options, stream, preselected_clip, scheduled_at, late },
+    ObjectRtpc / InstanceRtpc / ObjectImportance / StopInstance / DestroyObject,
+    EmitterBatch / SetAttenuationPosition / SetUserGain / SetMix / ApplySnapshot,
     Stop { handle, fade_ms: Option<f32> },
     SetPaused { handle, paused },
     SetVoiceVolume { handle, volume },
@@ -133,7 +137,7 @@ enum AudioCommand {
 }
 ```
 
-- `EngineControl` 通过 `Producer::push` 入队；`EngineRenderer` 每个 Block 最多处理开始时观察到的命令数，上限为 `max_commands`。垃圾余量不足时暂停消费命令，继续渲染。
+- `EngineControl` 通过 `Producer::push` 入队；每个 Block 最多处理开始时观察到的命令数，上限 `C+P`。垃圾余量不足时暂停消费命令，继续渲染。生命周期命令不越过 Play，仍可能因队列满而失败。
 - 队列满时 `push` 返回 `Err`，控制侧增加 `dropped_commands` 并返回 `EngineError::CommandQueueFull`。
 - 命令顺序在单生产者下天然 FIFO，因此 `create_bus` 先于引用该 Bus 的 `Play` 到达。
 
@@ -143,15 +147,17 @@ enum AudioCommand {
 
 ```rust
 enum Garbage {
-    Event(Arc<EventDefinition>),   // Voice 结束后归还
+    Event(Arc<RegisteredEvent>),   // Voice 结束后归还
+    Instance(Box<InstanceData>),   // 状态先发布，内存后回收
+    Mix / Poses / Snapshot,        // 已预制的批量更新
     Effect(Box<dyn AudioEffect>),  // Effect 添加失败、Voice 结束/抢占时归还
     Name(Arc<str>),                // AddBus 失败时归还
     Stream(StreamHandle),          // Streaming Voice 结束/被 Seek 替换时归还
 }
 ```
 
-- 回收队列容量为 `2 * max_voices * (max_effects_per_voice + 2) + max_commands + 32`。为单条命令回收全部 Voice 和本 Block 全部 Voice 自然结束分别预留空间，包含事件、流与每 Voice 效果器。余量不足时实施命令背压，不扩容。
-- Control 侧 `maintain()` / `stats()` / `KokoroAudioManager::process()` 会调用 `drain_garbage()` 真正释放。
+- `R=max_voices`，`E=max_effects_per_voice`。两个池全部退休最多归还 `T=2R×(E+3)` 项（效果、定义、流、实例）。回收队列容量 `2T+C+P+32`，消费命令前检查至少 `2T+1` 个空位，覆盖整池停止与剩余播放自然结束。
+- 主循环调用 `maintain()` 释放载荷，Godot 在 `process()` 代办。`stats()` 只读统计。
 
 ### 3.5 音频线程实时安全契约
 
@@ -180,6 +186,9 @@ enum Garbage {
 ```rust
 pub struct AssetId(pub u64);
 pub struct EventId(pub u64);
+pub struct AudioObjectId(pub u64);
+pub struct EventInstanceId(pub u64);
+pub struct MixStateId(pub u64);
 pub struct BusId(pub u32);          // BusId::MASTER = 0
 pub struct EmitterId(pub u32);
 pub struct VoiceHandle(pub u64);    // 单调递增，从 1 开始，永不重用
@@ -238,8 +247,7 @@ pub struct ClipDefinition {
 }
 ```
 
-- `EventDefinition` 由 Control 侧注册后存入 `Arc`，`Play` 命令只携带 `Arc` 的移动。
-- Voice 持有同一个 `Arc<EventDefinition>`；Clip 的 `Arc<AudioAsset>` 因此自动保活，即使事件被注销也能播完当前 Voice。
+- `RegisteredEvent` 保存不可变的 `Arc<EventDefinition>` 和可共享的冷却记录，选片序列留在 Control。`Play` 移交注册引用，存量 Voice 持有的定义与素材在重载和注销后仍然有效。
 - `EventDefinition` 注册时校验：名称非空、clips 非空、volume >= 0、pitch > 0、fade/randomization 范围、权重合法（WeightedRandom 总权重 > 0）、目标 Bus 已存在。
 
 ### 4.4 Voice
@@ -250,10 +258,11 @@ Voice 是音频线程上真正消耗资源的对象：
 struct Voice {
     active: bool,
     handle: VoiceHandle,
-    event: Option<Arc<EventDefinition>>,
+    event: Option<Arc<RegisteredEvent>>,
+    instance: Option<Box<InstanceData>>,
     event_id: EventId,
     clip_index: usize,
-    cursor: f64,                  // 源资产帧位置
+    source: SourceReader,         // 分数游标、流插值状态
     base_gain: f32,               // event.volume * clip.volume
     volume: SmoothedValue,        // 用户音量（5ms 平滑）
     base_pitch: f32,              // event.pitch * clip.pitch
@@ -273,19 +282,19 @@ struct Voice {
 }
 ```
 
-Voice 池固定大小 `max_voices`，按线性扫描查找空闲槽位与 Handle（0.1 针对 128~512 Voice 足够；后续可替换为 Open-Addressing 表或 Slab）。
+Voice 数组分为 R 个渲染槽和 R 个待启动槽，后者容纳预约与异步预读。按 Handle 扫描查找，成功接纳后交换槽位，身份不变。已起播的声音在暂停或距离增益为零时仍占渲染槽；被抢占后永久终止。等待池不能恢复已被抢占的声音。
 
 ### 4.5 `EngineShared` 与 `EngineStats`
 
-`EngineShared` 中只有 `AtomicU32` / `AtomicU64`：
+`EngineShared` 使用原子计数和双缓冲块快照：
 
-- `active_voices`、`peak_voices`
+- `active_voices`（含等待）、`scheduled_voices`、`peak_voices`、`late_plays`
 - `total_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`
 - `commands_processed`、`dropped_commands`
 - `sample_position`（音频时钟，单位帧）、`last_block_frames`
 - `master_peak_bits`（主输出绝对峰值，f32 bits 单调 `fetch_max`）
 
-`EngineControl::stats()` 返回快照，并顺带回收 garbage。
+`stats()` 读取上个完整块，跨发布重试，渲染线程无需等待。`block_number` 标明版本，控制端 `dropped_commands` 独立实时读取。各 Bus 的 Peak/RMS 按整块统计、成对原子发布。
 
 ### 4.6 RTPC / Switch / State 参数系统
 
@@ -296,7 +305,7 @@ Voice 池固定大小 `max_voices`，按线性扫描查找空闲槽位与 Handle
 - 名称均校验为 1..=32 字节；RTPC 命令使用内联 `ShortName`，音频线程不分配/释放字符串。
 - 容量由 `EngineConfig.max_rtpcs` / `max_switches` / `max_states`（默认各 64）决定，控制侧在提交前检查容量，超限返回 `CapacityExceeded`。
 
-**RTPC 绑定**：`EventDefinition.rtpc_bindings: Vec<RtpcBinding>`，每个绑定把某个全局 RTPC 值从 `[input_min, input_max]` 线性（clamp）映射到 `[output_min, output_max]`：
+**RTPC 绑定**：按实例 → 对象 → 全局解析值。`InstanceData` 的局部覆盖按定义中绑定的顺序预编译。每个 `RtpcBinding` 将值从 `[input_min, input_max]` 线性（clamp）映射到 `[output_min, output_max]`：
 
 - `RtpcTarget::Gain`：乘到 Voice 增益上；多个绑定相乘，负值按 0 处理。
 - `RtpcTarget::Pitch`：乘到播放速率上；最终 clamp `[0.01, 16.0]`。
@@ -318,7 +327,7 @@ Voice 池固定大小 `max_voices`，按线性扫描查找空闲槽位与 Handle
 Game Thread                                   Audio Thread
     │
     │ control.play_event_with("SFX.Gun", opts)
-    │  ├─ 查 Event Registry -> Arc<EventDefinition>
+    │  ├─ 查 Event Registry -> Arc<RegisteredEvent>
     │  ├─ 校验选项、预选 Clip、锁外开流并复核
     │  ├─ 分配 VoiceHandle(monotonic)
     │  └─ push AudioCommand::Play
@@ -332,21 +341,23 @@ Game Thread                                   Audio Thread
     │                                               │        ├─ 找空槽 / 全局 Voice Stealing
     │                                               │        ├─ 计算随机音量/音高
     │                                               │        └─ Voice::activate
-    │                                               │ 3. mixer.begin_block
+    │                                               │ 3. 收集预约起点；每段先接纳到期项、mixer.begin_block
     │                                               │ 4. render_voices -> 加入 Bus
     │                                               │ 5. mixer.process -> Master 输出
     │                                               │ 6. 更新原子统计/时钟
     │◀──────────────────────────────────────────────│
-    │                                               │ 下一 Block: Play 生效并输出声音
+    │                                               │ 通知与垃圾分别返回控制侧
 ```
 
 ### 并发与 Voice Stealing
 
-1. **Event 级并发**：若 `event.concurrency.max_instances > 0` 且当前同一 `event.id` 的 active Voice 数达到上限：
+即时播放在消费 Play 时判断；预约在指定采样帧判断。预读、等待和取消都不提前抢占。以下只计算已接纳的渲染槽。
+
+1. **Event 级并发**：若 `event.concurrency.max_instances > 0` 且当前同一 `event.id` 的已接纳 Voice 数达到上限：
    - `Reject`：拒绝新请求，`rejected_plays += 1`，事件 Arc 进 garbage。
-   - `StealOldest`：立即停止该事件最老的 Voice（最小 Handle），`stolen_voices += 1`，然后继续启动新 Voice。
+   - `StealOldest`：替换该事件 `(start_sample, handle)` 最小的 Voice，`stolen_voices += 1`。
 2. **全局 Voice 池**：若没有空槽：
-   - 选出 `(priority, handle)` 最小的 active Voice（即优先级最低、同优先级最老）。
+   - 选出 `(priority, start_sample, handle)` 最小的 Voice。有效优先级为基础值加对象偏移，限制到 0..255。
    - 若 `victim.priority <= 新 Voice priority`，抢占该 Voice；否则拒绝新请求。
    - 抢占为立即停止（不淡出），保证活跃数不超过 `max_voices`。
 
@@ -368,7 +379,7 @@ Game Thread                                   Audio Thread
   - 源 mono → 输出 stereo：左右相同。
   - 源 stereo → 输出 stereo：L/R 独立。
   - 源 stereo → 输出 mono：`(L+R) * 0.5`。
-- **循环**：`LoopMode::Loop` 时 cursor 按源长度取模；`LoopMode::Once` 到达末尾后结束。
+- **循环**：内存源按半开区间 `[loop_start, loop_end)` 回绕，流式整段循环。`LoopMode::Once` 到达末尾后停止读源，有尾音时继续排尾。
 - **增益**：
   `sample_out = sample_in * base_gain * user_volume_smoothed * fade_in * fade_out * rtpc_gain_smoothed * spatial_gain * rtpc_pan_balance`
   （`rtpc_pan_balance` 仅立体声；Mono 忽略）
@@ -379,16 +390,17 @@ Game Thread                                   Audio Thread
   - `volume_randomization = r`：因子 ∈ `[1-r, 1+r]`，下限裁剪到 0。
   - `pitch_randomization = r`：偏移 ∈ `[-r, +r]` 半音，因子 `2^(semitones/12)`。
 - **选 Clip**：
-  - `Single`：第 0 个。
+   - `Single`：第一个满足条件的 Clip。
   - `Random`：均匀随机。
-  - `WeightedRandom`：按权重累加采样；总权重 <= 0 时回退第 0 个。
+   - `WeightedRandom`：按权重累加采样；满足条件的候选总权重为 0 时回退至首个候选。
+   - `Sequential` / `Shuffle`：在匹配集合中按事件共享的序列选择。
 
 ### 空间化接线条件
 
 - 当 `event.spatial.enabled == true` 且 `PlayOptions` 提供了 `position` 或 `emitter` 时，Voice 启用空间化。
 - 若提供了 `position` / `emitter` 但事件没有开启 spatial，也会自动启用并使用 `event.spatial.config` 的默认/事件配置（`spatial_enabled = (event.spatial.enabled || has_position) && has_position`）。
 - `set_voice_position` 会把 Voice 切到 `Fixed(position)` 并启用空间化。
-- `EmitterId` 在 Renderer 的 `EmitterSlot` 表中查找；找不到时退化为 Listener 位置（中心、无衰减）。
+- `EmitterId` 在 Renderer 的 `EmitterSlot` 表中查找；找不到时退化为 Listener 位置。距离仍按独立衰减参考点计算。
 - 0.1 中 `rate_scale`（Godot `_mix` 参数）与 Doppler 未接入 Voice 渲染。
 
 ---
@@ -408,21 +420,21 @@ Game Thread                                   Audio Thread
 ### 6.2 Bus 树与处理顺序
 
 - 新 Bus 的 `parent` 必须已经存在（默认 Master），因此父 Bus 的槽位索引永远小于子 Bus。
-- `Mixer::process` 逆序（从高索引到低索引）处理，保证**子先于父**。
+- `Mixer::process` 按缓存的依赖顺序处理，保证子先于父、Send 源先于目标。Bus ID 只标识身份。
 - 每个 Bus：
   1. `begin_block(frames)` 清空所有 active Bus 的 scratch 前缀。
   2. 引擎将每个 Voice 的渲染结果 `add_to_bus(bus_id, voice_scratch, frames)` 累加进目标 Bus 输入。
   3. `process(frames, out)`：
      - 计算 Solo 可听性（见下）。
-     - 对每个 active Bus：如果 `audible && !muted`，按帧推进音量平滑并乘到 scratch，再运行 `EffectChain::process(scratch, frames)`；Master 写入输出缓冲；其他 Bus 加到父 Bus 的 scratch。
-     - 如果不可听，只推进音量平滑，不处理效果、不向上传递。
+     - 对每个 active Bus 依次处理基础推子、动态混音增益、效果、用户偏好与 Mute/Solo 门控，再采集电平，送往父 Bus 和 Send 目标或写入 Master 输出。
+     - 不可听时输出零，效果历史、所有推子与 Send 增益继续推进。
 
 ### 6.3 Mute / Solo 语义
 
 - 没有 Solo 时：`audible = true`。
 - 有任意 Solo 时：
   - 初始化 `audible = solo`；
-  - 逆序把子 Bus 的 `audible` 向上传播给父 Bus（父 Bus 是 Solo 的后代路径）；
+  - 先包含 Solo Bus 的子树，再向上游汇合点及 Send 目标传播；
   - 因此 Solo 某条 Bus 时，其祖先（含 Master）也保持可听，兄弟 Bus 静音。
 - `muted` 与 Solo 相互独立：muted 的 Bus 始终不输出，即使被 Solo 或作为 Solo 的祖先。
 
@@ -430,7 +442,7 @@ Game Thread                                   Audio Thread
 
 - 每个 Bus 预留 `max_sends_per_bus`（默认 4）个 `SendSlot { active, target, gain: SmoothedValue }`，在 `Mixer::new` 中预分配。
 - Send 为 **post-fader**：Bus 经过音量平滑与效果链处理后的信号，除送往父 Bus 外，还按 Send 增益累加到目标 Bus 的输入 scratch。
-- 目标 Bus 必须先于源 Bus 创建（`target.id < source.id`，Return Bus 应预先创建），这样在逆序处理时目标会在后续步骤中处理并应用自己的效果链。
+- Control 检查目标到源的可达性，拒绝包含父子边的环；Mixer 新增反向索引边时用预分配标记表增量调整拓扑顺序。
 - Master 不能作为 Send 源，禁止自 Send；`set_bus_send` 可新增或更新（5ms 平滑）Send 增益，默认 0..16。
 - Solo 传播同时沿父 Bus 与 Send 目标传播，Solo 源 Bus 时其 Return Bus 保持可听。
 - Snapshot：Control 跟踪 Bus、Send 与实例索引对应的效果器参数（含内置构造初值）。`apply_snapshot` 发布单条预构建命令，在 Block 边界整体应用；已有增益沿用平滑，额外 Send 被删除并释放槽位。Snapshot 不包含效果器拓扑变化。
@@ -438,7 +450,7 @@ Game Thread                                   Audio Thread
 ### 6.5 音量平滑
 
 - Bus 音量使用 `SmoothedValue`（线性、5ms），初始 1.0。
-- 用户 `set_bus_volume` 设置目标值；`process` 每帧推进一次，不会产生突变 Click。
+- `set_bus_volume` 控制快照内的基础推子；`set_user_volume` 独立于快照，`push_mix_state` 叠加加权 dB 偏移，详见 [信号路径](MIDDLEWARE.md)。
 - `set_voice_volume` 同样使用 5ms 平滑。
 
 ---
@@ -491,7 +503,9 @@ for frame in 0..frames { let g = gain.next(); ... }
 - 新目标从**当前插值值**开始，避免中途打断产生跳变。
 - 多声道时每帧调用一次 `next()`，同一帧的所有声道共享同一个值。
 
-### 7.4 当前边界（0.1 / 0.2 第一阶段）
+### 7.4 运行时自动化与边界
+
+- Biquad 改频率和 Q 时用 5ms 交叉淡化切换两套固定系数，过渡中再次改参合并至下一轮。Delay 用 5ms 平滑分数读头、反馈和湿声；重置时失效历史，避免扫描整条延迟线。
 
 - 支持运行时通过 `EngineControl::set_bus_effect_param` / `AudioCommand::SetBusEffectParam` 修改 Bus 效果器参数；名称使用固定 32 字节内联 `ShortName`，音频线程不分配/释放堆字符串。
 - 支持每 Voice 效果链，源结束后进入独立的零输入尾音阶段，按实际结束帧计时。
@@ -514,7 +528,7 @@ Path / bytes
    └── Streaming（load_file_streaming / load_bytes_streaming）
           StreamDecoder::open 探测元数据
           AudioAsset { source: AssetSource::Streaming(Arc<StreamingSource>) }
-          播放时：控制线程创建 StreamSession（每活跃 Streaming Voice 一个后台解码线程
+          播放时：控制线程创建 StreamSession（每引擎最多两个共享解码线程
                   + rtrb 无锁环形缓冲，预填充 2048 帧/或到 EOF）
                   → Producer 解码/重采样为 stereo StreamFrame → Audio Thread 逐帧消费
    │
@@ -522,16 +536,16 @@ Path / bytes
 ClipDefinition { asset: Arc<AudioAsset>, ... }
    │  EventDefinition::clips
    ▼
-Arc<EventDefinition> ── Play command ──▶ Audio Thread（只读，不分配）
+Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 ```
 
 - 支持的容器/编码：WAV、OGG/Vorbis、FLAC、PCM（由 workspace `symphonia` features 启用）。
 - 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。
-- Streaming：`AudioAsset.source` 为 `AssetSource::Streaming`；控制线程在播放时（对含 Streaming Clip 的 Event 在控制侧预选 Clip）创建 `StreamSession`，后台线程使用 `StreamDecoder` 增量解码并以 `rtrb` 环形缓冲推送 stereo 帧。缓冲容量约为 `target_rate / 4`（0.25 秒，2048..65536 帧）。音频线程通过 `StreamHandle` 无锁消费；欠载时输出静音并保留游标，下一块重试。Event 为 `Loop` 时 Producer 在 EOF 自动重新打开源，Voice 无需回绕。Voice 结束后 `StreamHandle` 进入 garbage 队列，控制线程停止并 join 后台线程。
-- Streaming Seek：控制侧维护 `VoiceHandle -> VoiceStream { stream_id, source, looping }` 映射；`seek_voice(handle, seconds)` 创建从目标帧开始的新 `StreamSession`（Producer 通过跳过目标帧实现 Seek，循环时按源总帧数取模），发送 `AudioCommand::SeekStream` 替换 Voice 的 `StreamHandle` 并重置插值状态，旧 Stream 经 garbage 队列停止/join。
+- Streaming：每路有独立立体声环（`target_rate / 4`，限 2048..65536 帧），共享 worker 按缓冲水位轮转，每次最多 1024 帧。欠载输出静音并保留游标，循环到 EOF 后由生产者重开。兼容播放等待预填充，实例接口异步预读。`maintain()` 释放旧会话，销毁流管理器时统一 join。
+- `seek_voice(handle, seconds)` 锁外开新会话，从头跳帧，循环时按长度取模。复核旧 `stream_id` 后提交替换并重置插值，失败保留旧会话。新旧会话重叠计费。
 - 异步加载：使用按需启动的 2 个工作线程、最多 16 个未轮询完成的句柄。分块解码支持协作取消；完成结果在 `poll_asset_load` 时注册，保留原始采样率。
 - 内存预算：统计已注册/仍被引用的资产 payload 与异步加载暂存 payload。`unload` 只移除映射，仍被资产/Event/Voice 引用保活的资产继续计费。此预算不等同进程 RSS，详细范围见稳定性说明。
-- 每个活跃 Streaming Voice 启动一个后台线程（适合音乐/环境等少量并发流）；暂无 Future/回调风格 API、Streaming 循环区域与 10 分钟 Streaming 长时压测。
+- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载。实时长时流式验收仍待执行。
 - `AssetManager`：
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。
@@ -543,9 +557,9 @@ Arc<EventDefinition> ── Play command ──▶ Audio Thread（只读，不�
 
 ### 8.1 Event 选择、调度与 Voice 效果
 
-- **Event 运行时状态**：Control 统一执行两种源模式的 Clip 选择与 Sequential/Shuffle 推进；`max_event_states` 限制同时注册的有状态事件。Cooldown 状态跟随事件共享所有权，注销时释放注册额度，存量 Voice 保留旧定义；不再维护永久占用的 Renderer 事件状态表。
+- **Event 运行时状态**：Control 统一执行两种源模式的 Clip 选择与 Sequential/Shuffle 推进；`max_event_states` 限制同时注册的有状态事件。同名替换保留 `EventId`、并发组与已有冷却记录，重置选片序列。注销时释放注册额度，存量 Voice 保留旧定义。
 - **Loop Region**：`ClipDefinition.loop_start_frames` / `loop_end_frames` 在 Voice 渲染解码资产时于 `loop_end_frames` 回绕到 `loop_start_frames`；Streaming 资产暂不支持循环区域，循环为整段素材循环。
-- **Sample-Accurate Scheduler**：`AudioCommand::Play` 可携带 `scheduled_at` 绝对采样位置；Voice 在 Block 开始前计算 `start_frame = scheduled_at - block_start`，在 Block 内前段输出静音并从精确帧开始渲染。`schedule_event_after` / `schedule_event_quantized` 提供相对时间与 Grid/Beat 边界辅助。
+- **Sample-Accurate Scheduler**：`collect_starts` 每块一次，收集半开区间内到期且未暂停的项，按采样位置和句柄排序，使用预分配的分段缓冲。`schedule_event_after` 提供相对时间；`schedule_event_quantized` 迟到时移到下一格。其余迟到策略见 [中间件设计](MIDDLEWARE.md)。
 - **每 Voice 效果**：每个 Voice 预分配 `EffectChain::new(max_effects_per_voice)`；`add_voice_effect` 在控制线程 `prepare` 后通过命令插入；渲染来源后对 Voice scratch 运行效果链。有尾音的效果会延长 Voice 生命周期（`tail_remaining` 按 `EffectChain::tail_frames()` 消耗静音尾音），Voice 结束/抢占/被拒绝时效果通过 `EffectChain::pop` 逐个归还 garbage，避免音频线程 drop。Voice 重用前会清空/重置状态，防止效果泄漏。
 
 ---
@@ -555,6 +569,7 @@ Arc<EventDefinition> ── Play command ──▶ Audio Thread（只读，不�
 ### 9.1 数据
 
 - Listener：`position`、`forward`（默认 `-Z`）、`up`（默认 `+Y`）。
+- `spatialize_from` 允许距离参考点与 Listener 分开；`set_attenuation_position(None)` 恢复跟随。声像与前后仍由 Listener 决定。
 - `Listener::right()` = `normalize(forward × up)`（默认 `+X`）。
 - 每个 `EmitterSlot`：`active`、`id`、`position`；预分配 `max_emitters.max(1)` 个。
 
@@ -647,9 +662,9 @@ Godot AudioServer
   - 读取 `AudioServer::get_mix_rate()` 作为引擎采样率（非法时回退 48000），固定 2 声道、512 帧 Block；
   - `create_engine` → `MiddlewareAudioStream::new_gd()` + `install(renderer)`；
   - 创建 `AudioStreamPlayer` 子节点，`set_stream`，`play()`；
-  - 遍历导出的 `events` 与 `banks`，通过 `FileAccess::file_exists` / `get_file_as_bytes` 读取音频字节，调用 `EngineControl::load_asset_bytes` 解码，创建并注册 Event。
+   - 遍历导出的 `events` 与 `banks`，通过 `FileAccess` 读取字节，构建 `BankUpdate`，校验后一起发布素材与事件。
 - `KokoroAudioManager::add_event(event)`：GDScript 运行时创建 `AudioEvent` 后立即注册（Demo 使用）。
-- `KokoroAudioManager::reload_events()`：重新遍历导出资源。
+- `KokoroAudioManager::reload_events()`：重读同路径字节；失败返回 false，保留旧素材和定义。自动创建的 Bus 独立保留。
 - `KokoroAudioManager::process()`：每帧调用 `control.maintain()` 回收 garbage。
 - Bus 名称在事件/效果器/音量设置时**按需创建**（`ensure_bus`）；空名或 `"Master"` 映射到 `BusId::MASTER`。
 - Bus 效果器便捷方法：`add_gain_effect` / `add_lowpass_effect` / `add_highpass_effect` / `add_delay_effect` / `add_limiter_effect`。
@@ -726,21 +741,23 @@ kokoro/
 │   ├── stress-test/src/main.rs
 │   └── godot-demo/{project.godot,kokoro.gdextension,build.sh,main.gd,main.tscn,addons/,audio/,bin/}
 ├── testdata/{tone_440_1s.wav,tone_440_1s.ogg,tone_440_1s.flac,stereo_tone.wav}
-└── docs/{ARCHITECTURE,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING,GODOT}.md
+└── docs/{ARCHITECTURE,VOICE_MANAGEMENT,STABILITY,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING,GODOT}.md
 ```
 
 ---
 
-## 14. 后续扩展点（已在架构上预留）
+## 14. 下一阶段：Voice 管理与虚拟通道（提案）
 
-1. **Streaming**：在 `AssetSource` 中增加 `Streaming`，由 Background 线程解码到环形缓冲；Voice 读取接口抽象为 `SourceReader`。
-2. **RTPC / State / Switch**：Control 侧通过 Switch、State 选片；RTPC 命令下发至渲染侧，实时调节现有 Voice。
-3. **Send / Return / Snapshot**：Mixer 已把 Bus 处理与 Scratch 累加分开，可在 `add_to_bus` 阶段增加额外 Send 路由；Snapshot 可作为一组命令批处理。
-4. **Sample-Accurate Scheduler**：Renderer 已有 `sample_position` 时钟；可扩展 `AudioCommand::Schedule` 与 Pending Voice 槽。
-5. **DSP Graph / 每 Voice 效果**：`AudioEffect` trait 与 `EffectChain` 已独立；可在 Voice 上增加预分配效果链。
-6. **Bank Compiler**：`EventDefinition` 与 Runtime 数据已经分离，可定义 `CompiledBank` 二进制格式。
-7. **Godot Editor 插件**：现有 API 已覆盖 Event/AudioEvent/Bus/Profile 所需操作；编辑器插件只需在 GDScript 侧调用/调用扩展方法。
-8. **其他宿主**：核心无引擎依赖；`EngineControl` + `EngineRenderer` 可被 Bevy/Fyrox 或 C ABI 直接驱动。
+0.4 提案将低频候选评估放在设备回调之外。Renderer 独占实时槽位和采样时钟。默认入口保持第 5 节的兼容行为；启用新模式后按下面的职责分工实施。
+
+| 决策 | 所在位置 | 必须保持的条件 |
+| --- | --- | --- |
+| 是否接纳逻辑播放 | VoiceManager 的逻辑池 | 验证素材、事件并发、冷却与逻辑容量；同一实例只选片和随机化一次 |
+| 哪些实例实际发声 | Audio Logic 提交候选，Renderer 复核硬限额 | 先估计路由和距离，再分配真实槽。虚拟化保留 handle，永久抢占终止 handle |
+| 何时恢复、从哪里恢复 | 逻辑时间线与 SourceReader | 共享 Pitch、循环、EOF 规则；恢复不再次触发 Play。预约起点前只占逻辑槽 |
+| 谁准备或归还流 | 后台执行域与独立的有界请求/回复队列 | 按 handle 和请求代次核对就绪结果；音频线程不等待 I/O，过期资源在回调外释放 |
+
+完整状态表、策略、回收容量推导和测试清单以 [VOICE_MANAGEMENT.md](VOICE_MANAGEMENT.md) 为准。后续多层事件可组合多个逻辑 Voice，Bank 编译器和编辑器只需描述策略，其他宿主复用相同 Runtime。
 
 ---
 
@@ -750,7 +767,7 @@ kokoro/
 | --- | --- | --- |
 | 线程间通信 | 独立的命令、回收与通知 SPSC 队列 | 音频端无需等待控制端发布 |
 | Voice 引用 | 单调 `u64` Handle | 避免 generation/ABA；无须回传响应 |
-| Event 传递 | `Arc<EventDefinition>` 随命令移动 | 避免音频线程查表、加锁；Clip 资源自动保活 |
+| Event 传递 | `Arc<RegisteredEvent>` 随命令移动 | 复用只读定义与冷却状态；Clip 资源自动保活 |
 | 缓冲布局 | Planar f32 | DSP 处理更简单；Backend/Godot 输出时交错化 |
 | 重采样 | 加载时重采样到引擎频率 + 播放时线性插值 | 降低音频线程计算量；Asset 采样率统一 |
 | Effect 处理 | 固定链、Block + 显式 `frames` | 简单、可预测；避免动态图调度 |

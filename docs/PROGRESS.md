@@ -5,7 +5,7 @@
 > **代码规模**：50 个 Rust 源文件，约 17,400 行（含测试与示例）  
 > **历史自动化测试**：`92 passed / 0 failed`（`cargo test --workspace`）
 
-2026-12-24 补测：Windows 上工作区 138 个 Rust 测试、C 头文件程序、Godot 4.8 Dummy/WASAPI 热重载冒烟测试全部通过。压力矩阵 36/36 通过，另跑了 60 秒高频启停与 10 分钟离线音频。最新结果见 [TESTING.md](TESTING.md) 与 [BENCHMARKS.md](BENCHMARKS.md)。下文保留 2026-12-23 的开发快照。
+**2026-12-24 未发布改动**：已接入对象与实例、局部参数、延迟接纳、流管理器、独立用户音量与混音层、原子批量重载。Windows 测试从 138 增至 158 项；C 头文件程序、Godot 4.8 Dummy/WASAPI、Release 矩阵 36/36、60 秒高频启停与 10 分钟离线音频通过。见 [中间件设计](MIDDLEWARE.md)、[测试](TESTING.md) 和 [基准](BENCHMARKS.md)。下文第 1–6 节为 2026-12-23 的历史快照，线程、路由和调度以新设计为准。
 
 ---
 
@@ -234,16 +234,13 @@
 - Event Instance 解耦：Layered / Multi-track / Blend Container；Steal 淡出细化。
 - Backend: 设备切换错误处理、真实设备 CPAL 复测与 Bus Meter；动态 Bus 删除/重建。
 - DSP：带限/多相重采样；动态 DSP Graph；RTPC 滤波器映射。
-- 交互式音乐 / Beat/Bar 段落切换属于 0.3 范围。
+- 交互式音乐 / Beat/Bar 段落切换原列入 0.3，最新规划见下节。
 
 ## 7. 下一步（建议顺序）
 
-1. 完成人工听感确认（可选）。
-2. 0.2 收尾（可选硬化）：
-   - Streaming 10 分钟实时压测与 Streaming 循环区域
-   - Layered / Multi-track / Blend Container、Bus Meter、带限重采样
-   - 交互式音乐 / Beat/Bar 段落切换（按路线图进入 0.3）
-3. 0.4/0.5：Bank 编译与 Godot Editor 插件。
+1. 0.3 完善低频策略更新、跨宿主实例状态与密集对象测试。已分离控制端选片、接纳判断和实时提交，尚未引入独立逻辑线程。
+2. 0.4 按 [Voice 设计第 8 节](VOICE_MANAGEMENT.md) 从两条逻辑播放共用一个真实槽开始，验证降级、恢复与虚拟期间停止。共享流池已有会话上限，虚拟恢复和十分钟实时流式验收待做。
+3. 0.5 深化混音与自动化，0.6 空间，0.7 音乐和多层容器，0.8 Bank 编译，0.9 Godot Editor。以 [路线图](ROADMAP.md) 为准。
 
 ## 8. 维护约定
 

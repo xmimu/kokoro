@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-24 Windows x86_64 / Rust 1.96 本地验证：**138 个 Rust 测试通过，0 失败**（含文档测试）。`cargo check --workspace --all-targets --locked` 和严格 Clippy 通过。C 头文件程序及 Godot 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-24 Windows x86_64 / Rust 1.96 本地验证：**158 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -42,6 +42,7 @@ cargo doc --workspace --no-deps --open
 | --- | --- | ---: | --- |
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、交错化、缩放混音、时间换算、配置校验 |
 | DSP | `crates/kokoro-dsp/src/*.rs` | 18 | 平滑 ramp、内置效果器频响/尾音/reset、非有限参数与数值稳定性 |
+| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 2 | Biquad 连续改参和分块一致性、Delay 平滑与重置历史 |
 | 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 10 | 内存/文件 WAV、线性重采样、OGG/FLAC/立体声 fixture、增量 Streaming 分块/重采样一致性 |
 | 资源 | `crates/kokoro-assets/src/lib.rs` | 6 | 重采样、同名映射、模式冲突、卸载后保活与预算 |
 | 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 右向量、声像、behind 判定、衰减模型、Doppler 数学 |
@@ -50,7 +51,8 @@ cargo doc --workspace --no-deps --open
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
 | 引擎内部 | `crates/kokoro-engine/src` | 6 | 控制锁隔离、开流期间替换、命令消费上限、欠载与 EOF |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 3 | 回收积压、Streaming/Seek/Emitter、拒绝异步加载前不复制输入 |
+| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 17 | 对象、实例、迟到与取消、抢占时刻、静音、反向建 Bus、整块电平、混音层、批量重载、版本冲突、流上限和关停、通知溢出、统计一致性 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态和混音层 |
 | Streaming | `crates/kokoro-engine/tests/streaming.rs` | 11 | 循环、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 7 | 取消、预算、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
@@ -78,6 +80,14 @@ cargo doc --workspace --no-deps --open
 - Renderer 的 RNG 使用固定种子，命令与随机化顺序确定。
 - 相同配置、相同命令序列、相同帧数渲染结果确定；`render_planar` / `render_interleaved` 内部切块策略一致。
 - 离线渲染适合做回归基准（可保存 WAV 哈希或样本对比）。
+
+---
+
+### 0.4 虚拟通道验收（待实施，不计入当前测试数）
+
+首个用例使用内存 PCM、两个逻辑槽、一个真实槽、零流式额度及零过渡时长。先播放低优先级循环 A（恒定 0.25），再播放 64 帧的高优先级短音 B（恒定 0.75）。每次渲染 64 帧，断言三段输出依次全为 0.25、0.75、0.25，原 handle 有效，A 没有收到 `Stolen`。另一轮把 B 延长到 128 帧，在 B 的两个 Block 之间停止 A，B 结束后应静音。随后按 [设计第 8 节](VOICE_MANAGEMENT.md) 补充分块对照、流式乱序回复、分组与宿主回归。
+
+新增性能用例须记录真实读帧数、DSP 调用次数、逻辑与真实槽峰值及流式会话峰值。只验证输出静音无法证明节省了渲染资源。实时时长按设备时钟测量，离线渲染 600 秒 PCM 不能代替 10 分钟实时 Streaming 验收。
 
 ---
 

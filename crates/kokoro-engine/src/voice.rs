@@ -1,9 +1,9 @@
-use crate::EventDefinition;
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
 use crate::source::{ReadResult, SourceReader};
 use crate::stream::StreamHandle;
+use crate::{event::RegisteredEvent, instance::InstanceData};
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
-use kokoro_spatial::{Listener, SpatialConfig, spatialize};
+use kokoro_spatial::{Listener, SpatialConfig, spatialize_from};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 use std::sync::Arc;
 
@@ -31,7 +31,9 @@ impl EmitterSlot {
 
 pub(crate) struct VoiceInit {
     pub(crate) handle: VoiceHandle,
-    pub(crate) event: Arc<EventDefinition>,
+    pub(crate) event: Arc<RegisteredEvent>,
+    pub(crate) instance: Option<Box<InstanceData>>,
+    pub(crate) base_priority: u8,
     pub(crate) clip_index: usize,
     pub(crate) base_gain: f32,
     pub(crate) initial_volume: f32,
@@ -57,11 +59,14 @@ pub(crate) struct VoiceInit {
 
 /// Source playback and effect draining are separate lifecycle states.
 pub(crate) struct Voice {
+    pub(crate) late: Option<crate::LatePolicy>,
     pub(crate) has_started: bool,
     pub(crate) underrun: bool,
     pub(crate) active: bool,
     pub(crate) handle: VoiceHandle,
-    pub(crate) event: Option<Arc<EventDefinition>>,
+    pub(crate) event: Option<Arc<RegisteredEvent>>,
+    pub(crate) instance: Option<Box<InstanceData>>,
+    pub(crate) base_priority: u8,
     pub(crate) event_id: EventId,
     pub(crate) clip_index: usize,
     pub(crate) base_gain: f32,
@@ -98,14 +103,21 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
+    pub(crate) fn catch_up(&mut self, cursor: f64, frames: u64) {
+        self.source.set_decoded_cursor(cursor);
+        self.fade_in_pos = frames.min(self.fade_in_frames as u64) as u32;
+    }
     pub(crate) fn inactive(sample_rate: u32, max_effects: usize) -> Self {
         let smooth = |value| SmoothedValue::new(value, sample_rate, 5.0);
         Self {
             underrun: false,
+            late: None,
             has_started: false,
             active: false,
             handle: VoiceHandle(0),
             event: None,
+            instance: None,
+            base_priority: 0,
             event_id: EventId(0),
             clip_index: 0,
             base_gain: 1.0,
@@ -149,6 +161,8 @@ impl Voice {
         self.handle = init.handle;
         self.event_id = init.event.id;
         self.event = Some(init.event);
+        self.instance = init.instance;
+        self.base_priority = init.base_priority;
         self.clip_index = init.clip_index;
         self.base_gain = init.base_gain;
         self.volume = smooth(init.initial_volume);
@@ -215,6 +229,7 @@ pub(crate) fn render_voice(
     frames: usize,
     audio: &AudioConfig,
     listener: &Listener,
+    attenuation_position: [f32; 3],
     emitters: &[EmitterSlot],
     rtpcs: &[RtpcSlot],
     block_start: u64,
@@ -239,7 +254,8 @@ pub(crate) fn render_voice(
     let Some(clip) = event.clips.get(voice.clip_index) else {
         return true;
     };
-    if !voice.has_started {
+    let first_frame = !voice.has_started;
+    if first_frame {
         voice.has_started = true;
         if let Some(state) = &event.playback_state {
             use std::sync::atomic::Ordering;
@@ -281,7 +297,12 @@ pub(crate) fn render_voice(
                 .unwrap_or(listener.position),
             SpatialPosition::None => listener.position,
         };
-        let output = spatialize(listener, position, &voice.spatial_config);
+        let output = spatialize_from(
+            listener,
+            attenuation_position,
+            position,
+            &voice.spatial_config,
+        );
         if stereo {
             (output.left_gain, output.right_gain)
         } else {
@@ -298,7 +319,13 @@ pub(crate) fn render_voice(
         voice.spatial_left.set_target(left);
         voice.spatial_right.set_target(right);
     }
-    let (gain, pitch, pan) = eval_rtpc_bindings(&event.rtpc_bindings, rtpcs);
+    let (gain, pitch, pan) =
+        eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, voice.instance.as_deref());
+    if first_frame {
+        voice.rtpc_gain.set_immediate(gain);
+        voice.rtpc_pitch.set_immediate(pitch);
+        voice.rtpc_pan.set_immediate(pan);
+    }
     voice.rtpc_gain.set_target(gain);
     voice.rtpc_pitch.set_target(pitch);
     voice.rtpc_pan.set_target(pan);

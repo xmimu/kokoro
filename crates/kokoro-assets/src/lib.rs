@@ -89,6 +89,8 @@ pub struct StreamingSource {
 /// An audio asset shared with the audio thread.
 #[derive(Debug)]
 pub struct AudioAsset {
+    /// Monotonic version at this asset ID. Playing voices retain their own version.
+    pub revision: u64,
     /// Unique identifier assigned by the [`AssetManager`].
     pub id: AssetId,
     /// Optional logical name (file stem or cache key).
@@ -136,6 +138,7 @@ impl AudioAsset {
 ///
 /// `AssetManager` is not shared with the audio thread. It is owned by the
 /// engine's control side and protected by a control-only mutex.
+#[derive(Clone)]
 pub struct AssetManager {
     next_id: u64,
     target_sample_rate: u32,
@@ -296,6 +299,7 @@ impl AssetManager {
         if let Some(&id) = self.by_name.get(key) {
             return self.cached(id, LoadMode::Streaming);
         }
+        self.check_budget(bytes.len())?;
         let data: Arc<[u8]> = Arc::from(bytes);
         let source = StreamSource::Bytes {
             data,
@@ -322,6 +326,55 @@ impl AssetManager {
         let id = self.insert_decoded(Some(key.to_string()), decoded.buffer, decoded.sample_rate)?;
         self.by_name.insert(key.to_string(), id);
         Ok(id)
+    }
+
+    /// Decode/probe a replacement before publishing. Existing readers keep the
+    /// old Arc. The budget must cover overlapping revisions during a reload.
+    pub fn reload_bytes(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        extension: Option<&str>,
+        mode: LoadMode,
+    ) -> Result<AssetId, AssetError> {
+        let Some(&id) = self.by_name.get(key) else {
+            return self.load_bytes_with_mode(key, bytes, extension, mode);
+        };
+        let fresh = match mode {
+            LoadMode::Streaming => {
+                self.check_budget(bytes.len())?;
+                self.insert_streaming(
+                    Some(key.into()),
+                    StreamSource::Bytes {
+                        data: Arc::from(bytes),
+                        extension: extension.map(str::to_owned),
+                    },
+                )?
+            }
+            LoadMode::DecompressOnLoad => {
+                let decoded = decode_bytes(bytes, extension)?;
+                self.insert_decoded(Some(key.into()), decoded.buffer, decoded.sample_rate)?
+            }
+        };
+        let mut next = self.assets.remove(&fresh).expect("new asset");
+        let asset = Arc::get_mut(&mut next).expect("not published yet");
+        asset.id = id;
+        asset.revision = self.assets[&id].revision.saturating_add(1);
+        let old = self.assets.insert(id, next).expect("cached id");
+        self.retired.push(Arc::downgrade(&old));
+        Ok(id)
+    }
+
+    /// Optimistic validation for an off-lock bank build.
+    pub fn same_registry(&self, other: &Self) -> bool {
+        self.next_id == other.next_id
+            && self.assets.len() == other.assets.len()
+            && self.assets.iter().all(|(id, asset)| {
+                other
+                    .assets
+                    .get(id)
+                    .is_some_and(|other| Arc::ptr_eq(asset, other))
+            })
     }
 
     /// Registers an already-decoded file buffer under its canonical path.
@@ -396,6 +449,7 @@ impl AssetManager {
         let id = AssetId(self.next_id);
         self.next_id += 1;
         let asset = Arc::new(AudioAsset {
+            revision: 1,
             id,
             name: name.map(|n| Arc::<str>::from(n.as_str())),
             metadata,
@@ -438,6 +492,7 @@ impl AssetManager {
         let id = AssetId(self.next_id);
         self.next_id += 1;
         let asset = Arc::new(AudioAsset {
+            revision: 1,
             id,
             name: name.map(|n| Arc::<str>::from(n.as_str())),
             metadata,

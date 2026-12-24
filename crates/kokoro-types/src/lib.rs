@@ -36,6 +36,14 @@ impl BusId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EmitterId(pub u32);
 
+/// Stable identity of a gameplay owner, independent of its emitter positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AudioObjectId(pub u64);
+
+/// Handle for an independent dynamic mix layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MixStateId(pub u64);
+
 /// Monotonic handle to a playing voice.
 ///
 /// Handles are never reused, which eliminates the classic ABA problem where an
@@ -51,8 +59,7 @@ impl VoiceHandle {
     }
 }
 
-/// Identifier of a registered event instance (reserved for future multi-voice
-/// containers). For 0.1 an event instance maps 1:1 to a voice.
+/// Identity of a posted event, distinct from its current voice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EventInstanceId(pub u64);
 

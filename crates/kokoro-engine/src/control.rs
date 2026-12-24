@@ -11,17 +11,25 @@ use kokoro_spatial::Listener;
 use kokoro_types::{AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 use rtrb::{Consumer, Producer};
 
-use crate::command::{AudioCommand, PlayOptions};
+use crate::command::{AudioCommand, LatePolicy, PlayOptions};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
-use crate::event::{EventDefinition, SelectionMode};
+use crate::event::{EventDefinition, RegisteredEvent, SelectionMode};
+use crate::{
+    AudioObjectId, EventInstance, EventInstanceId, EventParameters,
+    instance::{AudioObject, InstanceData},
+};
+mod bank;
+pub(crate) mod mix;
+mod objects;
 use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
 use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats};
 use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
-use crate::stream::{StreamControl, spawn_stream};
+use crate::stream::{StreamControl, StreamManager};
+pub use bank::BankUpdate;
 
 #[allow(dead_code)]
 struct BusRecord {
@@ -69,8 +77,14 @@ struct VoiceStream {
 }
 
 struct ControlState {
+    mix: mix::MixStates,
+    positions: HashMap<EmitterId, [f32; 3]>,
+    last_listener: Option<Listener>,
     assets: AssetManager,
-    events: HashMap<EventId, Arc<EventDefinition>>,
+    events: HashMap<EventId, Arc<RegisteredEvent>>,
+    objects: HashMap<AudioObjectId, AudioObject>,
+    next_object: u64,
+    next_instance: u64,
     event_names: HashMap<String, EventId>,
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
@@ -94,6 +108,7 @@ struct ControlState {
 }
 
 struct ControlInner {
+    stream_manager: std::sync::OnceLock<Result<StreamManager, String>>,
     config: EngineConfig,
     // Only control callers serialize access to their ends of the SPSC rings.
     commands: Mutex<Producer<AudioCommand>>,
@@ -139,8 +154,14 @@ impl EngineControl {
         bus_names.insert("Master".to_string(), BusId::MASTER);
 
         let state = ControlState {
+            mix: Default::default(),
+            positions: HashMap::new(),
+            last_listener: None,
             assets: AssetManager::new(config.audio.sample_rate),
             events: HashMap::new(),
+            objects: HashMap::new(),
+            next_object: 1,
+            next_instance: 1,
             event_names: HashMap::new(),
             buses,
             bus_names,
@@ -165,6 +186,7 @@ impl EngineControl {
 
         Self {
             inner: Arc::new(ControlInner {
+                stream_manager: Default::default(),
                 config,
                 commands: Mutex::new(commands),
                 garbage: Mutex::new(garbage),
@@ -188,22 +210,27 @@ impl EngineControl {
         if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
             return Err(EngineError::Closed);
         }
-        let result = self
+        let mut sender = self
             .inner
             .commands
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(command);
-        match result {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.inner
-                    .shared
-                    .dropped_commands
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(EngineError::CommandQueueFull)
-            }
+            .unwrap_or_else(|e| e.into_inner());
+        let reserve = if command.lifecycle() {
+            0
+        } else {
+            self.inner.config.lifecycle_reserve()
+        };
+        if sender.slots() <= reserve {
+            self.inner
+                .shared
+                .dropped_commands
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(EngineError::CommandQueueFull);
         }
+        // This producer is serialized. A concurrent pop can only increase space.
+        sender
+            .push(command)
+            .map_err(|_| EngineError::CommandQueueFull)
     }
 
     /// Engine configuration.
@@ -219,9 +246,15 @@ impl EngineControl {
     /// Drains garbage returned by the audio thread. Call from the control
     /// thread periodically (for example once per frame).
     ///
-    /// Garbage is also drained by [`EngineControl::stats`].
+    /// Statistics reads never perform maintenance.
     pub fn maintain(&self) {
         self.drain_garbage();
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            // No consumer remains to return queued or active stream handles.
+            let mut state = self.lock_state();
+            state.voice_streams.clear();
+            state.streams.clear();
+        }
     }
 
     /// Polls an execution result produced by the audio thread.
@@ -258,14 +291,48 @@ impl EngineControl {
                 }
             }
         }
-        for mut control in streams {
-            control.stop_and_join();
+        drop(streams);
+    }
+
+    /// Configure the session limit before the first stream is prepared.
+    pub fn configure_streams(&self, limit: usize) -> EngineResult<()> {
+        if limit > self.config().max_voices * 2 + self.config().max_commands {
+            return Err(EngineError::InvalidValue(
+                "stream budget exceeds handle capacity",
+            ));
         }
+        let manager = StreamManager::new(self.audio_config().sample_rate, limit)
+            .map_err(EngineError::Stream)?;
+        self.inner
+            .stream_manager
+            .set(Ok(manager))
+            .map_err(|_| EngineError::InvalidValue("stream manager already initialized"))
+    }
+
+    /// Number of reserved sessions and their PCM ring payload bytes.
+    pub fn stream_usage(&self) -> (usize, usize) {
+        self.inner
+            .stream_manager
+            .get()
+            .and_then(|s| s.as_ref().ok())
+            .map_or((0, 0), StreamManager::usage)
+    }
+
+    fn streams(&self) -> EngineResult<&StreamManager> {
+        self.inner
+            .stream_manager
+            .get_or_init(|| {
+                StreamManager::new(
+                    self.audio_config().sample_rate,
+                    self.config().max_voices + 1,
+                )
+            })
+            .as_ref()
+            .map_err(|err| EngineError::Stream(err.clone()))
     }
 
     /// Returns a snapshot of engine statistics and the audio clock.
     pub fn stats(&self) -> EngineStats {
-        self.drain_garbage();
         self.inner
             .shared
             .snapshot(self.inner.config.audio.sample_rate)
@@ -530,8 +597,13 @@ impl EngineControl {
         self.register_event_inner(event, true)
     }
 
-    fn register_event_inner(
+    fn register_event_inner(&self, event: EventDefinition, replace: bool) -> EngineResult<EventId> {
+        self.register_into(&mut self.lock_state(), event, replace)
+    }
+
+    fn register_into(
         &self,
+        state: &mut ControlState,
         mut event: EventDefinition,
         replace: bool,
     ) -> EngineResult<EventId> {
@@ -671,7 +743,6 @@ impl EngineControl {
             }
         }
 
-        let mut state = self.lock_state();
         if !replace && state.event_names.contains_key(&event.name) {
             return Err(EngineError::DuplicateEvent(event.name));
         }
@@ -716,7 +787,7 @@ impl EngineControl {
             state.next_event_id += 1;
             id
         };
-        event.playback_state = state
+        let playback_state = state
             .events
             .get(&id)
             .and_then(|old| old.playback_state.clone())
@@ -725,7 +796,10 @@ impl EngineControl {
                     .then(|| Arc::new(crate::event::EventPlaybackState::default()))
             });
         event.id = id;
-        let arc = Arc::new(event);
+        let arc = Arc::new(RegisteredEvent {
+            definition: Arc::new(event),
+            playback_state,
+        });
         state.event_names.insert(arc.name.clone(), id);
         state.events.insert(id, arc);
         Ok(id)
@@ -750,6 +824,10 @@ impl EngineControl {
 
     /// Returns a registered event definition by id.
     pub fn event(&self, id: EventId) -> Option<Arc<EventDefinition>> {
+        self.registered_event(id).map(|e| e.definition.clone())
+    }
+
+    pub(crate) fn registered_event(&self, id: EventId) -> Option<Arc<RegisteredEvent>> {
         self.lock_state().events.get(&id).cloned()
     }
 
@@ -853,8 +931,7 @@ impl EngineControl {
 
     /// Adds or updates a post-fader send from `source` to `target`.
     ///
-    /// Return buses must be created before the buses that send to them. Master
-    /// cannot be a source and self-sends are rejected. Send gain is smoothed
+    /// Master cannot be a source and routing cycles are rejected. Gain is smoothed
     /// over 5 ms on the audio thread.
     pub fn set_bus_send(&self, source: BusId, target: BusId, gain: f32) -> EngineResult<()> {
         if !gain.is_finite() || gain < 0.0 {
@@ -870,9 +947,9 @@ impl EngineControl {
         if !state.buses.contains_key(&target) {
             return Err(EngineError::BusNotFound(format!("{target:?}")));
         }
-        if source == BusId::MASTER || source == target || target.raw() >= source.raw() {
+        if source == BusId::MASTER || source == target || state.reaches(target, source) {
             return Err(EngineError::InvalidValue(
-                "send target must be created before source bus and differ from it",
+                "send would create a cycle or originate from Master",
             ));
         }
         if !state.bus_sends.contains_key(&(source, target))
@@ -1159,7 +1236,7 @@ impl EngineControl {
 
     /// Sets a global RTPC (real-time parameter) value.
     ///
-    /// RTPC values are clamped by each event's [`RtpcBinding`] input range.
+    /// RTPC values are clamped by each event's [`crate::RtpcBinding`] input range.
     /// Parameter names are limited to 32 bytes.
     pub fn set_rtpc(&self, name: &str, value: f32) -> EngineResult<()> {
         if !value.is_finite() {
@@ -1251,7 +1328,21 @@ impl EngineControl {
         {
             return Err(EngineError::InvalidValue("listener pose must be finite"));
         }
-        self.send(AudioCommand::SetListener { listener })
+        let mut state = self.lock_state();
+        if state.last_listener == Some(listener) {
+            return Ok(());
+        }
+        self.send(AudioCommand::SetListener { listener })?;
+        state.last_listener = Some(listener);
+        Ok(())
+    }
+
+    /// Independent distance reference for third-person cameras. `None` follows the listener.
+    pub fn set_attenuation_position(&self, position: Option<[f32; 3]>) -> EngineResult<()> {
+        if position.is_some_and(|p| p.iter().any(|v| !v.is_finite())) {
+            return Err(EngineError::InvalidValue("invalid attenuation position"));
+        }
+        self.send(AudioCommand::SetAttenuationPosition(position))
     }
 
     /// Convenience setter for listener position and orientation.
@@ -1290,6 +1381,7 @@ impl EngineControl {
         }
         self.send(AudioCommand::RemoveEmitter(emitter))?;
         state.emitters.remove(&emitter);
+        state.positions.remove(&emitter);
         Ok(())
     }
 
@@ -1298,11 +1390,47 @@ impl EngineControl {
         if !position.iter().all(|v| v.is_finite()) {
             return Err(EngineError::InvalidValue("emitter position must be finite"));
         }
-        let state = self.lock_state();
+        let mut state = self.lock_state();
         if !state.emitters.contains(&emitter) {
             return Err(EngineError::InvalidValue("unknown emitter"));
         }
-        self.send(AudioCommand::SetEmitterPosition { emitter, position })
+        if state.positions.get(&emitter) == Some(&position) {
+            return Ok(());
+        }
+        self.send(AudioCommand::SetEmitterPosition { emitter, position })?;
+        state.positions.insert(emitter, position);
+        Ok(())
+    }
+
+    /// Coalesce a simulation tick's poses; validate every ID before publishing one batch.
+    pub fn set_emitter_positions(
+        &self,
+        updates: impl IntoIterator<Item = (EmitterId, [f32; 3])>,
+    ) -> EngineResult<()> {
+        let mut changed = std::collections::BTreeMap::new();
+        for (id, p) in updates {
+            if p.iter().any(|v| !v.is_finite()) {
+                return Err(EngineError::InvalidValue("invalid emitter update"));
+            }
+            changed.insert(id, p);
+            if changed.len() > self.config().max_emitters {
+                return Err(EngineError::CapacityExceeded("emitter batch"));
+            }
+        }
+        // User iterators may themselves consult the registry.
+        let mut state = self.lock_state();
+        if changed.keys().any(|id| !state.emitters.contains(id)) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        changed.retain(|id, p| state.positions.get(id) != Some(p));
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.send(AudioCommand::EmitterBatch(
+            changed.iter().map(|(&id, &p)| (id, p)).collect(),
+        ))?;
+        state.positions.extend(changed);
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1344,8 +1472,8 @@ impl EngineControl {
 
     /// Schedules an event to start at an absolute sample position.
     ///
-    /// The voice occupies a slot immediately; it renders silence until the
-    /// audio clock reaches `at_sample` (sample-accurate start within a block).
+    /// Scheduling occupies a pending slot. Admission and stealing happen at
+    /// the start sample, so cancellation cannot evict a playing voice.
     pub fn schedule_event(&self, name: &str, at_sample: u64) -> EngineResult<VoiceHandle> {
         self.schedule_event_with(name, at_sample, PlayOptions::default())
     }
@@ -1357,6 +1485,20 @@ impl EngineControl {
         at_sample: u64,
         options: PlayOptions,
     ) -> EngineResult<VoiceHandle> {
+        self.schedule_event_with_policy(name, at_sample, options, LatePolicy::PlayImmediately)
+    }
+
+    /// Schedules playback with an explicit late-arrival policy.
+    pub fn schedule_event_with_policy(
+        &self,
+        name: &str,
+        at_sample: u64,
+        options: PlayOptions,
+        late: LatePolicy,
+    ) -> EngineResult<VoiceHandle> {
+        if late == LatePolicy::NextGrid(0) {
+            return Err(EngineError::InvalidValue("grid must be positive"));
+        }
         let event = {
             let state = self.lock_state();
             let Some(&id) = state.event_names.get(name) else {
@@ -1367,7 +1509,7 @@ impl EngineControl {
             };
             event.clone()
         };
-        self.start_event(event, options, Some(at_sample))
+        self.start_event(event, options, Some((at_sample, late)))
     }
 
     /// Schedules an event by id at an absolute sample position.
@@ -1385,7 +1527,11 @@ impl EngineControl {
                 .cloned()
                 .ok_or_else(|| EngineError::EventNotFound(format!("{id:?}")))?
         };
-        self.start_event(event, options, Some(at_sample))
+        self.start_event(
+            event,
+            options,
+            Some((at_sample, LatePolicy::PlayImmediately)),
+        )
     }
 
     /// Schedules an event `delay_seconds` after the current audio clock.
@@ -1429,7 +1575,12 @@ impl EngineControl {
         }
         let now = self.sample_position();
         let at_sample = (now / quantum_frames + 1).saturating_mul(quantum_frames);
-        self.schedule_event(name, at_sample)
+        self.schedule_event_with_policy(
+            name,
+            at_sample,
+            PlayOptions::default(),
+            LatePolicy::NextGrid(quantum_frames),
+        )
     }
 
     /// Restarts a streaming voice at `position_seconds` from the start of its source.
@@ -1458,14 +1609,17 @@ impl EngineControl {
             state.next_stream_id += 1;
             id
         };
-        let (new_stream, new_control) =
-            spawn_stream(new_stream_id, Arc::clone(&source), looping, target_frame)
-                .map_err(EngineError::Stream)?;
+        let (new_stream, new_control) = self.streams()?.open(
+            new_stream_id,
+            Arc::clone(&source),
+            looping,
+            target_frame,
+            true,
+        )?;
         let mut state = self.lock_state();
         if state.voice_streams.get(&handle).map(|info| info.stream_id) != Some(old_stream_id) {
             drop(state);
-            let mut control = new_control;
-            control.stop_and_join();
+            drop(new_control);
             return Err(EngineError::InvalidValue(
                 "voice changed while preparing seek",
             ));
@@ -1482,12 +1636,12 @@ impl EngineControl {
             handle,
             stream: new_stream,
         }) {
-            let mut control = state
+            let control = state
                 .streams
                 .remove(&new_stream_id)
                 .expect("inserted above");
             drop(state);
-            control.stop_and_join();
+            drop(control);
             return Err(err);
         }
         state.voice_streams.insert(
@@ -1499,16 +1653,24 @@ impl EngineControl {
             },
         );
         // The old producer stays alive until the renderer has actually replaced
-        // its consumer; garbage collection then stops and joins it.
+        // its consumer; maintenance then releases the old session.
         Ok(())
     }
 
     fn start_event(
         &self,
-        event: Arc<EventDefinition>,
+        event: Arc<RegisteredEvent>,
         options: PlayOptions,
-        scheduled_at: Option<u64>,
+        scheduled_at: Option<(u64, LatePolicy)>,
     ) -> EngineResult<VoiceHandle> {
+        self.validate_options(&options)?;
+        self.prepare_play(event, options, scheduled_at, None, |id, s, l, f| {
+            self.streams()?.open(id, s, l, f, true)
+        })
+        .map(|(handle, _)| handle)
+    }
+
+    fn validate_options(&self, options: &PlayOptions) -> EngineResult<()> {
         if !options.volume.is_finite() || options.volume < 0.0 {
             return Err(EngineError::InvalidValue(
                 "play volume must be finite and >= 0",
@@ -1530,21 +1692,22 @@ impl EngineControl {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
 
-        self.prepare_play(event, options, scheduled_at, spawn_stream)
+        Ok(())
     }
 
     fn prepare_play(
         &self,
-        event: Arc<EventDefinition>,
+        event: Arc<RegisteredEvent>,
         options: PlayOptions,
-        scheduled_at: Option<u64>,
+        scheduled_at: Option<(u64, LatePolicy)>,
+        scope: Option<(AudioObjectId, &EventParameters)>,
         open: impl Fn(
             u64,
             Arc<StreamingSource>,
             bool,
             u64,
-        ) -> Result<(crate::stream::StreamHandle, StreamControl), String>,
-    ) -> EngineResult<VoiceHandle> {
+        ) -> EngineResult<(crate::stream::StreamHandle, StreamControl)>,
+    ) -> EngineResult<(VoiceHandle, Option<EventInstance>)> {
         // Preview selection on private copies. Never roll back another caller's
         // progress, and never hold the registry lock across I/O, prefill or join.
         let mut prepared = None;
@@ -1571,8 +1734,33 @@ impl EngineControl {
                 .get(&event.id)
                 .copied()
                 .unwrap_or_default();
-            let index = Self::select_clip_for_play(&state, &event, &mut rng, &mut selection);
+            let object = scope
+                .map(|(id, _)| {
+                    state
+                        .objects
+                        .get(&id)
+                        .ok_or(EngineError::InvalidValue("unknown audio object"))
+                })
+                .transpose()?;
+            let matches = |clip: &crate::ClipDefinition| {
+                clip.switch_requirements.iter().all(|req| {
+                    scope
+                        .and_then(|(_, p)| p.switches.get(&req.group))
+                        .or_else(|| object.and_then(|o| o.switches.get(&req.group)))
+                        .or_else(|| state.switches.get(&req.group))
+                        == Some(&req.switch)
+                }) && clip
+                    .state_requirements
+                    .iter()
+                    .all(|req| state.states.get(&req.group) == Some(&req.state))
+            };
+            let index = Self::select_clip_for_play(&event, &mut rng, &mut selection, matches);
             let source = index.and_then(|i| event.clips[i].asset.streaming_source());
+            if source.is_some() && matches!(scheduled_at, Some((_, LatePolicy::CatchUp))) {
+                return Err(EngineError::InvalidValue(
+                    "streaming catch-up needs a seekable source",
+                ));
+            }
             if let Some((old_index, _, _)) = &prepared
                 && Some(*old_index) != index
             {
@@ -1592,12 +1780,22 @@ impl EngineControl {
                 let stream_id = state.next_stream_id;
                 state.next_stream_id += 1;
                 drop(state);
-                let (stream, owner) =
-                    open(stream_id, source.clone(), looping, 0).map_err(EngineError::Stream)?;
+                let (stream, owner) = open(stream_id, source.clone(), looping, 0)?;
                 prepared = Some((i, stream, owner));
                 continue;
             }
             let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
+            let instance = scope.map(|(id, params)| {
+                let ticket = EventInstance::new(EventInstanceId(state.next_instance), id, handle);
+                state.next_instance += 1;
+                Box::new(InstanceData::compile(
+                    ticket,
+                    &state.objects[&id],
+                    params,
+                    &event,
+                ))
+            });
+            let ticket = instance.as_ref().map(|ctx| ctx.ticket.clone());
             let stream = prepared.take().map(|(_, stream, owner)| {
                 state.streams.insert(stream.id, owner);
                 state.voice_streams.insert(
@@ -1617,11 +1815,13 @@ impl EngineControl {
             );
             if let Err(err) = self.send(AudioCommand::Play {
                 handle,
+                instance,
                 event,
                 options,
                 stream,
                 preselected_clip: index,
-                scheduled_at,
+                scheduled_at: scheduled_at.map(|(at, _)| at),
+                late: scheduled_at.map(|(_, policy)| policy).unwrap_or_default(),
             }) {
                 let owner = state
                     .voice_streams
@@ -1635,97 +1835,59 @@ impl EngineControl {
             if sequential {
                 state.selection_states.insert(id, selection);
             }
-            return Ok(handle);
+            return Ok((handle, ticket));
         }
     }
 
     fn select_clip_for_play(
-        state: &ControlState,
         event: &EventDefinition,
         rng: &mut XorShift64,
         selection: &mut ControlSelectionState,
+        matches: impl Fn(&crate::ClipDefinition) -> bool,
     ) -> Option<usize> {
         let clips = &event.clips;
         if clips.is_empty() {
             return None;
         }
-        let ControlState {
-            switches, states, ..
-        } = state;
+        let eligible = || clips.iter().enumerate().filter(|(_, clip)| matches(clip));
+        let nth = |i| eligible().nth(i).map(|(index, _)| index);
         match event.selection {
-            SelectionMode::Single => clips
-                .iter()
-                .position(|clip| control_clip_matches(clip, switches, states)),
+            SelectionMode::Single => nth(0),
             SelectionMode::Random => {
-                let count = clips
-                    .iter()
-                    .filter(|clip| control_clip_matches(clip, switches, states))
-                    .count();
+                let count = eligible().count();
                 if count == 0 {
                     return None;
                 }
-                let target = rng.next_bounded(count);
-                clips
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, clip)| control_clip_matches(clip, switches, states))
-                    .nth(target)
-                    .map(|(index, _)| index)
+                nth(rng.next_bounded(count))
             }
             SelectionMode::WeightedRandom => {
-                if !clips
-                    .iter()
-                    .any(|clip| control_clip_matches(clip, switches, states))
-                {
-                    return None;
-                }
-                let total: f32 = clips
-                    .iter()
-                    .filter(|clip| control_clip_matches(clip, switches, states))
-                    .map(|clip| clip.weight.max(0.0))
-                    .sum();
+                let total: f32 = eligible().map(|(_, clip)| clip.weight).sum();
                 if total <= 0.0 {
-                    return clips
-                        .iter()
-                        .position(|clip| control_clip_matches(clip, switches, states));
+                    return nth(0);
                 }
                 let mut pick = rng.next_f32() * total;
-                for (index, clip) in clips.iter().enumerate() {
-                    if !control_clip_matches(clip, switches, states) {
-                        continue;
-                    }
+                for (index, clip) in eligible() {
                     pick -= clip.weight.max(0.0);
                     if pick < 0.0 {
                         return Some(index);
                     }
                 }
-                clips
-                    .iter()
-                    .rposition(|clip| control_clip_matches(clip, switches, states))
+                eligible()
+                    .rfind(|(_, clip)| clip.weight > 0.0)
+                    .map(|(i, _)| i)
             }
             SelectionMode::Sequential => {
-                let count = clips
-                    .iter()
-                    .filter(|clip| control_clip_matches(clip, switches, states))
-                    .count();
+                let count = eligible().count();
                 if count == 0 {
                     return None;
                 }
                 let state = selection;
                 let target = (state.sequence as usize) % count;
                 state.sequence = state.sequence.wrapping_add(1);
-                clips
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, clip)| control_clip_matches(clip, switches, states))
-                    .nth(target)
-                    .map(|(index, _)| index)
+                nth(target)
             }
             SelectionMode::Shuffle => {
-                let count = clips
-                    .iter()
-                    .filter(|clip| control_clip_matches(clip, switches, states))
-                    .count();
+                let count = eligible().count();
                 if count == 0 {
                     return None;
                 }
@@ -1738,12 +1900,7 @@ impl EngineControl {
                     + (state.sequence as usize % count) * step)
                     % count;
                 state.sequence = state.sequence.wrapping_add(1);
-                clips
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, clip)| control_clip_matches(clip, switches, states))
-                    .nth(position)
-                    .map(|(index, _)| index)
+                nth(position)
             }
         }
     }
@@ -1852,38 +2009,6 @@ impl std::fmt::Debug for EngineControl {
     }
 }
 
-fn control_clip_matches(
-    clip: &crate::event::ClipDefinition,
-    switches: &HashMap<String, String>,
-    states: &HashMap<String, String>,
-) -> bool {
-    clip.switch_requirements.iter().all(|requirement| {
-        switches
-            .get(&requirement.group)
-            .is_some_and(|value| value == &requirement.switch)
-    }) && clip.state_requirements.iter().all(|requirement| {
-        states
-            .get(&requirement.group)
-            .is_some_and(|value| value == &requirement.state)
-    })
-}
-
-impl Drop for ControlInner {
-    fn drop(&mut self) {
-        let controls: Vec<StreamControl> = self
-            .state
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .streams
-            .drain()
-            .map(|(_, control)| control)
-            .collect();
-        for mut control in controls {
-            control.stop_and_join();
-        }
-    }
-}
-
 fn stateful_event(event: &EventDefinition) -> bool {
     event.cooldown_ms > 0.0
         || matches!(
@@ -1893,6 +2018,26 @@ fn stateful_event(event: &EventDefinition) -> bool {
 }
 
 impl ControlState {
+    fn reaches(&self, from: BusId, destination: BusId) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![from];
+        while let Some(bus) = pending.pop() {
+            if bus == destination {
+                return true;
+            }
+            if !seen.insert(bus) {
+                continue;
+            }
+            pending.extend(self.buses[&bus].parent);
+            pending.extend(
+                self.bus_sends
+                    .keys()
+                    .filter(|(source, _)| *source == bus)
+                    .map(|(_, target)| *target),
+            );
+        }
+        false
+    }
     fn pending_load_bytes(&self) -> usize {
         self.loader.as_ref().map_or(0, AssetLoader::used_bytes)
     }
@@ -1944,13 +2089,14 @@ mod tests {
             .with_clip(ClipDefinition::new(c.asset(asset).unwrap()));
         let id = c.register_event(event.clone()).unwrap();
         let result = c.prepare_play(
-            c.event(id).unwrap(),
+            c.registered_event(id).unwrap(),
             PlayOptions::default(),
+            None,
             None,
             |sid, source, looping, start| {
                 assert!(c.inner.state.try_lock().is_ok());
                 assert_eq!(c.replace_event(event.clone()).unwrap(), id);
-                spawn_stream(sid, source, looping, start)
+                c.streams()?.open(sid, source, looping, start, true)
             },
         );
         assert!(result.is_err());

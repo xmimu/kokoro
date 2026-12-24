@@ -1,6 +1,6 @@
 use kokoro_types::{AudioBuffer, AudioConfig};
 
-use crate::{AudioEffect, ParamDesc, ParamKind};
+use crate::{AudioEffect, ParamDesc, ParamKind, SmoothedValue};
 
 const PARAMS: &[ParamDesc] = &[
     ParamDesc {
@@ -38,6 +38,10 @@ pub struct Delay {
     max_frames: usize,
     write_pos: usize,
     delay_frames: usize,
+    tap: SmoothedValue,
+    wet: SmoothedValue,
+    regeneration: SmoothedValue,
+    history: usize,
 }
 
 impl Delay {
@@ -60,6 +64,10 @@ impl Delay {
             max_frames: 0,
             write_pos: 0,
             delay_frames: 1,
+            tap: SmoothedValue::new(1.0, 48000, 5.0),
+            wet: SmoothedValue::new(0.0, 48000, 5.0),
+            regeneration: SmoothedValue::new(0.0, 48000, 5.0),
+            history: 0,
         }
     }
 
@@ -67,16 +75,19 @@ impl Delay {
     pub fn set_delay_ms(&mut self, delay_ms: f32) {
         self.delay_ms = crate::finite_or(delay_ms, self.delay_ms).clamp(1.0, self.max_delay_ms);
         self.update_delay_frames();
+        self.tap.set_target(self.delay_frames as f32);
     }
 
     /// Sets feedback amount in `[0, 0.99]`.
     pub fn set_feedback(&mut self, feedback: f32) {
         self.feedback = crate::finite_or(feedback, self.feedback).clamp(0.0, 0.99);
+        self.regeneration.set_target(self.feedback);
     }
 
     /// Sets the wet/dry mix in `[0, 1]`.
     pub fn set_mix(&mut self, mix: f32) {
         self.mix = crate::finite_or(mix, self.mix).clamp(0.0, 1.0);
+        self.wet.set_target(self.mix);
     }
 
     fn update_delay_frames(&mut self) {
@@ -104,6 +115,10 @@ impl AudioEffect for Delay {
         self.sample_rate = config.sample_rate;
         self.write_pos = 0;
         self.update_delay_frames();
+        self.history = 0;
+        self.tap = SmoothedValue::from_config(self.delay_frames as f32, config, 5.0);
+        self.wet = SmoothedValue::from_config(self.mix, config, 5.0);
+        self.regeneration = SmoothedValue::from_config(self.feedback, config, 5.0);
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {
@@ -113,22 +128,34 @@ impl AudioEffect for Delay {
         let channels = buffer.channels().min(self.channels) as usize;
         let frames = frames.min(buffer.frames());
         let max_frames = self.max_frames;
-        let delay_frames = self.delay_frames.min(max_frames - 1);
-        let feedback = self.feedback;
-        let mix = self.mix;
-        let dry = 1.0 - mix;
-
         for frame in 0..frames {
+            let tap = self.tap.next().clamp(1.0, (max_frames - 1) as f32);
+            let delay_frames = (tap as usize).min(max_frames - 1);
+            let fraction = tap.fract();
+            let feedback = self.regeneration.next();
+            let mix = self.wet.next();
+            let dry = 1.0 - mix;
             let read_pos = (self.write_pos + max_frames - delay_frames) % max_frames;
             for channel in 0..channels {
                 let ring_idx = channel * max_frames;
-                let delayed = self.buffer[ring_idx + read_pos];
+                let a = if delay_frames <= self.history {
+                    self.buffer[ring_idx + read_pos]
+                } else {
+                    0.0
+                };
+                let b = if delay_frames < self.history {
+                    self.buffer[ring_idx + (read_pos + max_frames - 1) % max_frames]
+                } else {
+                    0.0
+                };
+                let delayed = a + (b - a) * fraction;
                 let input = buffer.sample(channel, frame);
                 let output = input * dry + delayed * mix;
                 self.buffer[ring_idx + self.write_pos] = input + delayed * feedback;
                 *buffer.sample_mut(channel, frame) = output;
             }
             self.write_pos += 1;
+            self.history = (self.history + 1).min(max_frames - 1);
             if self.write_pos >= max_frames {
                 self.write_pos = 0;
             }
@@ -136,7 +163,11 @@ impl AudioEffect for Delay {
     }
 
     fn reset(&mut self) {
-        self.buffer.fill(0.0);
+        // Samples from before reset become unreadable until overwritten.
+        self.history = 0;
+        self.tap.set_immediate(self.delay_frames as f32);
+        self.regeneration.set_immediate(self.feedback);
+        self.wet.set_immediate(self.mix);
         self.write_pos = 0;
     }
 

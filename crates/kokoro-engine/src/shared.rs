@@ -22,6 +22,8 @@ pub enum VoiceRejectReason {
     SourceUnavailable = 5,
     UnknownVoice = 6,
     EffectCapacity = 7,
+    ScheduleCapacity = 8,
+    MissedStart = 9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,8 @@ pub enum VoiceEventKind {
     EffectAdded,
     EffectRejected,
     StreamFailed,
+    Scheduled,
+    Cancelled,
 }
 
 /// Shared statistics and clock between control thread and audio thread.
@@ -40,10 +44,15 @@ pub enum VoiceEventKind {
 /// Only atomics live here. No locks, no heap allocations on the audio thread.
 #[derive(Debug)]
 pub(crate) struct EngineShared {
+    pub(crate) meters: Vec<AtomicU64>,
     pub(crate) renderer_alive: AtomicBool,
     pub(crate) dropped_notifications: AtomicU64,
     pub(crate) stream_underruns: AtomicU64,
     pub(crate) active_voices: AtomicU32,
+    pub(crate) scheduled_voices: AtomicU32,
+    pub(crate) late_plays: AtomicU64,
+    revision: AtomicU64,
+    published: [Published; 2],
     pub(crate) peak_voices: AtomicU32,
     pub(crate) total_plays: AtomicU64,
     pub(crate) completed_voices: AtomicU64,
@@ -59,21 +68,27 @@ pub(crate) struct EngineShared {
 /// Snapshot of engine statistics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineStats {
+    /// Monotonic completed-block number.
+    pub block_number: u64,
     /// Execution notifications lost because the host did not poll them.
     pub dropped_notifications: u64,
-    /// Blocks in which a streaming voice had no decoded input ready.
+    /// Voice render segments with insufficient decoded stream input.
     pub stream_underruns: u64,
     /// Voices currently active.
     pub active_voices: u32,
+    /// Subset of active handles waiting for admission.
+    pub scheduled_voices: u32,
+    /// Schedules received after their requested sample time.
+    pub late_plays: u64,
     /// Highest number of simultaneously active voices observed.
     pub peak_voices: u32,
     /// Total voices started (including ones later stolen).
     pub total_plays: u64,
     /// Voices that finished, were faded out or stopped.
     pub completed_voices: u64,
-    /// Voices stopped or rejected by voice stealing.
+    /// Admitted voices terminated by stealing.
     pub stolen_voices: u64,
-    /// Play requests rejected by concurrency or priority rules.
+    /// Play requests rejected at the renderer, including missed deadlines.
     pub rejected_plays: u64,
     /// Commands rejected because the queue was full.
     pub dropped_commands: u64,
@@ -90,12 +105,17 @@ pub struct EngineStats {
 }
 
 impl EngineShared {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_buses: usize) -> Self {
         Self {
+            meters: (0..max_buses).map(|_| AtomicU64::new(0)).collect(),
             renderer_alive: AtomicBool::new(true),
             dropped_notifications: AtomicU64::new(0),
             stream_underruns: AtomicU64::new(0),
             active_voices: AtomicU32::new(0),
+            scheduled_voices: AtomicU32::new(0),
+            late_plays: AtomicU64::new(0),
+            revision: AtomicU64::new(0),
+            published: Default::default(),
             peak_voices: AtomicU32::new(0),
             total_plays: AtomicU64::new(0),
             completed_voices: AtomicU64::new(0),
@@ -142,20 +162,88 @@ impl Notifications {
     }
 }
 
+#[derive(Debug, Default)]
+struct Published {
+    dropped_notifications: AtomicU64,
+    stream_underruns: AtomicU64,
+    late_plays: AtomicU64,
+    active_voices: AtomicU32,
+    scheduled_voices: AtomicU32,
+    peak_voices: AtomicU32,
+    total_plays: AtomicU64,
+    completed_voices: AtomicU64,
+    stolen_voices: AtomicU64,
+    rejected_plays: AtomicU64,
+    commands_processed: AtomicU64,
+    sample_position: AtomicU64,
+    master_peak_bits: AtomicU32,
+    last_block_frames: AtomicU32,
+}
+
 impl EngineShared {
+    /// Only the renderer publishes. An interrupted writer leaves the last
+    /// complete block readable; no retry path ever runs on the audio thread.
+    pub(crate) fn publish(&self) {
+        let next = self.revision.load(Ordering::Relaxed).wrapping_add(1);
+        let dst = &self.published[(next & 1) as usize];
+        std::sync::atomic::fence(Ordering::Release);
+        macro_rules! copy {($($field:ident),*) => {$(dst.$field.store(self.$field.load(Ordering::Relaxed),Ordering::Relaxed);)*}}
+        copy!(
+            dropped_notifications,
+            stream_underruns,
+            active_voices,
+            scheduled_voices,
+            late_plays,
+            peak_voices,
+            total_plays,
+            completed_voices,
+            stolen_voices,
+            rejected_plays,
+            commands_processed,
+            sample_position,
+            master_peak_bits,
+            last_block_frames
+        );
+        self.revision.store(next, Ordering::Release);
+    }
+
     pub(crate) fn snapshot(&self, sample_rate: u32) -> EngineStats {
+        loop {
+            let start = self.revision.load(Ordering::Acquire);
+            let stats = self.published[(start & 1) as usize].read_stats(
+                sample_rate,
+                start,
+                self.dropped_commands.load(Ordering::Relaxed),
+            );
+            std::sync::atomic::fence(Ordering::Acquire);
+            if start == self.revision.load(Ordering::Relaxed) {
+                return stats;
+            }
+        }
+    }
+}
+impl Published {
+    fn read_stats(
+        &self,
+        sample_rate: u32,
+        block_number: u64,
+        dropped_commands: u64,
+    ) -> EngineStats {
         let sample_position = self.sample_position.load(Ordering::Relaxed);
         let master_peak = f32::from_bits(self.master_peak_bits.load(Ordering::Relaxed));
         EngineStats {
+            block_number,
             dropped_notifications: self.dropped_notifications.load(Ordering::Relaxed),
             stream_underruns: self.stream_underruns.load(Ordering::Relaxed),
             active_voices: self.active_voices.load(Ordering::Relaxed),
+            scheduled_voices: self.scheduled_voices.load(Ordering::Relaxed),
+            late_plays: self.late_plays.load(Ordering::Relaxed),
             peak_voices: self.peak_voices.load(Ordering::Relaxed),
             total_plays: self.total_plays.load(Ordering::Relaxed),
             completed_voices: self.completed_voices.load(Ordering::Relaxed),
             stolen_voices: self.stolen_voices.load(Ordering::Relaxed),
             rejected_plays: self.rejected_plays.load(Ordering::Relaxed),
-            dropped_commands: self.dropped_commands.load(Ordering::Relaxed),
+            dropped_commands,
             commands_processed: self.commands_processed.load(Ordering::Relaxed),
             sample_position,
             audio_time_seconds: if sample_rate == 0 {

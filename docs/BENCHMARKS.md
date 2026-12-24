@@ -4,6 +4,20 @@
 > 工具：`examples/stress-test`（离线渲染，无音频设备参与）  
 > 记录：`docs/BENCHMARKS.md`
 
+## 中间件重构复测（2026-12-24，Windows x86_64 / Rust 1.96）
+
+Release 默认矩阵 **36/36 通过**，所有配置 `Dropped=0`。下表前两行来自矩阵，其他三行来自独立模式。churn 和 long 同时运行，不能直接将耗时差归因于代码变更。超时率门槛为 1%。
+
+| 配置 | 平均 / Block | p99 | 超时 / Block 数 |
+| --- | ---: | ---: | ---: |
+| 192 kHz / 64 / 512 Voice | 61.2 µs | 118.7 µs | 矩阵 PASS |
+| 192 kHz / 256 / 512 Voice | 191.7 µs | 482.2 µs | 矩阵 PASS |
+| 48 kHz / 128 / 256 Voice，`--features --spatial --effects`，5 s | 273.5 µs | 371.7 µs | 0 / 1875 |
+| 48 kHz / 128 / 256 Voice，churn，60 s | 19.8 µs | 24.1 µs | 1 / 22500 |
+| 48 kHz / 256 / 256 Voice，long，600 s | 68.4 µs | 未采集 | 0 / 112500 |
+
+churn 完成 18 万次播放，工作集增长 0.9 MB；long 完成 598 次替换，增长 0.2 MB。两者排空后活跃数为零。以上为离线渲染，未覆盖十分钟持续设备流式播放或虚拟恢复开销。
+
 ## 稳定性修订复测（2026-12-24，Windows x86_64 / Rust 1.96）
 
 Release 默认矩阵共 **36 组**（3 种采样率 × 4 种 Block × 3 种 Voice 数），全部通过。以下为单独运行的结果。测试用音频时长与程序运行耗时分别统计；Windows 通过 `GetProcessMemoryInfo` 读取工作集。

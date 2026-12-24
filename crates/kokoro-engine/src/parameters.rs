@@ -64,13 +64,19 @@ pub(crate) fn rtpc_value(slots: &[RtpcSlot], name: &str) -> f32 {
 /// Evaluates all RTPC bindings against the current global RTPC values.
 ///
 /// Returns `(gain_multiplier, pitch_multiplier, pan_offset)`.
-pub(crate) fn eval_rtpc_bindings(bindings: &[RtpcBinding], rtpcs: &[RtpcSlot]) -> (f32, f32, f32) {
+pub(crate) fn eval_rtpc_bindings(
+    bindings: &[RtpcBinding],
+    rtpcs: &[RtpcSlot],
+    instance: Option<&crate::instance::InstanceData>,
+) -> (f32, f32, f32) {
     let mut gain = 1.0_f32;
     let mut pitch = 1.0_f32;
     let mut pan = 0.0_f32;
 
-    for binding in bindings {
-        let value = rtpc_value(rtpcs, &binding.parameter);
+    for (index, binding) in bindings.iter().enumerate() {
+        let value = instance
+            .and_then(|ctx| ctx.value(index))
+            .unwrap_or_else(|| rtpc_value(rtpcs, &binding.parameter));
         let span = binding.input_max - binding.input_min;
         let normalized = if span.abs() <= f32::EPSILON {
             if value >= binding.input_max { 1.0 } else { 0.0 }

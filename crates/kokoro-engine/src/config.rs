@@ -7,7 +7,7 @@ use crate::EngineError;
 pub struct EngineConfig {
     /// Audio format. Must match the backend output format.
     pub audio: AudioConfig,
-    /// Maximum number of simultaneously active voices.
+    /// Maximum simultaneous render slots. A separate pool of this size holds pending plays.
     pub max_voices: usize,
     /// Maximum number of mixer buses including the master bus.
     pub max_buses: usize,
@@ -17,7 +17,7 @@ pub struct EngineConfig {
     pub max_sends_per_bus: usize,
     /// Maximum number of effects per voice.
     pub max_effects_per_voice: usize,
-    /// Capacity of the lock-free control-to-audio command queue.
+    /// Ordinary command capacity, excluding additional reserved lifecycle slots.
     pub max_commands: usize,
     /// Maximum number of spatial emitters tracked by the renderer.
     pub max_emitters: usize,
@@ -32,9 +32,20 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    // Extra physical space at the end of the same FIFO: stops cannot overtake
+    // their Play, and a full block of continuous updates cannot crowd them out.
+    pub(crate) fn lifecycle_reserve(&self) -> usize {
+        (self.max_commands / 4).min(self.max_voices.saturating_add(1))
+    }
+
+    pub(crate) fn retirement_reserve(&self) -> usize {
+        // An active and a pending pool. Each slot can own an event, a stream,
+        // an instance context and a full chain of effects.
+        2 * self.max_voices * (self.max_effects_per_voice + 3)
+    }
     pub(crate) fn garbage_capacity(&self) -> usize {
         // Arithmetic checked during validate().
-        2 * (self.max_voices * (self.max_effects_per_voice + 2)) + self.max_commands + 32
+        2 * self.retirement_reserve() + self.max_commands + self.lifecycle_reserve() + 32
     }
     /// Creates a configuration with sensible defaults for `audio`.
     ///
@@ -78,11 +89,12 @@ impl EngineConfig {
         self.max_voices
             .checked_mul(
                 self.max_effects_per_voice
-                    .checked_add(2)
+                    .checked_add(3)
                     .ok_or(EngineError::InvalidConfig("capacity overflow"))?,
             )
-            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_mul(4))
             .and_then(|n| n.checked_add(self.max_commands))
+            .and_then(|n| n.checked_add(self.lifecycle_reserve()))
             .and_then(|n| n.checked_add(32))
             .ok_or(EngineError::InvalidConfig("capacity overflow"))?;
         Ok(())

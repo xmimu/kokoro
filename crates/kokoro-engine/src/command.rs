@@ -4,9 +4,21 @@ use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
 use kokoro_types::{BusId, EmitterId, VoiceHandle};
 
-use crate::EventDefinition;
 use crate::parameters::ShortName;
 use crate::stream::StreamHandle;
+use crate::{AudioObjectId, EventInstanceId, event::RegisteredEvent, instance::InstanceData};
+
+/// What to do when a scheduled play reaches the renderer after its deadline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LatePolicy {
+    #[default]
+    PlayImmediately,
+    Skip,
+    /// Skip elapsed source frames (decoded clips only).
+    CatchUp,
+    /// Move to the next absolute grid boundary, in sample frames.
+    NextGrid(u64),
+}
 
 /// Optional overrides for a single play request.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,6 +98,15 @@ impl PlayOptions {
 /// Every variant is fixed-size or carries `Arc`/`Box` ownership, so the command
 /// queue never allocates and is safe to use across the thread boundary.
 pub(crate) enum AudioCommand {
+    SetAttenuationPosition(Option<[f32; 3]>),
+    EmitterBatch(Box<[(EmitterId, [f32; 3])]>),
+    SetUserGain(BusId, f32),
+    SetMix(Box<crate::control::mix::MixUpdate>),
+    DestroyObject(AudioObjectId),
+    StopInstance(EventInstanceId),
+    ObjectImportance(AudioObjectId, i16),
+    ObjectRtpc(AudioObjectId, ShortName, Option<f32>),
+    InstanceRtpc(EventInstanceId, ShortName, Option<f32>),
     ApplySnapshot(Box<crate::Snapshot>),
     RemoveEmitter(EmitterId),
     RemoveBusSend {
@@ -100,11 +121,13 @@ pub(crate) enum AudioCommand {
     },
     Play {
         handle: VoiceHandle,
-        event: Arc<EventDefinition>,
+        event: Arc<RegisteredEvent>,
+        instance: Option<Box<InstanceData>>,
         options: PlayOptions,
         stream: Option<StreamHandle>,
         preselected_clip: Option<usize>,
         scheduled_at: Option<u64>,
+        late: LatePolicy,
     },
     Stop {
         handle: VoiceHandle,
@@ -174,4 +197,18 @@ pub(crate) enum AudioCommand {
         emitter: EmitterId,
         position: [f32; 3],
     },
+}
+
+impl AudioCommand {
+    pub(crate) fn lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Self::Stop { .. }
+                | Self::StopAll { .. }
+                | Self::SetPaused { .. }
+                | Self::RemoveEmitter(_)
+                | Self::StopInstance(_)
+                | Self::DestroyObject(_)
+        )
+    }
 }

@@ -112,6 +112,49 @@ fn bus_creation_snapshots_and_garbage_backpressure_never_touch_allocator() {
 }
 
 #[test]
+fn batched_poses_mix_and_scheduled_instances_retire_off_thread() {
+    let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
+    let actor = c.create_audio_object().unwrap();
+    let emitter = c.create_emitter().unwrap();
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 100, vec![0.5; 100]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("cue", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_rtpc_binding(RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)),
+    )
+    .unwrap();
+    let a = c.create_bus("source", None).unwrap();
+    let b = c.create_bus("return", None).unwrap();
+    c.set_bus_send(a, b, 1.).unwrap();
+    c.set_emitter_positions([(emitter, [0.; 3]), (emitter, [1.; 3])])
+        .unwrap();
+    c.push_mix_state(&[(a, -6.), (b, -3.)], 5.).unwrap();
+    for at in (1..=100).rev() {
+        c.schedule_instance(
+            "cue",
+            actor,
+            EventParameters::default().with_options(PlayOptions::new().on_emitter(emitter)),
+            at,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    }
+    c.set_object_rtpc(actor, "p", 0.5).unwrap();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().scheduled_voices, 37);
+    c.destroy_audio_object(actor).unwrap();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().active_voices, 0);
+    c.maintain();
+}
+
+#[test]
 fn rejected_load_never_copies_the_payload() {
     let (c, _r) = create_engine(EngineConfig::default()).unwrap();
     c.set_memory_budget(Some(1));

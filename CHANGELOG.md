@@ -9,6 +9,23 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Middleware runtime
+
+- Add Audio Objects, single-voice Event Instances, per-post and object Switches,
+  scoped RTPC overrides, importance bias and atomic Rust instance status.
+- Admit scheduled replacements at their sample boundary. Add late policies,
+  `Scheduled` / `Cancelled` results and lifecycle headroom in the command FIFO.
+- Share up to two stream workers per engine, bound sessions and prefill scoped
+  plays asynchronously. Legacy plays and Seek retain synchronous prefill.
+- Separate player volume and weighted mix layers from snapshots. Support acyclic
+  Send routing independent of creation order, advance muted DSP, expose bus
+  meters, smooth Delay and Biquad changes and separate attenuation from panning.
+- Stage asset revisions and event replacements together. Godot reloads reread
+  the source bytes. Extend C and Godot APIs without changing legacy C layouts.
+- **Migration:** call `maintain()` periodically; `stats()` now only reads counters.
+  `active_voices` includes pending plays; `total_plays` counts admissions. Rust
+  callers matching voice notifications exhaustively must handle the new variants.
+
 ### Stability follow-up
 
 - Move commands, garbage and notifications to separate wait-free `rtrb` SPSC

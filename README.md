@@ -45,8 +45,11 @@
 | 压力测试与性能基线（36 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
 | C ABI（FFI） | 已完成 |
 | Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
-| Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
-| 交互式音乐 / Layered Container / 带限重采样 | 未开始（0.3 规划） |
+| 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Switch/RTPC、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
+| 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
+| 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
+| 虚拟化与自动恢复 | [0.4 设计提案](docs/VOICE_MANAGEMENT.md)，尚未实现 |
+| 高级空间 / 音乐容器 / Bank 编译 / Godot Editor | 分别规划在 0.6 / 0.7 / 0.8 / 0.9 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -239,7 +242,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | **Asset** | 已解码并重采样到引擎采样率的 PCM 资源；通过 `Arc<AudioBuffer>` 在控制线程与音频线程间零拷贝共享。 |
 | **Event** | 数据驱动的播放规则：包含一组 Clip、选择策略、目标 Bus、音量/音高、循环、并发、优先级、空间参数、淡入淡出和随机化。 |
 | **Clip** | Event 内的可播放资源（`Arc<AudioAsset>` + 权重/音量/音高）。 |
-| **Voice** | 一次实际发声。通过 `VoiceHandle(u64)` 单调 ID 引用，永不重用。0.1 中一个 Event 实例对应一个 Voice。 |
+| **Audio Object** | 游戏角色或载具等声音所有者；可拥有多个实例，位置由独立 Emitter 提供。 |
+| **Event Instance** | 一次 `post_event` 触发。可覆盖对象参数，Rust 票据可以查询状态。 |
+| **Voice** | 单音源播放。通过 `VoiceHandle(u64)` 引用，当前每个实例对应一条 Voice。 |
 | **Bus** | 混音路由节点。0.1 使用树形结构（Master → Music / SFX / ...），支持平滑音量、Mute、Solo 和效果器链。 |
 | **Effect** | 实现 `AudioEffect` 的 DSP 单元。`prepare` 在控制线程分配资源，`process` 在音频线程零分配运行；同类实例可按插入索引独立控制。 |
 | **Emitter / Listener** | 空间音频的位置来源。Voice 可绑定 `EmitterId`，监听器由 `set_listener` 更新。 |
@@ -252,14 +257,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | **Control Thread**（游戏主线程） | 加载/解码资源、注册 Event、选 Clip、创建 Bus、分配 Handle、发送命令、读取 Stats、回收垃圾。 |
 | **Audio Thread**（Godot `_mix` 或 CPAL 回调） | 独占 `EngineRenderer`：消费命令、校验音源、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
-| **Background（0.2）** | Streaming 后台解码与预读；每个活跃 Streaming Voice 一个解码线程（`kokoro-stream-*`），音频线程通过无锁环形缓冲消费。 |
+| **Background** | 每引擎最多两个共享流式解码线程，每路独立环形缓冲；异步整段加载另有工作线程池。 |
+
+**宿主迁移**：每帧在控制侧调用 `maintain()`（C：`kokoro_engine_maintain`，Godot 自动调用）。`stats()` 只读取已发布的统计。`active_voices` 包含尚未起播的 `scheduled_voices`；只有 `Started` 才计入 `total_plays`。玩家设置请用 `set_user_volume`，场景快照仍会恢复 `set_bus_volume` 设置的基础推子。
 
 音频线程规则（已通过代码结构约束）：
 
 - 不使用 `Mutex` / `RwLock`（控制侧状态锁只在 Control Thread 使用）
 - 不分配/释放堆内存（所有 Voice、Bus、Scratch Buffer、Cmd/Garbage 队列在引擎创建时预分配）
 - 不做文件 I/O、日志、格式转换等阻塞操作
-- `Arc` 只做原子引用计数增减；Voice 结束的 `Arc<EventDefinition>` 与失败命令中的 `Box<dyn AudioEffect>` 通过 **garbage 队列** 回收到 Control Thread 释放
+- Voice 结束时将 `Arc<RegisteredEvent>`、实例数据、流和效果通过 **garbage 队列** 归还控制侧，避免在音频线程释放堆内存。
 - 命令、垃圾和通知分别使用 `rtrb` SPSC 环形队列。多控制线程只在控制端串行访问，音频端无需等待。命令队列满时返回 `EngineError::CommandQueueFull`。
 - 每 Block 命令消费有上限；垃圾回收积压时暂停消费命令，保持音频渲染且不扩容。播放/效果器执行结果可通过 `poll_voice_event()` 读取。
 
@@ -272,6 +279,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 文档 | 内容 |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源/Godot 适配层详解 |
+| [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载；五卷参考资料与验收依据 |
+| [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收；[术语表](CONTEXT.md) |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 从 0.1 到 1.0 的路线图、版本范围与验收标准 |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度快照、8 周计划对照、测试证据、已知限制与下一步 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 压力测试与性能基线：环境、36 组矩阵、churn、长时运行与结论 |
@@ -283,21 +292,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## 0.1 已知限制
-
-以下限制是刻意为之（避免过早复杂化），已列入 0.2+ 路线：
+## 当前限制
 
 - 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API、Streaming 循环区域与 10 分钟长时 Streaming 压测。
 - 重采样使用**线性插值**（非带限重采样）。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
-- 已实现 RTPC / State / Switch、Send/Return Bus、Snapshot（含效果器参数）、Streaming（含 Seek）、Sequential/Shuffle Clip、Cooldown、循环区域、Sample-Accurate 调度与每 Voice 效果链；尚未实现交互式音乐与 Layered/Multi-track/Blend Container。
-- DSP 包含 Gain / Pan / Biquad(LP/HP) / Delay / Limiter / Compressor / Reverb / Chorus，支持 Bus 与每 Voice 效果链、尾音处理与运行时参数修改；仍无动态 DSP Graph、Bus Meter 与滤波器 RTPC 映射。
+- 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
-- Bus 不支持删除，拓扑固定为树形；创建顺序必须保证父 Bus 已存在。
+- Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - Godot 适配层使用**单个全局 AudioStreamPlayer/Playback**；`get_length()` 返回 0；`_mix` 的 `rate_scale` 被忽略；尚未提供 Editor 插件与自定义 Inspector。
 - Godot 4.5+ 内置了 `AudioListener3D`，因此 Kokoro 节点类使用 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`（Autoload 仍为 `AudioManager`，Rust 类为 `KokoroAudioManager`）。
 - Godot 4.7 在退出时若全局 Playback 仍活跃，可能打印 1 个 ObjectDB 泄漏警告；退出前调用 `AudioManager.shutdown()` 并等待一帧即可避免（Demo 冒烟测试已这样做）。
-- 抢占（Steal）时被抢占 Voice 立即停止（不做淡出）；正常 `stop` 支持淡出。
+- 等待池与渲染槽已分开；抢占（Steal）会立即终止播放，之后不会自动恢复。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
 - C ABI 尚未冻结；已同步 0.2 的效果器/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载与每 Voice 效果接口（见 `include/kokoro.h`）。
 

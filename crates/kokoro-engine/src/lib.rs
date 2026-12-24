@@ -21,7 +21,9 @@ mod config;
 mod control;
 mod error;
 mod event;
+mod instance;
 mod loader;
+mod logic;
 mod parameters;
 mod renderer;
 mod rng;
@@ -31,15 +33,17 @@ mod source;
 mod stream;
 mod voice;
 
-pub use command::PlayOptions;
+pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
-pub use control::{AssetLoadHandle, EngineControl};
+pub use control::{AssetLoadHandle, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{
     ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RtpcBinding,
     RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
 };
+pub use instance::{EventInstance, EventParameters, InstanceState};
 pub use kokoro_assets::LoadMode;
+pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};
 pub use renderer::EngineRenderer;
 pub use shared::{EngineStats, VoiceEvent, VoiceEventKind, VoiceRejectReason};
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
@@ -56,12 +60,12 @@ use rtrb::RingBuffer;
 pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRenderer), EngineError> {
     config.validate()?;
     let capacity = config.max_commands + config.max_voices + 16;
-    let (send, commands) = RingBuffer::new(config.max_commands);
+    let (send, commands) = RingBuffer::new(config.max_commands + config.lifecycle_reserve());
     // Keep room for all effects + event + stream of each active voice, twice:
     // StopAll may retire a full pool, then rendering may finish the next pool.
     let (garbage, collect) = RingBuffer::new(config.garbage_capacity());
     let (events, receive) = RingBuffer::new(capacity);
-    let shared = Arc::new(shared::EngineShared::new());
+    let shared = Arc::new(shared::EngineShared::new(config.max_buses));
     let renderer = EngineRenderer::new(config.clone(), commands, shared.clone(), garbage, events);
     let control = EngineControl::new(config, send, shared, collect, receive);
     Ok((control, renderer))

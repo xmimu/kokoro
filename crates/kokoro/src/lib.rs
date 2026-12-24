@@ -63,14 +63,16 @@ pub mod prelude {
         Pan, Reverb,
     };
     pub use crate::engine::{
-        AssetLoadHandle, ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig,
-        EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition, LoopMode,
-        PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings, StateRequirement,
-        SwitchRequirement, VoiceEvent, VoiceEventKind, VoiceRejectReason, create_engine,
-        default_engine_config,
+        AssetLoadHandle, AudioObjectId, BankUpdate, ClipDefinition, ConcurrencyMode,
+        ConcurrencySettings, EngineConfig, EngineControl, EngineError, EngineRenderer, EngineStats,
+        EventDefinition, EventInstance, EventInstanceId, EventParameters, InstanceState,
+        LatePolicy, LoopMode, MixStateId, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode,
+        SpatialSettings, StateRequirement, SwitchRequirement, VoiceEvent, VoiceEventKind,
+        VoiceRejectReason, create_engine, default_engine_config,
     };
+    pub use crate::mixer::BusMeter;
     pub use crate::spatial::{
-        AttenuationModel, Listener, SpatialConfig, SpatialOutput, spatialize,
+        AttenuationModel, Listener, SpatialConfig, SpatialOutput, spatialize, spatialize_from,
     };
     pub use crate::types::{
         AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle,

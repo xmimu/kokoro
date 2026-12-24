@@ -1,261 +1,84 @@
-# Kokoro 路线图（Roadmap）
+# Kokoro 路线图
 
-本文档给出从 0.1 到 1.0 的版本规划、范围边界、验收标准与风险。状态图例：
+版本号用于安排交付顺序，发布记录见 [CHANGELOG](../CHANGELOG.md)。[中间件设计](MIDDLEWARE.md) 标出当前实现和后续协议，[进度记录](PROGRESS.md) 保留早期阶段的验证结果。当前工作树已经实现部分后续版本的基础能力，仍按下列验收条件决定何时发布。
 
-- 已完成：代码 + 自动化测试或已验证
-- 部分完成：代码已实现但缺少实机验收
-- 未开始：尚未实现
-- 延后：明确延后（非当前阶段目标）
-
----
-
-## 版本总览
-
-| 版本 | 代号 | 主题 | 状态 |
-| --- | --- | --- | --- |
-| 0.1.0 | Core Runtime | Voice / Event / Mixer / DSP / Spatial / Godot Adapter | 已完成（剩余人工听感） |
-| 0.2.0 | Advanced Runtime | Streaming / RTPC / State / Switch / Send / Snapshot / Scheduler | 核心范围完成（长时 Streaming 压测/带限重采样/Layered Container 留作后续） |
-| 0.3.0 | Spatial & Music | 高级空间音频 / 交互式音乐 | 未开始 |
-| 0.4.0 | Authoring Data | AudioEvent / AudioBank / 编译管线 | 未开始 |
-| 0.5.0 | Godot Editor Plugin | 编辑器面板 / Profiler / Preview | 未开始 |
-| 1.0.0 | Production Ready | 稳定性 / 跨平台 / 文档 / 发布 | 未开始 |
-
-> **0.1.0 状态**：全部核心功能与自动化测试已完成；已在 Godot 4.7.2（headless + CoreAudio）与 CPAL/CoreAudio 实机完成冒烟验证；压力测试与性能基线已完成（见 `docs/BENCHMARKS.md`）；macOS 导出包验证已完成（PCK 包含原始音频、导出 .app 冒烟 PASS）；剩余人工听感确认（见 `docs/PROGRESS.md`）。
-
----
-
-## 0.1.0 — Core Runtime
-
-**定位**：对标 FMOD Core 的核心子集，能够承载中小型 Godot 游戏基础音频；独立 Runtime 可离线运行。
-
-### 交付物清单
-
-| 能力 | 状态 | 说明 / 证据 |
+| 目标 | 核心交付 | 当前进展 |
 | --- | --- | --- |
-| Cargo Workspace 与 11 个 crate | 已完成 | `Cargo.toml` + `crates/*` |
-| `EngineControl` / `EngineRenderer` 拆分 | 已完成 | `kokoro-engine/src/control.rs`、`renderer.rs`；`types_are_send_and_control_is_sync` |
-| 有界命令队列 | 已完成 | `rtrb` SPSC 环形队列，音频端无等待；`EngineError::CommandQueueFull` |
-| Garbage 回收到控制线程 | 已完成 | 独立 `rtrb` 回收队列与余量检查；`tests/realtime.rs` |
-| 多 Voice 播放与 `VoiceHandle` | 已完成 | `playing_generated_tone_and_finishes` 等 11 个引擎测试 |
-| Play / Stop / Pause / Resume / Fade | 已完成 | `pause_resume_and_fade_out` |
-| 音量 / 音高 / 循环 / 线性插值 | 已完成 | Voice 渲染逻辑；`plays_generated_tone_and_finishes` 零点检测 |
-| Event：单 Clip / 随机 / 加权随机 | 已完成 | `weighted_and_random_clip_selection` |
-| Event：随机音量/音高 | 已完成 | `with_randomization`；`renderer_splits_large_callbacks_deterministically` |
-| Event：并发限制 Reject / StealOldest | 已完成 | `concurrency_reject_and_steal_oldest` |
-| 全局 Voice 优先级抢占 | 已完成 | `global_voice_stealing_prefers_lowest_priority` |
-| Bus 树、音量平滑、Mute、Solo | 已完成 | `kokoro-mixer` 3 个测试 + `bus_volume_and_event_gain_stack` |
-| Effect Chain | 已完成 | `bus_effect_chain_processes_audio`；`EffectChain` 预分配容量 |
-| DSP：Gain / Pan / Biquad LP/HP / Delay / Limiter | 已完成 | `kokoro-dsp` 7 个测试 |
-| 参数平滑 `SmoothedValue` | 已完成 | 2 个测试；Gain/Pan/Bus/Spatial 使用 |
-| WAV / OGG / FLAC 解码 | 已完成 | `kokoro-decoder` 7 个测试（含 4 个 fixture 测试） |
-| 线性重采样 | 已完成 | `resample_changes_length_and_preserves_pitch`；Asset 加载时重采样 |
-| AssetManager / 缓存 / 卸载 | 已完成 | `kokoro-assets` 2 个测试；`loads_wav_fixture_through_asset_manager_and_plays` |
-| Spatial：Listener / Emitter / 衰减 / 声像 | 已完成 | `kokoro-spatial` 5 个测试；`spatial_panning_attenuation_and_moving_emitter` |
-| Doppler 数学函数 | 已完成（未接线） | `doppler_approaching_source_raises_pitch`；0.2 接入 Voice |
-| CPAL 实时后端 | 已完成 | CoreAudio 192000 Hz / 2ch 实机运行通过；`examples/standalone-player` |
-| 离线渲染 + WAV 导出 | 已完成 | `kokoro-backend` 测试通过；`examples/offline-render` 实测输出 WAV |
-| C ABI + 头文件 | 已完成 | `crates/kokoro-ffi/include/kokoro.h`；`ffi_end_to_end_offline` |
-| Godot 4.5+ GDExtension | 已完成 | `cargo build` 产出 6.4 MB cdylib；Godot 4.7.2 `--import` + 两种音频驱动 smoke test PASS |
-| Godot Demo 工程与 GDScript API | 已完成 | `examples/godot-demo/` 在 Godot 4.7.2 实机冒烟 PASS；内置 `--smoke-test` |
-| 压力测试与性能基线 | 已完成 | `examples/stress-test` + `docs/BENCHMARKS.md`；36 组矩阵、60s churn、10min long 全部 PASS |
-| Godot 导出包验证 | 已完成 | `examples/godot-demo/export_presets.cfg` + `importer="keep"`；macOS `.app` 导出与导出应用 smoke PASS |
-| 文档体系 | 已完成 | README + docs/7 篇 + CHANGELOG |
+| 0.1 | 独立核心、Godot、CPAL、C、离线渲染 | 已有基线；人工听感仍需确认 |
+| 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 主要功能已有；长时间实时流式验收待做 |
+| 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已实现，未发布 |
+| 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 单 Voice 实例和决策模块已接入；低频策略调度待做 |
+| 0.4 | Voice 管理、虚拟化、流式预算 | 共享流管理器已接入；[虚拟化为提案](VOICE_MANAGEMENT.md) |
+| 0.5 | 动态混音、路由与 DSP 自动化 | 用户音量、混音层、拓扑排序、电平与部分平滑已接入 |
+| 0.6 | 高级空间音频 | 距离参考点已独立；多监听和遮挡待做 |
+| 0.7 | 音乐与容器 | 固定网格可用；多轨、节拍映射待做 |
+| 0.8 | Authoring、Bank 编译与热更新 | 运行时版本发布已有；离线编译待做 |
+| 0.9 | Godot 编辑器、Profiler | 基础指标可查询；编辑器待做 |
+| 1.0 | 稳定 API、平台验证、发布 | 待做 |
 
-### 0.1.0 验收标准（Release Criteria）
+## 0.1–0.2：保留的兼容基线
 
-- [x] `cargo test --workspace` 全部通过（48 tests）
-- [x] `cargo check --workspace --all-targets` 无 warning / error
-- [x] `cargo run -p offline-render` 生成有效 WAV（峰值受 Limiter 限制 ≤ 0.95，时钟推进正确）
-- [x] `cargo build -p kokoro-godot` 成功生成动态库
-- [x] Godot 4.7.2 中扩展加载与 headless / CoreAudio 冒烟测试通过（手动交互验收仍建议执行）
-- [x] 在真实 CoreAudio 设备上运行 `standalone-player`（192000 Hz / 2ch，1.2s 播放完成；音质听感建议人工确认）
-- [x] 基础压力测试与性能基线：36 组矩阵、60s 高频 churn、10min 长时运行全部 PASS（见 `docs/BENCHMARKS.md`）
-- [x] Godot macOS 导出：PCK 包含原始音频，导出 `.app` 的 headless / CoreAudio 冒烟测试 PASS
+- Rust Runtime 独立于宿主。CPAL、Godot、离线和 C 共用同一 Renderer。保留 `create_engine`、`play_event*`、`VoiceHandle` 和既有 C 结构布局。
+- WAV/OGG/FLAC、线性重采样、随机/顺序/Shuffle 选片、并发和冷却、内存循环区域、流式整段循环和 Seek、异步素材加载、效果链与尾音为回归范围。
+- 历史性能见 [BENCHMARKS](BENCHMARKS.md)。离线十分钟只验证对应音频时长的计算；设备连续播放、数据供给和听感需单独测量。
 
-### 0.1.0 明确延后项
+## 0.2.1：先固定可观察行为
 
-- 文件 Streaming / 后台解码 / 内存预算
-- RTPC / State / Switch / Snapshot / Send / Return
-- 交互式音乐、Beat/Bar、Sample-Accurate Scheduling
-- 每 Voice 效果链、效果器参数自动化命令
-- Compressor / Reverb / Chorus / Convolution Reverb
-- HRTF / Occlusion / Reverb Zones / 多 Listener
-- 动态 DSP Graph
-- Godot Editor 插件、自定义 Inspector、Preview
-- Bank Compiler / 二进制资源格式
-- 自定义 DSP 插件 ABI
-- 网络音频同步
-- 资源热重载
+| 问题 | 交付条件 |
+| --- | --- |
+| 预约抢占、提前发 Started | 到点才做并发和抢占；取消不打断旧循环；不同块长输出一致；四种迟到策略均能验证 |
+| Mute/Solo 冻结 Delay，Send 依赖 ID 顺序 | 门控放在效果之后，静音期间继续推进；先建源再建返回也能路由，环路被拒绝 |
+| 连续更新挤满 Stop、宿主吞掉错误 | 同 FIFO 保留生命周期容量、合并姿态、宿主报告错误；满载后可重试 |
+| 同路径内容变化未更新、坏 Clip 部分生效 | 显式新版本，批量发布素材和定义。失败保留原版本，存量声音不中断 |
+| 统计读取触发回收、通知溢出 | 按完整块发布统计，显式维护；保留 Rust 票据能查终态，设备错误可计数 |
 
----
+验收入口：[middleware.rs](../crates/kokoro-engine/tests/middleware.rs)、[realtime.rs](../crates/kokoro-engine/tests/realtime.rs)、C 头文件程序与 Godot Demo。发布前按 [TESTING](TESTING.md) 重跑平台检查。
 
-## 0.2.0 — Advanced Runtime
+## 0.3：游戏对象、实例与 Audio Logic
 
-**目标**：达到可上线游戏所需的动态音频能力与流式资源。
+1. 游戏通过对象表达所有权，发声点提供空间位置，实例代表一次触发，Voice 负责音源时间线。先保持一对一，保留直接播放的兼容路径。
+2. 选片、局部参数编译、注册与混音目标计算留在控制侧。Renderer 执行有时间约束的决策并独占播放游标。共享流线程处理预读和 I/O。
+3. 引入可由宿主或离线驱动的低频策略更新，传递带版本的计划，过期计划不能复活已停止的实例。若游戏线程实测超预算，再增加专用线程。补齐跨宿主的可靠状态查询和拒绝原因。
 
-### 当前进度（2026-12-23）
+**验收**：同一事件的两个角色并发播放，Switch 不串扰，RTPC 清除后按层回落。覆盖对象销毁、同帧命令、通知丢失、策略暂停与恢复。记录密集对象更新和集中预约的 p99 及命令积压。
 
-已完成：
+## 0.4：Voice 管理与虚拟化
 
-- 运行时 Bus 效果器参数命令：`AudioCommand::SetBusEffectParam`、`EngineControl::set_bus_effect_param` / `set_master_effect_param`（固定 32 字节内联名称，音频线程不分配/释放堆字符串）。
-- 新 DSP 效果器：`Compressor`（软拐点立体声联动压缩）、`Reverb`（Freeverb 风格 8 Comb + 4 Allpass 每声道）、`Chorus`（立体声调制延迟），全部支持运行时参数。
-- Godot 便捷方法：`add_compressor_effect` / `add_reverb_effect` / `add_chorus_effect` / `set_bus_effect_param`，Demo 已使用并冒烟通过。
-- 测试：workspace 由 48 增至 61 tests，全部通过。
-- RTPC / Switch / State：`set_rtpc` / `set_switch` / `set_state` 命令与预分配参数槽位表；`RtpcBinding` 驱动 Voice 的 Gain/Pitch/Pan（平滑）；`ClipDefinition` 的 Switch/State 条件用于 Play 时 Clip 选择；Godot 对应 API 与 `AudioEvent` 属性；Demo 演示 RTPC。
-- Send / Return 与 Snapshot：post-fader Send（预分配槽位、5ms 平滑、目标须先于源创建、Solo 传播）；Control 侧快照保存/恢复 Bus 音量/Mute/Solo 与 Send 增益（5ms 平滑）；Godot `set_bus_send` / `save_snapshot` / `apply_snapshot` / `remove_snapshot`；Demo Reverb Return Bus + Send。
-- Streaming（MVP + Seek/异步加载/内存预算）：增量 `StreamDecoder`（重采样）+ `AssetSource::Streaming`；每个活跃 Streaming Voice 使用后台解码线程 + `rtrb` 环形缓冲 + 预取（2048 帧）/自动循环；控制侧预选 Streaming Clip，`StreamHandle` 经 garbage 队列停止/join 线程；Voice 支持插值/速率/RTPC/淡入淡出/欠载静音；`seek_voice` 重建从目标帧预填充的 StreamSession；`LoadMode`、异步加载 `AssetLoadHandle` + `poll_asset_load`、内存预算（`set_memory_budget`/`MemoryBudgetExceeded`）；Godot `AudioEvent.streaming`、`seek_voice` 与 Demo Music Streaming。
-- Event 增强：Sequential / Shuffle 选择、Clip Loop Region、Event Cooldown、Switch/State/RTPC 驱动；Godot/AudioEvent/C ABI 同步。
-- Sample-Accurate Scheduler：`schedule_event*`（绝对采样位置、Block 内精确帧启动）、`schedule_event_after*`、`schedule_event_quantized`（Grid/Beat 边界）。
-- 每 Voice 效果链 + 尾音：`add_voice_effect`、`max_effects_per_voice`、`EffectChain::pop` 归还 garbage、`tail_frames` 驱动 Voice 尾音保持；Godot/C ABI 便捷方法。
-- Snapshot 增强：跟踪并恢复通过 `set_bus_effect_param` 设置的效果器参数（`EffectParamState`）。
-- C ABI 同步：效果器/参数/RTPC/State/Switch/Send/Snapshot/Streaming/Seek/异步加载/内存预算/调度/每 Voice 效果与头文件更新。
-- 压力测试扩展：`stress-test --features` 覆盖 0.2 新功能，256/512 Voice 抽检 PASS，RSS +0.0 MB。
-- 测试：workspace 增至 92 tests（Decoder 10、Assets 4、Engine 40、FFI 2 等），全部通过。
+详见 [分阶段方案](VOICE_MANAGEMENT.md)。逻辑实例数、真实渲染槽、流会话和常驻效果内存分别计费。保持默认抢占行为，新模式显式启用。
 
-尚未覆盖（后续硬化）：10 分钟 Streaming 实时压测、Streaming 循环区域、异步 Future/回调风格 API、Layered/Multi-track/Blend Container、Steal 淡出细化、Bus Meter、带限重采样、RTPC 滤波器映射、动态 DSP Graph、交互式音乐（0.3）。
+1. 先用 `L=2,R=1` 的内存 PCM 验证循环被短音暂时替代、自动恢复、虚拟期间 Stop。
+2. 加入估算增益、迟滞、交接包络、恢复策略、组上限与保留名额。半径规则由小规模参考算法和密集场景预算共同验证。
+3. 共享 worker 增加截止时间、带宽与预读预算。虚拟期间按策略释放流；模拟 Seek、取消及 Ready 乱序，再跑十分钟实时流式测试。
 
-### 计划范围
+**验收**：任意帧不超额，恢复沿用身份且不重复触发冷却，过期回复只回收。记录欠载、恢复延迟、峰值会话、DSP 常驻字节及回调分配。
 
-1. **Streaming / 异步 Asset**
-   - `LoadMode { DecompressOnLoad, Streaming }`
-   - 后台解码线程 + 环形缓冲（Audio → Background → Audio）
-   - 预读、Seek、循环点（loop start/end）、内存预算
-   - Asset 状态查询、异步加载回调/Future
+## 0.5：动态混音与 DSP
 
-2. **音频参数与状态系统**
-   - `RTPC`（全局/事件级参数，连续值驱动增益/音高/声像；滤波器映射待补）
-   - `State` / `StateGroup`
-   - `Switch` / `SwitchGroup`
-   - 参数变化通过 Command 下发；音频线程按参数计算目标值并用 `SmoothedValue` 平滑
+已区分玩家设置、场景快照和稀疏混音层。后续增加 Send 与效果参数的分层规则、独立包络、优先级冲突处理、旁路与尾音策略；将路由图变更编译成可在块边界替换的计划，评估延迟补偿和带限重采样。
 
-3. **Snapshot / Mixer 增强**
-   - Snapshot：一组 Bus 音量/效果器/发送的预设，支持平滑过渡
-   - Send / Return Bus（独立于父子关系）
-   - Bus 删除 / 动态重建（离线或安全时刻）
-   - Meter（每 Bus RMS/Peak，回传原子统计）
-   - 每 Bus 音量/效果器参数的运行时命令（`SetEffectParam`）
+**验收**：水下、战斗、对话按任意顺序叠加撤销，玩家设置始终保留。用脉冲、扫频与分块对比验证自动化、静音、Solo、路由和尾音。高频更新不产生非有限采样。
 
-4. **Event 增强**
-   - Event Instance 与 Voice 解耦：Layered / Multi-track / Blend Container
-   - Sequential / Shuffle 选择
-   - 循环区域（loop region）
-   - 随机化曲线、Cooldown、Steal 淡出
-   - Trigger / Parameter 驱动切换 Clip
+## 0.6：高级空间音频
 
-5. **调度**
-   - Sample-Accurate Scheduler：`schedule_event(handle/event, sample_position)`
-   - `AudioClock` 查询（粗粒度已有）
-   - 节拍/量化基础
+在摄像机声像与玩家距离分离的基础上，增加多 Listener 合成规则、速度与 Doppler、衰减曲线、遮挡、混响区域及可选 HRTF。射线检测由宿主提供；运行时只消费带时间戳的结果。
 
-6. **DSP 扩展**
-   - Compressor、Reverb（Freeverb/算法混响）、Chorus
-   - 更好的重采样（带限/多相或 `rubato` 集成）
-   - 每 Voice 效果链
-   - Effect 尾音处理与重启
+**验收**：第三人称转镜头、分屏、瞬移、遮挡变化和区域边界均有可重复的距离、声像与平滑测试。
 
-7. **稳定性与压力**
-   - 将 `examples/stress-test` 扩展到 0.2 新功能（Streaming / RTPC / Snapshot / 动态效果器）
-   - 真实设备 CPAL 冒烟与设备切换错误处理
-   - 保持 Godot 导出验证通过（覆盖新增 Streaming / 资源打包场景）
+## 0.7：音乐与容器
 
-### 0.2.0 验收标准
+建立实例到多个子 Voice 的所有权关系，定义 Layer、Blend、段落、Stinger、Tempo Map、Beat/Bar 量化、跨轨同步与交叉淡化。为同步启动组预留预算，明确单轨未就绪时整组延后或取消的策略。
 
-- [ ] Streaming 播放 10 分钟无明显断音，内存占用受预算控制（已完成预算/Seek/循环测试与短时压力抽检；10 分钟实时验收留作长时测试）
-- [x] RTPC 实时驱动音量/音高/声像无 Click；Switch/State 切换正确选择 Clip
-- [x] Streaming / RTPC / Snapshot 在压力测试下稳定（`--features`），512 Voice 基础混音基准不回退（3s 抽检 RTF 8.68× / Load 11.5%，RSS +0.0 MB）
-- [x] Godot Demo 覆盖 Streaming、RTPC、Snapshot 演示
-- [x] 所有公开 API 有 rustdoc（`cargo doc --workspace --no-deps` 通过），CHANGELOG 更新
+**验收**：离线不同块长下，已就绪轨道从相同采样帧开始；跨拍改速不累积取整误差；停止父实例后预约子轨不能起播。
 
----
+## 0.8：制作数据与 Bank
 
-## 0.3.0 — Spatial & Interactive Music
+Godot `.tres` → 校验及依赖图 → 版本化 `CompiledBank` → 不可变定义与素材 → 运行时注册状态。离线检查重复名称、引用、并行数组、循环范围、模式冲突、预算和路由环；支持增量构建、明确删除规则和版本迁移。
 
-- 多 Listener（分屏/本地多人）
-- Doppler 接入 Voice（速度估计）
-- 距离曲线（Curve 资源）与自定义衰减曲线
-- 2D 空间化与自定义 Pan 宽度
-- Occlusion / Obstruction 接口（由游戏侧提供射线检测结果）
-- Reverb Zones
-- HRTF（可选 feature / 算法实现）
-- 交互式音乐：段落、Beat/Bar、量化切换、Crossfade、Stinger
-- 音乐时钟与游戏同步
+**验收**：无 Godot 环境也能加载编译产物。损坏、过期或超预算的 Bank 回滚；旧实例可完成，新触发使用新定义；资源和路由共同提交。
 
-**验收**：Godot Demo 展示移动声源 + 遮挡 + 音乐段落切换；无 Click；时间同步误差在可接受范围（目标 ≤ 1 Block）。
+## 0.9–1.0：工具与交付
 
----
+- 0.9：事件与混音编辑、试听、依赖检查和 Profiler；能按对象追到实例、Voice、路由、拒播原因、欠载与预算。诊断消费者停顿不能阻塞音频。
+- 1.0：冻结版本化 C ABI，提供 Rust/Godot 迁移指南、跨平台 CI、导出包验证及性能基线。检查设备断开、关停次序、FFI 安全和长时运行，发布前人工听感确认。
 
-## 0.4.0 — Authoring Data
-
-- 完善 Godot `AudioEvent` / `AudioBank` 资源字段与校验
-- 定义 `CompiledBank` 二进制格式与版本号
-- `AudioBank Compiler`：把编辑器资源编译为 Runtime 可直接加载的数据（离线工具 crate）
-- Runtime 数据与 Authoring 数据分离（`EventDefinition` → `CompiledEvent`）
-- 资源依赖图与增量构建
-
-**验收**：Godot 中配置资源 → 导出/编译 → Runtime 无需解析编辑器对象即可加载；向后兼容策略明确。
-
----
-
-## 0.5.0 — Godot Editor Plugin
-
-- Audio Middleware 面板：Events / Buses / RTPC / States / Banks 浏览
-- Event Inspector（选 Clip、权重、Bus、并发、空间、随机化可视化）
-- Mixer / Bus 面板（音量、效果器链）
-- Waveform Preview 与 Event Audition
-- Runtime Profiler 面板：Active Voice、Peak、CPU、Memory、Underrun、Event History
-- 资源校验与依赖查看
-
-**验收**：开发者不离开 Godot 即可完成事件配置、试听与运行时诊断；Editor 插件通过冷启动/热重载测试。
-
----
-
-## 1.0.0 — Production Ready
-
-- API 稳定与 SemVer 承诺；C ABI 冻结与版本号
-- 跨平台：Windows / macOS / Linux（x86_64 + arm64）CI 构建
-- Godot 4.5+ 全平台导出验证（含 PCK 内音频）
-- 性能基线：各平台 Voice 数、Block 大小、CPU 占用、内存
-- 完整文档、示例、迁移指南、Release Notes
-- 安全审计：FFI 边界、unsafe 块、实时安全不变量
-- 发布流程（crates.io / GitHub Release / 预编译 Godot 库）
-
----
-
-## 技术风险与缓解
-
-| 风险 | 影响 | 缓解措施 |
-| --- | --- | --- |
-| Godot `_mix` 线程/生命周期与预期不一致 | 高 | 0.1 已用全局单 Playback + Renderer 归还槽位；实机验证回调生命周期、导出运行、场景切换 |
-| 音频线程无意分配/释放 | 高 | 预分配所有缓冲；garbage 队列；代码审查 + 压测（可加分配计数器 feature） |
-| 线性重采样音质 | 中 | 0.2 引入带限重采样；Asset 加载时统一采样率 |
-| `Arc` 克隆与命令队列在高 Voice 数下的开销 | 中 | 0.2 基准测试；必要时做事件句柄化/对象池 |
-| Lock-free 队列容量不足 | 中 | 可配置 `max_commands`；队列满返回明确错误并统计 `dropped_commands` |
-| 跨平台动态库与 GDExtension API 差异 | 中 | `api-4-5` 固定；CI 各平台编译 + Godot 导出验证 |
-| 范围膨胀（过早做 Wwise 全功能） | 中 | 严格遵守版本边界与「明确延后项」；MVP 优先可靠性 |
-
----
-
-## 里程碑时间估算（单人参考）
-
-原始计划为 8 周交付 0.1。当前开发已把 0.1 的核心功能、自动化测试、Godot/CPAL 实机冒烟、压力测试基线与 macOS 导出验证完成；剩余工作主要是人工听感确认与后续版本开发：
-
-| 阶段 | 内容 | 参考时间 |
-| --- | --- | --- |
-| 0.1 收尾 | 人工听感确认、问题修复 | 1–2 天 |
-| 0.2 | Streaming / RTPC / State / Switch / Snapshot / Scheduler | 6–10 周 |
-| 0.3 | 高级空间 + 交互式音乐 | 4–8 周 |
-| 0.4 | Bank 编译与 Authoring 数据 | 4–6 周 |
-| 0.5 | Godot Editor 插件 | 4–8 周 |
-| 1.0 | 稳定化、跨平台 CI、发布 | 4–6 周 |
-
-> 以上为业余/兼职开发估算，实际取决于验收反馈与范围调整。
-
----
-
-## 不做什么（Non-goals）
-
-- 不做 DAW / 音乐制作工具。
-- 不做全功能节点式 DSP 编辑器（至少 1.0 前）。
-- 不追求逐样本级复刻 Wwise/FMOD 的工程格式与全部特性。
-- 不将 Godot 作为 Runtime 的硬依赖。
-- 不做音频网络同步与在线协作。
+不规划 DAW、完整第三方工程格式兼容、在线协作或网络音频同步。版本推进以可重复的验收结果为依据。

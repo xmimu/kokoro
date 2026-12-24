@@ -122,20 +122,34 @@ pub fn spatialize(
     emitter_position: Vec3,
     config: &SpatialConfig,
 ) -> SpatialOutput {
+    spatialize_from(listener, listener.position, emitter_position, config)
+}
+
+/// Panning and behind use the camera; distance gain uses the player/ear anchor.
+pub fn spatialize_from(
+    listener: &Listener,
+    attenuation_position: Vec3,
+    emitter_position: Vec3,
+    config: &SpatialConfig,
+) -> SpatialOutput {
     let delta = sub(emitter_position, listener.position);
-    let distance = length(delta);
+    let camera_distance = length(delta);
+    let distance = length(sub(emitter_position, attenuation_position));
     let gain = distance_gain(distance, config);
 
-    let pan = if distance > 1e-6 {
-        let direction = scale(delta, 1.0 / distance);
+    let pan = if camera_distance > 1e-6 {
+        let direction = scale(delta, 1.0 / camera_distance);
         let right = listener.right();
         dot(direction, right).clamp(-1.0, 1.0)
     } else {
         0.0
     };
 
-    let behind = if distance > 1e-6 {
-        dot(scale(delta, 1.0 / distance), listener.forward_normalized()) < 0.0
+    let behind = if camera_distance > 1e-6 {
+        dot(
+            scale(delta, 1.0 / camera_distance),
+            listener.forward_normalized(),
+        ) < 0.0
     } else {
         false
     };

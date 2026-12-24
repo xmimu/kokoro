@@ -21,9 +21,6 @@ const HUD_FONT_SIZE := 40
 func _ready() -> void:
 	manager = get_node("/root/AudioManager")
 
-	# Create the Reverb return bus before source buses so sends target an earlier bus.
-	manager.set_bus_volume("Reverb", 1.0)
-
 	# Register demo events at runtime.
 	var music_event := make_event(
 		"Music.Loop",
@@ -123,7 +120,8 @@ func _run_smoke_test(music_event: AudioEvent) -> void:
 	# The new definition must still count that loop toward its concurrency limit.
 	music_event.volume = 0.4
 	manager.events.append(music_event)
-	manager.reload_events()
+	if not manager.reload_events():
+		ok = false
 	var duplicate := manager.play_event("Music.Loop")
 	await get_tree().create_timer(0.15).timeout
 	var rejected := false
@@ -137,7 +135,8 @@ func _run_smoke_test(music_event: AudioEvent) -> void:
 		ok = false
 	# Changing the policy must affect subsequent requests, proving reload took effect.
 	music_event.steal_oldest = true
-	manager.reload_events()
+	if not manager.reload_events():
+		ok = false
 	var replacement := manager.play_event("Music.Loop")
 	await get_tree().create_timer(0.15).timeout
 	var after_reload: Dictionary = manager.stats()
@@ -166,6 +165,16 @@ func _run_smoke_test(music_event: AudioEvent) -> void:
 		ok = false
 	if not voice_fx_ok or not seek_ok:
 		print("[SMOKE] FAIL: voice effect or seek failed")
+		ok = false
+	var actor := manager.create_audio_object()
+	var layer := manager.push_mix_state("SFX", -6.0, 5.0)
+	if actor == 0 or layer == 0 or not manager.set_object_switch(actor, "Surface", "Metal") or not manager.set_object_rtpc(actor, "Speed", 0.5):
+		ok = false
+	var instance := manager.post_event("SFX.Footstep", actor, emitter.get_emitter_id())
+	await get_tree().create_timer(0.08).timeout
+	if instance == 0 or not manager.stop_instance(instance) or not manager.destroy_audio_object(actor) or not manager.pop_mix_state(layer, 5.0):
+		ok = false
+	if manager.bus_meter("Master").get("rms", 0.0) <= 0.0:
 		ok = false
 	print("[SMOKE] RESULT: ", "PASS" if ok else "FAIL")
 

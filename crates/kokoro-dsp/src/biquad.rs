@@ -70,6 +70,16 @@ pub struct Biquad {
     z2: [f32; 2],
     prepared: bool,
     tail: usize,
+    previous: Option<FilterState>,
+    transition: usize,
+    remaining: usize,
+    dirty: bool,
+}
+
+struct FilterState {
+    coeff: [f32; 5],
+    z1: [f32; 2],
+    z2: [f32; 2],
 }
 
 impl Biquad {
@@ -99,6 +109,10 @@ impl Biquad {
             z2: [0.0; 2],
             prepared: false,
             tail: 0,
+            previous: None,
+            transition: 0,
+            remaining: 0,
+            dirty: false,
         }
     }
 
@@ -119,18 +133,21 @@ impl Biquad {
 
     /// Sets cutoff frequency in Hz, clamped to `[20, sample_rate * 0.45]`.
     pub fn set_frequency(&mut self, frequency: f32) {
-        self.frequency = crate::finite_or(frequency, self.frequency).max(20.0);
-        if self.prepared {
-            self.update_coefficients();
-        }
+        let frequency = crate::finite_or(frequency, self.frequency).max(20.0);
+        let frequency = if self.prepared {
+            frequency.min(self.sample_rate as f32 * 0.45)
+        } else {
+            frequency
+        };
+        self.dirty |= self.prepared && frequency != self.frequency;
+        self.frequency = frequency;
     }
 
     /// Sets the quality factor, clamped to `[0.1, 20.0]`.
     pub fn set_q(&mut self, q: f32) {
-        self.q = crate::finite_or(q, self.q).clamp(0.1, 20.0);
-        if self.prepared {
-            self.update_coefficients();
-        }
+        let q = crate::finite_or(q, self.q).clamp(0.1, 20.0);
+        self.dirty |= self.prepared && q != self.q;
+        self.q = q;
     }
 
     fn update_coefficients(&mut self) {
@@ -185,6 +202,7 @@ impl AudioEffect for Biquad {
 
     fn prepare(&mut self, config: &AudioConfig) {
         self.sample_rate = config.sample_rate;
+        self.transition = config.ms_to_frames(5.0).max(1);
         self.update_coefficients();
         self.reset();
         self.prepared = true;
@@ -199,21 +217,53 @@ impl AudioEffect for Biquad {
         }
         let channels = channels.min(2);
         let data = buffer.samples_mut();
-        for channel in 0..channels {
-            let offset = channel * stride;
-            let z1 = &mut self.z1[channel];
-            let z2 = &mut self.z2[channel];
-            for frame in 0..frames {
-                let x = data[offset + frame];
-                let y = self.b0 * x + *z1;
-                *z1 = self.b1 * x - self.a1 * y + *z2;
-                *z2 = self.b2 * x - self.a2 * y;
-                data[offset + frame] = y;
+        for frame in 0..frames {
+            // Crossfade two fixed, stable filters. Rapid parameter updates are
+            // coalesced until the current transition finishes, even mid-block.
+            if self.dirty && self.remaining == 0 {
+                self.previous = Some(FilterState {
+                    coeff: [self.b0, self.b1, self.b2, self.a1, self.a2],
+                    z1: self.z1,
+                    z2: self.z2,
+                });
+                self.z1 = [0.; 2];
+                self.z2 = [0.; 2];
+                self.update_coefficients();
+                self.dirty = false;
+                self.remaining = self.transition;
+            }
+            for channel in 0..channels {
+                let sample = &mut data[channel * stride + frame];
+                let x = *sample;
+                let y = self.b0 * x + self.z1[channel];
+                self.z1[channel] = self.b1 * x - self.a1 * y + self.z2[channel];
+                self.z2[channel] = self.b2 * x - self.a2 * y;
+                *sample = if let Some(old) = &mut self.previous {
+                    let [b0, b1, b2, a1, a2] = old.coeff;
+                    let z = b0 * x + old.z1[channel];
+                    old.z1[channel] = b1 * x - a1 * z + old.z2[channel];
+                    old.z2[channel] = b2 * x - a2 * z;
+                    y + (z - y) * (self.remaining as f32 / self.transition as f32)
+                } else {
+                    y
+                };
+            }
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    self.previous = None;
+                }
             }
         }
     }
 
     fn reset(&mut self) {
+        if self.dirty {
+            self.update_coefficients();
+        }
+        self.dirty = false;
+        self.previous = None;
+        self.remaining = 0;
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
     }

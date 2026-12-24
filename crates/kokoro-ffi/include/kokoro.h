@@ -47,10 +47,11 @@ typedef struct KokoroEngine KokoroEngine;
 typedef struct KokoroVoiceEvent {
     uint64_t handle;
     /* 0 started, 1 rejected, 2 finished, 3 stolen, 4 effect added,
-       5 effect rejected, 6 stream failed. */
+       5 effect rejected, 6 stream failed, 7 scheduled, 8 cancelled before admission. */
     uint32_t kind;
     /* 0 none, 1 conditions, 2 cooldown, 3 concurrency, 4 priority,
-       5 source unavailable, 6 unknown voice, 7 effect capacity. */
+       5 source unavailable, 6 unknown voice, 7 effect capacity,
+       8 schedule capacity, 9 missed start. */
     uint32_t reason;
 } KokoroVoiceEvent;
 typedef struct KokoroDiagnostics {
@@ -62,10 +63,10 @@ typedef struct KokoroEngineConfig {
     uint32_t sample_rate;     /* Output sample rate in Hz (e.g. 48000). */
     uint16_t channels;        /* 1 (mono) or 2 (stereo). */
     uint32_t max_block_size;  /* Maximum internal block size in frames. */
-    uint32_t max_voices;      /* Maximum simultaneous voices. */
+    uint32_t max_voices;      /* Render slots; same number of separate pending slots. */
     uint32_t max_buses;       /* Maximum mixer buses including master. */
     uint32_t max_emitters;    /* Maximum spatial emitters. */
-    uint32_t max_commands;    /* Command queue capacity. */
+    uint32_t max_commands;    /* Ordinary capacity, excluding lifecycle reserve. */
     uint32_t max_sends_per_bus; /* Maximum send routes per bus. */
     uint32_t max_rtpcs;       /* Maximum global RTPC slots. */
     uint32_t max_switches;    /* Maximum global switch slots. */
@@ -128,6 +129,16 @@ typedef struct KokoroStats {
     uint32_t last_block_frames;
 } KokoroStats;
 
+/* Additional block counters without changing the legacy KokoroStats layout.
+   Render slots in use = stats.active_voices - scheduled_voices. */
+typedef struct KokoroBlockStats {
+    KokoroStats stats;
+    uint64_t block_number;
+    uint64_t late_plays;
+    uint32_t scheduled_voices;
+} KokoroBlockStats;
+int kokoro_engine_block_stats(KokoroEngine* engine, KokoroBlockStats* out_stats);
+
 KokoroEngineConfig kokoro_engine_config_default(void);
 /* Per-thread status of the latest play, schedule or async-load call (0 on success). */
 int kokoro_last_handle_error(void);
@@ -136,6 +147,28 @@ KokoroEngine* kokoro_engine_create(const KokoroEngineConfig* config);
 KokoroEngine* kokoro_engine_create_with_effect_limits(const KokoroEngineConfig* config,
                                                     uint32_t per_bus, uint32_t per_voice);
 void kokoro_engine_destroy(KokoroEngine* engine);
+/* New handle-returning calls below set kokoro_last_handle_error as well. */
+uint64_t kokoro_engine_create_audio_object(KokoroEngine* engine);
+int kokoro_engine_destroy_audio_object(KokoroEngine* engine, uint64_t object);
+int kokoro_engine_set_object_switch(KokoroEngine* engine, uint64_t object, const char* group, const char* value);
+int kokoro_engine_set_object_importance(KokoroEngine* engine, uint64_t object, int16_t bias);
+int kokoro_engine_set_object_rtpc(KokoroEngine* engine, uint64_t object, const char* name, float value);
+int kokoro_engine_clear_object_switch(KokoroEngine* engine, uint64_t object, const char* group);
+int kokoro_engine_clear_object_rtpc(KokoroEngine* engine, uint64_t object, const char* name);
+/* Returns an instance ID. emitter=0 for non-spatial, out_voice may be NULL. */
+uint64_t kokoro_engine_post_event(KokoroEngine* engine, const char* name, uint64_t object, uint32_t emitter, uint64_t* out_voice);
+int kokoro_engine_set_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name, float value);
+int kokoro_engine_clear_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name);
+int kokoro_engine_stop_instance(KokoroEngine* engine, uint64_t instance);
+/* policy: 0 immediate, 1 skip, 2 catch up (decoded), 3 next grid (grid > 0). */
+uint64_t kokoro_engine_schedule_event_with_policy(KokoroEngine* engine, const char* name, uint64_t at, uint32_t policy, uint64_t grid);
+int kokoro_engine_set_user_volume(KokoroEngine* engine, uint32_t bus, float gain);
+uint64_t kokoro_engine_push_mix_state(KokoroEngine* engine, uint32_t bus, float db, float fade_ms);
+int kokoro_engine_set_mix_weight(KokoroEngine* engine, uint64_t state, float weight, float fade_ms);
+int kokoro_engine_pop_mix_state(KokoroEngine* engine, uint64_t state, float fade_ms);
+int kokoro_engine_bus_meter(KokoroEngine* engine, uint32_t bus, float* peak, float* rms);
+int kokoro_engine_set_attenuation_position(KokoroEngine* engine, bool enabled, float x, float y, float z);
+uint64_t kokoro_engine_reload_asset_bytes(KokoroEngine* engine, const char* key, const uint8_t* data, size_t len, const char* extension, bool streaming);
 int kokoro_engine_unload_asset(KokoroEngine* engine, uint64_t asset_id);
 
 int kokoro_engine_load_asset_file(KokoroEngine* engine, const char* path,

@@ -1,7 +1,7 @@
 //! Realtime-safe DSP effects for Kokoro.
 //!
 //! Every effect implements [`AudioEffect`] and processes a planar
-//! [`AudioBuffer`] in place. All memory allocation happens in
+//! [`AudioBuffer`](kokoro_types::AudioBuffer) in place. All memory allocation happens in
 //! [`AudioEffect::prepare`], which is called on a control thread before the
 //! effect is handed to the audio thread.
 

@@ -19,6 +19,9 @@ pub(crate) struct SourceReader {
 }
 
 impl SourceReader {
+    pub(crate) fn set_decoded_cursor(&mut self, cursor: f64) {
+        self.cursor = cursor;
+    }
     /// Copy a contiguous, unit-rate span without per-sample interpolation.
     /// The scalar reader handles wraps, fractional positions and the final block.
     pub(crate) fn copy_contiguous(

@@ -245,7 +245,6 @@ impl ClipDefinition {
 /// voice (event instance) on the audio thread.
 #[derive(Clone, Debug)]
 pub struct EventDefinition {
-    pub(crate) playback_state: Option<Arc<EventPlaybackState>>,
     /// Identifier assigned by [`crate::EngineControl::register_event`].
     pub id: EventId,
     /// Unique event name, for example `SFX.Gun.Fire`.
@@ -287,7 +286,6 @@ impl EventDefinition {
     /// Creates a minimal event on `bus` with no clips.
     pub fn new(name: impl Into<String>, bus: BusId) -> Self {
         Self {
-            playback_state: None,
             id: EventId(0),
             name: name.into(),
             clips: Vec::new(),
@@ -408,6 +406,19 @@ impl EventDefinition {
     pub fn with_cooldown_ms(mut self, cooldown_ms: f32) -> Self {
         self.cooldown_ms = cooldown_ms;
         self
+    }
+}
+
+/// A versioned runtime registration. Authoring data contains no live state.
+pub(crate) struct RegisteredEvent {
+    pub(crate) definition: Arc<EventDefinition>,
+    pub(crate) playback_state: Option<Arc<EventPlaybackState>>,
+}
+
+impl std::ops::Deref for RegisteredEvent {
+    type Target = EventDefinition;
+    fn deref(&self) -> &Self::Target {
+        &self.definition
     }
 }
 

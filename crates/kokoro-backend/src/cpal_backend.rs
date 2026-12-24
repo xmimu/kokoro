@@ -2,6 +2,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
 use kokoro_engine::EngineRenderer;
 use kokoro_types::AudioConfig;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::BackendError;
 
@@ -44,7 +48,7 @@ impl CpalBackend {
         let stream_config = supported.config();
         let sample_format = supported.sample_format();
 
-        let stream = match sample_format {
+        let (stream, errors) = match sample_format {
             SampleFormat::F32 => build_stream::<f32>(&device, stream_config, renderer, audio)?,
             SampleFormat::F64 => build_stream::<f64>(&device, stream_config, renderer, audio)?,
             SampleFormat::I16 => build_stream::<i16>(&device, stream_config, renderer, audio)?,
@@ -58,7 +62,11 @@ impl CpalBackend {
             }
         };
         stream.play()?;
-        Ok(CpalStream { stream, audio })
+        Ok(CpalStream {
+            stream,
+            audio,
+            errors,
+        })
     }
 }
 
@@ -68,9 +76,15 @@ impl CpalBackend {
 pub struct CpalStream {
     stream: cpal::Stream,
     audio: AudioConfig,
+    errors: Arc<AtomicU64>,
 }
 
 impl CpalStream {
+    /// Backend error callbacks since this stream was created. Poll on the host thread.
+    pub fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
     /// Starts or resumes playback.
     pub fn play(&self) -> Result<(), BackendError> {
         self.stream.play()?;
@@ -132,7 +146,7 @@ fn build_stream<T>(
     stream_config: StreamConfig,
     mut renderer: EngineRenderer,
     audio: AudioConfig,
-) -> Result<cpal::Stream, BackendError>
+) -> Result<(cpal::Stream, Arc<AtomicU64>), BackendError>
 where
     T: SizedSample + FromSample<f32> + 'static,
 {
@@ -140,6 +154,8 @@ where
     let max_block = audio.max_block_size.max(1);
     // Preallocated once on the control thread. The audio callback never allocates.
     let mut scratch = vec![0.0_f32; max_block * channels];
+    let errors = Arc::new(AtomicU64::new(0));
+    let counter = errors.clone();
     let stream = device.build_output_stream(
         stream_config,
         move |data: &mut [T], _info| {
@@ -157,11 +173,10 @@ where
                 offset += chunk;
             }
         },
-        |_err| {
-            // Error callbacks may run on any thread; avoid allocation/logging
-            // in the realtime path. Hosts can observe engine stats instead.
+        move |_err| {
+            counter.fetch_add(1, Ordering::Relaxed);
         },
         None,
     )?;
-    Ok(stream)
+    Ok((stream, errors))
 }

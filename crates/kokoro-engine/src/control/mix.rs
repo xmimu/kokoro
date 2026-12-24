@@ -1,0 +1,164 @@
+//! Compile independent additive dB layers to a single command on the control side.
+use super::*;
+use kokoro_types::MixStateId;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct MixStates {
+    next: u64,
+    layers: BTreeMap<MixStateId, Layer>,
+}
+
+#[derive(Clone)]
+struct Layer {
+    offsets: BTreeMap<BusId, f32>,
+    weight: f32,
+}
+
+pub(crate) struct MixUpdate {
+    pub gains: Vec<(BusId, f32)>,
+    pub fade_ms: f32,
+}
+
+impl EngineControl {
+    /// Player preference (linear 0..1), post-FX, unaffected by snapshot restores.
+    pub fn set_user_volume(&self, bus: BusId, volume: f32) -> EngineResult<()> {
+        if !(0.0..=1.0).contains(&volume) {
+            return Err(EngineError::InvalidValue("user volume outside 0..1"));
+        }
+        if !self.lock_state().buses.contains_key(&bus) {
+            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        }
+        self.send(AudioCommand::SetUserGain(bus, volume))
+    }
+
+    /// Maps a normalized settings slider to a dB range, with true silence at zero.
+    pub fn set_volume_slider(&self, bus: BusId, value: f32, range_db: f32) -> EngineResult<()> {
+        if !(0.0..=1.0).contains(&value) || !(0.0..=144.0).contains(&range_db) {
+            return Err(EngineError::InvalidValue("invalid volume slider"));
+        }
+        self.set_user_volume(
+            bus,
+            if value == 0.0 {
+                0.0
+            } else {
+                10.0f32.powf((value - 1.0) * range_db / 20.0)
+            },
+        )
+    }
+
+    /// Adds a sparse layer of per-bus offsets. Each bus may appear once.
+    pub fn push_mix_state(
+        &self,
+        offsets: &[(BusId, f32)],
+        fade_ms: f32,
+    ) -> EngineResult<MixStateId> {
+        let mut state = self.lock_state();
+        let mut map = BTreeMap::new();
+        if offsets.is_empty() || offsets.len() > state.buses.len() {
+            return Err(EngineError::InvalidValue("invalid mix size"));
+        }
+        for &(bus, db) in offsets {
+            if !state.buses.contains_key(&bus)
+                || !(-144.0..=24.0).contains(&db)
+                || map.insert(bus, db).is_some()
+            {
+                return Err(EngineError::InvalidValue(
+                    "invalid or repeated mix bus/offset",
+                ));
+            }
+        }
+        let id = MixStateId(
+            state
+                .mix
+                .next
+                .checked_add(1)
+                .ok_or(EngineError::CapacityExceeded("mix ids"))?,
+        );
+        self.change_layer(
+            &mut state.mix,
+            id,
+            Some(Layer {
+                offsets: map,
+                weight: 1.0,
+            }),
+            fade_ms,
+        )?;
+        state.mix.next = id.0;
+        Ok(id)
+    }
+
+    pub fn set_mix_weight(&self, id: MixStateId, weight: f32, fade_ms: f32) -> EngineResult<()> {
+        if !(0.0..=1.0).contains(&weight) {
+            return Err(EngineError::InvalidValue("invalid mix weight"));
+        }
+        let mut state = self.lock_state();
+        let mut layer = state
+            .mix
+            .layers
+            .get(&id)
+            .cloned()
+            .ok_or(EngineError::InvalidValue("unknown mix state"))?;
+        layer.weight = weight;
+        self.change_layer(&mut state.mix, id, Some(layer), fade_ms)
+    }
+
+    pub fn pop_mix_state(&self, id: MixStateId, fade_ms: f32) -> EngineResult<()> {
+        self.change_layer(&mut self.lock_state().mix, id, None, fade_ms)
+    }
+
+    fn change_layer(
+        &self,
+        mix: &mut MixStates,
+        id: MixStateId,
+        next: Option<Layer>,
+        fade_ms: f32,
+    ) -> EngineResult<()> {
+        if !fade_ms.is_finite() || fade_ms < 0.0 {
+            return Err(EngineError::InvalidValue("invalid fade"));
+        }
+        let touched = next
+            .as_ref()
+            .or_else(|| mix.layers.get(&id))
+            .ok_or(EngineError::InvalidValue("unknown mix state"))?;
+        let gains = touched
+            .offsets
+            .keys()
+            .map(|&bus| {
+                let db = mix
+                    .layers
+                    .iter()
+                    .filter(|(key, _)| **key != id)
+                    .map(|(_, layer)| layer)
+                    .chain(next.iter())
+                    .filter_map(|layer| layer.offsets.get(&bus).map(|db| db * layer.weight))
+                    .sum::<f32>();
+                (bus, 10.0f32.powf(db.clamp(-144.0, 24.0) / 20.0))
+            })
+            .collect();
+        self.send(AudioCommand::SetMix(Box::new(MixUpdate { gains, fade_ms })))?;
+        if let Some(layer) = next {
+            mix.layers.insert(id, layer);
+        } else {
+            mix.layers.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Post-FX peak and RMS for the last internal block, including all scheduled segments.
+    pub fn bus_meter(&self, bus: BusId) -> Option<kokoro_mixer::BusMeter> {
+        if !self.lock_state().buses.contains_key(&bus) {
+            return None;
+        }
+        let bits = self
+            .inner
+            .shared
+            .meters
+            .get(bus.raw() as usize)?
+            .load(Ordering::Relaxed);
+        Some(kokoro_mixer::BusMeter {
+            peak: f32::from_bits((bits >> 32) as u32),
+            rms: f32::from_bits(bits as u32),
+        })
+    }
+}
