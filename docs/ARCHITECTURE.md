@@ -4,7 +4,7 @@
 
 稳定性修订后的并发、容量、生命周期与加载预算契约见 [STABILITY.md](STABILITY.md)。下文的 0.1 数据结构示意保留演进背景。
 
-对象与实例的生命周期、参数作用域、采样调度和设计依据见 [中间件设计](MIDDLEWARE.md)。本文描述当前实现，第 14 节标明 [0.4 虚拟化提案](VOICE_MANAGEMENT.md) 的迁移边界。术语见 [CONTEXT.md](../CONTEXT.md)。
+对象与实例的生命周期、参数作用域、采样调度和设计依据见 [中间件设计](MIDDLEWARE.md)。本文描述当前实现，第 14 节标明 [0.4 虚拟化提案](VOICE_MANAGEMENT.md) 的迁移边界。术语定义见 [游戏音频术语表](GLOSSARY.md)。
 
 ---
 

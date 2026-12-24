@@ -280,7 +280,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源/Godot 适配层详解 |
 | [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载；五卷参考资料与验收依据 |
-| [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收；[术语表](CONTEXT.md) |
+| [docs/GLOSSARY.md](docs/GLOSSARY.md) | 游戏音频术语表：对象、事件、播放、混音与虚拟通道 |
+| [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 从 0.1 到 1.0 的路线图、版本范围与验收标准 |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度快照、8 周计划对照、测试证据、已知限制与下一步 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 压力测试与性能基线：环境、36 组矩阵、churn、长时运行与结论 |
