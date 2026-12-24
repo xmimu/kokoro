@@ -4,6 +4,20 @@
 > 工具：`examples/stress-test`（离线渲染，无音频设备参与）  
 > 记录：`docs/BENCHMARKS.md`
 
+## 稳定性修订复测（2026-12-24，Windows x86_64 / Rust 1.96）
+
+Release 默认矩阵共 **36 组**（3 种采样率 × 4 种 Block × 3 种 Voice 数），全部通过。以下为单独运行的结果。测试用音频时长与程序运行耗时分别统计；Windows 通过 `GetProcessMemoryInfo` 读取工作集。
+
+| 配置 | 音频时长 | 平均耗时 / Block | p99 | 超时 / Block 数 |
+| --- | ---: | ---: | ---: | ---: |
+| 192 kHz / 64 / 512 Voice | 10 s | 38.4 µs | 52.3 µs | 0 / 30000 |
+| 192 kHz / 256 / 512 Voice | 10 s | 130.0 µs | 165.8 µs | 0 / 7500 |
+| 48 kHz / 128 / 256 Voice，`--features --spatial --effects` | 5 s | 271.0 µs | 338.7 µs | 0 / 1875 |
+| 48 kHz / 128 / 256 Voice，churn | 60 s | 18.7 µs | 27.2 µs | 0 / 22500 |
+| 48 kHz / 256 / 256 Voice，long | 600 s | 67.8 µs | 未采集 | 0 / 112500 |
+
+默认矩阵主要覆盖原速、声道匹配、恒定增益的连续 PCM 复制路径。变速、空间化、逐 Voice 效果和尾音使用逐帧路径，性能需单独评估。长测使用内存资产，未验证 10 分钟实时 Streaming。以下为原始 macOS 历史基线。
+
 ## 1. 测试环境
 
 | 项目 | 值 |
@@ -75,7 +89,7 @@ cargo run --release -p stress-test -- --mode matrix --markdown
 
 ### 关键观察
 
-- 所有 48 组均 `PASS`：`dropped_commands = 0`、`stolen = 0`、`rejected = 0`，停止后 `completed + stolen == total_plays` 且 `active_voices = 0`。
+- 所有 36 组均 `PASS`：`dropped_commands = 0`、`stolen = 0`、`rejected = 0`，停止后 `completed + stolen == total_plays` 且 `active_voices = 0`。
 - 512 Voice 的最差实时场景是 **192 kHz / Block 64**：平均 121.1 µs、p99 143.1 µs，实时预算 333.3 µs，Load 36.3%，RTF 2.75×，仍保留约 2.3 倍 p99 余量。
 - 48 kHz / Block 128、512 Voice：平均 242.0 µs、p99 268.3 µs，预算 2666.7 µs，Load 9.1%，RTF 11.02×。
 - 100 Voice、48 kHz / Block 64：平均 23.8 µs、p99 29.7 µs，预算 1333.3 µs，Load 1.8%，RTF 56.0×。

@@ -77,10 +77,10 @@ impl Compressor {
     /// Creates a compressor with zero knee and zero makeup gain.
     pub fn new(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32) -> Self {
         let mut compressor = Self {
-            threshold_db: threshold_db.clamp(-60.0, 0.0),
-            ratio: ratio.clamp(1.0, 20.0),
-            attack_ms: attack_ms.clamp(0.1, 200.0),
-            release_ms: release_ms.clamp(1.0, 2_000.0),
+            threshold_db: crate::finite_or(threshold_db, -12.0).clamp(-60.0, 0.0),
+            ratio: crate::finite_or(ratio, 1.0).clamp(1.0, 20.0),
+            attack_ms: crate::finite_or(attack_ms, 5.0).clamp(0.1, 200.0),
+            release_ms: crate::finite_or(release_ms, 100.0).clamp(1.0, 2_000.0),
             makeup_db: 0.0,
             knee_db: 0.0,
             sample_rate: 48_000,
@@ -96,14 +96,14 @@ impl Compressor {
 
     /// Sets makeup gain in dB.
     pub fn with_makeup_db(mut self, makeup_db: f32) -> Self {
-        self.makeup_db = makeup_db.clamp(-24.0, 24.0);
+        self.makeup_db = crate::finite_or(makeup_db, self.makeup_db).clamp(-24.0, 24.0);
         self.makeup.set_immediate(db_to_linear(self.makeup_db));
         self
     }
 
     /// Sets soft-knee width in dB (`0` = hard knee).
     pub fn with_knee_db(mut self, knee_db: f32) -> Self {
-        self.knee_db = knee_db.clamp(0.0, 24.0);
+        self.knee_db = crate::finite_or(knee_db, self.knee_db).clamp(0.0, 24.0);
         self
     }
 
@@ -139,35 +139,35 @@ impl Compressor {
 
     /// Sets threshold in dB, clamped to `[-60, 0]`.
     pub fn set_threshold_db(&mut self, threshold_db: f32) {
-        self.threshold_db = threshold_db.clamp(-60.0, 0.0);
+        self.threshold_db = crate::finite_or(threshold_db, self.threshold_db).clamp(-60.0, 0.0);
     }
 
     /// Sets ratio, clamped to `[1, 20]`.
     pub fn set_ratio(&mut self, ratio: f32) {
-        self.ratio = ratio.clamp(1.0, 20.0);
+        self.ratio = crate::finite_or(ratio, self.ratio).clamp(1.0, 20.0);
     }
 
     /// Sets attack time in milliseconds, clamped to `[0.1, 200]`.
     pub fn set_attack_ms(&mut self, attack_ms: f32) {
-        self.attack_ms = attack_ms.clamp(0.1, 200.0);
+        self.attack_ms = crate::finite_or(attack_ms, self.attack_ms).clamp(0.1, 200.0);
         self.update_coefficients();
     }
 
     /// Sets release time in milliseconds, clamped to `[1, 2000]`.
     pub fn set_release_ms(&mut self, release_ms: f32) {
-        self.release_ms = release_ms.clamp(1.0, 2_000.0);
+        self.release_ms = crate::finite_or(release_ms, self.release_ms).clamp(1.0, 2_000.0);
         self.update_coefficients();
     }
 
     /// Sets makeup gain in dB, clamped to `[-24, 24]`.
     pub fn set_makeup_db(&mut self, makeup_db: f32) {
-        self.makeup_db = makeup_db.clamp(-24.0, 24.0);
+        self.makeup_db = crate::finite_or(makeup_db, self.makeup_db).clamp(-24.0, 24.0);
         self.makeup.set_target(db_to_linear(self.makeup_db));
     }
 
     /// Sets soft-knee width in dB, clamped to `[0, 24]`.
     pub fn set_knee_db(&mut self, knee_db: f32) {
-        self.knee_db = knee_db.clamp(0.0, 24.0);
+        self.knee_db = crate::finite_or(knee_db, self.knee_db).clamp(0.0, 24.0);
     }
 
     fn update_coefficients(&mut self) {
@@ -283,6 +283,17 @@ impl AudioEffect for Compressor {
 
     fn params(&self) -> &'static [ParamDesc] {
         PARAMS
+    }
+    fn param_value(&self, param: &str) -> Option<f32> {
+        match param {
+            "threshold_db" => Some(self.threshold_db),
+            "ratio" => Some(self.ratio),
+            "attack_ms" => Some(self.attack_ms),
+            "release_ms" => Some(self.release_ms),
+            "makeup_db" => Some(self.makeup_db),
+            "knee_db" => Some(self.knee_db),
+            _ => None,
+        }
     }
 }
 

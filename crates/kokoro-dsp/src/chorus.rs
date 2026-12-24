@@ -67,10 +67,26 @@ impl Chorus {
     /// Creates a chorus with zero feedback.
     pub fn new(rate_hz: f32, depth_ms: f32, delay_ms: f32, mix: f32) -> Self {
         Self {
-            rate_hz: SmoothedValue::new(rate_hz.clamp(0.05, 10.0), 48_000, SMOOTHING_MS),
-            depth_ms: SmoothedValue::new(depth_ms.clamp(0.0, 20.0), 48_000, SMOOTHING_MS),
-            delay_ms: SmoothedValue::new(delay_ms.clamp(1.0, 50.0), 48_000, SMOOTHING_MS),
-            mix: SmoothedValue::new(mix.clamp(0.0, 1.0), 48_000, SMOOTHING_MS),
+            rate_hz: SmoothedValue::new(
+                crate::finite_or(rate_hz, 0.5).clamp(0.05, 10.0),
+                48_000,
+                SMOOTHING_MS,
+            ),
+            depth_ms: SmoothedValue::new(
+                crate::finite_or(depth_ms, 0.0).clamp(0.0, 20.0),
+                48_000,
+                SMOOTHING_MS,
+            ),
+            delay_ms: SmoothedValue::new(
+                crate::finite_or(delay_ms, 10.0).clamp(1.0, 50.0),
+                48_000,
+                SMOOTHING_MS,
+            ),
+            mix: SmoothedValue::new(
+                crate::finite_or(mix, 0.0).clamp(0.0, 1.0),
+                48_000,
+                SMOOTHING_MS,
+            ),
             feedback: SmoothedValue::new(0.0, 48_000, SMOOTHING_MS),
             sample_rate: 48_000,
             channels: 1,
@@ -83,7 +99,7 @@ impl Chorus {
 
     /// Sets feedback amount in `[0, 0.95]`.
     pub fn with_feedback(mut self, feedback: f32) -> Self {
-        let feedback = feedback.clamp(0.0, 0.95);
+        let feedback = crate::finite_or(feedback, 0.0).clamp(0.0, 0.95);
         self.feedback.set_immediate(feedback);
         self
     }
@@ -242,7 +258,22 @@ impl AudioEffect for Chorus {
     }
 
     fn tail_frames(&self) -> usize {
-        self.max_frames
+        if self.mix.target() == 0.0 {
+            0
+        } else {
+            self.max_frames
+                .saturating_mul(crate::decay_repeats(self.feedback.target()))
+        }
+    }
+    fn param_value(&self, param: &str) -> Option<f32> {
+        match param {
+            "rate_hz" => Some(self.rate_hz.target()),
+            "depth_ms" => Some(self.depth_ms.target()),
+            "delay_ms" => Some(self.delay_ms.target()),
+            "mix" => Some(self.mix.target()),
+            "feedback" => Some(self.feedback.target()),
+            _ => None,
+        }
     }
 }
 

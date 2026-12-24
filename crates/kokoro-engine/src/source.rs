@@ -1,0 +1,299 @@
+//! Allocation-free source sampling shared by all voice playback modes.
+use crate::stream::{StreamFrame, StreamHandle};
+use kokoro_assets::AssetSource;
+use std::sync::atomic::Ordering;
+
+pub(crate) enum ReadResult {
+    Sample { stereo: [f32; 2], ended: bool },
+    Underrun,
+    End,
+}
+
+#[derive(Default)]
+pub(crate) struct SourceReader {
+    cursor: f64,
+    current: Option<StreamFrame>,
+    next: Option<StreamFrame>,
+    fraction: f64,
+    last: bool,
+}
+
+impl SourceReader {
+    /// Copy a contiguous, unit-rate span without per-sample interpolation.
+    /// The scalar reader handles wraps, fractional positions and the final block.
+    pub(crate) fn copy_contiguous(
+        &mut self,
+        source: &AssetSource,
+        output: &mut kokoro_types::AudioBuffer,
+        start: usize,
+        frames: usize,
+        loop_end: u64,
+        gain: f32,
+    ) -> bool {
+        let AssetSource::Decoded(buffer) = source else {
+            return false;
+        };
+        if buffer.channels() != output.channels() || self.cursor.fract() != 0.0 {
+            return false;
+        }
+        let offset = self.cursor as usize;
+        let end = if loop_end == 0 {
+            buffer.frames()
+        } else {
+            loop_end as usize
+        };
+        if offset.saturating_add(frames) >= end {
+            return false;
+        }
+        for channel in 0..buffer.channels() as usize {
+            let src = &buffer.channel(channel)[offset..offset + frames];
+            let dst = &mut output.channel_mut(channel)[start..start + frames];
+            if gain == 1.0 {
+                dst.copy_from_slice(src);
+            } else {
+                for (dst, sample) in dst.iter_mut().zip(src) {
+                    *dst = sample * gain;
+                }
+            }
+        }
+        self.cursor += frames as f64;
+        true
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        source: &AssetSource,
+        stream: Option<&mut StreamHandle>,
+        rate: f64,
+        region: Option<(u64, u64)>,
+    ) -> ReadResult {
+        match source {
+            AssetSource::Decoded(buffer) => {
+                let total = buffer.frames();
+                if total == 0 {
+                    return ReadResult::End;
+                }
+                let looping = region.is_some();
+                let (start, end) = region
+                    .map(|(start, end)| (start as usize, end as usize))
+                    .unwrap_or((0, total));
+                let end = end.min(total).max(1);
+                let start = start.min(end - 1);
+                if self.cursor >= end as f64 {
+                    if !looping {
+                        return ReadResult::End;
+                    }
+                    self.cursor = start as f64
+                        + (self.cursor - start as f64).rem_euclid((end - start) as f64);
+                }
+                let i0 = self.cursor.floor() as usize;
+                let i1 = if i0 + 1 >= end {
+                    if looping { start } else { end - 1 }
+                } else {
+                    i0 + 1
+                };
+                let fraction = (self.cursor - i0 as f64) as f32;
+                let sample = |channel: usize| {
+                    let plane = buffer.channel(channel.min(buffer.channels() as usize - 1));
+                    plane[i0] + (plane[i1] - plane[i0]) * fraction
+                };
+                let stereo = [sample(0), sample(1)];
+                self.cursor += rate;
+                ReadResult::Sample {
+                    stereo,
+                    ended: !looping && self.cursor >= total as f64,
+                }
+            }
+            AssetSource::Streaming(_) => match stream {
+                Some(stream) => self.read_stream(stream, rate),
+                None => ReadResult::End,
+            },
+        }
+    }
+
+    fn read_stream(&mut self, stream: &mut StreamHandle, rate: f64) -> ReadResult {
+        if self.current.is_none() {
+            self.current = pop(stream);
+            if self.current.is_none() {
+                if !stream.finished.load(Ordering::Acquire) {
+                    return ReadResult::Underrun;
+                }
+                self.current = pop(stream);
+                if self.current.is_none() {
+                    return ReadResult::End;
+                }
+            }
+        }
+        while self.fraction >= 1.0 {
+            if self.last {
+                return ReadResult::End;
+            }
+            if !self.fill_next(stream) {
+                return ReadResult::Underrun;
+            }
+            if self.last {
+                return ReadResult::End;
+            }
+            self.current = self.next.take();
+            self.fraction -= 1.0;
+        }
+        if !self.fill_next(stream) {
+            return ReadResult::Underrun;
+        }
+        let current = self.current.expect("current sample initialized");
+        let next = self.next.unwrap_or(current);
+        let fraction = self.fraction as f32;
+        let stereo = [
+            current.left + (next.left - current.left) * fraction,
+            current.right + (next.right - current.right) * fraction,
+        ];
+        self.fraction += rate;
+        // All frames up to EOF have been published before `finished`. Count
+        // the interpolation pair as well as unread frames, so a pitch > 1
+        // that skips the last sample retires the voice in this very block.
+        let ended = self.fraction >= 1.0
+            && stream.finished.load(Ordering::Acquire)
+            && self.fraction
+                >= (1 + usize::from(self.next.is_some()) + stream.consumer.slots()) as f64;
+        ReadResult::Sample { stereo, ended }
+    }
+
+    fn fill_next(&mut self, stream: &mut StreamHandle) -> bool {
+        if self.next.is_some() || self.last {
+            return true;
+        }
+        self.next = pop(stream);
+        if self.next.is_some() {
+            return true;
+        }
+        if stream.finished.load(Ordering::Acquire) {
+            // Recheck after acquiring EOF: the final push may have raced the first pop.
+            self.next = pop(stream);
+            self.last = self.next.is_none();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn pop(stream: &mut StreamHandle) -> Option<StreamFrame> {
+    stream.consumer.pop().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kokoro_assets::StreamingSource;
+    use kokoro_decoder::StreamSource;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    fn source() -> AssetSource {
+        AssetSource::Streaming(Arc::new(StreamingSource {
+            source: StreamSource::Bytes {
+                data: Arc::from([]),
+                extension: None,
+            },
+            target_sample_rate: 48_000,
+        }))
+    }
+
+    #[test]
+    fn streamed_and_decoded_rates_match_through_eof() {
+        for rate in [0.5, 1.0, 2.0, 3.0] {
+            let decoded = AssetSource::Decoded(Arc::new(kokoro_types::AudioBuffer::from_planar(
+                1,
+                4,
+                vec![0.0, 1.0, 2.0, 3.0],
+            )));
+            let streamed = source();
+            let (mut producer, consumer) = rtrb::RingBuffer::new(8);
+            for value in [0.0, 1.0, 2.0, 3.0] {
+                producer
+                    .push(StreamFrame {
+                        left: value,
+                        right: value,
+                    })
+                    .unwrap();
+            }
+            let mut handle = StreamHandle {
+                id: 1,
+                consumer,
+                finished: Arc::new(AtomicBool::new(true)),
+                failed: Arc::new(AtomicBool::new(false)),
+            };
+            let mut a = SourceReader::default();
+            let mut b = SourceReader::default();
+            for _ in 0..10 {
+                match (
+                    a.read(&decoded, None, rate, None),
+                    b.read(&streamed, Some(&mut handle), rate, None),
+                ) {
+                    (
+                        ReadResult::Sample {
+                            stereo: a,
+                            ended: a_end,
+                        },
+                        ReadResult::Sample {
+                            stereo: b,
+                            ended: b_end,
+                        },
+                    ) => assert_eq!((a, a_end), (b, b_end)),
+                    (ReadResult::End, ReadResult::End) => break,
+                    _ => panic!("source duration mismatch at rate {rate}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn underrun_preserves_pending_source_advance() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(16);
+        let mut handle = StreamHandle {
+            id: 1,
+            consumer,
+            finished: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut reader = SourceReader::default();
+        let source = source();
+        for value in [0.0, 1.0] {
+            producer
+                .push(StreamFrame {
+                    left: value,
+                    right: value,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            reader.read(&source, Some(&mut handle), 3.0, None),
+            ReadResult::Sample {
+                stereo: [0.0, 0.0],
+                ..
+            }
+        ));
+        assert!(matches!(
+            reader.read(&source, Some(&mut handle), 3.0, None),
+            ReadResult::Underrun
+        ));
+        for value in [2.0, 3.0, 4.0, 5.0] {
+            producer
+                .push(StreamFrame {
+                    left: value,
+                    right: value,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            reader.read(&source, Some(&mut handle), 3.0, None),
+            ReadResult::Sample {
+                stereo: [3.0, 3.0],
+                ..
+            }
+        ));
+    }
+}

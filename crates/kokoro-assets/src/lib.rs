@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use kokoro_decoder::{
     DecodeError, StreamDecoder, StreamSource, decode_bytes, decode_file, resample_linear,
@@ -27,6 +27,9 @@ pub enum AssetError {
     /// The engine configuration has an invalid sample rate.
     #[error("invalid target sample rate: {0}")]
     InvalidSampleRate(u32),
+    /// The cache entry was loaded using another mode.
+    #[error("asset is already cached with a different load mode: {0}")]
+    LoadModeMismatch(String),
     /// Loading this asset would exceed the configured memory budget.
     #[error(
         "memory budget exceeded: used {used_bytes} + requested {requested_bytes} > budget {budget_bytes} bytes"
@@ -140,7 +143,7 @@ pub struct AssetManager {
     by_name: HashMap<String, AssetId>,
     by_path: HashMap<PathBuf, AssetId>,
     memory_budget: Option<usize>,
-    memory_usage_bytes: usize,
+    retired: Vec<Weak<AudioAsset>>,
 }
 
 impl AssetManager {
@@ -153,11 +156,12 @@ impl AssetManager {
             by_name: HashMap::new(),
             by_path: HashMap::new(),
             memory_budget: None,
-            memory_usage_bytes: 0,
+            retired: Vec::new(),
         }
     }
 
-    /// Sets a memory budget in bytes for registered assets (`None` = unlimited).
+    /// Sets a payload budget for registered and still-referenced unloaded assets.
+    /// `None` means unlimited. Decoder temporaries and external PCM clones are excluded.
     ///
     /// The budget counts decoded PCM buffers and encoded Streaming byte sources.
     /// Existing assets are not evicted; new loads that would exceed the budget
@@ -173,15 +177,24 @@ impl AssetManager {
 
     /// Returns the current memory usage in bytes counted against the budget.
     pub fn memory_usage_bytes(&self) -> usize {
-        self.memory_usage_bytes
+        self.assets
+            .values()
+            .map(|asset| asset_bytes(asset))
+            .chain(
+                self.retired
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .map(|asset| asset_bytes(&asset)),
+            )
+            .fold(0usize, usize::saturating_add)
     }
 
     fn check_budget(&self, requested_bytes: usize) -> Result<(), AssetError> {
         if let Some(budget) = self.memory_budget
-            && self.memory_usage_bytes.saturating_add(requested_bytes) > budget
+            && self.memory_usage_bytes().saturating_add(requested_bytes) > budget
         {
             return Err(AssetError::MemoryBudgetExceeded {
-                used_bytes: self.memory_usage_bytes,
+                used_bytes: self.memory_usage_bytes(),
                 requested_bytes,
                 budget_bytes: budget,
             });
@@ -240,7 +253,7 @@ impl AssetManager {
         let path = path.as_ref();
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(&id) = self.by_path.get(&key) {
-            return Ok(id);
+            return self.cached(id, LoadMode::DecompressOnLoad);
         }
         let decoded = decode_file(path)?;
         let name = path
@@ -261,7 +274,7 @@ impl AssetManager {
         let path = path.as_ref();
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(&id) = self.by_path.get(&key) {
-            return Ok(id);
+            return self.cached(id, LoadMode::Streaming);
         }
         let name = path
             .file_stem()
@@ -281,7 +294,7 @@ impl AssetManager {
         extension: Option<&str>,
     ) -> Result<AssetId, AssetError> {
         if let Some(&id) = self.by_name.get(key) {
-            return Ok(id);
+            return self.cached(id, LoadMode::Streaming);
         }
         let data: Arc<[u8]> = Arc::from(bytes);
         let source = StreamSource::Bytes {
@@ -303,7 +316,7 @@ impl AssetManager {
         extension: Option<&str>,
     ) -> Result<AssetId, AssetError> {
         if let Some(&id) = self.by_name.get(key) {
-            return Ok(id);
+            return self.cached(id, LoadMode::DecompressOnLoad);
         }
         let decoded = decode_bytes(bytes, extension)?;
         let id = self.insert_decoded(Some(key.to_string()), decoded.buffer, decoded.sample_rate)?;
@@ -324,7 +337,7 @@ impl AssetManager {
         let path = path.as_ref();
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(&id) = self.by_path.get(&key) {
-            return Ok(id);
+            return self.cached(id, LoadMode::DecompressOnLoad);
         }
         let name = path
             .file_stem()
@@ -388,7 +401,7 @@ impl AssetManager {
             metadata,
             source: AssetSource::Decoded(Arc::new(buffer)),
         });
-        self.memory_usage_bytes = self.memory_usage_bytes.saturating_add(bytes);
+        self.retired.retain(|asset| asset.strong_count() > 0);
         self.assets.insert(id, asset);
         Ok(id)
     }
@@ -433,7 +446,7 @@ impl AssetManager {
                 target_sample_rate: self.target_sample_rate,
             })),
         });
-        self.memory_usage_bytes = self.memory_usage_bytes.saturating_add(bytes);
+        self.retired.retain(|asset| asset.strong_count() > 0);
         self.assets.insert(id, asset);
         Ok(id)
     }
@@ -454,15 +467,10 @@ impl AssetManager {
     /// own `Arc` clone, so playback stays valid until they finish.
     pub fn unload(&mut self, id: AssetId) -> Option<Arc<AudioAsset>> {
         let asset = self.assets.remove(&id)?;
-        let bytes = match &asset.source {
-            AssetSource::Decoded(buffer) => buffer.len() * std::mem::size_of::<f32>(),
-            AssetSource::Streaming(source) => match &source.source {
-                StreamSource::File(_) => 0,
-                StreamSource::Bytes { data, .. } => data.len(),
-            },
-        };
-        self.memory_usage_bytes = self.memory_usage_bytes.saturating_sub(bytes);
-        if let Some(name) = &asset.name {
+        self.retired.push(Arc::downgrade(&asset));
+        if let Some(name) = &asset.name
+            && self.by_name.get(name.as_ref()) == Some(&id)
+        {
             self.by_name.remove(name.as_ref());
         }
         self.by_path.retain(|_, value| *value != id);
@@ -471,10 +479,54 @@ impl AssetManager {
 
     /// Removes all assets.
     pub fn clear(&mut self) {
+        self.retired
+            .extend(self.assets.values().map(Arc::downgrade));
         self.assets.clear();
         self.by_name.clear();
         self.by_path.clear();
-        self.memory_usage_bytes = 0;
+        self.retired.retain(|asset| asset.strong_count() > 0);
+    }
+
+    fn cached(&self, id: AssetId, mode: LoadMode) -> Result<AssetId, AssetError> {
+        let asset = &self.assets[&id];
+        if asset.is_streaming() == (mode == LoadMode::Streaming) {
+            Ok(id)
+        } else {
+            Err(AssetError::LoadModeMismatch(
+                asset.name.as_deref().unwrap_or("").to_string(),
+            ))
+        }
+    }
+
+    /// Registers PCM already converted to the target rate, preserving source metadata.
+    pub fn insert_resampled(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        buffer: AudioBuffer,
+        original_rate: u32,
+    ) -> Result<AssetId, AssetError> {
+        let id = if let Some(path) = path {
+            self.insert_decoded_file(path, buffer, self.target_sample_rate)?
+        } else if let Some(id) = self.by_name.get(&name).copied() {
+            return self.cached(id, LoadMode::DecompressOnLoad);
+        } else {
+            self.insert_buffer(Some(name), buffer, self.target_sample_rate)?
+        };
+        if let Some(asset) = self.assets.get_mut(&id).and_then(Arc::get_mut) {
+            asset.metadata.original_sample_rate = original_rate;
+        }
+        Ok(id)
+    }
+}
+
+fn asset_bytes(asset: &AudioAsset) -> usize {
+    match &asset.source {
+        AssetSource::Decoded(buffer) => buffer.len() * std::mem::size_of::<f32>(),
+        AssetSource::Streaming(source) => match &source.source {
+            StreamSource::File(_) => 0,
+            StreamSource::Bytes { data, .. } => data.len(),
+        },
     }
 }
 
@@ -567,5 +619,40 @@ mod tests {
         assert!(manager.unload(id).is_some());
         assert!(manager.get(id).is_none());
         assert!(manager.get_by_name("tone").is_none());
+    }
+
+    #[test]
+    fn unloading_a_shadowed_name_preserves_the_new_mapping_and_live_budget() {
+        let mut manager = AssetManager::new(48_000);
+        let old = manager
+            .insert_buffer(Some("same".into()), make_sine(100, 48_000), 48_000)
+            .unwrap();
+        let pinned = manager.get(old).unwrap();
+        let new = manager
+            .insert_buffer(Some("same".into()), make_sine(100, 48_000), 48_000)
+            .unwrap();
+        manager.unload(old);
+        assert_eq!(manager.get_by_name("same"), Some(new));
+        assert_eq!(manager.memory_usage_bytes(), 800);
+        drop(pinned);
+        assert_eq!(manager.memory_usage_bytes(), 400);
+    }
+
+    #[test]
+    fn requesting_another_load_mode_is_an_explicit_error() {
+        let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+        let mut manager = AssetManager::new(48_000);
+        manager.load_bytes("same", bytes, Some("wav")).unwrap();
+        assert!(matches!(
+            manager.load_bytes_streaming("same", bytes, Some("wav")),
+            Err(AssetError::LoadModeMismatch(_))
+        ));
+        manager
+            .load_bytes_streaming("other", bytes, Some("wav"))
+            .unwrap();
+        assert!(matches!(
+            manager.load_bytes("other", bytes, Some("wav")),
+            Err(AssetError::LoadModeMismatch(_))
+        ));
     }
 }

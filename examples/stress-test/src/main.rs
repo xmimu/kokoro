@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::hint::black_box;
+#[cfg(not(windows))]
 use std::process::Command;
 use std::time::Instant;
 
@@ -307,7 +308,8 @@ fn print_environment(options: &Options) -> Result<(), String> {
 }
 
 fn cpu_name() -> Option<String> {
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         let output = Command::new("sysctl")
             .args(["-n", "machdep.cpu.brand_string"])
             .output()
@@ -532,6 +534,8 @@ struct TimingStats {
     total_ns: u64,
     min_ns: u64,
     max_ns: u64,
+    deadline_ns: u64,
+    deadline_misses: u64,
 }
 
 impl TimingStats {
@@ -546,10 +550,15 @@ impl TimingStats {
             total_ns: 0,
             min_ns: u64::MAX,
             max_ns: 0,
+            deadline_ns: u64::MAX,
+            deadline_misses: 0,
         }
     }
 
     fn record(&mut self, ns: u64) {
+        if ns > self.deadline_ns {
+            self.deadline_misses += 1;
+        }
         self.count += 1;
         self.total_ns += ns;
         self.min_ns = self.min_ns.min(ns);
@@ -671,6 +680,21 @@ impl MemoryTracker {
     }
 }
 
+#[cfg(windows)]
+fn current_rss_kb() -> Option<u64> {
+    use windows::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of_val(&counters) as u32;
+    // SAFETY: this pseudo-handle is valid for this process and needs no close.
+    // The writable structure has exactly the byte size supplied to Windows.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) }.ok()?;
+    Some(counters.WorkingSetSize as u64 / 1024)
+}
+
+#[cfg(not(windows))]
 fn current_rss_kb() -> Option<u64> {
     let pid = std::process::id().to_string();
     let output = Command::new("ps")
@@ -795,6 +819,7 @@ fn run_steady(
         memory.start();
     }
     let mut timing = TimingStats::new(collect_samples, blocks);
+    timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
     let mut command_errors = 0usize;
 
@@ -819,6 +844,7 @@ fn run_steady(
 
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let mut checks = Checks::new();
+    check_runtime_budget(&mut checks, &timing, &memory, sample_memory);
     checks.check(
         command_errors == 0,
         format!("feature command errors = {command_errors}"),
@@ -954,6 +980,7 @@ fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let mut memory = MemoryTracker::new();
     memory.start();
     let mut timing = TimingStats::new(true, blocks);
+    timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
     let mut pending: VecDeque<Vec<VoiceHandle>> = VecDeque::with_capacity(lifetime + 1);
     let mut expected_plays = 0u64;
     let mut command_errors = 0usize;
@@ -1002,6 +1029,7 @@ fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let expected_active = options.churn_per_block * blocks.min(lifetime);
     let mut checks = Checks::new();
+    check_runtime_budget(&mut checks, &timing, &memory, true);
     checks.check(
         command_errors == 0,
         format!("command errors during churn = {command_errors}"),
@@ -1150,6 +1178,7 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
     let mut memory = MemoryTracker::new();
     memory.start();
     let mut timing = TimingStats::new(false, 0);
+    timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
     let mut expected_plays = options.voices as u64;
     let mut replacements = 0u64;
     let mut command_errors = 0usize;
@@ -1193,6 +1222,7 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
 
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let mut checks = Checks::new();
+    check_runtime_budget(&mut checks, &timing, &memory, true);
     checks.check(
         command_errors == 0,
         format!("command errors during long run = {command_errors}"),
@@ -1334,6 +1364,10 @@ fn drain_voices(
 }
 
 fn print_timing(label: &str, timing: &mut TimingStats, audio_seconds: f64, budget_us: f64) {
+    println!(
+        "Deadline misses: {}/{} (PASS allows at most 1% host scheduling outliers)",
+        timing.deadline_misses, timing.count
+    );
     let render_seconds = timing.render_seconds();
     let rtf = if render_seconds > 0.0 {
         audio_seconds / render_seconds
@@ -1372,6 +1406,27 @@ fn print_timing(label: &str, timing: &mut TimingStats, audio_seconds: f64, budge
         "  budget: {:.1} us/block, average audio-thread load {:.1}% of one core",
         budget_us, load
     );
+}
+
+fn check_runtime_budget(
+    checks: &mut Checks,
+    timing: &TimingStats,
+    memory: &MemoryTracker,
+    require_memory: bool,
+) {
+    checks.check(
+        timing.deadline_misses.saturating_mul(100) <= timing.count,
+        format!(
+            "deadline misses {}/{} exceed 1%",
+            timing.deadline_misses, timing.count
+        ),
+    );
+    if require_memory {
+        checks.check(
+            memory.growth_kb().is_some(),
+            "RSS measurement unavailable; memory validation was not performed",
+        );
+    }
 }
 
 fn print_common_checks(summary: &RunSummary, options: &Options) {

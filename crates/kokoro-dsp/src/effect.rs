@@ -47,6 +47,7 @@ pub trait AudioEffect: Send {
     fn reset(&mut self);
 
     /// Sets a parameter by name. Returns `true` when the parameter exists.
+    /// Called on the audio thread: must not allocate, block, perform I/O or log.
     fn set_param(&mut self, _param: &str, _value: f32) -> bool {
         false
     }
@@ -54,6 +55,11 @@ pub trait AudioEffect: Send {
     /// Describes the parameters exposed by this effect.
     fn params(&self) -> &'static [ParamDesc] {
         &[]
+    }
+
+    /// Returns the configured parameter value for control-side snapshot capture.
+    fn param_value(&self, _param: &str) -> Option<f32> {
+        None
     }
 
     /// Number of frames of tail produced after input stops.
@@ -142,13 +148,19 @@ impl EffectChain {
 
     /// Sets a parameter on the first effect whose name matches `effect_name`.
     pub fn set_effect_param(&mut self, effect_name: &str, param: &str, value: f32) -> bool {
-        let mut changed = false;
         for effect in &mut self.effects {
             if effect.name() == effect_name {
-                changed |= effect.set_param(param, value);
+                return effect.set_param(param, value);
             }
         }
-        changed
+        false
+    }
+
+    /// Sets a parameter on one effect instance by its insertion index.
+    pub fn set_param_at(&mut self, index: usize, param: &str, value: f32) -> bool {
+        self.effects
+            .get_mut(index)
+            .is_some_and(|effect| effect.set_param(param, value))
     }
 
     /// Iterates over the effects.
@@ -165,7 +177,9 @@ impl EffectChain {
 
     /// Total tail frames of all effects.
     pub fn tail_frames(&self) -> usize {
-        self.effects.iter().map(|e| e.tail_frames()).sum()
+        self.effects
+            .iter()
+            .fold(0usize, |total, e| total.saturating_add(e.tail_frames()))
     }
 
     /// Total latency frames of all effects.

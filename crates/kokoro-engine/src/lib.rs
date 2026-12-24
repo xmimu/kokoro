@@ -21,11 +21,13 @@ mod config;
 mod control;
 mod error;
 mod event;
+mod loader;
 mod parameters;
 mod renderer;
 mod rng;
 mod shared;
 mod snapshot;
+mod source;
 mod stream;
 mod voice;
 
@@ -39,15 +41,12 @@ pub use event::{
 };
 pub use kokoro_assets::LoadMode;
 pub use renderer::EngineRenderer;
-pub use shared::EngineStats;
+pub use shared::{EngineStats, VoiceEvent, VoiceEventKind, VoiceRejectReason};
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 
 use std::sync::Arc;
 
-use crossbeam_queue::ArrayQueue;
-
-use crate::command::AudioCommand;
-use crate::renderer::Garbage;
+use rtrb::RingBuffer;
 
 /// Creates a connected control/renderer pair.
 ///
@@ -56,19 +55,14 @@ use crate::renderer::Garbage;
 /// can be cloned and shared on the control side.
 pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRenderer), EngineError> {
     config.validate()?;
-    let max_commands = config.max_commands.max(1);
-    let commands = Arc::new(ArrayQueue::<AudioCommand>::new(max_commands));
-    let garbage = Arc::new(ArrayQueue::<Garbage>::new(
-        config.max_voices + max_commands + 16,
-    ));
-    let shared = Arc::new(shared::EngineShared::default());
-
-    let renderer = EngineRenderer::new(
-        config.clone(),
-        commands.clone(),
-        shared.clone(),
-        garbage.clone(),
-    );
-    let control = EngineControl::new(config, commands, shared, garbage);
+    let capacity = config.max_commands + config.max_voices + 16;
+    let (send, commands) = RingBuffer::new(config.max_commands);
+    // Keep room for all effects + event + stream of each active voice, twice:
+    // StopAll may retire a full pool, then rendering may finish the next pool.
+    let (garbage, collect) = RingBuffer::new(config.garbage_capacity());
+    let (events, receive) = RingBuffer::new(capacity);
+    let shared = Arc::new(shared::EngineShared::new());
+    let renderer = EngineRenderer::new(config.clone(), commands, shared.clone(), garbage, events);
+    let control = EngineControl::new(config, send, shared, collect, receive);
     Ok((control, renderer))
 }

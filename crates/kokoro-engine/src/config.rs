@@ -27,11 +27,15 @@ pub struct EngineConfig {
     pub max_switches: usize,
     /// Maximum number of global state groups.
     pub max_states: usize,
-    /// Maximum number of per-event runtime state slots (sequential/shuffle/cooldown).
+    /// Maximum number of registered stateful events (sequential/shuffle/cooldown).
     pub max_event_states: usize,
 }
 
 impl EngineConfig {
+    pub(crate) fn garbage_capacity(&self) -> usize {
+        // Arithmetic checked during validate().
+        2 * (self.max_voices * (self.max_effects_per_voice + 2)) + self.max_commands + 32
+    }
     /// Creates a configuration with sensible defaults for `audio`.
     ///
     /// Defaults: 128 voices, 64 buses, 8 effects and 4 sends per bus, 4 effects per voice, 1024 queued
@@ -71,6 +75,16 @@ impl EngineConfig {
                 "max_commands must be greater than zero",
             ));
         }
+        self.max_voices
+            .checked_mul(
+                self.max_effects_per_voice
+                    .checked_add(2)
+                    .ok_or(EngineError::InvalidConfig("capacity overflow"))?,
+            )
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_add(self.max_commands))
+            .and_then(|n| n.checked_add(32))
+            .ok_or(EngineError::InvalidConfig("capacity overflow"))?;
         Ok(())
     }
 

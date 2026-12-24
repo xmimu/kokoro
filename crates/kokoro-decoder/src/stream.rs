@@ -67,7 +67,8 @@ pub struct StreamDecoder {
     target_rate: u32,
     pending: Vec<Vec<f32>>,
     scratch: Vec<Vec<f32>>,
-    source_pos: f64,
+    source_offset: u64,
+    output_frames: u64,
     eof: bool,
     total_frames: Option<u64>,
 }
@@ -146,7 +147,8 @@ impl StreamDecoder {
             target_rate: target_sample_rate,
             pending,
             scratch: Vec::new(),
-            source_pos: 0.0,
+            source_offset: 0,
+            output_frames: 0,
             eof: false,
             total_frames,
         })
@@ -174,9 +176,8 @@ impl StreamDecoder {
 
     /// Estimated frame count at the target sample rate (rounded), if known.
     pub fn estimated_target_frames(&self) -> Option<u64> {
-        self.total_frames.map(|frames| {
-            (frames as u128 * self.target_rate as u128 / self.source_rate as u128) as u64
-        })
+        self.total_frames
+            .map(|frames| crate::target_frames(frames, self.source_rate, self.target_rate))
     }
 
     /// Reads up to `max_frames` frames at the target sample rate.
@@ -190,41 +191,27 @@ impl StreamDecoder {
         let step = self.source_rate as f64 / self.target_rate as f64;
 
         loop {
-            while out_frames < max_frames {
-                let len = self.pending[0].len();
-                if len == 0 {
+            let len = self.pending[0].len();
+            // Do not emit an extra fractional frame even when a downsampled
+            // chunk ends exactly at the packet boundary before EOF is known.
+            let available = crate::target_frames(
+                self.source_offset + len as u64,
+                self.source_rate,
+                self.target_rate,
+            );
+            while out_frames < max_frames && self.output_frames < available {
+                let pos = self.output_frames as f64 * step - self.source_offset as f64;
+                let i0 = pos.floor() as usize;
+                if i0 >= len || (!self.eof && i0 + 1 == len) {
                     break;
                 }
-                if self.source_pos + 1.0 < len as f64 {
-                    let i0 = self.source_pos.floor() as usize;
-                    let frac = (self.source_pos - i0 as f64) as f32;
-                    for (channel, out_plane) in out.iter_mut().enumerate().take(channels) {
-                        let plane = &self.pending[channel];
-                        let x0 = plane[i0];
-                        let x1 = plane[i0 + 1];
-                        out_plane[out_frames] = x0 + (x1 - x0) * frac;
-                    }
-                    out_frames += 1;
-                    self.source_pos += step;
-                } else if self.eof {
-                    if self.source_pos < len as f64 {
-                        let i0 = self.source_pos.floor() as usize;
-                        let i1 = (i0 + 1).min(len - 1);
-                        let frac = (self.source_pos - i0 as f64) as f32;
-                        for (channel, out_plane) in out.iter_mut().enumerate().take(channels) {
-                            let plane = &self.pending[channel];
-                            let x0 = plane[i0];
-                            let x1 = plane[i1];
-                            out_plane[out_frames] = x0 + (x1 - x0) * frac;
-                        }
-                        out_frames += 1;
-                        self.source_pos += step;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
+                let i1 = (i0 + 1).min(len - 1);
+                let frac = (pos - i0 as f64) as f32;
+                for (plane, out_plane) in self.pending.iter().zip(&mut out) {
+                    out_plane[out_frames] = plane[i0] + (plane[i1] - plane[i0]) * frac;
                 }
+                out_frames += 1;
+                self.output_frames += 1;
             }
 
             if out_frames == max_frames {
@@ -236,7 +223,6 @@ impl StreamDecoder {
                     return Ok(None);
                 }
                 self.pending.iter_mut().for_each(|plane| plane.clear());
-                self.source_pos = 0.0;
                 return Ok(Some(self.finish_chunk(channels, out_frames, out)));
             }
             if !self.decode_more()? {
@@ -265,19 +251,14 @@ impl StreamDecoder {
 
     fn trim_pending(&mut self) {
         let len = self.pending[0].len();
-        if self.eof && self.source_pos >= len as f64 {
-            for plane in &mut self.pending {
-                plane.clear();
-            }
-            self.source_pos = 0.0;
-            return;
-        }
-        let drop = (self.source_pos.floor() as usize).min(len);
+        let step = self.source_rate as f64 / self.target_rate as f64;
+        let next = (self.output_frames as f64 * step).floor() as u64;
+        let drop = next.saturating_sub(self.source_offset).min(len as u64) as usize;
         if drop > 0 {
             for plane in &mut self.pending {
                 plane.drain(..drop);
             }
-            self.source_pos -= drop as f64;
+            self.source_offset += drop as u64;
         }
     }
 

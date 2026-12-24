@@ -477,20 +477,21 @@ fn renderer_splits_large_callbacks_deterministically() {
         register_event(control, event);
         control.play_event("SFX.Tone").unwrap();
     }
-    let _ = render(&mut renderer_a, 2_000);
-    let mut block = AudioBuffer::new(2, 128);
+    let output_a = render(&mut renderer_a, 2_000);
+    let mut output_b = Vec::new();
     let mut total = 0;
     while total < 2_000 {
         let frames = (2_000 - total).min(128);
-        renderer_b.render_block(frames);
+        let block = render(&mut renderer_b, frames);
+        output_b.extend_from_slice(block.channel(0));
         total += frames;
-        let _ = &mut block;
     }
     assert_eq!(renderer_a.audio_config(), renderer_b.audio_config());
     // Both renderers advanced by the same number of frames; the voice output
     // is deterministic because event randomization is seeded identically.
     assert_eq!(control_a.sample_position(), 2_000);
     assert_eq!(control_b.sample_position(), 2_000);
+    assert_eq!(output_a.channel(0), output_b.as_slice());
 }
 
 #[test]
@@ -526,10 +527,12 @@ fn runtime_bus_effect_param_updates_output() {
         out.sample(0, 32)
     );
 
-    // Unknown effect/parameter names are ignored without stopping the audio.
-    control
-        .set_bus_effect_param(BusId::MASTER, "missing-effect", "gain", 0.0)
-        .unwrap();
+    // Unknown effects are reported before submission and leave audio unchanged.
+    assert!(
+        control
+            .set_bus_effect_param(BusId::MASTER, "missing-effect", "gain", 0.0)
+            .is_err()
+    );
     let _ = render(&mut renderer, 64);
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.25).abs() < 0.01);
@@ -538,6 +541,9 @@ fn runtime_bus_effect_param_updates_output() {
 #[test]
 fn runtime_effect_param_input_validation() {
     let (control, _renderer) = create_engine(config(4)).unwrap();
+    control
+        .add_bus_effect(BusId::MASTER, Box::new(kokoro_dsp::Gain::new(1.0)))
+        .unwrap();
     assert!(matches!(
         control.set_bus_effect_param(BusId(99), "gain", "gain", 0.5),
         Err(EngineError::BusNotFound(_))

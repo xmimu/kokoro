@@ -5,7 +5,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-92%20passing-brightgreen)](#测试)
+[![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 [![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
 
 ---
@@ -42,7 +42,7 @@
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
 | 离线渲染 + WAV 导出 | 已完成 |
-| 压力测试与性能基线（48 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
+| 压力测试与性能基线（36 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
 | C ABI（FFI） | 已完成 |
 | Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
 | Godot Editor 插件 / Authoring Tool | 未开始（0.5 规划） |
@@ -62,10 +62,10 @@
                     │  assets / events    │  — 加载、解码、注册 Event、分配 Handle
                     │  buses / emitters   │  — 发送命令、读取统计
                     └──────────┬──────────┘
-                               │  lock-free bounded command queue (crossbeam ArrayQueue)
+                               │  bounded SPSC command ring (rtrb)
                     ┌──────────▼──────────┐
                     │   EngineRenderer    │  Audio Thread（独占所有权）
-                    │  VoicePool / Event  │  — 消费命令、选 Clip、并发/抢占
+                    │  VoicePool / Event  │  — 消费命令、校验音源、并发/抢占
                     │  Mixer / DSP / 3D   │  — 混音、效果链、空间化
                     └──────────┬──────────┘
                                │  planar f32 PCM
@@ -135,7 +135,7 @@ kokoro-types
 cargo test --workspace
 ```
 
-当前共 **92 个测试**（单元 + 集成 + 文档测试 + 压测工具单元测试），全部通过。
+测试包含单元、集成、文档、实时分配检测与 PCM 回归用例。具体运行结果以 CI 为准；运行时契约与回归范围见 [稳定性说明](docs/STABILITY.md)。
 
 ### 2. 离线渲染（不需要声卡）
 
@@ -161,7 +161,7 @@ cargo run -p standalone-player
 ### 4. 压力测试与性能基准
 
 ```bash
-# 48 组 Voice x Block x 采样率矩阵（Markdown 表格）
+# 36 组 Voice x Block x 采样率矩阵（Markdown 表格）
 cargo run --release -p stress-test -- --mode matrix --markdown
 
 # 60 秒音频的高频 Play/Stop（18 万次 Voice 生命周期）
@@ -241,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | **Clip** | Event 内的可播放资源（`Arc<AudioAsset>` + 权重/音量/音高）。 |
 | **Voice** | 一次实际发声。通过 `VoiceHandle(u64)` 单调 ID 引用，永不重用。0.1 中一个 Event 实例对应一个 Voice。 |
 | **Bus** | 混音路由节点。0.1 使用树形结构（Master → Music / SFX / ...），支持平滑音量、Mute、Solo 和效果器链。 |
-| **Effect** | 实现 `AudioEffect` 的 DSP 单元。`prepare` 在控制线程分配资源，`process` 在音频线程零分配运行。 |
+| **Effect** | 实现 `AudioEffect` 的 DSP 单元。`prepare` 在控制线程分配资源，`process` 在音频线程零分配运行；同类实例可按插入索引独立控制。 |
 | **Emitter / Listener** | 空间音频的位置来源。Voice 可绑定 `EmitterId`，监听器由 `set_listener` 更新。 |
 
 ---
@@ -250,8 +250,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 线程 | 拥有/执行 |
 | --- | --- |
-| **Control Thread**（游戏主线程） | 加载/解码资源、注册 Event、创建 Bus、分配 Handle、发送命令、读取 Stats、回收垃圾。 |
-| **Audio Thread**（Godot `_mix` 或 CPAL 回调） | 独占 `EngineRenderer`：消费命令、选 Clip、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
+| **Control Thread**（游戏主线程） | 加载/解码资源、注册 Event、选 Clip、创建 Bus、分配 Handle、发送命令、读取 Stats、回收垃圾。 |
+| **Audio Thread**（Godot `_mix` 或 CPAL 回调） | 独占 `EngineRenderer`：消费命令、校验音源、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
 | **Background（0.2）** | Streaming 后台解码与预读；每个活跃 Streaming Voice 一个解码线程（`kokoro-stream-*`），音频线程通过无锁环形缓冲消费。 |
 
 音频线程规则（已通过代码结构约束）：
@@ -260,7 +260,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 不分配/释放堆内存（所有 Voice、Bus、Scratch Buffer、Cmd/Garbage 队列在引擎创建时预分配）
 - 不做文件 I/O、日志、格式转换等阻塞操作
 - `Arc` 只做原子引用计数增减；Voice 结束的 `Arc<EventDefinition>` 与失败命令中的 `Box<dyn AudioEffect>` 通过 **garbage 队列** 回收到 Control Thread 释放
-- 命令通过有界无锁 `crossbeam_queue::ArrayQueue` 传递，队列满时由控制侧返回 `EngineError::CommandQueueFull`
+- 命令、垃圾和通知分别使用 `rtrb` SPSC 环形队列。多控制线程只在控制端串行访问，音频端无需等待。命令队列满时返回 `EngineError::CommandQueueFull`。
+- 每 Block 命令消费有上限；垃圾回收积压时暂停消费命令，保持音频渲染且不扩容。播放/效果器执行结果可通过 `poll_voice_event()` 读取。
 
 更多细节与不变量见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/TESTING.md](docs/TESTING.md)。
 
@@ -273,9 +274,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源/Godot 适配层详解 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 从 0.1 到 1.0 的路线图、版本范围与验收标准 |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度快照、8 周计划对照、测试证据、已知限制与下一步 |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 压力测试与性能基线：环境、48 组矩阵、churn、长时运行与结论 |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 压力测试与性能基线：环境、36 组矩阵、churn、长时运行与结论 |
 | [docs/API.md](docs/API.md) | Rust API 指南、C ABI 参考、Godot GDScript API |
 | [docs/TESTING.md](docs/TESTING.md) | 测试策略、离线渲染验证、实时安全检查清单、手动验收步骤 |
+| [docs/STABILITY.md](docs/STABILITY.md) | 并发、容量背压、播放生命周期、原子快照、异步加载预算与回归契约 |
 | [docs/GODOT.md](docs/GODOT.md) | Godot 4.5+ 集成指南、资源属性、Demo 说明、故障排查 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
 

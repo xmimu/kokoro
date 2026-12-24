@@ -110,7 +110,7 @@ impl SendSlot {
 struct BusSlot {
     active: bool,
     id: BusId,
-    name: Arc<str>,
+    name: Option<Arc<str>>,
     parent: Option<BusId>,
     volume: SmoothedValue,
     muted: bool,
@@ -130,7 +130,7 @@ impl BusSlot {
         Self {
             active: false,
             id: BusId(u32::MAX),
-            name: Arc::from(""),
+            name: None,
             parent: None,
             volume: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
             muted: false,
@@ -165,7 +165,7 @@ impl Mixer {
         if let Some(master) = buses.first_mut() {
             master.active = true;
             master.id = BusId::MASTER;
-            master.name = Arc::from("Master");
+            master.name = Some(Arc::from("Master"));
             master.parent = None;
             master.audible = true;
         }
@@ -234,7 +234,7 @@ impl Mixer {
         let slot = &mut self.buses[index];
         slot.active = true;
         slot.id = id;
-        slot.name = name;
+        slot.name = Some(name);
         slot.parent = parent;
         slot.muted = false;
         slot.solo = false;
@@ -350,6 +350,30 @@ impl Mixer {
             .unwrap_or(0)
     }
 
+    /// Removes a send route, making its fixed slot available for reuse.
+    pub fn remove_bus_send(&mut self, bus: BusId, target: BusId) {
+        if let Some(index) = self.find_index(bus) {
+            for send in &mut self.buses[index].sends {
+                if send.active && send.target == target {
+                    send.active = false;
+                    send.gain.set_immediate(0.0);
+                }
+            }
+        }
+    }
+
+    /// Releases sends absent from an atomically applied routing snapshot.
+    pub fn retain_sends(&mut self, keep: impl Fn(BusId, BusId) -> bool) {
+        for bus in &mut self.buses {
+            for send in &mut bus.sends {
+                if send.active && !keep(bus.id, send.target) {
+                    send.active = false;
+                    send.gain.set_immediate(0.0);
+                }
+            }
+        }
+    }
+
     /// Adds an already-prepared effect to a bus.
     ///
     /// Returns the effect back if the bus does not exist or its chain is full.
@@ -383,6 +407,22 @@ impl Mixer {
             Some(index) => self.buses[index]
                 .effects
                 .set_effect_param(effect_name, param, value),
+            None => false,
+        }
+    }
+
+    /// Updates one effect instance identified by insertion index.
+    pub fn set_effect_param_at(
+        &mut self,
+        bus: BusId,
+        index: usize,
+        param: &str,
+        value: f32,
+    ) -> bool {
+        match self.find_index(bus) {
+            Some(bus_index) => self.buses[bus_index]
+                .effects
+                .set_param_at(index, param, value),
             None => false,
         }
     }
@@ -432,6 +472,16 @@ impl Mixer {
             slot.audible = if any_solo { slot.solo } else { true };
         }
         if any_solo {
+            // A soloed bus includes its descendants, not just its own voices.
+            // Parents always precede children in this fixed topology.
+            for index in 1..self.buses.len() {
+                if let Some(parent) = self.buses[index].parent
+                    && let Some(parent_index) = self.find_index(parent)
+                    && self.buses[parent_index].audible
+                {
+                    self.buses[index].audible = true;
+                }
+            }
             for index in (0..self.buses.len()).rev() {
                 if !self.buses[index].active || !self.buses[index].audible {
                     continue;

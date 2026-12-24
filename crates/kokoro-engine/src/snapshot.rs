@@ -27,6 +27,8 @@ pub struct BusSendState {
 /// Captured bus effect parameter value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectParamState {
+    /// Stable insertion index of this effect within the bus chain.
+    pub index: usize,
     /// Bus owning the effect.
     pub bus: BusId,
     /// Effect name (matches `AudioEffect::name`).
@@ -40,9 +42,8 @@ pub struct EffectParamState {
 /// Named snapshot of mixer state (bus volumes/mute/solo, send gains and
 /// tracked effect parameters).
 ///
-/// Snapshots are stored on the control side. Applying one sends the same
-/// commands used by the regular Bus API, so bus volume and send gain changes
-/// use the existing 5 ms smoothing on the audio thread.
+/// Snapshots are stored on the control side. Applying one publishes a single
+/// prepared transaction; existing bus and send gains use 5 ms smoothing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     /// Snapshot name.

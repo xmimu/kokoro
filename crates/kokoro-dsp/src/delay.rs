@@ -48,12 +48,12 @@ impl Delay {
 
     /// Creates a delay effect with a custom maximum delay time.
     pub fn with_max_delay(delay_ms: f32, feedback: f32, mix: f32, max_delay_ms: f32) -> Self {
-        let max_delay_ms = max_delay_ms.max(1.0);
+        let max_delay_ms = crate::finite_or(max_delay_ms, 2_000.0).clamp(1.0, 60_000.0);
         Self {
-            delay_ms: delay_ms.clamp(1.0, max_delay_ms),
+            delay_ms: crate::finite_or(delay_ms, 1.0).clamp(1.0, max_delay_ms),
             max_delay_ms,
-            feedback: feedback.clamp(0.0, 0.99),
-            mix: mix.clamp(0.0, 1.0),
+            feedback: crate::finite_or(feedback, 0.0).clamp(0.0, 0.99),
+            mix: crate::finite_or(mix, 0.0).clamp(0.0, 1.0),
             sample_rate: 48_000,
             channels: 1,
             buffer: Vec::new(),
@@ -65,18 +65,18 @@ impl Delay {
 
     /// Sets the delay time in milliseconds.
     pub fn set_delay_ms(&mut self, delay_ms: f32) {
-        self.delay_ms = delay_ms.clamp(1.0, self.max_delay_ms);
+        self.delay_ms = crate::finite_or(delay_ms, self.delay_ms).clamp(1.0, self.max_delay_ms);
         self.update_delay_frames();
     }
 
     /// Sets feedback amount in `[0, 0.99]`.
     pub fn set_feedback(&mut self, feedback: f32) {
-        self.feedback = feedback.clamp(0.0, 0.99);
+        self.feedback = crate::finite_or(feedback, self.feedback).clamp(0.0, 0.99);
     }
 
     /// Sets the wet/dry mix in `[0, 1]`.
     pub fn set_mix(&mut self, mix: f32) {
-        self.mix = mix.clamp(0.0, 1.0);
+        self.mix = crate::finite_or(mix, self.mix).clamp(0.0, 1.0);
     }
 
     fn update_delay_frames(&mut self) {
@@ -163,7 +163,20 @@ impl AudioEffect for Delay {
     }
 
     fn tail_frames(&self) -> usize {
-        self.max_frames
+        if self.mix == 0.0 {
+            0
+        } else {
+            self.delay_frames
+                .saturating_mul(crate::decay_repeats(self.feedback))
+        }
+    }
+    fn param_value(&self, param: &str) -> Option<f32> {
+        match param {
+            "delay_ms" => Some(self.delay_ms),
+            "feedback" => Some(self.feedback),
+            "mix" => Some(self.mix),
+            _ => None,
+        }
     }
 }
 

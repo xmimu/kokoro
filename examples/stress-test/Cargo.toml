@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 kokoro.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

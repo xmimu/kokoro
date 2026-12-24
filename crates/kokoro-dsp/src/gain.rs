@@ -19,7 +19,7 @@ impl Gain {
     /// Creates a gain effect with a default `5 ms` smoothing time.
     pub fn new(gain: f32) -> Self {
         Self {
-            gain: SmoothedValue::new(gain, 48_000, 5.0),
+            gain: SmoothedValue::new(crate::finite_or(gain, 1.0), 48_000, 5.0),
             smoothing_ms: 5.0,
             sample_rate: 48_000,
         }
@@ -28,7 +28,7 @@ impl Gain {
     /// Creates a gain effect with a custom smoothing time.
     pub fn with_smoothing(gain: f32, smoothing_ms: f32) -> Self {
         Self {
-            gain: SmoothedValue::new(gain, 48_000, smoothing_ms),
+            gain: SmoothedValue::new(crate::finite_or(gain, 1.0), 48_000, smoothing_ms),
             smoothing_ms,
             sample_rate: 48_000,
         }
@@ -41,7 +41,8 @@ impl Gain {
 
     /// Sets the target gain immediately without smoothing.
     pub fn set_gain_immediate(&mut self, gain: f32) {
-        self.gain.set_immediate(gain);
+        self.gain
+            .set_immediate(crate::finite_or(gain, self.gain.current()));
     }
 
     /// Returns the current (possibly smoothing) gain value.
@@ -104,6 +105,9 @@ impl AudioEffect for Gain {
 
     fn params(&self) -> &'static [ParamDesc] {
         PARAMS
+    }
+    fn param_value(&self, param: &str) -> Option<f32> {
+        (param == "gain").then(|| self.gain.target())
     }
 }
 

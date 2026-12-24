@@ -128,7 +128,7 @@ pub struct EngineConfig {
     pub max_rtpcs: usize,            // 默认 64
     pub max_switches: usize,         // 默认 64
     pub max_states: usize,           // 默认 64
-    pub max_event_states: usize,     // 默认 2048（Sequential/Shuffle/Cooldown 状态）
+    pub max_event_states: usize,     // 默认 2048（同时注册的 Sequential/Shuffle/Cooldown 事件）
 }
 
 impl EngineConfig {
@@ -260,6 +260,7 @@ impl EventDefinition {
 | `config(&self) -> &EngineConfig` | 引擎配置 |
 | `audio_config(&self) -> AudioConfig` | 音频格式 |
 | `maintain(&self)` | 回收音频线程返回的 garbage |
+| `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
 | `stats(&self) -> EngineStats` | 统计快照（同时回收 garbage） |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
@@ -283,7 +284,8 @@ impl EventDefinition {
 | `register_asset_buffer(name, buffer, original_sample_rate) -> Result<AssetId, EngineError>` | 注册已解码 PCM |
 | `asset(id) -> Option<Arc<AudioAsset>>` | 获取资产 |
 | `asset_id(name) -> Option<AssetId>` | 按名称/缓存 key 查找 |
-| `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射（已有 Event 仍持有 Arc），同步扣减内存预算占用 |
+| `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射；已有 Event/Voice/资产引用保活的 payload 仍计入预算，直到最后一个资产引用释放 |
+| `cancel_asset_load(handle) -> bool` | 取消排队/正在解码的异步任务，或丢弃尚未轮询的结果；最多 16 个未完成轮询的加载句柄、2 个工作线程 |
 
 #### Event
 
@@ -306,12 +308,15 @@ impl EventDefinition {
 | `set_bus_solo(bus, solo) -> Result<(), EngineError>` | Solo/取消 Solo |
 | `add_bus_effect(bus, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 自动 `prepare` 后加入效果链 |
 | `add_voice_effect(handle, Box<dyn AudioEffect>) -> Result<(), EngineError>` | 为指定 Voice 添加每 Voice 效果（自动 `prepare`；Voice 结束后归还 garbage；最多 `max_effects_per_voice` 个） |
-| `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 运行时修改 Bus 效果器参数（名称 1..=32 字节，值需有限；未知效果/参数在音频线程被忽略；总线不存在返回 `BusNotFound`）；控制侧同时记录值供 Snapshot 恢复 |
+| `set_bus_effect_param(bus, effect_name, param_name, value) -> Result<(), EngineError>` | 修改第一个同名效果器；名称 1..=32 字节，值需有限；未知效果/参数返回 `InvalidValue`；控制侧记录值供 Snapshot 恢复 |
+| `add_bus_effect_with_id(bus, effect) -> Result<usize, EngineError>` | 添加效果器并返回稳定的插入索引 |
+| `set_bus_effect_param_at(bus, index, param_name, value) -> Result<(), EngineError>` | 按插入索引独立控制同类型效果器实例 |
+| `remove_bus_send(source, target) -> Result<(), EngineError>` | 删除 Send 并释放路由槽位 |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；target 必须先于 source 创建，Master 不能作为 source，禁止自 Send；gain 0..16 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
-| `apply_snapshot(name) -> Result<(), EngineError>` | 恢复快照（5ms 平滑；快照外的 Send 会被静音；恢复已跟踪的效果器参数） |
+| `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子快照命令，在 Block 边界整体恢复；已有增益沿用 5ms 平滑；快照外的 Send 被删除并释放槽位 |
 | `remove_snapshot(name) -> bool` | 删除快照 |
 | `snapshot(name) -> Option<Snapshot>` | 查询快照内容 |
 
@@ -354,9 +359,11 @@ impl EventDefinition {
 | `set_voice_pitch(handle, pitch) -> Result<(), EngineError>` | 音高乘数（乘在 event*clip pitch 上） |
 | `set_voice_position(handle, pos) -> Result<(), EngineError>` | 固定位置并启用空间化 |
 
-错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`SnapshotNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`、`Stream(String)`。
+错误类型 `EngineError`：`InvalidConfig`、`CommandQueueFull`、`Closed`、`CapacityExceeded`、`Asset(AssetError)`、`EventNotFound`、`DuplicateEvent`、`EmptyEvent`、`BusNotFound`、`SnapshotNotFound`、`DuplicateBus`、`TooManyEmitters`、`InvalidValue`、`Stream(String)`。缓存模式冲突返回 `AssetError::LoadModeMismatch`。
 
-快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState>, pub effect_params: Vec<EffectParamState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`、`EffectParamState { bus, effect, param, value }`（位于 `kokoro_engine` 根导出）。`effect_params` 记录通过 `set_bus_effect_param` 设置过的参数值。
+快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState>, pub effect_params: Vec<EffectParamState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`、`EffectParamState { bus, index, effect, param, value }`（位于 `kokoro_engine` 根导出）。参数按实例索引记录，内置效果器的构造初值也参与捕获。
+
+生命周期接口：`destroy_emitter(id)` 释放 Emitter 槽位，已有 Voice 脱离到最后位置；`replace_event(definition)` 原子替换定义，存量 Voice 保留旧定义。C/Godot 并发、通知、预算及背压契约详见 [STABILITY.md](STABILITY.md)。
 
 ### `EngineRenderer`（Audio Thread）
 
@@ -378,7 +385,7 @@ impl EngineRenderer {
 ```
 
 - `render_planar` / `render_interleaved` 自动按 `max_block_size` 切块。
-- 每次 `render_block` 的顺序：flush garbage → 处理命令 → Mixer begin → 渲染 Voice → Mixer process → 更新原子统计/时钟 → flush garbage。
+- 每次 `render_block` 的顺序：检查回收余量与命令数 → 有界处理命令 → Mixer begin → 渲染 Voice → Mixer process → 更新原子统计/时钟。待回收对象直接发送到独立的 SPSC 队列。
 
 ---
 
@@ -690,15 +697,17 @@ typedef struct KokoroEventDesc {
 
 完整函数列表见头文件或 `crates/kokoro-ffi/src/lib.rs`：
 
-- 引擎：`kokoro_engine_config_default`、`kokoro_engine_create`、`kokoro_engine_destroy`
-- 资源：`kokoro_engine_load_asset_file`、`load_asset_bytes`、`load_asset_file_streaming`、`load_asset_bytes_streaming`、`load_asset_file_async`、`load_asset_bytes_async`、`poll_asset_load`、`set_memory_budget`、`memory_usage_bytes`
-- Bus / 效果：`kokoro_engine_create_bus`、`set_bus_volume/mute/solo`、`set_bus_send`、`add_*_effect`（gain/lowpass/highpass/delay/limiter/compressor/reverb/chorus）、`set_bus_effect_param`、`add_voice_*_effect`、`save_snapshot/apply_snapshot/remove_snapshot`
-- Event：`kokoro_engine_register_event`、`kokoro_engine_unregister_event`、`set_rtpc`、`set_switch`、`set_state`
-- 播放：`play_event`、`play_event_at`、`schedule_event`、`seek_voice`、`stop`、`stop_all`、`pause`、`resume`、`set_voice_volume/pitch/position`
-- 空间：`create_emitter`、`set_emitter_position`、`set_listener`（9 个 float 分量）
-- 渲染与统计：`render_interleaved`、`stats`、`maintain`、`audio_time_seconds`
+- 引擎：`kokoro_engine_config_default`、`kokoro_engine_create`、`kokoro_engine_create_with_effect_limits(config, per_bus, per_voice)`、`kokoro_engine_destroy`
+- 资源：`load_asset_file`、`load_asset_bytes`、`load_asset_file_streaming`、`load_asset_bytes_streaming`、`load_asset_file_async`、`load_asset_bytes_async`、`poll_asset_load`、`cancel_asset_load`、`unload_asset`、`set_memory_budget`、`memory_usage_bytes`
+- Bus / 效果：`create_bus`、`set_bus_volume/mute/solo`、`set_bus_send`、`remove_bus_send`、`add_*_effect`、`set_bus_effect_param`、`set_bus_effect_param_at`、`add_voice_*_effect`、`save_snapshot/apply_snapshot/remove_snapshot`
+- Event：`register_event`、`replace_event`、`unregister_event`、`set_rtpc`、`set_switch`、`set_state`
+- 播放：`play_event`、`play_event_at`、`schedule_event`、`seek_voice`、`stop`、`stop_with_fade`、`stop_all`、`pause`、`resume`、`set_voice_volume/pitch/position`
+- 空间：`create_emitter`、`destroy_emitter`、`set_emitter_position`、`set_listener`（9 个 float 分量）
+- 渲染与统计：`render_interleaved`、`stats`、`diagnostics`、`poll_voice_event`、`maintain`、`audio_time_seconds`
 
-错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`；异步加载轮询状态 `KOKORO_LOAD_PENDING=1`。
+以上简写的函数均以 `kokoro_engine_` 开头。错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`，`BUSY=-6`，`QUEUE_FULL=-7`，`CAPACITY=-8`，`CLOSED=-9`，`BUDGET=-10`；异步加载轮询状态 `KOKORO_LOAD_PENDING=1`。
+
+`play_event`、`play_event_at`、`schedule_event` 和异步加载提交返回 0 时，用 **`kokoro_last_handle_error()`** 读取当前线程最近一次此类提交的状态。提交成功清零。渲染输出应是独占、对齐、容量足够的可写内存，允许尚未初始化。并发渲染返回 `BUSY`，不改写第二个缓冲区。
 
 C 侧典型流程：
 

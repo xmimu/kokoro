@@ -120,3 +120,88 @@ fn engine_memory_budget_limits_registration() {
     assert_eq!(control.memory_usage_bytes(), 0);
     control.set_memory_budget(None);
 }
+
+#[test]
+fn async_resampling_preserves_source_rate() {
+    let (control, _renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let handle = control
+        .load_asset_bytes_async(
+            "44k",
+            include_bytes!("../../../testdata/tone_440_1s.wav"),
+            Some("wav"),
+        )
+        .unwrap();
+    let asset = control.asset(wait_load(&control, handle).unwrap()).unwrap();
+    assert_eq!(asset.metadata.original_sample_rate, 44_100);
+    assert_eq!(asset.metadata.sample_rate, 48_000);
+}
+
+#[test]
+fn async_and_sync_frame_counts_agree_for_fractional_conversions() {
+    for (rate, frames) in [
+        (44100, 96),
+        (96000, 3),
+        (192000, 5),
+        (44100, 44100),
+        (8000, 245),
+    ] {
+        let (c, _r) = create_engine(EngineConfig::new(audio_config())).unwrap();
+        let mut wav = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..frames {
+            writer.write_sample((i % 50) as i16 * 300).unwrap();
+        }
+        writer.finalize().unwrap();
+        let bytes = wav.into_inner();
+        let sync = c.load_asset_bytes("sync", &bytes, Some("wav")).unwrap();
+        let work = c
+            .load_asset_bytes_async("async", &bytes, Some("wav"))
+            .unwrap();
+        let other = wait_load(&c, work).unwrap();
+        let a = c.asset(sync).unwrap().decoded_buffer().unwrap();
+        let b = c.asset(other).unwrap().decoded_buffer().unwrap();
+        assert_eq!(a.frames(), b.frames(), "{rate} Hz {frames} frames");
+        assert!(
+            a.samples()
+                .iter()
+                .zip(b.samples())
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
+    }
+}
+
+#[test]
+fn pending_loads_are_bounded_and_can_be_cancelled() {
+    let (control, _renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let bytes = wav_bytes();
+    let handles: Vec<_> = (0..16)
+        .map(|i| {
+            control
+                .load_asset_bytes_async(&format!("load{i}"), &bytes, Some("wav"))
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        control.load_asset_bytes_async("overflow", &bytes, Some("wav")),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    assert!(control.cancel_asset_load(handles[0]));
+    assert!(!control.cancel_asset_load(handles[0]));
+    assert!(
+        control
+            .load_asset_bytes_async("replacement", &bytes, Some("wav"))
+            .is_ok()
+    );
+    for handle in handles.into_iter().skip(1) {
+        control.cancel_asset_load(handle);
+    }
+}

@@ -95,9 +95,9 @@ func _ready() -> void:
 	music_voice = manager.play_event("Music.Loop")
 
 	if "--smoke-test" in OS.get_cmdline_user_args():
-		_run_smoke_test()
+		_run_smoke_test(music_event)
 
-func _run_smoke_test() -> void:
+func _run_smoke_test(music_event: AudioEvent) -> void:
 	print("[SMOKE] AudioManager children: ", manager.get_child_count())
 	manager.set_rtpc("MusicEnergy", 0.75)
 	manager.set_switch("Surface", "Metal")
@@ -119,6 +119,36 @@ func _run_smoke_test() -> void:
 	print("[SMOKE] after sfx: ", stats_sfx)
 
 	var ok := true
+	# Reload an edited definition while its old, single-instance loop is live.
+	# The new definition must still count that loop toward its concurrency limit.
+	music_event.volume = 0.4
+	manager.events.append(music_event)
+	manager.reload_events()
+	var duplicate := manager.play_event("Music.Loop")
+	await get_tree().create_timer(0.15).timeout
+	var rejected := false
+	var notification: Dictionary = manager.poll_voice_event()
+	while not notification.is_empty():
+		if notification.get("voice") == duplicate and notification.get("reason") == "Concurrency":
+			rejected = true
+		notification = manager.poll_voice_event()
+	if not rejected or manager.stats().get("total_plays") != stats_sfx.get("total_plays"):
+		print("[SMOKE] FAIL: reload bypassed Music.Loop concurrency")
+		ok = false
+	# Changing the policy must affect subsequent requests, proving reload took effect.
+	music_event.steal_oldest = true
+	manager.reload_events()
+	var replacement := manager.play_event("Music.Loop")
+	await get_tree().create_timer(0.15).timeout
+	var after_reload: Dictionary = manager.stats()
+	print("[SMOKE] after reload: ", after_reload)
+	if replacement <= 0 or int(after_reload.get("stolen_voices", 0)) != 1 or int(after_reload.get("active_voices", 0)) != 1:
+		print("[SMOKE] FAIL: updated concurrency policy did not replace the loop")
+		ok = false
+	for counter in ["dropped_commands", "dropped_notifications", "stream_underruns"]:
+		if int(after_reload.get(counter, -1)) != 0:
+			print("[SMOKE] FAIL: ", counter, " was nonzero or missing")
+			ok = false
 	if int(stats_music.get("active_voices", 0)) < 1:
 		print("[SMOKE] FAIL: music voice not active")
 		ok = false

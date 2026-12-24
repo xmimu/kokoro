@@ -1,0 +1,147 @@
+# Runtime stability contracts
+
+## Threads and execution results
+
+`EngineControl` supports multiple control threads; one thread exclusively owns
+`EngineRenderer`. C ABI control calls also support concurrency with rendering:
+they borrow the opaque engine immutably, and a nonblocking atomic guard grants
+exclusive access to its renderer. A second simultaneous render returns
+`KOKORO_ERR_BUSY`. Stop and join all callers before destroying an engine.
+The output may be uninitialized. The C adapter initializes the writable region
+after acquiring the render guard, before borrowing it as `f32` samples. A busy
+call leaves the output untouched. `kokoro_last_handle_error()` returns the
+calling thread's last play/schedule/async-load status. Queue full, capacity,
+closed renderer and budget failures have distinct codes in `kokoro.h`.
+
+A successful playback submission means the command was queued. Poll
+`EngineControl::poll_voice_event()` (C: `kokoro_engine_poll_voice_event`, Godot:
+`poll_voice_event`) for admission, rejection, completion, stealing and effect
+insertion results. Rejections include a reason. The notification queue is bounded;
+`dropped_notifications` reports overflow. `stream_underruns` counts affected voice
+blocks. Streaming decoder failures produce `StreamFailed` notifications.
+
+Emitter IDs are monotonic and never recycled. `destroy_emitter` releases the
+slot and detaches existing voices at the emitter's last known position, falling
+back to the listener pose at removal if the emitter never had a position. Stale IDs
+are rejected. Godot nodes release their IDs on exit; the manager retries releases
+after command-queue backpressure. Renderer destruction makes later command
+submissions fail with `EngineError::Closed`.
+
+## Realtime work and memory
+
+Commands, garbage and voice notifications use three independent bounded `rtrb`
+SPSC rings. Each audio endpoint has exactly one owner. Control callers serialize
+their own endpoints with separate mutexes. A suspended control caller cannot
+leave a reserved, unpublished slot that the audio thread must wait for.
+
+Each block processes at most the command count observed at its start, capped by
+`max_commands`. Producers cannot extend that batch indefinitely. Garbage storage
+is preallocated with reserves for both a command retiring every voice and every
+remaining voice ending in the current block, including per-voice effects.
+When this headroom is unavailable, the renderer pauses command consumption while
+continuing audio. It never grows the garbage buffer or frees its payloads there.
+The host must keep calling `maintain()`; submissions may return `CommandQueueFull`
+until maintenance and subsequent render blocks drain the backlog.
+
+Effect `process`, `set_param`, `reset`, `tail_frames` and `latency_frames` must
+obey realtime constraints. Prepare and destroy effects on control threads.
+Destroy renderers/backends outside active audio callbacks.
+
+`tests/realtime.rs` detects allocation, reallocation and deallocation on the
+rendering thread, including bus creation, snapshots, streaming, seek, emitter removal, effect retirement and a
+deliberately stalled garbage consumer. This verifies the covered built-in paths;
+custom effects remain responsible for their own realtime behavior.
+
+## Playback and source lifetime
+
+Decoded and streaming assets use `SourceReader` with explicit sample, underrun
+and EOF results. Fractional advancement survives underruns. Loop interpolation
+wraps to the loop start. EOF enters a zero-input effect-draining phase at the
+exact source end frame. Delayed starts do not advance DSP before their start.
+Stopping a not-yet-started voice cancels it immediately, including the exact
+start boundary. Stop fades advance on the output clock during underruns. At EOF
+the stream reader counts queued and interpolated samples, including samples skipped
+by pitch. Contiguous unit-rate PCM spans with matching channels and steady gain
+can use a direct copy; fractional positions, wraps and end blocks use the scalar reader.
+
+Spatial gain is initialized from the first listener/emitter pose. Subsequent
+changes ramp; repeating the same target does not restart a ramp. Delay, Chorus
+and Reverb tail estimates account for feedback decay to approximately -100 dB.
+Biquad uses a dominant-pole decay estimate. Appending an effect during draining
+extends the remaining drain time by that effect's tail.
+
+All clip selection now occurs on the control side under the same registry lock,
+for both loading modes. Switch/State conditions are captured at submission time.
+Sequential/Shuffle advance for submitted requests, including requests subsequently
+rejected by the renderer. Selection and RNG changes commit only on enqueue.
+Opening a stream and waiting for prefill happen outside the registry lock. The
+definition, emitter and selection are checked again before publication. When the
+selection keeps changing, the caller gets a stream error after three opens.
+The caller still waits synchronously for prefill. A paused producer parks and
+is woken by resume or shutdown on a control thread. When an active stream fills
+the ring, its producer uses a bounded timed park to batch refills.
+Admission rejects empty decoded sources before stealing a voice.
+
+`max_event_states` limits registered stateful events. Unregistering releases the
+registration slot. Replacing a definition preserves its ID, concurrency group
+and existing cooldown history while restarting clip sequencing. Existing voices
+keep their old definition. Cooldown also checks pending scheduled starts.
+
+## Mixer transactions and effect identity
+
+Bus effects, sends and global parameter capacity are checked before submission.
+Unknown effect/parameter updates return `InvalidValue`. The name-based effect
+setter updates the first matching instance. `add_bus_effect_with_id` returns its
+insertion index; use `set_bus_effect_param_at` for independent instances.
+Custom effects expose editable parameters through `params()` and optionally their
+initial values through `param_value()`.
+
+Applying a snapshot publishes one prepared command. Bus/send/effect changes happen
+together at a block boundary; a failed enqueue changes neither audio state nor
+the control mirror. Snapshot parameters are keyed by effect instance, including
+built-in constructor defaults. Absent sends are removed and release their slots.
+Existing send gains retain smoothing. Snapshots do not change effect topology.
+
+## Asset loading and budget scope
+
+Cache hits must match the requested loading mode. Conflicts return
+`AssetError::LoadModeMismatch`; unload the registry entry or use a different key
+to request another mode. Unloading a shadowed name preserves its newer mapping.
+
+Async decoding uses two lazily created workers and at most 16 outstanding load
+handles per engine. `cancel_asset_load` removes queued work, cooperatively cancels
+running work between chunks, and discards completed results. Engine shutdown joins
+the pool. Async resampling preserves the original source sample rate. All modes
+round the target frame count to nearest with half frames rounded up.
+
+The budget accounts for registered asset payloads, unloaded assets retained by
+event/asset references, and queued/running/completed async payloads. Memory inputs
+reserve the job slot and encoded bytes before copying. File inputs retain a path
+and charge zero encoded payload bytes. Workers reserve PCM staging/final storage
+before growing output.
+Polling transfers the reservation to the registry under the same budget lock.
+
+This is a payload budget, not a process RSS ceiling: decoder scratch, allocator
+overhead, OS thread stacks, streaming ring buffers and external PCM buffer clones
+are outside it. Synchronous decoding/resampling still uses temporary storage
+before registry admission. Use bounded async loading for large assets and monitor
+RSS independently. Cancellation does not interrupt an OS file read in progress.
+
+## Verification
+
+The regression suite checks PCM, not just voice counters: rejected plays preserve
+existing audio, last-frame impulses retain their echoes, streaming EOF supplies
+silence, different block sizes produce identical ramps, and loop endpoints wrap.
+It also covers capacity exhaustion/recovery, atomic snapshots, stale emitters,
+event replacement, scheduled cancellation, async cancellation and concurrent Seek.
+
+CI runs workspace tests, strict Clippy, rustfmt, no-default-feature checks and
+Godot/FFI builds on Windows, Linux and macOS, plus a minimum-Rust core check.
+`kokoro-ffi/tests/header.c` is compiled, linked and run against the real C library.
+Godot audio-device and exported-project checks remain host integration tests.
+
+The stress tool records deadline misses and fails when over 1% of measured
+callbacks exceed their frame-time budget (allowing host scheduling outliers).
+Requested RSS measurements must succeed; Windows calls `GetProcessMemoryInfo`
+in-process, and Unix uses `ps`.
+RSS and offline timing do not establish hard-realtime guarantees for a device.

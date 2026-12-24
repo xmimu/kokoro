@@ -1,0 +1,45 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux audio development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo check -p kokoro --no-default-features --locked
+      - run: cargo build -p kokoro-ffi -p kokoro-godot --locked
+      - name: C header compile and link (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cc -Wall -Wextra -Werror crates/kokoro-ffi/tests/header.c -Icrates/kokoro-ffi/include -Ltarget/debug -lkokoro_ffi -Wl,-rpath,"$PWD/target/debug" -o target/debug/ffi-header
+          target/debug/ffi-header
+      - name: C header compile and link (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          cl /W4 /WX crates\kokoro-ffi\tests\header.c /Icrates\kokoro-ffi\include target\debug\kokoro_ffi.dll.lib /Fo:target\debug\ffi-header.obj /Fe:target\debug\ffi-header.exe
+          target\debug\ffi-header.exe
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.94'
+      - run: cargo check -p kokoro --no-default-features --locked

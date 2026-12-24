@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use kokoro_assets::AudioAsset;
 use kokoro_spatial::SpatialConfig;
@@ -244,6 +245,7 @@ impl ClipDefinition {
 /// voice (event instance) on the audio thread.
 #[derive(Clone, Debug)]
 pub struct EventDefinition {
+    pub(crate) playback_state: Option<Arc<EventPlaybackState>>,
     /// Identifier assigned by [`crate::EngineControl::register_event`].
     pub id: EventId,
     /// Unique event name, for example `SFX.Gun.Fire`.
@@ -285,6 +287,7 @@ impl EventDefinition {
     /// Creates a minimal event on `bus` with no clips.
     pub fn new(name: impl Into<String>, bus: BusId) -> Self {
         Self {
+            playback_state: None,
             id: EventId(0),
             name: name.into(),
             clips: Vec::new(),
@@ -406,4 +409,12 @@ impl EventDefinition {
         self.cooldown_ms = cooldown_ms;
         self
     }
+}
+
+/// Lifetime follows the event and its remaining voices, including after unregister.
+/// Only the renderer writes these fields; atomics keep EventDefinition Send + Sync.
+#[derive(Debug, Default)]
+pub(crate) struct EventPlaybackState {
+    pub(crate) last_trigger: AtomicU64,
+    pub(crate) triggered: AtomicBool,
 }

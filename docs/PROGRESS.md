@@ -3,7 +3,9 @@
 > **快照时间**：2026-12-23  
 > **当前版本**：`0.1.0` 基线完成；`0.2.0` 核心范围完成（已完成：DSP 扩展、RTPC / State / Switch、Send / Return / Snapshot、Streaming + Seek / 异步加载 / 内存预算、Event 增强、Sample-Accurate 调度、每 Voice 效果链、C ABI 同步）  
 > **代码规模**：50 个 Rust 源文件，约 17,400 行（含测试与示例）  
-> **自动化测试**：`92 passed / 0 failed`（`cargo test --workspace`）
+> **历史自动化测试**：`92 passed / 0 failed`（`cargo test --workspace`）
+
+2026-12-24 补测：Windows 上工作区 138 个 Rust 测试、C 头文件程序、Godot 4.8 Dummy/WASAPI 热重载冒烟测试全部通过。压力矩阵 36/36 通过，另跑了 60 秒高频启停与 10 分钟离线音频。最新结果见 [TESTING.md](TESTING.md) 与 [BENCHMARKS.md](BENCHMARKS.md)。下文保留 2026-12-23 的开发快照。
 
 ---
 
@@ -33,7 +35,7 @@
 | Godot 4.7.2 `--headless -- --smoke-test`（Dummy 音频） | 成功：44100 Hz，`[SMOKE] RESULT: PASS`，音频时钟推进到 32768 帧，3 个事件播放、峰值 0.458 |
 | Godot 4.7.2 `--display-driver headless --audio-driver CoreAudio -- --smoke-test` | 成功：自动匹配设备 192000 Hz / 2ch，`[SMOKE] RESULT: PASS`，时钟 147456 帧（0.768s），峰值 0.454，无 ObjectDB 泄漏警告 |
 | `cargo run -p standalone-player`（CPAL / CoreAudio） | 成功：设备格式 192000 Hz / 2ch，播放约 1.2s，`sample_position=230912`、`peak_voices=2`、`completed_voices=2`、`master_peak=0.714`、`dropped_commands=0` |
-| `cargo run --release -p stress-test -- --mode matrix --markdown` | 通过：Voice × Block × 采样率 48 组全部 PASS；最紧 512 Voice / 192 kHz / Block 64：平均 121.1 µs、p99 143.1 µs、预算 333.3 µs、Load 36.3%、RTF 2.75× |
+| `cargo run --release -p stress-test -- --mode matrix --markdown` | 通过：Voice × Block × 采样率 36 组全部 PASS；最紧 512 Voice / 192 kHz / Block 64：平均 121.1 µs、p99 143.1 µs、预算 333.3 µs、Load 36.3%、RTF 2.75× |
 | `cargo run --release -p stress-test -- --mode churn ... --seconds 60` | 通过：180,000 次播放/停止，RTF 43.07×，`dropped_commands=0`，RSS +0.1 MB，结束后 `active_voices=0` |
 | `cargo run --release -p stress-test -- --mode long --minutes 10` | 通过：600 秒音频/112,500 Block，RTF 21.70×，598 次 Voice 替换，RSS 7.0→7.2 MB（+0.2 MB），前后半段均值 +0.0 MB |
 | `cargo run --release -p stress-test -- --mode steady ... --features` | 通过：256/512 Voice 抽检，512 Voice 3s Load 11.5%（含 Compressor/Reverb/Chorus + Send + RTPC/Switch/State/Snapshot），RTF 8.68×，RSS +0.0 MB |
@@ -83,7 +85,7 @@
 | Week 5 | DSP | 已完成（范围收敛） | `AudioEffect`、Gain、Pan、Biquad LP/HP、Delay、Limiter、参数平滑、EffectChain 完成；Reverb/Compressor/Chorus 延后 0.2 |
 | Week 6 | Event System | 已完成（核心） | EventDefinition、随机/加权随机、Event 实例（1:1 Voice）、并发、优先级、Voice Stealing 完成；Layered/Container 延后 0.2 |
 | Week 7 | Spatial Audio | 已完成（基础） | Emitter/Listener、距离衰减、声像、移动声源完成；Doppler 数学已测试但未接入；HRTF/Occlusion 延后 0.3 |
-| Week 8 | 整合、测试、性能分析 | 已完成 | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行 + 48 组矩阵/高频 churn/10 分钟长时压测 + macOS 导出包验证全部完成 |
+| Week 8 | 整合、测试、性能分析 | 已完成 | 离线渲染 + 全套自动化测试 + FFI 测试 + Godot Demo 实机冒烟 + CPAL 实机运行 + 36 组矩阵/高频 churn/10 分钟长时压测 + macOS 导出包验证全部完成 |
 
 ---
 
@@ -129,7 +131,7 @@
 
 工具：`examples/stress-test`；完整数据与分析见 [docs/BENCHMARKS.md](BENCHMARKS.md)。
 
-- 矩阵：100/256/512 Voice × Block 64/128/256/512 × 44.1k/48k/192k 共 48 组全部 PASS；无丢命令/抢占/拒绝，时钟与 drain 不变量通过。
+- 矩阵：100/256/512 Voice × Block 64/128/256/512 × 44.1k/48k/192k 共 36 组全部 PASS；无丢命令/抢占/拒绝，时钟与 drain 不变量通过。
 - 最紧配置 512 Voice / 192 kHz / Block 64：RTF 2.75×，平均 121.1 µs，p99 143.1 µs，实时预算 333.3 µs，Load 36.3%。
 - 高频 churn（60 秒音频、18 万次 Voice 生命周期）：RTF 43.07×，RSS +0.1 MB，`dropped_commands=0`。
 - 长时（10 分钟音频、256 Voice、每秒替换 1 个 Voice）：RTF 21.70×，RSS +0.2 MB，前后半段均值 +0.0 MB，无泄漏趋势。

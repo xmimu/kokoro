@@ -41,7 +41,6 @@ kokoro-godot = { path = "crates/kokoro-godot" }
 kokoro = { path = "crates/kokoro" }
 
 cpal = "0.18"
-crossbeam-queue = "0.3"
 godot = "0.5"
 hound = "3.5"
 rtrb = "0.4"

@@ -12,6 +12,12 @@ pub enum EngineError {
     /// is too small. The command was not accepted.
     #[error("command queue full")]
     CommandQueueFull,
+    /// The renderer has been destroyed.
+    #[error("engine renderer is closed")]
+    Closed,
+    /// A fixed-capacity runtime resource cannot accept another entry.
+    #[error("capacity exceeded: {0}")]
+    CapacityExceeded(&'static str),
     /// An asset operation failed.
     #[error(transparent)]
     Asset(#[from] AssetError),

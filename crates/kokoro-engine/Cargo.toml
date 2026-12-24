@@ -15,7 +15,6 @@ kokoro-assets.workspace = true
 kokoro-decoder.workspace = true
 kokoro-mixer.workspace = true
 kokoro-spatial.workspace = true
-crossbeam-queue.workspace = true
 rtrb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

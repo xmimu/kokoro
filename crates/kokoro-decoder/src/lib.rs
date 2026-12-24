@@ -251,6 +251,12 @@ fn append_decoded(
     Ok(())
 }
 
+/// Round half up consistently for full buffers, streaming chunks and metadata.
+fn target_frames(frames: u64, from_rate: u32, to_rate: u32) -> u64 {
+    let scaled = u128::from(frames) * u128::from(to_rate);
+    ((scaled + u128::from(from_rate / 2)) / u128::from(from_rate)).min(u128::from(u64::MAX)) as u64
+}
+
 /// Resamples a planar buffer using linear interpolation.
 ///
 /// Linear interpolation is intentionally simple for 0.1. A band-limited
@@ -261,7 +267,7 @@ pub fn resample_linear(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> Au
         return buffer.clone();
     }
     let in_frames = buffer.frames();
-    let out_frames = ((in_frames as f64) * (to_rate as f64 / from_rate as f64)).round() as usize;
+    let out_frames = target_frames(in_frames as u64, from_rate, to_rate) as usize;
     let channels = buffer.channels() as usize;
     let mut data = vec![0.0_f32; channels * out_frames];
     let step = from_rate as f64 / to_rate as f64;

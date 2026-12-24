@@ -69,6 +69,7 @@ pub struct Biquad {
     z1: [f32; 2],
     z2: [f32; 2],
     prepared: bool,
+    tail: usize,
 }
 
 impl Biquad {
@@ -86,8 +87,8 @@ impl Biquad {
     pub fn new(kind: FilterKind, frequency: f32, q: f32) -> Self {
         Self {
             kind,
-            frequency,
-            q,
+            frequency: crate::finite_or(frequency, 1_000.0).max(20.0),
+            q: crate::finite_or(q, 0.707).clamp(0.1, 20.0),
             sample_rate: 48_000,
             b0: 1.0,
             b1: 0.0,
@@ -97,6 +98,7 @@ impl Biquad {
             z1: [0.0; 2],
             z2: [0.0; 2],
             prepared: false,
+            tail: 0,
         }
     }
 
@@ -117,8 +119,7 @@ impl Biquad {
 
     /// Sets cutoff frequency in Hz, clamped to `[20, sample_rate * 0.45]`.
     pub fn set_frequency(&mut self, frequency: f32) {
-        let max = (self.sample_rate as f32 * 0.45).max(20.0);
-        self.frequency = frequency.clamp(20.0, max);
+        self.frequency = crate::finite_or(frequency, self.frequency).max(20.0);
         if self.prepared {
             self.update_coefficients();
         }
@@ -126,7 +127,7 @@ impl Biquad {
 
     /// Sets the quality factor, clamped to `[0.1, 20.0]`.
     pub fn set_q(&mut self, q: f32) {
-        self.q = q.clamp(0.1, 20.0);
+        self.q = crate::finite_or(q, self.q).clamp(0.1, 20.0);
         if self.prepared {
             self.update_coefficients();
         }
@@ -135,7 +136,10 @@ impl Biquad {
     fn update_coefficients(&mut self) {
         let sample_rate = self.sample_rate.max(1) as f32;
         let max_frequency = sample_rate * 0.45;
-        let frequency = self.frequency.clamp(10.0, max_frequency);
+        self.frequency = self
+            .frequency
+            .clamp(20.0_f32.min(max_frequency), max_frequency);
+        let frequency = self.frequency;
         let w0 = 2.0 * PI * frequency / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
@@ -154,6 +158,20 @@ impl Biquad {
         self.b2 = b2 / a0;
         self.a1 = a1 / a0;
         self.a2 = a2 / a0;
+        // Estimate decay from the dominant pole of z² + a1*z + a2. Include
+        // both feed-forward taps and headroom for a near-repeated pole.
+        let half = f64::from(self.a1) * 0.5;
+        let discriminant = half * half - f64::from(self.a2);
+        let radius = if discriminant < 0.0 {
+            f64::from(self.a2).sqrt()
+        } else {
+            half.abs() + discriminant.sqrt()
+        };
+        self.tail = if radius < 1.0 {
+            2 + (1e-8_f64.ln() / radius.ln()).ceil() as usize
+        } else {
+            self.sample_rate as usize * 10
+        };
     }
 }
 
@@ -198,6 +216,16 @@ impl AudioEffect for Biquad {
     fn reset(&mut self) {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
+    }
+    fn tail_frames(&self) -> usize {
+        self.tail
+    }
+    fn param_value(&self, param: &str) -> Option<f32> {
+        match param {
+            "frequency" => Some(self.frequency),
+            "q" => Some(self.q),
+            _ => None,
+        }
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {

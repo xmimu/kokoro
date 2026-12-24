@@ -86,6 +86,18 @@ impl PlayOptions {
 /// Every variant is fixed-size or carries `Arc`/`Box` ownership, so the command
 /// queue never allocates and is safe to use across the thread boundary.
 pub(crate) enum AudioCommand {
+    ApplySnapshot(Box<crate::Snapshot>),
+    RemoveEmitter(EmitterId),
+    RemoveBusSend {
+        bus: BusId,
+        target: BusId,
+    },
+    SetBusEffectParamAt {
+        bus: BusId,
+        index: usize,
+        param: ShortName,
+        value: f32,
+    },
     Play {
         handle: VoiceHandle,
         event: Arc<EventDefinition>,
@@ -151,23 +163,9 @@ pub(crate) enum AudioCommand {
         handle: VoiceHandle,
         stream: StreamHandle,
     },
-    SetBusEffectParam {
-        bus: BusId,
-        effect: ShortName,
-        param: ShortName,
-        value: f32,
-    },
     SetRtpc {
         name: ShortName,
         value: f32,
-    },
-    SetSwitch {
-        group: ShortName,
-        value: ShortName,
-    },
-    SetState {
-        group: ShortName,
-        state: ShortName,
     },
     SetListener {
         listener: Listener,

@@ -318,3 +318,145 @@ fn load_mode_switches_streaming_or_decoded() {
     assert!(!control.asset(decoded).unwrap().is_streaming());
     assert!(control.asset(streamed).unwrap().is_streaming());
 }
+
+#[test]
+fn fast_stream_releases_slot_on_last_sample() {
+    let (c, mut r) = create_engine(EngineConfig::new(audio_config()).with_max_voices(1)).unwrap();
+    let id = c
+        .load_asset_bytes_streaming("short", &wav_constant_segments(&[(4, 0.5)]), Some("wav"))
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("short", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_pitch(2.0),
+    )
+    .unwrap();
+    c.play_event("short").unwrap();
+    r.render_block(2);
+    assert_eq!(c.stats().active_voices, 0);
+}
+
+#[test]
+fn paused_stream_can_seek_resume_and_stop_without_a_stuck_worker() {
+    let (c, mut r) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let id = c
+        .load_asset_bytes_streaming("loop", &wav_constant_segments(&[(4800, 0.5)]), Some("wav"))
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("loop", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let h = c.play_event("loop").unwrap();
+    c.pause(h).unwrap();
+    c.seek_voice(h, 0.01).unwrap();
+    let mut output = [1.0; 128];
+    r.render_interleaved(&mut output);
+    assert_eq!(output, [0.0; 128]);
+    c.maintain();
+    c.resume(h).unwrap();
+    r.render_interleaved(&mut output);
+    assert!(output[0] > 0.49);
+    c.pause(h).unwrap();
+    c.stop(h).unwrap();
+    r.render_block(32);
+    assert_eq!(c.stats().active_voices, 0);
+}
+
+#[test]
+fn failed_stream_open_does_not_skip_sequential_clip() {
+    let (c, _r) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let path = std::env::temp_dir().join(format!("kokoro-reopen-{}.wav", std::process::id()));
+    std::fs::write(&path, wav_constant_segments(&[(8, 0.5)])).unwrap();
+    let first = c.load_asset_file_streaming(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let second = c
+        .register_asset_buffer(None, AudioBuffer::new(1, 8), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("seq", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(first).unwrap()))
+            .with_clip(ClipDefinition::new(c.asset(second).unwrap()))
+            .with_selection(SelectionMode::Sequential),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(c.play_event("seq"), Err(EngineError::Stream(_))));
+    }
+}
+
+#[test]
+fn streaming_tail_receives_silence_after_eof() {
+    let bytes = wav_constant_segments(&[(1, 0.5)]);
+    let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let id = control
+        .load_asset_bytes_streaming("tail", &bytes, Some("wav"))
+        .unwrap();
+    control
+        .register_event(
+            EventDefinition::new("tail", BusId::MASTER)
+                .with_clip(ClipDefinition::new(control.asset(id).unwrap()))
+                .with_fades(0.0, 0.0),
+        )
+        .unwrap();
+    let voice = control.play_event("tail").unwrap();
+    control
+        .add_voice_effect(
+            voice,
+            Box::new(kokoro_dsp::Delay::with_max_delay(1.0, 0.0, 1.0, 1.0)),
+        )
+        .unwrap();
+    let mut output = vec![0.0; 128 * 2];
+    for chunk in output.chunks_mut(16 * 2) {
+        renderer.render_interleaved(chunk);
+    }
+    assert!((output[48 * 2] - 0.5).abs() < 1e-4);
+    assert_eq!(
+        output.iter().filter(|sample| sample.abs() > 1e-5).count(),
+        2
+    );
+    assert_eq!(control.stats().active_voices, 0);
+}
+
+#[test]
+fn concurrent_seek_maintenance_and_rendering_leave_no_stale_voice_mapping() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let bytes = wav_constant_segments(&[(4800, 0.25)]);
+    let id = control
+        .load_asset_bytes_streaming("concurrent", &bytes, Some("wav"))
+        .unwrap();
+    control
+        .register_event(
+            EventDefinition::new("concurrent", BusId::MASTER)
+                .with_clip(ClipDefinition::new(control.asset(id).unwrap()))
+                .with_loop_mode(LoopMode::Loop),
+        )
+        .unwrap();
+    let voice = control.play_event("concurrent").unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    std::thread::scope(|scope| {
+        let render_running = running.clone();
+        let control_ref = &control;
+        scope.spawn(move || {
+            let mut pcm = [0.0; 512];
+            while render_running.load(Ordering::Acquire) {
+                renderer.render_interleaved(&mut pcm);
+                control_ref.maintain();
+                std::thread::yield_now();
+            }
+            control_ref.stop_immediately(voice).unwrap();
+            renderer.render_interleaved(&mut pcm);
+            control_ref.maintain();
+        });
+        let seeks = (0..12).try_for_each(|_| control.seek_voice(voice, 0.01));
+        running.store(false, Ordering::Release);
+        seeks.unwrap();
+    });
+    assert!(control.seek_voice(voice, 0.0).is_err());
+    assert_eq!(control.stats().active_voices, 0);
+}

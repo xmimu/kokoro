@@ -24,6 +24,15 @@ impl INode3D for KokoroAudioEmitter3D {
     fn process(&mut self, _delta: f64) {
         self.sync_position();
     }
+
+    fn exit_tree(&mut self) {
+        if self.emitter_id > 0 {
+            if let Some(mut manager) = self.manager() {
+                manager.bind_mut().destroy_emitter(self.emitter_id);
+            }
+            self.emitter_id = 0;
+        }
+    }
 }
 
 #[godot_api]

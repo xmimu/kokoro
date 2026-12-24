@@ -12,6 +12,21 @@ Kokoro 将 Godot 作为第一个官方宿主，但核心运行时完全独立。
 
 > 已在 **Godot 4.7.2**（macOS）实测：`--import` 加载扩展成功，`--headless`（Dummy 音频）与 `--audio-driver CoreAudio`（192000 Hz）下的 `--smoke-test` 均为 `[SMOKE] RESULT: PASS`。详见第 6 节。
 
+> 稳定性修订后补测：**Windows x86_64 / Godot 4.8.stable.official.6b1d9928d / Rust 1.96**。编辑器扩展加载检查通过；Dummy 与 WASAPI 两种驱动下的 Demo 冒烟测试均 PASS、退出码 0。两次运行均为 44100 Hz，`dropped_commands`、`dropped_notifications`、`stream_underruns` 均为 0，未出现退出泄漏警告。
+
+Windows PowerShell 复现命令（仓库根目录；本机 Godot 位于 `D:/Godot/`）：
+
+```powershell
+cargo build -p kokoro-godot --locked
+Copy-Item target/debug/kokoro_godot.dll examples/godot-demo/bin/kokoro_godot.dll -Force
+$godot = 'D:/Godot/Godot_v4.8-stable_win64_console.exe'
+& $godot --headless --editor --path examples/godot-demo --quit
+& $godot --headless --path examples/godot-demo --max-fps 60 --quit-after 600 -- --smoke-test
+& $godot --display-driver headless --audio-driver WASAPI --path examples/godot-demo --max-fps 60 --quit-after 600 -- --smoke-test
+```
+
+验收同时检查日志中存在 `[SMOKE] RESULT: PASS` 和退出码 0；`--quit-after` 仅用于限制异常运行时长。
+
 ---
 
 ## 2. 构建与安装 GDExtension
@@ -125,6 +140,7 @@ func _ready() -> void:
   - `banks: Array[AudioBank]`
 - 场景加载时 `KokoroAudioManager._ready()` 会自动加载它们。
 - 运行时修改后可以调用 `AudioManager.reload_events()` 重新注册。
+- 重新加载会逐个替换同名事件，保留逻辑 ID、并发计数与已有冷却记录，重新开始选片序列。存量 Voice 继续使用旧定义。Emitter 节点退出场景会释放 ID；队列满时由 Manager 后续帧重试。Bus 创建失败会终止当前操作，不会回退修改 Master。
 
 > 提示：GDExtension 自定义 Resource 在编辑器中可能没有自定义 Inspector 和类型下拉；若无法直接创建，可先用 GDScript `AudioEvent.new()` 创建并通过 `ResourceSaver.save()` 保存，或等待 0.5 的 Editor 插件。
 
@@ -332,7 +348,7 @@ func _on_shoot() -> void:
 
 ### 自动化冒烟测试
 
-Demo 内置 `--smoke-test` 模式，会检查引擎启动、事件注册、音频时钟推进、事件播放与统计：
+Demo 内置 `--smoke-test` 模式，会检查引擎启动、事件注册、音频时钟推进、事件播放与统计。测试还会在 `Music.Loop` 播放期间两次重载定义：第一次应收到 `Concurrency` 拒绝通知，第二次改用 `StealOldest` 后应抢占一次且最终只保留一个 Voice。命令丢失、通知溢出和流式欠载均要求为零。
 
 ```bash
 # 无界面 + Dummy 音频驱动

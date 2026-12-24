@@ -41,6 +41,9 @@ impl SmoothedValue {
     /// If the current ramp is still running, the new ramp starts from the
     /// current interpolated value, so changes never jump.
     pub fn set_target(&mut self, target: f32) {
+        if !target.is_finite() || target == self.target {
+            return;
+        }
         self.target = target;
         let delta = target - self.current;
         if delta.abs() <= f32::EPSILON || self.smoothing_frames == 0 {

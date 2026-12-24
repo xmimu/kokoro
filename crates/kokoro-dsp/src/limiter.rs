@@ -43,8 +43,8 @@ impl Limiter {
     /// Creates a limiter with a custom release time.
     pub fn with_release(threshold: f32, release_ms: f32) -> Self {
         let mut limiter = Self {
-            threshold: threshold.clamp(0.01, 1.0),
-            release_ms: release_ms.max(1.0),
+            threshold: crate::finite_or(threshold, 0.95).clamp(0.01, 1.0),
+            release_ms: crate::finite_or(release_ms, 100.0).max(1.0),
             release_coeff: 0.0,
             envelope: 0.0,
             sample_rate: 48_000,
@@ -55,12 +55,12 @@ impl Limiter {
 
     /// Sets the linear threshold in `[0.01, 1.0]`.
     pub fn set_threshold(&mut self, threshold: f32) {
-        self.threshold = threshold.clamp(0.01, 1.0);
+        self.threshold = crate::finite_or(threshold, self.threshold).clamp(0.01, 1.0);
     }
 
     /// Sets the release time in milliseconds.
     pub fn set_release_ms(&mut self, release_ms: f32) {
-        self.release_ms = release_ms.max(1.0);
+        self.release_ms = crate::finite_or(release_ms, self.release_ms).max(1.0);
         self.update_release();
     }
 
@@ -129,6 +129,13 @@ impl AudioEffect for Limiter {
 
     fn latency_frames(&self) -> usize {
         0
+    }
+    fn param_value(&self, param: &str) -> Option<f32> {
+        match param {
+            "threshold" => Some(self.threshold),
+            "release_ms" => Some(self.release_ms),
+            _ => None,
+        }
     }
 }
 

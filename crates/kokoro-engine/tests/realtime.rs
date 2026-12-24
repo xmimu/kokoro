@@ -1,0 +1,163 @@
+use kokoro_dsp::Gain;
+use kokoro_engine::*;
+use kokoro_types::*;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+thread_local! {
+    static TRACK: Cell<bool> = const { Cell::new(false) };
+    static OPERATIONS: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
+struct CheckedAllocator;
+fn count() {
+    if TRACK.try_with(Cell::get).unwrap_or(false) {
+        OPERATIONS.with(|count| count.set(count.get() + 1));
+    }
+}
+unsafe impl GlobalAlloc for CheckedAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = LARGEST.try_with(|n| n.set(n.get().max(layout.size())));
+        count();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        count();
+        unsafe { System.dealloc(pointer, layout) }
+    }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count();
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: CheckedAllocator = CheckedAllocator;
+
+fn realtime(call: impl FnOnce()) {
+    OPERATIONS.with(|count| count.set(0));
+    TRACK.with(|track| track.set(true));
+    call();
+    TRACK.with(|track| track.set(false));
+    assert_eq!(
+        OPERATIONS.with(Cell::get),
+        0,
+        "allocator operation on render thread"
+    );
+}
+
+#[test]
+fn bus_creation_snapshots_and_garbage_backpressure_never_touch_allocator() {
+    let config = EngineConfig {
+        max_commands: 8,
+        max_voices: 4,
+        max_effects_per_voice: 32,
+        ..EngineConfig::default()
+    };
+    let (control, mut renderer) = create_engine(config).unwrap();
+    control.create_bus("bus", None).unwrap();
+    let asset = control
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 1, vec![0.5]), 48_000)
+        .unwrap();
+    control
+        .register_event(
+            EventDefinition::new("loop", BusId::MASTER)
+                .with_clip(ClipDefinition::new(control.asset(asset).unwrap()))
+                .with_loop_mode(LoopMode::Loop),
+        )
+        .unwrap();
+    let mut out = [0.0; 64];
+    realtime(|| {
+        renderer.render_interleaved(&mut out);
+    });
+    for _ in 0..4 {
+        let voice = control.play_event("loop").unwrap();
+        realtime(|| {
+            renderer.render_interleaved(&mut out);
+        });
+        for _ in 0..32 {
+            control
+                .add_voice_effect(voice, Box::new(Gain::new(1.0)))
+                .unwrap();
+            realtime(|| {
+                renderer.render_interleaved(&mut out);
+            });
+        }
+    }
+    control.stop_all_with_fade(0.0).unwrap();
+    realtime(|| {
+        renderer.render_interleaved(&mut out);
+    });
+    // Intentionally withhold maintenance until the return ring experiences pressure.
+    for _ in 0..2000 {
+        let _ = control.play_event("loop");
+        realtime(|| {
+            renderer.render_interleaved(&mut out);
+        });
+    }
+    for _ in 0..64 {
+        control.maintain();
+        realtime(|| {
+            renderer.render_interleaved(&mut out);
+        });
+    }
+    control.save_snapshot("snapshot").unwrap();
+    control.apply_snapshot("snapshot").unwrap();
+    realtime(|| {
+        renderer.render_interleaved(&mut out);
+    });
+}
+
+#[test]
+fn rejected_load_never_copies_the_payload() {
+    let (c, _r) = create_engine(EngineConfig::default()).unwrap();
+    c.set_memory_budget(Some(1));
+    let bytes = vec![0; 1024 * 1024];
+    LARGEST.with(|n| n.set(0));
+    assert!(c.load_asset_bytes_async("large", &bytes, None).is_err());
+    assert!(LARGEST.with(Cell::get) < bytes.len());
+    c.set_memory_budget(None);
+    let fixture = include_bytes!("../../../testdata/tone_440_1s.wav");
+    for i in 0..16 {
+        c.load_asset_bytes_async(&format!("file{i}"), fixture, Some("wav"))
+            .unwrap();
+    }
+    LARGEST.with(|n| n.set(0));
+    assert!(matches!(
+        c.load_asset_bytes_async("large", &bytes, None),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    assert!(LARGEST.with(Cell::get) < bytes.len());
+}
+
+#[test]
+fn streaming_seek_and_emitter_retirement_are_allocator_free() {
+    let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
+    let emitter = c.create_emitter().unwrap();
+    c.set_emitter_position(emitter, [0.0; 3]).unwrap();
+    let id = c
+        .load_asset_bytes_streaming(
+            "music",
+            include_bytes!("../../../testdata/tone_440_1s.wav"),
+            Some("wav"),
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("music", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+    )
+    .unwrap();
+    let voice = c
+        .play_event_with("music", PlayOptions::new().on_emitter(emitter))
+        .unwrap();
+    realtime(|| r.render_block(64));
+    c.seek_voice(voice, 0.2).unwrap();
+    c.destroy_emitter(emitter).unwrap();
+    realtime(|| r.render_block(64));
+    c.stop_immediately(voice).unwrap();
+    realtime(|| r.render_block(64));
+    c.maintain();
+}

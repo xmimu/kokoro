@@ -41,6 +41,7 @@ pub struct KokoroAudioManager {
     control: Option<EngineControl>,
     player: Option<Gd<AudioStreamPlayer>>,
     stream: Option<Gd<MiddlewareAudioStream>>,
+    retired_emitters: Vec<EmitterId>,
 }
 
 struct EventData {
@@ -135,6 +136,14 @@ impl INode for KokoroAudioManager {
     fn process(&mut self, _delta: f64) {
         if let Some(control) = &self.control {
             control.maintain();
+            while let Some(emitter) = self.retired_emitters.last().copied() {
+                match control.destroy_emitter(emitter) {
+                    Err(kokoro_engine::EngineError::CommandQueueFull) => break,
+                    _ => {
+                        self.retired_emitters.pop();
+                    }
+                }
+            }
         }
     }
 
@@ -396,7 +405,9 @@ impl KokoroAudioManager {
     #[func]
     fn set_bus_volume(&self, bus: GString, volume: f32) {
         let name = bus.to_string();
-        let bus_id = self.ensure_bus(&name);
+        let Some(bus_id) = self.ensure_bus(&name) else {
+            return;
+        };
         if let Some(control) = &self.control
             && let Err(err) = control.set_bus_volume(bus_id, volume)
         {
@@ -408,7 +419,9 @@ impl KokoroAudioManager {
     #[func]
     fn set_bus_mute(&self, bus: GString, muted: bool) {
         let name = bus.to_string();
-        let bus_id = self.ensure_bus(&name);
+        let Some(bus_id) = self.ensure_bus(&name) else {
+            return;
+        };
         if let Some(control) = &self.control {
             let _ = control.set_bus_mute(bus_id, muted);
         }
@@ -418,7 +431,9 @@ impl KokoroAudioManager {
     #[func]
     fn set_bus_solo(&self, bus: GString, solo: bool) {
         let name = bus.to_string();
-        let bus_id = self.ensure_bus(&name);
+        let Some(bus_id) = self.ensure_bus(&name) else {
+            return;
+        };
         if let Some(control) = &self.control {
             let _ = control.set_bus_solo(bus_id, solo);
         }
@@ -432,8 +447,12 @@ impl KokoroAudioManager {
     fn set_bus_send(&self, source: GString, target: GString, gain: f32) {
         let source_name = source.to_string();
         let target_name = target.to_string();
-        let target_id = self.ensure_bus(&target_name);
-        let source_id = self.ensure_bus(&source_name);
+        let Some(target_id) = self.ensure_bus(&target_name) else {
+            return;
+        };
+        let Some(source_id) = self.ensure_bus(&source_name) else {
+            return;
+        };
         if let Some(control) = &self.control
             && let Err(err) = control.set_bus_send(source_id, target_id, gain)
         {
@@ -514,6 +533,21 @@ impl KokoroAudioManager {
         }
     }
 
+    /// Releases an emitter owned by a scene node.
+    #[func]
+    pub(crate) fn destroy_emitter(&mut self, emitter: i64) {
+        let emitter = EmitterId(emitter as u32);
+        if let Some(control) = &self.control {
+            match control.destroy_emitter(emitter) {
+                Err(kokoro_engine::EngineError::CommandQueueFull) => {
+                    self.retired_emitters.push(emitter)
+                }
+                Err(err) => godot_error!("Kokoro: destroy_emitter failed: {err}"),
+                Ok(()) => {}
+            }
+        }
+    }
+
     /// Updates an emitter's world-space position.
     #[func]
     pub(crate) fn set_emitter_position(&self, emitter: i64, position: Vector3) {
@@ -561,6 +595,8 @@ impl KokoroAudioManager {
         dict.set("stolen_voices", stats.stolen_voices as i64);
         dict.set("rejected_plays", stats.rejected_plays as i64);
         dict.set("dropped_commands", stats.dropped_commands as i64);
+        dict.set("dropped_notifications", stats.dropped_notifications as i64);
+        dict.set("stream_underruns", stats.stream_underruns as i64);
         dict.set("commands_processed", stats.commands_processed as i64);
         dict.set("sample_position", stats.sample_position as i64);
         dict.set("audio_time_seconds", stats.audio_time_seconds);
@@ -672,7 +708,9 @@ impl KokoroAudioManager {
         value: f32,
     ) {
         let name = bus.to_string();
-        let bus_id = self.ensure_bus(&name);
+        let Some(bus_id) = self.ensure_bus(&name) else {
+            return;
+        };
         let Some(control) = &self.control else {
             return;
         };
@@ -684,6 +722,66 @@ impl KokoroAudioManager {
         ) {
             godot_error!("Kokoro: set_bus_effect_param('{name}') failed: {err}");
         }
+    }
+
+    /// Updates a specific effect instance by its insertion index.
+    #[func]
+    fn set_bus_effect_param_at(
+        &self,
+        bus: GString,
+        index: i64,
+        param: GString,
+        value: f32,
+    ) -> bool {
+        let Some(bus) = self.ensure_bus(&bus.to_string()) else {
+            return false;
+        };
+        let Some(control) = &self.control else {
+            return false;
+        };
+        if index < 0 {
+            return false;
+        }
+        match control.set_bus_effect_param_at(bus, index as usize, &param.to_string(), value) {
+            Ok(()) => true,
+            Err(err) => {
+                godot_error!("Kokoro: set_bus_effect_param_at failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Returns one playback/execution notification, or an empty dictionary.
+    #[func]
+    fn poll_voice_event(&self) -> VarDictionary {
+        let mut result = VarDictionary::new();
+        if let Some(event) = self
+            .control
+            .as_ref()
+            .and_then(EngineControl::poll_voice_event)
+        {
+            result.set("voice", event.handle.raw() as i64);
+            result.set("kind", format!("{:?}", event.kind));
+            if let Some(reason) = event.reason {
+                result.set("reason", format!("{reason:?}"));
+            }
+        }
+        result
+    }
+
+    /// Removes a send without implicitly creating either bus.
+    #[func]
+    fn remove_bus_send(&self, source: GString, target: GString) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let (Some(source), Some(target)) = (
+            control.bus_id(&source.to_string()),
+            control.bus_id(&target.to_string()),
+        ) else {
+            return false;
+        };
+        control.remove_bus_send(source, target).is_ok()
     }
 
     /// Registers a single [`AudioEvent`] immediately. Useful when events are
@@ -723,33 +821,34 @@ impl KokoroAudioManager {
         self.player = None;
         self.stream = None;
         self.control = None;
+        self.retired_emitters.clear();
     }
 
     fn add_effect(&self, bus: &str, effect: Box<dyn kokoro_dsp::AudioEffect>) {
         let Some(control) = &self.control else {
             return;
         };
-        let bus_id = self.ensure_bus(bus);
+        let Some(bus_id) = self.ensure_bus(bus) else {
+            return;
+        };
         if let Err(err) = control.add_bus_effect(bus_id, effect) {
             godot_error!("Kokoro: add_effect('{bus}') failed: {err}");
         }
     }
 
-    fn ensure_bus(&self, name: &str) -> BusId {
+    fn ensure_bus(&self, name: &str) -> Option<BusId> {
         if name.is_empty() || name == "Master" {
-            return BusId::MASTER;
+            return Some(BusId::MASTER);
         }
-        let Some(control) = &self.control else {
-            return BusId::MASTER;
-        };
+        let control = self.control.as_ref()?;
         if let Some(id) = control.bus_id(name) {
-            return id;
+            return Some(id);
         }
         match control.create_bus(name, None) {
-            Ok(id) => id,
+            Ok(id) => Some(id),
             Err(err) => {
                 godot_error!("Kokoro: failed to create bus '{name}': {err}");
-                BusId::MASTER
+                None
             }
         }
     }
@@ -867,6 +966,13 @@ impl KokoroAudioManager {
                 continue;
             }
             let extension = path.rsplit_once('.').map(|(_, ext)| ext.to_string());
+            if let Some(id) = control.asset_id(path)
+                && control
+                    .asset(id)
+                    .is_some_and(|asset| asset.is_streaming() != data.streaming)
+            {
+                control.unload_asset(id);
+            }
             let load_result = if data.streaming {
                 control.load_asset_bytes_streaming(path, bytes.as_slice(), extension.as_deref())
             } else {
@@ -927,7 +1033,9 @@ impl KokoroAudioManager {
             return;
         }
 
-        let bus = self.ensure_bus(&data.bus);
+        let Some(bus) = self.ensure_bus(&data.bus) else {
+            return;
+        };
         let mut definition = EventDefinition::new(data.name.clone(), bus);
         definition.clips = clips;
         for index in 0..data.rtpc_parameters.len() {
@@ -995,7 +1103,7 @@ impl KokoroAudioManager {
         definition.pitch_randomization = data.pitch_randomization;
         definition.cooldown_ms = data.cooldown_ms;
 
-        match control.register_event(definition) {
+        match control.replace_event(definition) {
             Ok(id) => godot_print!("Kokoro: registered event '{}' ({id:?})", data.name),
             Err(err) => godot_error!("Kokoro: failed to register event '{}': {err}", data.name),
         }

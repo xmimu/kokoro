@@ -1,20 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-use crossbeam_queue::ArrayQueue;
 use kokoro_assets::{AssetError, AssetManager, AudioAsset, LoadMode, StreamingSource};
-use kokoro_decoder::{DecodeError, decode_bytes, decode_file};
+use kokoro_decoder::StreamSource;
 use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
 use kokoro_types::{AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
+use rtrb::{Consumer, Producer};
 
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, SelectionMode};
+use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
 use crate::rng::XorShift64;
@@ -29,6 +30,12 @@ struct BusRecord {
     volume: f32,
     muted: bool,
     solo: bool,
+    effects: Vec<EffectRecord>,
+}
+
+struct EffectRecord {
+    name: String,
+    params: &'static [kokoro_dsp::ParamDesc],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,7 +56,8 @@ impl AssetLoadHandle {
 }
 
 struct AsyncLoadEntry {
-    receiver: Receiver<Result<(AudioBuffer, u32), DecodeError>>,
+    receiver: Receiver<Result<LoadedAudio, AssetError>>,
+    cancel: Arc<AtomicBool>,
     name: String,
     path: Option<PathBuf>,
 }
@@ -68,25 +76,29 @@ struct ControlState {
     bus_names: HashMap<String, BusId>,
     bus_sends: HashMap<(BusId, BusId), f32>,
     snapshots: HashMap<String, Snapshot>,
-    effect_params: HashMap<(BusId, String, String), f32>,
+    effect_params: HashMap<(BusId, usize, String), f32>,
     switches: HashMap<String, String>,
     states: HashMap<String, String>,
+    rtpcs: HashSet<String>,
     selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
     voice_streams: HashMap<VoiceHandle, VoiceStream>,
     async_loads: HashMap<u64, AsyncLoadEntry>,
+    loader: Option<AssetLoader>,
     next_event_id: u64,
     next_bus_id: u32,
     next_stream_id: u64,
     next_load_id: u64,
-    emitter_count: u32,
+    emitters: HashSet<EmitterId>,
     rng: XorShift64,
 }
 
 struct ControlInner {
     config: EngineConfig,
-    commands: Arc<ArrayQueue<AudioCommand>>,
-    garbage: Arc<ArrayQueue<Garbage>>,
+    // Only control callers serialize access to their ends of the SPSC rings.
+    commands: Mutex<Producer<AudioCommand>>,
+    garbage: Mutex<Consumer<Garbage>>,
+    notifications: Mutex<Consumer<crate::VoiceEvent>>,
     shared: Arc<EngineShared>,
     state: Mutex<ControlState>,
     next_voice: AtomicU64,
@@ -106,9 +118,10 @@ pub struct EngineControl {
 impl EngineControl {
     pub(crate) fn new(
         config: EngineConfig,
-        commands: Arc<ArrayQueue<AudioCommand>>,
+        commands: Producer<AudioCommand>,
         shared: Arc<EngineShared>,
-        garbage: Arc<ArrayQueue<Garbage>>,
+        garbage: Consumer<Garbage>,
+        notifications: Consumer<crate::VoiceEvent>,
     ) -> Self {
         let mut buses = HashMap::new();
         let mut bus_names = HashMap::new();
@@ -120,6 +133,7 @@ impl EngineControl {
                 volume: 1.0,
                 muted: false,
                 solo: false,
+                effects: Vec::new(),
             },
         );
         bus_names.insert("Master".to_string(), BusId::MASTER);
@@ -135,23 +149,26 @@ impl EngineControl {
             effect_params: HashMap::new(),
             switches: HashMap::new(),
             states: HashMap::new(),
+            rtpcs: HashSet::new(),
             selection_states: HashMap::new(),
             streams: HashMap::new(),
             voice_streams: HashMap::new(),
             async_loads: HashMap::new(),
+            loader: None,
             next_event_id: 1,
             next_bus_id: 1,
             next_stream_id: 1,
             next_load_id: 1,
-            emitter_count: 0,
+            emitters: HashSet::new(),
             rng: XorShift64::new(0x9e37_79b9_7f4a_7c15),
         };
 
         Self {
             inner: Arc::new(ControlInner {
                 config,
-                commands,
-                garbage,
+                commands: Mutex::new(commands),
+                garbage: Mutex::new(garbage),
+                notifications: Mutex::new(notifications),
                 shared,
                 state: Mutex::new(state),
                 next_voice: AtomicU64::new(1),
@@ -168,7 +185,16 @@ impl EngineControl {
     }
 
     fn send(&self, command: AudioCommand) -> EngineResult<()> {
-        match self.inner.commands.push(command) {
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
+        let result = self
+            .inner
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(command);
+        match result {
             Ok(()) => Ok(()),
             Err(_) => {
                 self.inner
@@ -198,9 +224,30 @@ impl EngineControl {
         self.drain_garbage();
     }
 
+    /// Polls an execution result produced by the audio thread.
+    /// Monitor `EngineStats::dropped_notifications` if notifications are not polled regularly.
+    pub fn poll_voice_event(&self) -> Option<crate::VoiceEvent> {
+        self.inner
+            .notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .ok()
+    }
+
     fn drain_garbage(&self) {
         let mut streams = Vec::new();
-        while let Some(item) = self.inner.garbage.pop() {
+        // Release the consumer lock before destructors or registry operations.
+        loop {
+            let item = self
+                .inner
+                .garbage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            let Ok(item) = item else {
+                break;
+            };
             if let Garbage::Stream(handle) = item {
                 let id = handle.id;
                 drop(handle);
@@ -212,13 +259,6 @@ impl EngineControl {
             }
         }
         for mut control in streams {
-            control.stop_and_join();
-        }
-    }
-
-    fn stop_stream(&self, id: u64) {
-        let control = self.lock_state().streams.remove(&id);
-        if let Some(mut control) = control {
             control.stop_and_join();
         }
     }
@@ -279,13 +319,13 @@ impl EngineControl {
     /// Loads and decodes an audio file, caching by path.
     pub fn load_asset_file(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
-        Ok(state.assets.load_file(path)?)
+        Ok(state.with_assets(|assets| assets.load_file(path))?)
     }
 
     /// Registers a streaming audio asset from a file path, caching by path.
     pub fn load_asset_file_streaming(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
-        Ok(state.assets.load_file_streaming(path)?)
+        Ok(state.with_assets(|assets| assets.load_file_streaming(path))?)
     }
 
     /// Registers a streaming audio asset from memory, caching by `key`.
@@ -296,7 +336,7 @@ impl EngineControl {
         extension: Option<&str>,
     ) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
-        Ok(state.assets.load_bytes_streaming(key, bytes, extension)?)
+        Ok(state.with_assets(|assets| assets.load_bytes_streaming(key, bytes, extension))?)
     }
 
     /// Starts decoding a file on a background thread.
@@ -306,34 +346,11 @@ impl EngineControl {
     /// registration into the asset manager happens on the polling control thread.
     pub fn load_asset_file_async(&self, path: impl AsRef<Path>) -> EngineResult<AssetLoadHandle> {
         let path = path.as_ref().to_path_buf();
-        let target_rate = self.inner.config.audio.sample_rate;
         let name = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let thread_path = path.clone();
-        std::thread::Builder::new()
-            .name("kokoro-asset-load".to_string())
-            .spawn(move || {
-                let result = decode_file(&thread_path)
-                    .and_then(|decoded| decoded.resampled(target_rate))
-                    .map(|decoded| (decoded.buffer, decoded.sample_rate));
-                let _ = sender.send(result);
-            })
-            .map_err(|err| EngineError::Stream(format!("failed to spawn asset loader: {err}")))?;
-        let mut state = self.lock_state();
-        let id = state.next_load_id;
-        state.next_load_id += 1;
-        state.async_loads.insert(
-            id,
-            AsyncLoadEntry {
-                receiver,
-                name,
-                path: Some(path),
-            },
-        );
-        Ok(AssetLoadHandle(id))
+        self.submit_load(name, Some(path.clone()), 0, || StreamSource::File(path))
     }
 
     /// Starts decoding audio from memory on a background thread.
@@ -343,32 +360,58 @@ impl EngineControl {
         bytes: &[u8],
         extension: Option<&str>,
     ) -> EngineResult<AssetLoadHandle> {
-        let target_rate = self.inner.config.audio.sample_rate;
-        let name = key.to_string();
-        let data = bytes.to_vec();
-        let extension = extension.map(str::to_string);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("kokoro-asset-load".to_string())
-            .spawn(move || {
-                let result = decode_bytes(&data, extension.as_deref())
-                    .and_then(|decoded| decoded.resampled(target_rate))
-                    .map(|decoded| (decoded.buffer, decoded.sample_rate));
-                let _ = sender.send(result);
-            })
-            .map_err(|err| EngineError::Stream(format!("failed to spawn asset loader: {err}")))?;
+        self.submit_load(key.to_string(), None, bytes.len(), || StreamSource::Bytes {
+            data: Arc::from(bytes),
+            extension: extension.map(str::to_string),
+        })
+    }
+
+    fn submit_load(
+        &self,
+        name: String,
+        path: Option<PathBuf>,
+        encoded_bytes: usize,
+        make_source: impl FnOnce() -> StreamSource,
+    ) -> EngineResult<AssetLoadHandle> {
         let mut state = self.lock_state();
+        if state.async_loads.len() >= MAX_LOADS {
+            return Err(EngineError::CapacityExceeded("asset loads"));
+        }
+        if state.loader.is_none() {
+            state.loader =
+                Some(AssetLoader::new().map_err(|err| EngineError::Stream(err.to_string()))?);
+        }
+        state.update_load_limit();
+        let (receiver, cancel) = state.loader.as_ref().expect("initialized loader").submit(
+            encoded_bytes,
+            make_source,
+            self.audio_config().sample_rate,
+        )?;
         let id = state.next_load_id;
         state.next_load_id += 1;
         state.async_loads.insert(
             id,
             AsyncLoadEntry {
                 receiver,
+                cancel,
                 name,
-                path: None,
+                path,
             },
         );
         Ok(AssetLoadHandle(id))
+    }
+
+    /// Cancels a queued/running load or discards a completed unpolled result.
+    pub fn cancel_asset_load(&self, handle: AssetLoadHandle) -> bool {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.async_loads.remove(&handle.0) {
+            if let Some(loader) = &state.loader {
+                loader.cancel(&entry.cancel);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Polls an asynchronous load. Returns `None` while still running.
@@ -384,17 +427,27 @@ impl EngineControl {
             Ok(load_result) => {
                 let entry = state.async_loads.remove(&handle.0)?;
                 match load_result {
-                    Ok((buffer, sample_rate)) => {
-                        let inserted = if let Some(path) = entry.path {
-                            state.assets.insert_decoded_file(path, buffer, sample_rate)
-                        } else {
-                            state
-                                .assets
-                                .insert_buffer(Some(entry.name), buffer, sample_rate)
-                        };
+                    Ok(LoadedAudio {
+                        buffer,
+                        original_rate,
+                        mut permit,
+                    }) => {
+                        let ControlState { assets, loader, .. } = &mut *state;
+                        let mut loading = loader.as_ref().expect("load owns a pool").budget();
+                        permit.release_locked(&mut loading);
+                        let budget = assets.memory_budget();
+                        assets.set_memory_budget(
+                            budget.map(|limit| limit.saturating_sub(loading.used)),
+                        );
+                        let inserted =
+                            assets.insert_resampled(entry.name, entry.path, buffer, original_rate);
+                        assets.set_memory_budget(budget);
+                        loading.limit = budget.map_or(usize::MAX, |limit| {
+                            limit.saturating_sub(assets.memory_usage_bytes())
+                        });
                         Some(inserted.map_err(EngineError::from))
                     }
-                    Err(err) => Some(Err(EngineError::Asset(AssetError::Decode(err)))),
+                    Err(err) => Some(Err(EngineError::Asset(err))),
                 }
             }
             Err(TryRecvError::Empty) => None,
@@ -409,12 +462,18 @@ impl EngineControl {
 
     /// Sets the asset memory budget in bytes (`None` = unlimited).
     pub fn set_memory_budget(&self, budget_bytes: Option<usize>) {
-        self.lock_state().assets.set_memory_budget(budget_bytes);
+        let mut state = self.lock_state();
+        state.assets.set_memory_budget(budget_bytes);
+        state.update_load_limit();
     }
 
     /// Returns current counted asset memory usage in bytes.
     pub fn memory_usage_bytes(&self) -> usize {
-        self.lock_state().assets.memory_usage_bytes()
+        let state = self.lock_state();
+        state
+            .assets
+            .memory_usage_bytes()
+            .saturating_add(state.pending_load_bytes())
     }
 
     /// Loads and decodes audio from memory, caching by `key`.
@@ -425,7 +484,7 @@ impl EngineControl {
         extension: Option<&str>,
     ) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
-        Ok(state.assets.load_bytes(key, bytes, extension)?)
+        Ok(state.with_assets(|assets| assets.load_bytes(key, bytes, extension))?)
     }
 
     /// Registers an already-decoded buffer, resampling to the engine rate.
@@ -436,9 +495,7 @@ impl EngineControl {
         original_sample_rate: u32,
     ) -> EngineResult<AssetId> {
         let mut state = self.lock_state();
-        Ok(state
-            .assets
-            .insert_buffer(name, buffer, original_sample_rate)?)
+        Ok(state.with_assets(|assets| assets.insert_buffer(name, buffer, original_sample_rate))?)
     }
 
     /// Returns an asset by id.
@@ -464,7 +521,20 @@ impl EngineControl {
     ///
     /// The event inherits the bus specified in the definition, which must
     /// already exist.
-    pub fn register_event(&self, mut event: EventDefinition) -> EngineResult<EventId> {
+    pub fn register_event(&self, event: EventDefinition) -> EngineResult<EventId> {
+        self.register_event_inner(event, false)
+    }
+
+    /// Atomically registers or replaces a definition. Existing voices keep the old definition.
+    pub fn replace_event(&self, event: EventDefinition) -> EngineResult<EventId> {
+        self.register_event_inner(event, true)
+    }
+
+    fn register_event_inner(
+        &self,
+        mut event: EventDefinition,
+        replace: bool,
+    ) -> EngineResult<EventId> {
         if event.name.trim().is_empty() {
             return Err(EngineError::InvalidValue("event name must not be empty"));
         }
@@ -491,12 +561,15 @@ impl EngineControl {
                 "fade_out_ms must be finite and >= 0",
             ));
         }
-        if event.volume_randomization < 0.0 || event.volume_randomization > 1.0 {
+        if !event.volume_randomization.is_finite()
+            || event.volume_randomization < 0.0
+            || event.volume_randomization > 1.0
+        {
             return Err(EngineError::InvalidValue(
                 "volume_randomization must be in [0, 1]",
             ));
         }
-        if event.pitch_randomization < 0.0 {
+        if !event.pitch_randomization.is_finite() || event.pitch_randomization < 0.0 {
             return Err(EngineError::InvalidValue(
                 "pitch_randomization must be >= 0",
             ));
@@ -599,14 +672,58 @@ impl EngineControl {
         }
 
         let mut state = self.lock_state();
-        if state.event_names.contains_key(&event.name) {
+        if !replace && state.event_names.contains_key(&event.name) {
             return Err(EngineError::DuplicateEvent(event.name));
         }
         if !state.buses.contains_key(&event.bus) {
             return Err(EngineError::BusNotFound(format!("{:?}", event.bus)));
         }
-        let id = EventId(state.next_event_id);
-        state.next_event_id += 1;
+        if stateful_event(&event)
+            && state
+                .events
+                .values()
+                .filter(|existing| existing.name != event.name && stateful_event(existing))
+                .count()
+                >= self.inner.config.max_event_states
+        {
+            return Err(EngineError::CapacityExceeded("stateful events"));
+        }
+        let spatial = event.spatial.config;
+        let rolloff = match spatial.attenuation {
+            kokoro_spatial::AttenuationModel::InverseDistance { rolloff }
+            | kokoro_spatial::AttenuationModel::Exponential { rolloff } => rolloff,
+            _ => 0.0,
+        };
+        if ![
+            spatial.min_distance,
+            spatial.max_distance,
+            spatial.gain,
+            rolloff,
+        ]
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0)
+            || spatial.max_distance < spatial.min_distance
+        {
+            return Err(EngineError::InvalidValue("invalid spatial configuration"));
+        }
+        // A replacement is another definition of the same logical event. Live
+        // voices keep their original definition but share the admission history.
+        let id = if let Some(&id) = state.event_names.get(&event.name) {
+            state.selection_states.remove(&id);
+            id
+        } else {
+            let id = EventId(state.next_event_id);
+            state.next_event_id += 1;
+            id
+        };
+        event.playback_state = state
+            .events
+            .get(&id)
+            .and_then(|old| old.playback_state.clone())
+            .or_else(|| {
+                (event.cooldown_ms > 0.0)
+                    .then(|| Arc::new(crate::event::EventPlaybackState::default()))
+            });
         event.id = id;
         let arc = Arc::new(event);
         state.event_names.insert(arc.name.clone(), id);
@@ -622,6 +739,7 @@ impl EngineControl {
         let Some(id) = state.event_names.remove(name) else {
             return false;
         };
+        state.selection_states.remove(&id);
         state.events.remove(&id).is_some()
     }
 
@@ -653,7 +771,7 @@ impl EngineControl {
             return Err(EngineError::BusNotFound(format!("{parent:?}")));
         }
         if state.buses.len() >= self.inner.config.max_buses {
-            return Err(EngineError::InvalidValue("too many buses"));
+            return Err(EngineError::CapacityExceeded("buses"));
         }
         let id = BusId(state.next_bus_id);
         let name_arc: Arc<str> = Arc::from(name);
@@ -671,6 +789,7 @@ impl EngineControl {
                 volume: 1.0,
                 muted: false,
                 solo: false,
+                effects: Vec::new(),
             },
         );
         state.bus_names.insert(name.to_string(), id);
@@ -756,12 +875,33 @@ impl EngineControl {
                 "send target must be created before source bus and differ from it",
             ));
         }
+        if !state.bus_sends.contains_key(&(source, target))
+            && state
+                .bus_sends
+                .keys()
+                .filter(|(bus, _)| *bus == source)
+                .count()
+                >= self.inner.config.max_sends_per_bus
+        {
+            return Err(EngineError::CapacityExceeded("bus sends"));
+        }
         self.send(AudioCommand::SetBusSend {
             bus: source,
             target,
             gain,
         })?;
         state.bus_sends.insert((source, target), gain);
+        Ok(())
+    }
+
+    /// Removes a send and releases its route slot.
+    pub fn remove_bus_send(&self, source: BusId, target: BusId) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        self.send(AudioCommand::RemoveBusSend {
+            bus: source,
+            target,
+        })?;
+        state.bus_sends.remove(&(source, target));
         Ok(())
     }
 
@@ -797,15 +937,16 @@ impl EngineControl {
         let mut effect_params: Vec<EffectParamState> = state
             .effect_params
             .iter()
-            .map(|((bus, effect, param), value)| EffectParamState {
+            .map(|((bus, index, param), value)| EffectParamState {
                 bus: *bus,
-                effect: effect.clone(),
+                index: *index,
+                effect: state.buses[bus].effects[*index].name.clone(),
                 param: param.clone(),
                 value: *value,
             })
             .collect();
         effect_params.sort_by(|a, b| {
-            (a.bus.raw(), &a.effect, &a.param).cmp(&(b.bus.raw(), &b.effect, &b.param))
+            (a.bus.raw(), a.index, &a.param).cmp(&(b.bus.raw(), b.index, &b.param))
         });
         state.snapshots.insert(
             name.to_string(),
@@ -819,66 +960,28 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Applies a named snapshot, queuing commands for bus volumes/mute/solo and sends.
+    /// Applies a named snapshot as one atomic command at a block boundary.
     ///
-    /// Sends that exist now but are absent from the snapshot are muted by
-    /// setting their gain to zero.
+    /// Sends absent from the snapshot are removed, releasing their route slots.
     pub fn apply_snapshot(&self, name: &str) -> EngineResult<()> {
         let mut state = self.lock_state();
         let Some(snapshot) = state.snapshots.get(name).cloned() else {
             return Err(EngineError::SnapshotNotFound(name.to_string()));
         };
+        self.send(AudioCommand::ApplySnapshot(Box::new(snapshot.clone())))?;
         for entry in &snapshot.buses {
-            if !state.buses.contains_key(&entry.bus) {
-                continue;
-            }
-            self.send(AudioCommand::SetBusVolume {
-                bus: entry.bus,
-                volume: entry.volume,
-            })?;
-            self.send(AudioCommand::SetBusMute {
-                bus: entry.bus,
-                muted: entry.muted,
-            })?;
-            self.send(AudioCommand::SetBusSolo {
-                bus: entry.bus,
-                solo: entry.solo,
-            })?;
             if let Some(record) = state.buses.get_mut(&entry.bus) {
                 record.volume = entry.volume;
                 record.muted = entry.muted;
                 record.solo = entry.solo;
             }
         }
-        let saved_sends: Vec<(BusId, BusId)> = snapshot
-            .sends
-            .iter()
-            .map(|entry| (entry.source, entry.target))
-            .collect();
-        let extra_sends: Vec<(BusId, BusId)> = state
-            .bus_sends
-            .keys()
-            .filter(|key| !saved_sends.contains(key))
-            .copied()
-            .collect();
-        for (source, target) in extra_sends {
-            self.send(AudioCommand::SetBusSend {
-                bus: source,
-                target,
-                gain: 0.0,
-            })?;
-            state.bus_sends.remove(&(source, target));
-        }
+        state.bus_sends.clear();
         for entry in &snapshot.sends {
             if !state.buses.contains_key(&entry.source) || !state.buses.contains_key(&entry.target)
             {
                 continue;
             }
-            self.send(AudioCommand::SetBusSend {
-                bus: entry.source,
-                target: entry.target,
-                gain: entry.gain,
-            })?;
             state
                 .bus_sends
                 .insert((entry.source, entry.target), entry.gain);
@@ -887,21 +990,9 @@ impl EngineControl {
             if !state.buses.contains_key(&entry.bus) {
                 continue;
             }
-            let (Some(effect), Some(param)) =
-                (ShortName::new(&entry.effect), ShortName::new(&entry.param))
-            else {
-                continue;
-            };
-            self.send(AudioCommand::SetBusEffectParam {
-                bus: entry.bus,
-                effect,
-                param,
-                value: entry.value,
-            })?;
-            state.effect_params.insert(
-                (entry.bus, entry.effect.clone(), entry.param.clone()),
-                entry.value,
-            );
+            state
+                .effect_params
+                .insert((entry.bus, entry.index, entry.param.clone()), entry.value);
         }
         Ok(())
     }
@@ -920,20 +1011,59 @@ impl EngineControl {
     ///
     /// `prepare` runs on the calling control thread; the audio thread only
     /// processes the prepared effect.
-    pub fn add_bus_effect(&self, bus: BusId, mut effect: Box<dyn AudioEffect>) -> EngineResult<()> {
-        if !self.lock_state().buses.contains_key(&bus) {
-            return Err(EngineError::BusNotFound(format!("{bus:?}")));
-        }
+    pub fn add_bus_effect(&self, bus: BusId, effect: Box<dyn AudioEffect>) -> EngineResult<()> {
+        self.add_bus_effect_with_id(bus, effect).map(|_| ())
+    }
+
+    /// Adds an effect and returns its stable insertion index for instance-specific updates.
+    pub fn add_bus_effect_with_id(
+        &self,
+        bus: BusId,
+        mut effect: Box<dyn AudioEffect>,
+    ) -> EngineResult<usize> {
         effect.prepare(&self.inner.config.audio);
-        self.send(AudioCommand::AddBusEffect { bus, effect })
+        let mut state = self.lock_state();
+        let record = state
+            .buses
+            .get_mut(&bus)
+            .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?;
+        if record.effects.len() >= self.inner.config.max_effects_per_bus {
+            return Err(EngineError::CapacityExceeded("bus effects"));
+        }
+        let name = effect.name().to_string();
+        let params = effect.params();
+        if ShortName::new(&name).is_none()
+            || params
+                .iter()
+                .any(|param| ShortName::new(param.name).is_none())
+        {
+            return Err(EngineError::InvalidValue(
+                "effect and parameter names must be 1..=32 bytes",
+            ));
+        }
+        let index = record.effects.len();
+        let initial: Vec<_> = params
+            .iter()
+            .filter_map(|param| {
+                effect
+                    .param_value(param.name)
+                    .map(|value| (param.name.to_string(), value))
+            })
+            .collect();
+        self.send(AudioCommand::AddBusEffect { bus, effect })?;
+        record.effects.push(EffectRecord { name, params });
+        for (param, value) in initial {
+            state.effect_params.insert((bus, index, param), value);
+        }
+        Ok(index)
     }
 
     /// Updates a parameter of a bus effect at runtime.
     ///
     /// `effect_name` and `param_name` match [`kokoro_dsp::AudioEffect::name`]
     /// and [`kokoro_dsp::AudioEffect::set_param`]. Names are limited to 32
-    /// bytes. Unknown effect/parameter names are ignored on the audio thread;
-    /// the bus must exist on the control side.
+    /// bytes. Unknown effect/parameter names return `InvalidValue`;
+    /// the bus must exist on the control side. Updates the first matching instance.
     pub fn set_bus_effect_param(
         &self,
         bus: BusId,
@@ -941,34 +1071,56 @@ impl EngineControl {
         param_name: &str,
         value: f32,
     ) -> EngineResult<()> {
-        if !value.is_finite() {
+        // Bus effect indices are stable because chains are append-only.
+        let index = self
+            .lock_state()
+            .buses
+            .get(&bus)
+            .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?
+            .effects
+            .iter()
+            .position(|effect| effect.name == effect_name)
+            .ok_or(EngineError::InvalidValue("unknown effect"))?;
+        self.set_bus_effect_param_at(bus, index, param_name, value)
+    }
+
+    /// Updates one bus effect by its insertion index (zero based).
+    pub fn set_bus_effect_param_at(
+        &self,
+        bus: BusId,
+        index: usize,
+        param: &str,
+        value: f32,
+    ) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        let record = state
+            .buses
+            .get(&bus)
+            .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?;
+        if index >= record.effects.len() || !value.is_finite() {
             return Err(EngineError::InvalidValue(
-                "effect parameter value must be finite",
+                "invalid effect index or parameter value",
             ));
         }
-        if !self.lock_state().buses.contains_key(&bus) {
-            return Err(EngineError::BusNotFound(format!("{bus:?}")));
+        if !record.effects[index]
+            .params
+            .iter()
+            .any(|descriptor| descriptor.name == param)
+        {
+            return Err(EngineError::InvalidValue("unknown effect parameter"));
         }
-        let Some(effect) = ShortName::new(effect_name) else {
-            return Err(EngineError::InvalidValue(
-                "effect name must be 1..=32 bytes",
-            ));
-        };
-        let Some(param) = ShortName::new(param_name) else {
-            return Err(EngineError::InvalidValue(
-                "parameter name must be 1..=32 bytes",
-            ));
-        };
-        self.send(AudioCommand::SetBusEffectParam {
+        let short = ShortName::new(param).ok_or(EngineError::InvalidValue(
+            "parameter name must be 1..=32 bytes",
+        ))?;
+        self.send(AudioCommand::SetBusEffectParamAt {
             bus,
-            effect,
-            param,
+            index,
+            param: short,
             value,
         })?;
-        self.lock_state().effect_params.insert(
-            (bus, effect_name.to_string(), param_name.to_string()),
-            value,
-        );
+        state
+            .effect_params
+            .insert((bus, index, param.to_string()), value);
         Ok(())
     }
 
@@ -1016,7 +1168,14 @@ impl EngineControl {
         let Some(name) = ShortName::new(name) else {
             return Err(EngineError::InvalidValue("RTPC name must be 1..=32 bytes"));
         };
-        self.send(AudioCommand::SetRtpc { name, value })
+        let mut state = self.lock_state();
+        if !state.rtpcs.contains(name.as_str()) && state.rtpcs.len() >= self.inner.config.max_rtpcs
+        {
+            return Err(EngineError::CapacityExceeded("RTPC parameters"));
+        }
+        self.send(AudioCommand::SetRtpc { name, value })?;
+        state.rtpcs.insert(name.as_str().to_string());
+        Ok(())
     }
 
     /// Sets the active value of a global switch group.
@@ -1024,21 +1183,25 @@ impl EngineControl {
     /// Switches are evaluated when an event is played and select clips with
     /// matching [`crate::SwitchRequirement`]s.
     pub fn set_switch(&self, group: &str, switch_name: &str) -> EngineResult<()> {
-        let Some(group_name) = ShortName::new(group) else {
+        if ShortName::new(group).is_none() {
             return Err(EngineError::InvalidValue(
                 "switch group must be 1..=32 bytes",
             ));
         };
-        let Some(value) = ShortName::new(switch_name) else {
+        if ShortName::new(switch_name).is_none() {
             return Err(EngineError::InvalidValue(
                 "switch value must be 1..=32 bytes",
             ));
         };
         let mut state = self.lock_state();
-        self.send(AudioCommand::SetSwitch {
-            group: group_name,
-            value,
-        })?;
+        if !state.switches.contains_key(group)
+            && state.switches.len() >= self.inner.config.max_switches
+        {
+            return Err(EngineError::CapacityExceeded("switch groups"));
+        }
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
         state
             .switches
             .insert(group.to_string(), switch_name.to_string());
@@ -1050,21 +1213,23 @@ impl EngineControl {
     /// States are evaluated when an event is played and select clips with
     /// matching [`crate::StateRequirement`]s.
     pub fn set_state(&self, group: &str, state_name: &str) -> EngineResult<()> {
-        let Some(group_name) = ShortName::new(group) else {
+        if ShortName::new(group).is_none() {
             return Err(EngineError::InvalidValue(
                 "state group must be 1..=32 bytes",
             ));
         };
-        let Some(state) = ShortName::new(state_name) else {
+        if ShortName::new(state_name).is_none() {
             return Err(EngineError::InvalidValue(
                 "state value must be 1..=32 bytes",
             ));
         };
         let mut guard = self.lock_state();
-        self.send(AudioCommand::SetState {
-            group: group_name,
-            state,
-        })?;
+        if !guard.states.contains_key(group) && guard.states.len() >= self.inner.config.max_states {
+            return Err(EngineError::CapacityExceeded("state groups"));
+        }
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
         guard
             .states
             .insert(group.to_string(), state_name.to_string());
@@ -1077,6 +1242,15 @@ impl EngineControl {
 
     /// Updates the listener pose used for spatialization.
     pub fn set_listener(&self, listener: Listener) -> EngineResult<()> {
+        if !listener
+            .position
+            .iter()
+            .chain(&listener.forward)
+            .chain(&listener.up)
+            .all(|value| value.is_finite())
+        {
+            return Err(EngineError::InvalidValue("listener pose must be finite"));
+        }
         self.send(AudioCommand::SetListener { listener })
     }
 
@@ -1097,18 +1271,36 @@ impl EngineControl {
     /// Allocates a new spatial emitter id.
     pub fn create_emitter(&self) -> EngineResult<EmitterId> {
         let mut state = self.lock_state();
-        if state.emitter_count as usize >= self.inner.config.max_emitters {
+        if state.emitters.len() >= self.inner.config.max_emitters {
             return Err(EngineError::TooManyEmitters);
         }
-        state.emitter_count += 1;
         let id = self.inner.next_emitter.fetch_add(1, Ordering::Relaxed);
-        Ok(EmitterId(id as u32))
+        let id = u32::try_from(id)
+            .map(EmitterId)
+            .map_err(|_| EngineError::TooManyEmitters)?;
+        state.emitters.insert(id);
+        Ok(id)
+    }
+
+    /// Releases an emitter. Existing voices are detached at its last known position.
+    pub fn destroy_emitter(&self, emitter: EmitterId) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        self.send(AudioCommand::RemoveEmitter(emitter))?;
+        state.emitters.remove(&emitter);
+        Ok(())
     }
 
     /// Updates the world-space position of an emitter.
     pub fn set_emitter_position(&self, emitter: EmitterId, position: [f32; 3]) -> EngineResult<()> {
         if !position.iter().all(|v| v.is_finite()) {
             return Err(EngineError::InvalidValue("emitter position must be finite"));
+        }
+        let state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
         }
         self.send(AudioCommand::SetEmitterPosition { emitter, position })
     }
@@ -1269,29 +1461,45 @@ impl EngineControl {
         let (new_stream, new_control) =
             spawn_stream(new_stream_id, Arc::clone(&source), looping, target_frame)
                 .map_err(EngineError::Stream)?;
+        let mut state = self.lock_state();
+        if state.voice_streams.get(&handle).map(|info| info.stream_id) != Some(old_stream_id) {
+            drop(state);
+            let mut control = new_control;
+            control.stop_and_join();
+            return Err(EngineError::InvalidValue(
+                "voice changed while preparing seek",
+            ));
+        }
+        if state
+            .streams
+            .get(&old_stream_id)
+            .is_some_and(StreamControl::is_paused)
+        {
+            new_control.set_paused(true);
+        }
+        state.streams.insert(new_stream_id, new_control);
         if let Err(err) = self.send(AudioCommand::SeekStream {
             handle,
             stream: new_stream,
         }) {
-            let mut control = Some(new_control);
-            if let Some(control) = control.as_mut() {
-                control.stop_and_join();
-            }
+            let mut control = state
+                .streams
+                .remove(&new_stream_id)
+                .expect("inserted above");
+            drop(state);
+            control.stop_and_join();
             return Err(err);
         }
-        {
-            let mut state = self.lock_state();
-            state.streams.insert(new_stream_id, new_control);
-            state.voice_streams.insert(
-                handle,
-                VoiceStream {
-                    stream_id: new_stream_id,
-                    source,
-                    looping,
-                },
-            );
-        }
-        self.stop_stream(old_stream_id);
+        state.voice_streams.insert(
+            handle,
+            VoiceStream {
+                stream_id: new_stream_id,
+                source,
+                looping,
+            },
+        );
+        // The old producer stays alive until the renderer has actually replaced
+        // its consumer; garbage collection then stops and joins it.
         Ok(())
     }
 
@@ -1322,75 +1530,127 @@ impl EngineControl {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
 
-        let has_streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
-        let mut stream = None;
-        let mut stream_id_created = None;
-        let mut stream_session = None;
-        let mut preselected_clip = None;
-        if has_streaming && let Some(index) = self.select_clip_for_play(&event) {
-            preselected_clip = Some(index);
-            if event.clips[index].asset.is_streaming() {
-                let Some(streaming) = event.clips[index].asset.streaming_source() else {
-                    return Err(EngineError::Stream(
-                        "streaming asset has no streaming source".to_string(),
-                    ));
-                };
-                let stream_id = {
-                    let mut state = self.lock_state();
-                    let id = state.next_stream_id;
-                    state.next_stream_id += 1;
-                    id
-                };
-                let looping = event.loop_mode == crate::event::LoopMode::Loop;
-                let (handle, control) = spawn_stream(stream_id, streaming.clone(), looping, 0)
-                    .map_err(EngineError::Stream)?;
-                self.lock_state().streams.insert(stream_id, control);
-                stream_id_created = Some(stream_id);
-                stream_session = Some((streaming, looping));
-                stream = Some(handle);
-            }
-        }
-
-        let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
-        if let Err(err) = self.send(AudioCommand::Play {
-            handle,
-            event,
-            options,
-            stream,
-            preselected_clip,
-            scheduled_at,
-        }) {
-            if let Some(id) = stream_id_created {
-                self.stop_stream(id);
-            }
-            return Err(err);
-        }
-        if let (Some(stream_id), Some((source, looping))) = (stream_id_created, stream_session) {
-            self.lock_state().voice_streams.insert(
-                handle,
-                VoiceStream {
-                    stream_id,
-                    source,
-                    looping,
-                },
-            );
-        }
-        Ok(handle)
+        self.prepare_play(event, options, scheduled_at, spawn_stream)
     }
 
-    fn select_clip_for_play(&self, event: &EventDefinition) -> Option<usize> {
-        let mut guard = self.lock_state();
+    fn prepare_play(
+        &self,
+        event: Arc<EventDefinition>,
+        options: PlayOptions,
+        scheduled_at: Option<u64>,
+        open: impl Fn(
+            u64,
+            Arc<StreamingSource>,
+            bool,
+            u64,
+        ) -> Result<(crate::stream::StreamHandle, StreamControl), String>,
+    ) -> EngineResult<VoiceHandle> {
+        // Preview selection on private copies. Never roll back another caller's
+        // progress, and never hold the registry lock across I/O, prefill or join.
+        let mut prepared = None;
+        let looping = event.loop_mode == crate::event::LoopMode::Loop;
+        let mut attempts = 0;
+        loop {
+            let mut state = self.lock_state();
+            if !state
+                .events
+                .get(&event.id)
+                .is_some_and(|current| Arc::ptr_eq(current, &event))
+            {
+                return Err(EngineError::EventNotFound(event.name.clone()));
+            }
+            if options
+                .emitter
+                .is_some_and(|id| !state.emitters.contains(&id))
+            {
+                return Err(EngineError::InvalidValue("unknown emitter"));
+            }
+            let mut rng = state.rng.clone();
+            let mut selection = state
+                .selection_states
+                .get(&event.id)
+                .copied()
+                .unwrap_or_default();
+            let index = Self::select_clip_for_play(&state, &event, &mut rng, &mut selection);
+            let source = index.and_then(|i| event.clips[i].asset.streaming_source());
+            if let Some((old_index, _, _)) = &prepared
+                && Some(*old_index) != index
+            {
+                drop(state);
+                drop(prepared.take());
+                continue;
+            }
+            if let (Some(i), Some(source), None) = (index, source.as_ref(), prepared.as_ref()) {
+                // Continuous switch changes or other concurrent submissions must
+                // not keep the caller opening streams forever.
+                if attempts == 3 {
+                    return Err(EngineError::Stream(
+                        "clip selection changed repeatedly during prefill".into(),
+                    ));
+                }
+                attempts += 1;
+                let stream_id = state.next_stream_id;
+                state.next_stream_id += 1;
+                drop(state);
+                let (stream, owner) =
+                    open(stream_id, source.clone(), looping, 0).map_err(EngineError::Stream)?;
+                prepared = Some((i, stream, owner));
+                continue;
+            }
+            let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
+            let stream = prepared.take().map(|(_, stream, owner)| {
+                state.streams.insert(stream.id, owner);
+                state.voice_streams.insert(
+                    handle,
+                    VoiceStream {
+                        stream_id: stream.id,
+                        source: source.expect("prepared source"),
+                        looping,
+                    },
+                );
+                stream
+            });
+            let id = event.id;
+            let sequential = matches!(
+                event.selection,
+                SelectionMode::Sequential | SelectionMode::Shuffle
+            );
+            if let Err(err) = self.send(AudioCommand::Play {
+                handle,
+                event,
+                options,
+                stream,
+                preselected_clip: index,
+                scheduled_at,
+            }) {
+                let owner = state
+                    .voice_streams
+                    .remove(&handle)
+                    .and_then(|info| state.streams.remove(&info.stream_id));
+                drop(state);
+                drop(owner);
+                return Err(err);
+            }
+            state.rng = rng;
+            if sequential {
+                state.selection_states.insert(id, selection);
+            }
+            return Ok(handle);
+        }
+    }
+
+    fn select_clip_for_play(
+        state: &ControlState,
+        event: &EventDefinition,
+        rng: &mut XorShift64,
+        selection: &mut ControlSelectionState,
+    ) -> Option<usize> {
         let clips = &event.clips;
         if clips.is_empty() {
             return None;
         }
-        let state = &mut *guard;
         let ControlState {
-            switches,
-            states,
-            rng,
-            selection_states,
-            ..
+            switches, states, ..
         } = state;
         match event.selection {
             SelectionMode::Single => clips
@@ -1451,7 +1711,7 @@ impl EngineControl {
                 if count == 0 {
                     return None;
                 }
-                let state = selection_states.entry(event.id).or_default();
+                let state = selection;
                 let target = (state.sequence as usize) % count;
                 state.sequence = state.sequence.wrapping_add(1);
                 clips
@@ -1469,8 +1729,8 @@ impl EngineControl {
                 if count == 0 {
                     return None;
                 }
-                let state = selection_states.entry(event.id).or_default();
-                if state.sequence % count as u64 == 0 {
+                let state = selection;
+                if state.sequence.is_multiple_of(count as u64) {
                     state.shuffle_offset = rng.next_bounded(count) as u64;
                 }
                 let step = shuffle_step(count, event.id.0);
@@ -1534,18 +1794,25 @@ impl EngineControl {
 
     /// Pauses a voice.
     pub fn pause(&self, handle: VoiceHandle) -> EngineResult<()> {
-        self.send(AudioCommand::SetPaused {
-            handle,
-            paused: true,
-        })
+        self.set_paused(handle, true)
     }
 
     /// Resumes a paused voice.
     pub fn resume(&self, handle: VoiceHandle) -> EngineResult<()> {
-        self.send(AudioCommand::SetPaused {
-            handle,
-            paused: false,
-        })
+        self.set_paused(handle, false)
+    }
+
+    fn set_paused(&self, handle: VoiceHandle, paused: bool) -> EngineResult<()> {
+        let state = self.lock_state();
+        self.send(AudioCommand::SetPaused { handle, paused })?;
+        if let Some(owner) = state
+            .voice_streams
+            .get(&handle)
+            .and_then(|info| state.streams.get(&info.stream_id))
+        {
+            owner.set_paused(paused);
+        }
+        Ok(())
     }
 
     /// Sets the user volume of a voice (smoothed on the audio thread).
@@ -1603,13 +1870,114 @@ fn control_clip_matches(
 
 impl Drop for ControlInner {
     fn drop(&mut self) {
-        let controls: Vec<StreamControl> = if let Ok(mut state) = self.state.lock() {
-            state.streams.drain().map(|(_, control)| control).collect()
-        } else {
-            Vec::new()
-        };
+        let controls: Vec<StreamControl> = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .streams
+            .drain()
+            .map(|(_, control)| control)
+            .collect();
         for mut control in controls {
             control.stop_and_join();
         }
+    }
+}
+
+fn stateful_event(event: &EventDefinition) -> bool {
+    event.cooldown_ms > 0.0
+        || matches!(
+            event.selection,
+            SelectionMode::Sequential | SelectionMode::Shuffle
+        )
+}
+
+impl ControlState {
+    fn pending_load_bytes(&self) -> usize {
+        self.loader.as_ref().map_or(0, AssetLoader::used_bytes)
+    }
+
+    fn update_load_limit(&self) {
+        if let Some(loader) = &self.loader {
+            loader.set_limit(self.assets.memory_budget().map_or(usize::MAX, |budget| {
+                budget.saturating_sub(self.assets.memory_usage_bytes())
+            }));
+        }
+    }
+
+    fn with_assets<T>(
+        &mut self,
+        operation: impl FnOnce(&mut AssetManager) -> Result<T, AssetError>,
+    ) -> Result<T, AssetError> {
+        let budget = self.assets.memory_budget();
+        let mut loading = self.loader.as_ref().map(AssetLoader::budget);
+        let pending = loading.as_ref().map_or(0, |budget| budget.used);
+        self.assets
+            .set_memory_budget(budget.map(|limit| limit.saturating_sub(pending)));
+        let result = operation(&mut self.assets);
+        self.assets.set_memory_budget(budget);
+        if let Some(loading) = loading.as_mut() {
+            loading.limit = budget.map_or(usize::MAX, |limit| {
+                limit.saturating_sub(self.assets.memory_usage_bytes())
+            });
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClipDefinition, create_engine};
+
+    #[test]
+    fn opening_stream_releases_registry_and_rechecks_definition_identity() {
+        let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
+        let asset = c
+            .load_asset_bytes_streaming(
+                "tone",
+                include_bytes!("../../../testdata/tone_440_1s.wav"),
+                Some("wav"),
+            )
+            .unwrap();
+        let event = EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()));
+        let id = c.register_event(event.clone()).unwrap();
+        let result = c.prepare_play(
+            c.event(id).unwrap(),
+            PlayOptions::default(),
+            None,
+            |sid, source, looping, start| {
+                assert!(c.inner.state.try_lock().is_ok());
+                assert_eq!(c.replace_event(event.clone()).unwrap(), id);
+                spawn_stream(sid, source, looping, start)
+            },
+        );
+        assert!(result.is_err());
+        r.render_block(64);
+        assert_eq!(c.stats().total_plays, 0);
+        assert!(c.lock_state().streams.is_empty());
+    }
+
+    #[test]
+    fn held_control_locks_do_not_block_audio_endpoints() {
+        let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
+        let id = c
+            .register_asset_buffer(None, AudioBuffer::new(1, 1), 48000)
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("a", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+        )
+        .unwrap();
+        c.play_event("a").unwrap();
+        let _commands = c.inner.commands.lock().unwrap();
+        let garbage = c.inner.garbage.lock().unwrap();
+        let events = c.inner.notifications.lock().unwrap();
+        let _registry = c.lock_state();
+        r.render_block(8);
+        assert_eq!(c.sample_position(), 8);
+        assert_eq!(events.slots(), 2);
+        assert_eq!(garbage.slots(), 1);
     }
 }

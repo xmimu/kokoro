@@ -7,6 +7,63 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Stability follow-up
+
+- Move commands, garbage and notifications to separate wait-free `rtrb` SPSC
+  rings; serialize only the control endpoints. Consolidate voice retirement and
+  effect parameter validation; keep Switch/State tables on the control side.
+- Open and prefill streams outside the registry lock, revalidate the selected
+  definition and commit selection state only after submission. Park paused
+  producers, advance stop fades through underruns and retire fast streams at EOF.
+- Reject empty audio before stealing. Cancel scheduled starts at the exact block
+  boundary, detach unpositioned emitters and preserve event identity, concurrency
+  and cooldown history across reloads.
+- Preserve Biquad tails and consistent cutoff limits through snapshot restore.
+  Extend draining when appending an effect. Match synchronous and incremental
+  resampling lengths; reserve load capacity and payload bytes before input copies.
+- Initialize C output storage before borrowing it. Add distinct error codes,
+  per-thread handle status, stop-with-fade, asset unloading, event replacement
+  and configurable effect limits without changing the existing config layout.
+- Accelerate contiguous, unmodulated PCM playback. Read Windows working set in
+  process. Verify all 36 matrix cells and Godot 4.8 reload on Dummy and WASAPI.
+
+### Fixed
+
+- Concurrent C control/render calls no longer create overlapping mutable engine
+  references; simultaneous renders return `KOKORO_ERR_BUSY`.
+- Bounded render command batches, allocation-free bus activation and bounded
+  garbage backpressure including all voice effects.
+- Validate new playback before stealing; reclaim emitter and stateful event
+  registration capacity; cancel scheduled voices before they start.
+- Shared decoded/streaming sampler, fractional loop wrapping, correct EOF and
+  sample-counted tails, initial spatial attenuation and block-independent ramps.
+- Atomic snapshots, explicit capacity/parameter errors and independently
+  addressable effect instances with constructor-default snapshot capture.
+- Serialize Seek ownership publication with maintenance; preserve old producers
+  until replacement, expose stream failures and underrun counts.
+- Mode-aware cache validation, collision-safe unloading and source-rate metadata
+  preservation during async resampling.
+- Godot bus failures no longer target Master; event reload replaces definitions
+  and emitter nodes release their IDs.
+
+### Added
+
+- Playback execution notifications with rejection reasons, emitter/send removal,
+  renderer-closed errors and bounded cancellable async loading (two workers).
+- Live-asset and pending-load payload accounting; documented budget scope.
+- PCM, concurrency and allocator regressions; cross-platform CI and a real C
+  header compile/link/run smoke test. Stress PASS includes deadline/RSS checks.
+
+### Compatibility
+
+- Unknown effect/parameter names and conflicting cache load modes now return
+  errors. Name-based effect updates affect the first matching instance.
+- `max_event_states` limits registered stateful events; clip selection occurs at
+  submission for both source modes. Construct definitions with `EventDefinition::new`.
+- Snapshot effect parameters now carry an insertion `index`.
+
 ## [0.1.0] — 2026-12-23
 
 First public milestone: **Core Runtime** (FMOD Core–inspired, engine-independent
@@ -150,7 +207,7 @@ Rust audio middleware with a Godot 4 adapter).
 ### Added
 
 - `examples/stress-test`: custom stress/benchmark tool (no extra dependencies)
-  - `--mode matrix`: 48 cells (100/256/512 voices x 64/128/256/512 block sizes
+  - `--mode matrix`: 36 cells (100/256/512 voices x 64/128/256/512 block sizes
     x 44.1/48/192 kHz), Markdown table output.
   - `--mode churn`: high-frequency Play/Stop with invariant and RSS checks.
   - `--mode long`: long-run memory stability with periodic voice replacement.
@@ -255,7 +312,7 @@ Rust audio middleware with a Godot 4 adapter).
     regions, Future/callback async style, layered/multi-track containers,
     steal fade refinement, bus meters, band-limited resampling, dynamic DSP
     graph, RTPC-to-filter mapping, interactive music (0.3).
-- Verified baselines on Apple M5 Pro (release build): 48/48 matrix PASS,
+- Verified baselines on Apple M5 Pro (release build): 36/36 matrix PASS,
   worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
   333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =
   RSS +0.2 MB.

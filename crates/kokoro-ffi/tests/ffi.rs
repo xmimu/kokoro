@@ -362,3 +362,82 @@ fn ffi_extended_features() {
 
     unsafe { kokoro_engine_destroy(engine) };
 }
+
+#[test]
+fn control_calls_can_overlap_the_audio_callback() {
+    let engine = unsafe { kokoro_engine_create(ptr::null()) };
+    assert!(!engine.is_null());
+    let address = engine as usize;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let engine = address as *mut KokoroEngine;
+            let mut pcm = [0.0; 256];
+            for _ in 0..1000 {
+                assert_eq!(
+                    unsafe { kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 128) },
+                    128
+                );
+            }
+        });
+        let address = engine as usize;
+        scope.spawn(move || {
+            let engine = address as *mut KokoroEngine;
+            for _ in 0..1000 {
+                let mut stats = KokoroStats::default();
+                assert_eq!(
+                    unsafe { kokoro_engine_stats(engine, &mut stats) },
+                    KOKORO_OK
+                );
+                let result = unsafe { kokoro_engine_set_bus_volume(engine, 0, 0.5) };
+                assert!(result == KOKORO_OK || result == KOKORO_ERR_QUEUE_FULL);
+            }
+        });
+    });
+    unsafe {
+        kokoro_engine_destroy(engine);
+    }
+}
+
+#[test]
+fn submission_errors_distinguish_capacity_budget_and_backpressure() {
+    let config = KokoroEngineConfig {
+        max_commands: 1,
+        max_buses: 1,
+        ..Default::default()
+    };
+    let engine = unsafe { kokoro_engine_create(&config) };
+    let name = c"test".as_ptr();
+    let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+    unsafe {
+        let mut bus = 0;
+        assert_eq!(
+            kokoro_engine_create_bus(engine, name, 0, &mut bus),
+            KOKORO_ERR_CAPACITY
+        );
+        assert_eq!(kokoro_engine_stop_all(engine), KOKORO_OK);
+        assert_eq!(kokoro_engine_stop_all(engine), KOKORO_ERR_QUEUE_FULL);
+        kokoro_engine_set_memory_budget(engine, 1);
+        assert_eq!(
+            kokoro_engine_load_asset_bytes_async(
+                engine,
+                name,
+                bytes.as_ptr(),
+                bytes.len(),
+                c"wav".as_ptr()
+            ),
+            0
+        );
+        assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_BUDGET);
+        std::thread::spawn(|| {
+            assert_eq!(
+                kokoro_engine_play_event(ptr::null_mut(), c"bad".as_ptr()),
+                0
+            );
+            assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_NULL);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_BUDGET);
+        kokoro_engine_destroy(engine);
+    }
+}

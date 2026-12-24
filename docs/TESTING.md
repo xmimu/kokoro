@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-当前基线（2026-12-23）：**92 tests passed / 0 failed**，`cargo check --workspace --all-targets` 无 warning，`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+2026-12-24 Windows x86_64 / Rust 1.96 本地验证：**138 个 Rust 测试通过，0 失败**（含文档测试）。`cargo check --workspace --all-targets --locked` 和严格 Clippy 通过。C 头文件程序及 Godot 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -41,17 +41,20 @@ cargo doc --workspace --no-deps --open
 | 测试目标 | 位置 | 数量 | 重点验证 |
 | --- | --- | ---: | --- |
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、交错化、缩放混音、时间换算、配置校验 |
-| DSP | `crates/kokoro-dsp/src/*.rs` | 17 | 平滑 ramp、Gain/Pan/Biquad/Delay/Limiter、Compressor 压缩/静音/makeup、Reverb 干声/尾音/reset、Chorus 干声/延迟/数值稳定 |
+| DSP | `crates/kokoro-dsp/src/*.rs` | 18 | 平滑 ramp、内置效果器频响/尾音/reset、非有限参数与数值稳定性 |
 | 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 10 | 内存/文件 WAV、线性重采样、OGG/FLAC/立体声 fixture、增量 Streaming 分块/重采样一致性 |
-| 资源 | `crates/kokoro-assets/src/lib.rs` | 4 | 加载时重采样、名称映射与卸载、Streaming 资产注册、内存预算 |
+| 资源 | `crates/kokoro-assets/src/lib.rs` | 6 | 重采样、同名映射、模式冲突、卸载后保活与预算 |
 | 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 右向量、声像、behind 判定、衰减模型、Doppler 数学 |
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 4 | 子 Bus 路由与音量、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | 见下（含运行时效果器参数、RTPC Gain/Pitch/Pan、Switch/State、Sequential/Shuffle、Cooldown、Loop Region、Send/Return、Snapshot 效果参数、Sample-Accurate 调度、每 Voice 效果/尾音） |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 6 | 一次性流结束后释放、循环流可停止、Switch 条件预选、文件 Streaming、Seek、LoadMode 分发 |
-| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 4 | 文件/字节后台加载与轮询、缺失文件错误传播、引擎内存预算 |
+| 引擎内部 | `crates/kokoro-engine/src` | 6 | 控制锁隔离、开流期间替换、命令消费上限、欠载与 EOF |
+| 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 3 | 回收积压、Streaming/Seek/Emitter、拒绝异步加载前不复制输入 |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 11 | 循环、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
+| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 7 | 取消、预算、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
-| FFI | `crates/kokoro-ffi/tests/ffi.rs` | 2 | C ABI 创建/加载/注册/播放/渲染/统计/销毁/辅助调用；0.2 效果器/参数/RTPC/Send/Snapshot/Streaming/Async/调度/Voice Effect |
+| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 5 | C ABI 端到端调用、并发渲染 BUSY、输出初始化、错误码与线程隔离 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
 | 压力测试工具 | `examples/stress-test/src/main.rs` | 4 | TimingStats 分位数/均值、CLI 解析与默认值 |
 
@@ -91,7 +94,7 @@ cargo doc --workspace --no-deps --open
 - [ ] 新命令是否固定大小/移动语义，不携带会在音频线程释放的临时堆对象？
 - [ ] 是否有任何计算依赖当前系统时间而非 `sample_position`？
 
-自动化测试目前覆盖了大部分功能不变量；分配/耗时监控可在 0.2 增加自定义 GlobalAllocator feature 或 `tracing` 采样进一步强化。
+`kokoro-engine/tests/realtime.rs` 使用线程局部标记的 GlobalAllocator 检测 render 中的分配、扩容和释放，并覆盖垃圾积压场景。压力工具同时记录 deadline misses；超过 1% 回调预算违约或无法完成所请求的 RSS 检查时返回失败。
 
 ---
 
@@ -160,7 +163,7 @@ godot --display-driver headless --audio-driver CoreAudio --path examples/godot-d
 工具：`examples/stress-test`（离线渲染，无音频设备依赖），完整基线结果见 [docs/BENCHMARKS.md](BENCHMARKS.md)。
 
 ```bash
-# 48 组 Voice / Block / 采样率矩阵（Markdown 表格）
+# 36 组 Voice / Block / 采样率矩阵（Markdown 表格）
 cargo run --release -p stress-test -- --mode matrix --markdown
 
 # 高频 Play/Stop（60 秒音频）
@@ -177,7 +180,7 @@ cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 12
 
 | 项目 | 目标 | 结果 |
 | --- | --- | --- |
-| Voice 数量 | 100 / 256 / 512 | 48 组矩阵全部 PASS |
+| Voice 数量 | 100 / 256 / 512 | 36 组矩阵全部 PASS |
 | Block Size | 64 / 128 / 256 / 512 | 全部 PASS |
 | Sample Rate | 44.1 kHz / 48 kHz / 192 kHz | 全部 PASS |
 | 最紧组合 | 512 Voice / 192 kHz / Block 64 | 平均 121.1 µs，p99 143.1 µs，预算 333.3 µs，Load 36.3%，RTF 2.75× |
@@ -230,6 +233,8 @@ godot --headless --path examples/godot-demo --export-release "macOS" /tmp/kokoro
 ---
 
 ## 6. CI 建议
+
+仓库现有 `.github/workflows/ci.yml`，在 Windows/Linux/macOS 上运行测试、严格 Clippy、格式检查、FFI/Godot 编译和真实 C 头文件链接测试，另有 Rust 1.94 核心检查。下方保留最小任务示意。
 
 ```yaml
 # 概念示例

@@ -28,3 +28,49 @@ pub use limiter::Limiter;
 pub use pan::Pan;
 pub use reverb::Reverb;
 pub use smoothed::SmoothedValue;
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+fn decay_repeats(feedback: f32) -> usize {
+    if feedback <= 0.0 {
+        1
+    } else {
+        (1e-5_f32.ln() / feedback.ln()).ceil() as usize + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kokoro_types::{AudioBuffer, AudioConfig};
+
+    #[test]
+    fn built_in_constructors_do_not_poison_output_with_nonfinite_parameters() {
+        let mut effects: Vec<Box<dyn AudioEffect>> = vec![
+            Box::new(Gain::new(f32::NAN)),
+            Box::new(Pan::new(f32::NAN)),
+            Box::new(Biquad::low_pass(f32::NAN, f32::NAN)),
+            Box::new(Delay::new(f32::NAN, f32::NAN, f32::NAN)),
+            Box::new(Limiter::new(f32::NAN)),
+            Box::new(Compressor::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN)),
+            Box::new(
+                Reverb::new(f32::NAN, f32::NAN, f32::NAN)
+                    .with_width(f32::NAN)
+                    .with_dry(f32::NAN),
+            ),
+            Box::new(Chorus::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN)),
+        ];
+        for effect in &mut effects {
+            effect.prepare(&AudioConfig::default());
+            let mut buffer = AudioBuffer::from_planar(2, 64, vec![0.5; 128]);
+            effect.process(&mut buffer, 64);
+            assert!(
+                buffer.samples().iter().all(|sample| sample.is_finite()),
+                "{}",
+                effect.name()
+            );
+        }
+    }
+}

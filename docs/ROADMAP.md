@@ -34,8 +34,8 @@
 | --- | --- | --- |
 | Cargo Workspace 与 11 个 crate | 已完成 | `Cargo.toml` + `crates/*` |
 | `EngineControl` / `EngineRenderer` 拆分 | 已完成 | `kokoro-engine/src/control.rs`、`renderer.rs`；`types_are_send_and_control_is_sync` |
-| 无锁有界命令队列 | 已完成 | `crossbeam_queue::ArrayQueue`；`EngineError::CommandQueueFull` |
-| Garbage 回收到控制线程 | 已完成 | `pending_garbage: VecDeque` + `ArrayQueue<Garbage>`；`unregisters_event_while_playing_safely` |
+| 有界命令队列 | 已完成 | `rtrb` SPSC 环形队列，音频端无等待；`EngineError::CommandQueueFull` |
+| Garbage 回收到控制线程 | 已完成 | 独立 `rtrb` 回收队列与余量检查；`tests/realtime.rs` |
 | 多 Voice 播放与 `VoiceHandle` | 已完成 | `playing_generated_tone_and_finishes` 等 11 个引擎测试 |
 | Play / Stop / Pause / Resume / Fade | 已完成 | `pause_resume_and_fade_out` |
 | 音量 / 音高 / 循环 / 线性插值 | 已完成 | Voice 渲染逻辑；`plays_generated_tone_and_finishes` 零点检测 |
@@ -57,7 +57,7 @@
 | C ABI + 头文件 | 已完成 | `crates/kokoro-ffi/include/kokoro.h`；`ffi_end_to_end_offline` |
 | Godot 4.5+ GDExtension | 已完成 | `cargo build` 产出 6.4 MB cdylib；Godot 4.7.2 `--import` + 两种音频驱动 smoke test PASS |
 | Godot Demo 工程与 GDScript API | 已完成 | `examples/godot-demo/` 在 Godot 4.7.2 实机冒烟 PASS；内置 `--smoke-test` |
-| 压力测试与性能基线 | 已完成 | `examples/stress-test` + `docs/BENCHMARKS.md`；48 组矩阵、60s churn、10min long 全部 PASS |
+| 压力测试与性能基线 | 已完成 | `examples/stress-test` + `docs/BENCHMARKS.md`；36 组矩阵、60s churn、10min long 全部 PASS |
 | Godot 导出包验证 | 已完成 | `examples/godot-demo/export_presets.cfg` + `importer="keep"`；macOS `.app` 导出与导出应用 smoke PASS |
 | 文档体系 | 已完成 | README + docs/7 篇 + CHANGELOG |
 
@@ -69,7 +69,7 @@
 - [x] `cargo build -p kokoro-godot` 成功生成动态库
 - [x] Godot 4.7.2 中扩展加载与 headless / CoreAudio 冒烟测试通过（手动交互验收仍建议执行）
 - [x] 在真实 CoreAudio 设备上运行 `standalone-player`（192000 Hz / 2ch，1.2s 播放完成；音质听感建议人工确认）
-- [x] 基础压力测试与性能基线：48 组矩阵、60s 高频 churn、10min 长时运行全部 PASS（见 `docs/BENCHMARKS.md`）
+- [x] 基础压力测试与性能基线：36 组矩阵、60s 高频 churn、10min 长时运行全部 PASS（见 `docs/BENCHMARKS.md`）
 - [x] Godot macOS 导出：PCK 包含原始音频，导出 `.app` 的 headless / CoreAudio 冒烟测试 PASS
 
 ### 0.1.0 明确延后项
