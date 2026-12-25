@@ -15,6 +15,12 @@ use std::time::Duration;
 const CHUNK: usize = 1024;
 const PREFILL: usize = 2048;
 
+#[cfg(test)]
+thread_local! {
+    // Inject a partial startup failure on this test's control thread only.
+    static FAIL_SECOND_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamFrame {
     pub left: f32,
@@ -53,6 +59,15 @@ impl StreamHandle {
 pub(crate) struct Flags {
     stopped: AtomicBool,
     paused: AtomicBool,
+    // Resume can refill PCM before the next callback. Only the renderer can
+    // pause the decoder, after it no longer needs input for the current block.
+    prefetch: AtomicBool,
+}
+
+impl Flags {
+    pub fn parked(&self) -> bool {
+        self.paused.load(Ordering::Acquire) && !self.prefetch.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct StreamControl {
@@ -60,6 +75,23 @@ pub(crate) struct StreamControl {
     scheduler: Arc<Scheduler>,
     _permit: Arc<Permit>,
 }
+
+impl StreamControl {
+    pub fn request_prefetch(&self, enabled: bool) {
+        self.flags.prefetch.store(enabled, Ordering::Release);
+        if enabled {
+            // Synchronize with the worker's check-then-wait so the wakeup
+            // cannot be lost. This runs only on the control thread.
+            let _jobs = self
+                .scheduler
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.scheduler.wake.notify_one();
+        }
+    }
+}
+
 impl Drop for StreamControl {
     fn drop(&mut self) {
         self.flags.stopped.store(true, Ordering::Release);
@@ -184,8 +216,7 @@ impl Scheduler {
                     } else {
                         0
                     };
-                    (!job.flags.paused.load(Ordering::Acquire) && free > 0)
-                        .then_some((index, urgency))
+                    (free > 0 && !job.flags.parked()).then_some((index, urgency))
                 })
                 .min_by_key(|(_, priority)| usize::MAX - priority);
             if let Some((index, _)) = candidate {
@@ -253,6 +284,10 @@ impl StreamManager {
             workers: Vec::new(),
         };
         for i in 0..limit.min(2) {
+            #[cfg(test)]
+            if i == 1 && FAIL_SECOND_WORKER.replace(false) {
+                return Err("injected worker creation failure".into());
+            }
             let scheduler = manager.scheduler.clone();
             manager.workers.push(
                 thread::Builder::new()
@@ -344,6 +379,55 @@ impl Drop for StreamManager {
         }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClipDefinition, EngineConfig, EventDefinition, create_engine};
+    use kokoro_types::BusId;
+
+    #[test]
+    fn partial_worker_startup_is_retryable_for_configure_and_play() {
+        for (explicit_first, explicit_retry) in
+            [(true, true), (false, false), (true, false), (false, true)]
+        {
+            let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
+            let asset = c
+                .load_asset_bytes_streaming(
+                    "tone",
+                    include_bytes!("../../../testdata/tone_440_1s.wav"),
+                    Some("wav"),
+                )
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("tone", BusId::MASTER)
+                    .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+            )
+            .unwrap();
+            FAIL_SECOND_WORKER.set(true);
+            let failed = if explicit_first {
+                c.configure_streams(2)
+            } else {
+                c.play_event("tone").map(|_| ())
+            };
+            assert!(
+                matches!(failed, Err(EngineError::Stream(ref msg)) if msg == "injected worker creation failure")
+            );
+            assert_eq!(c.stream_usage(), (0, 0));
+            if explicit_retry {
+                c.configure_streams(2).unwrap();
+            }
+            c.play_event("tone").unwrap();
+            r.render_block(64);
+            assert_eq!(c.stats().total_plays, 1);
+            assert_eq!(c.stream_usage().0, 1);
+            assert!(matches!(
+                c.configure_streams(2),
+                Err(EngineError::InvalidValue(_))
+            ));
         }
     }
 }

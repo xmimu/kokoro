@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kokoro_assets::{AssetError, AssetManager, AudioAsset, LoadMode, StreamingSource};
 use kokoro_decoder::StreamSource;
@@ -113,7 +113,8 @@ struct ControlState {
 }
 
 struct ControlInner {
-    stream_manager: std::sync::OnceLock<Result<StreamManager, String>>,
+    stream_manager: OnceLock<StreamManager>,
+    stream_init: Mutex<()>,
     config: EngineConfig,
     // Control callers serialize access to their ends of the SPSC rings.
     // Renderer teardown shares the command lock to close the producer.
@@ -192,7 +193,8 @@ impl EngineControl {
 
         Self {
             inner: Arc::new(ControlInner {
-                stream_manager: Default::default(),
+                stream_manager: OnceLock::new(),
+                stream_init: Mutex::new(()),
                 config,
                 commands,
                 garbage: Mutex::new(garbage),
@@ -311,27 +313,14 @@ impl EngineControl {
     }
 
     /// Configure the session limit before the first stream is prepared.
+    /// Worker startup failures leave the engine available for another attempt.
     pub fn configure_streams(&self, limit: usize) -> EngineResult<()> {
         if limit > self.config().max_voices * 2 + self.config().max_commands {
             return Err(EngineError::InvalidValue(
                 "stream budget exceeds handle capacity",
             ));
         }
-        // Compete with lazy initialization before spawning any workers.
-        let mut initialized = false;
-        let manager = self.inner.stream_manager.get_or_init(|| {
-            initialized = true;
-            StreamManager::new(self.audio_config().sample_rate, limit)
-        });
-        if !initialized {
-            return Err(EngineError::InvalidValue(
-                "stream manager already initialized",
-            ));
-        }
-        manager
-            .as_ref()
-            .map(|_| ())
-            .map_err(|e| EngineError::Stream(e.clone()))
+        self.init_stream_manager(Some(limit)).map(|_| ())
     }
 
     /// Number of reserved sessions and their PCM ring payload bytes.
@@ -339,21 +328,36 @@ impl EngineControl {
         self.inner
             .stream_manager
             .get()
-            .and_then(|s| s.as_ref().ok())
             .map_or((0, 0), StreamManager::usage)
     }
 
     fn streams(&self) -> EngineResult<&StreamManager> {
         self.inner
             .stream_manager
-            .get_or_init(|| {
-                StreamManager::new(
-                    self.audio_config().sample_rate,
-                    self.config().max_voices + 1,
-                )
-            })
-            .as_ref()
-            .map_err(|err| EngineError::Stream(err.clone()))
+            .get()
+            .map_or_else(|| self.init_stream_manager(None), Ok)
+    }
+
+    fn init_stream_manager(&self, configured_limit: Option<usize>) -> EngineResult<&StreamManager> {
+        // Serialize construction and cleanup of partially started pools without
+        // holding the registry lock. Only a successful pool is published.
+        let _init = self
+            .inner
+            .stream_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(manager) = self.inner.stream_manager.get() {
+            return match configured_limit {
+                Some(_) => Err(EngineError::InvalidValue(
+                    "stream manager already initialized",
+                )),
+                None => Ok(manager),
+            };
+        }
+        let limit = configured_limit.unwrap_or(self.config().max_voices + 1);
+        let manager = StreamManager::new(self.audio_config().sample_rate, limit)
+            .map_err(EngineError::Stream)?;
+        Ok(self.inner.stream_manager.get_or_init(|| manager))
     }
 
     /// Returns a snapshot of engine statistics and the audio clock.
@@ -2019,7 +2023,20 @@ impl EngineControl {
     }
 
     fn set_paused(&self, handle: VoiceHandle, paused: bool) -> EngineResult<()> {
-        self.send(AudioCommand::SetPaused { handle, paused })
+        let command = AudioCommand::SetPaused { handle, paused };
+        if self.inner.stream_manager.get().is_none() {
+            return self.send(command);
+        }
+        // Serialize with Seek so the hint always reaches the session selected
+        // by the command FIFO. Never change decoder state on failed enqueue.
+        let state = self.lock_state();
+        self.send(command)?;
+        if let Some(stream) = state.voice_streams.get(&handle)
+            && let Some(owner) = state.streams.get(&stream.stream_id)
+        {
+            owner.request_prefetch(!paused);
+        }
+        Ok(())
     }
 
     /// Sets the user volume of a voice (smoothed on the audio thread).

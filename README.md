@@ -181,6 +181,8 @@ cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64
 
 ### 5. Godot 4 Demo
 
+Windows PowerShell 使用 `./examples/godot-demo/build.ps1`；Bash 使用下方脚本。构建脚本会为首次导入准备扩展清单，详见 [Godot 集成](docs/GODOT.md)。
+
 ```bash
 # 构建 GDExtension 并复制动态库到 examples/godot-demo/bin/
 ./examples/godot-demo/build.sh
@@ -188,6 +190,7 @@ cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64
 # 然后用 Godot 4.5+ 打开 examples/godot-demo/project.godot
 
 # 或运行自动化冒烟测试（无需图形界面）
+godot --headless --path examples/godot-demo --import
 godot --headless --path examples/godot-demo -- --smoke-test
 godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
 ```

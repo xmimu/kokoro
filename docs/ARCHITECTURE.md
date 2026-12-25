@@ -368,7 +368,7 @@ Game Thread                                   Audio Thread
 - `stop_with_fade(handle, ms)`：自定义淡出时间；`0` 等同立即停止。
 - `stop_all()` / `stop_all_with_fade(ms)`：遍历所有 active Voice。
 - `pause(handle)`：输出静音且不推进 cursor / 淡出 / 平滑状态；Voice 仍占槽位。
-- `resume(handle)`：继续。
+- `resume(handle)`：入队成功后，控制线程唤醒对应的流式解码器，允许提前填充 PCM 环。Voice 在渲染器消费命令时恢复；音频回调只更新原子标志。
 - 自然结束（非循环且 cursor 到达末尾）与淡出结束都会进入 `completed_voices`。
 
 ### Voice 渲染细节
@@ -675,7 +675,7 @@ Godot AudioServer
 
 - `godot` crate 0.5.6，启用 `api-4-5`；`.gdextension` 的 `compatibility_minimum = 4.5`。
 - 输出库类型 `cdylib`，入口符号 `gdext_rust_init`。
-- `examples/godot-demo/build.sh` 负责 `cargo build --release -p kokoro-godot` 并复制动态库到 `examples/godot-demo/bin/`。
+- `examples/godot-demo/build.sh` 和 `build.ps1` 编译并复制动态库到 `examples/godot-demo/bin/`，首次构建时准备扩展清单，让 Godot 在扫描项目之前加载扩展。
 
 ---
 

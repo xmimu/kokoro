@@ -1041,6 +1041,59 @@ mod tests {
     use crate::parameters::ShortName;
 
     #[test]
+    fn resume_refills_a_parked_decoder_before_the_next_callback() {
+        use std::time::{Duration, Instant};
+        let (c, mut r) =
+            crate::create_engine(EngineConfig::default().with_max_commands(1)).unwrap();
+        let id = c
+            .load_asset_bytes_streaming(
+                "tone",
+                include_bytes!("../../../testdata/tone_440_1s.wav"),
+                Some("wav"),
+            )
+            .unwrap();
+        c.register_event(
+            crate::EventDefinition::new("tone", BusId::MASTER)
+                .with_clip(crate::ClipDefinition::new(c.asset(id).unwrap())),
+        )
+        .unwrap();
+        let voice = c.play_event("tone").unwrap();
+        r.render_block(1);
+        c.pause(voice).unwrap();
+        r.render_block(1);
+        // Simulate low water at the pause boundary. No output commands may
+        // be consumed while waiting for the decoder to refill the ring.
+        let stream = r.voices[0].stream.as_mut().unwrap();
+        while stream.consumer.pop().is_ok() {}
+        c.set_voice_pitch(voice, 16.).unwrap();
+        assert!(matches!(
+            c.resume(voice),
+            Err(crate::EngineError::CommandQueueFull)
+        ));
+        assert!(stream.flags.parked());
+        r.render_block(1);
+        c.resume(voice).unwrap();
+        let stream = r.voices[0].stream.as_ref().unwrap();
+        assert!(!stream.flags.parked());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while stream.preparing() {
+            assert!(
+                Instant::now() < deadline,
+                "decoder stayed parked until the next render"
+            );
+            std::thread::yield_now();
+        }
+        assert!(r.voices[0].paused);
+        r.render_block(64);
+        assert!(!r.voices[0].paused);
+        assert_eq!(c.stats().stream_underruns, 0);
+        c.pause(voice).unwrap();
+        assert!(!r.voices[0].stream.as_ref().unwrap().flags.parked());
+        r.render_block(1);
+        assert!(r.voices[0].stream.as_ref().unwrap().flags.parked());
+    }
+
+    #[test]
     fn seek_reports_failure_of_the_replaced_stream_once() {
         let (c, mut r) = crate::create_engine(EngineConfig::default()).unwrap();
         let id = c

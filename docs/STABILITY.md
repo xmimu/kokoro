@@ -67,8 +67,10 @@ behavior. `render_planar_offline` and the backend export helpers may wait for
 stream prefill, further input or EOF. Keep the control handle alive and call
 these offline methods only outside device callbacks. The renderer changes the
 decoder pause flag when it consumes Pause, Resume or Seek, so a queued pause
-cannot starve an offline block already in progress. Seek reports a failure of
-the old session before replacing it.
+cannot starve an offline block already in progress. After Resume is queued,
+the control thread wakes the decoder and lets it refill the ring early. The
+voice stays paused until the renderer consumes Resume. A failed enqueue leaves
+prefetch unchanged. Seek reports a failure of the old session before replacing it.
 
 `tests/realtime.rs` detects allocation, reallocation and deallocation on the
 rendering thread, including bus creation, snapshots, streaming, seek, batched poses,
@@ -107,6 +109,12 @@ skipping paused and full rings. A session holds a permit through retirement;
 the default limit is `max_voices + 1`. Seek needs a spare permit while both
 sessions are alive. `stream_usage()` reports permits and PCM ring payload bytes.
 Admission rejects empty decoded sources before stealing a voice.
+
+`configure_streams` and the first streaming play serialize worker startup on
+the control side, outside the registry lock. If a worker fails to start, any
+workers created by that attempt are joined before another attempt can begin.
+Only a successful manager is retained. Retry configuration to preserve a custom
+limit; a play after failed configuration will try the default limit.
 
 `max_event_states` limits registered stateful events. Unregistering releases the
 registration slot. Replacing a definition preserves its ID, concurrency group

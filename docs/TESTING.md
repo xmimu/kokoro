@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**175 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**177 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -49,7 +49,7 @@ cargo doc --workspace --no-deps --open
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 4 | 子 Bus 路由与音量、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | 见下（含运行时效果器参数、RTPC Gain/Pitch/Pan、Switch/State、Sequential/Shuffle、Cooldown、Loop Region、Send/Return、Snapshot 效果参数、Sample-Accurate 调度、每 Voice 效果/尾音） |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
-| 引擎内部 | `crates/kokoro-engine/src` | 7 | 控制锁隔离、开流期间替换、命令消费上限、欠载与 EOF、Seek 时旧流的失败通知 |
+| 引擎内部 | `crates/kokoro-engine/src` | 9 | 控制锁隔离、开流期间替换、部分线程启动失败后重试、恢复时提前预读、命令消费上限、欠载与 EOF、Seek 时旧流的失败通知 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
 | 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 25 | 对象与实例通知、迟到与取消、同块抢占和冷却、静音、反向建 Bus、整块电平、短音效峰值、混音和效果器快照、批量重载与容量、版本冲突、流上限和并发关停、通知溢出、统计一致性 |
 | 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态和混音层 |
@@ -141,8 +141,11 @@ cargo run -p standalone-player
 
 ### 4.3 Godot Demo
 
+在没有 `.godot/` 的全新 Demo 副本中验证首次导入，Windows PowerShell 使用 `./examples/godot-demo/build.ps1`。要求第一次 `--import` 即返回 0，并确认重复构建保留非空的扩展清单。
+
 ```bash
 ./examples/godot-demo/build.sh
+godot --headless --path examples/godot-demo --import
 
 # 自动化冒烟测试（无需图形界面，Dummy 音频 / 真实 CoreAudio 两种驱动）
 godot --headless --path examples/godot-demo -- --smoke-test

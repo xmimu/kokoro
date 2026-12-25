@@ -197,8 +197,12 @@ fn streaming_seek_and_emitter_retirement_are_allocator_free() {
         .play_event_with("music", PlayOptions::new().on_emitter(emitter))
         .unwrap();
     realtime(|| r.render_block(64));
+    c.pause(voice).unwrap();
+    realtime(|| r.render_block(64));
     c.seek_voice(voice, 0.2).unwrap();
     c.destroy_emitter(emitter).unwrap();
+    realtime(|| r.render_block(64));
+    c.resume(voice).unwrap();
     realtime(|| r.render_block(64));
     c.stop_immediately(voice).unwrap();
     realtime(|| r.render_block(64));

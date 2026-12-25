@@ -295,7 +295,7 @@ control.destroy_audio_object(actor)?;
 | `push_mix_state(&[(bus, db)], fade_ms)` | 新增权重 1 的层，返回 `MixStateId`。每 Bus 一项，偏移 -144..24 dB |
 | `set_mix_weight(id, weight, fade_ms)` / `pop_mix_state(id, fade_ms)` | 权重 0..1，按 dB 加权求和，合成目标按线性增益淡化，0ms 立即生效 |
 | `bus_meter(bus) -> Option<BusMeter>` | 最近内部块的门控后 `peak` / `rms`，含全部起播子段 |
-| `configure_streams(limit)` / `stream_usage()` | 首次开流前配置会话上限，默认 `max_voices+1`；查询 `(已占许可数, PCM 环字节数)`。Seek 需额外许可 |
+| `configure_streams(limit)` / `stream_usage()` | 首次开流前配置会话上限，默认 `max_voices+1`；查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。Seek 需额外许可 |
 | `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
 | `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 
@@ -389,7 +389,7 @@ control.destroy_audio_object(actor)?;
 | `stop_immediately(handle) -> Result<(), EngineError>` | 立即停止 |
 | `stop_all() -> Result<(), EngineError>` | 全部默认淡出 |
 | `stop_all_with_fade(fade_ms) -> Result<(), EngineError>` | 全部自定义淡出 |
-| `pause(handle)` / `resume(handle) -> Result<(), EngineError>` | 暂停/恢复 |
+| `pause(handle)` / `resume(handle) -> Result<(), EngineError>` | 暂停/恢复。流式恢复成功入队后可提前预读，渲染器执行命令时才恢复播放 |
 | `set_voice_volume(handle, volume) -> Result<(), EngineError>` | 用户音量（5ms 平滑） |
 | `set_voice_pitch(handle, pitch) -> Result<(), EngineError>` | 音高乘数（乘在 event*clip pitch 上） |
 | `set_voice_position(handle, pos) -> Result<(), EngineError>` | 固定位置并启用空间化 |

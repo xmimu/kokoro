@@ -17,10 +17,10 @@ Kokoro 将 Godot 作为第一个官方宿主，但核心运行时完全独立。
 Windows PowerShell 复现命令（仓库根目录；本机 Godot 位于 `D:/Godot/`）：
 
 ```powershell
-cargo build -p kokoro-godot --locked
-Copy-Item target/debug/kokoro_godot.dll examples/godot-demo/bin/kokoro_godot.dll -Force
+./examples/godot-demo/build.ps1
 $godot = 'D:/Godot/Godot_v4.8-stable_win64_console.exe'
-& $godot --headless --editor --path examples/godot-demo --quit
+& $godot --headless --path examples/godot-demo --import
+if ($LASTEXITCODE -ne 0) { throw "Godot import failed: $LASTEXITCODE" }
 & $godot --headless --path examples/godot-demo --max-fps 60 --quit-after 600 -- --smoke-test
 & $godot --display-driver headless --audio-driver WASAPI --path examples/godot-demo --max-fps 60 --quit-after 600 -- --smoke-test
 ```
@@ -41,13 +41,15 @@ $godot = 'D:/Godot/Godot_v4.8-stable_win64_console.exe'
 # examples/godot-demo/project.godot
 ```
 
-`build.sh` 会执行 `cargo build --release -p kokoro-godot`，并把动态库复制到 `examples/godot-demo/bin/`：
+Windows PowerShell 使用 `./examples/godot-demo/build.ps1`（默认 Debug，指定 `-Release` 可构建 Release）。`build.sh` 默认构建 Release。两种脚本都会把动态库复制到 `examples/godot-demo/bin/`：
 
 | 平台 | 输出文件 |
 | --- | --- |
 | macOS | `libkokoro_godot.dylib` |
 | Linux | `libkokoro_godot.so` |
 | Windows | `kokoro_godot.dll` |
+
+**首次无界面导入**：Godot 4.8 在 Windows 上首次扫描 Demo 时才发现 GDExtension，立即退出的 `--import` 可能返回 1。上述脚本在 `.godot/extension_list.cfg` 缺失或为空时写入 `res://kokoro.gdextension`，让扩展随引擎启动加载。非空清单原样保留。清理 `.godot/` 后请重新运行构建脚本，再执行导入。该清单由 Godot 管理，无需提交到版本库。
 
 ### 方式 B：手动构建
 
