@@ -64,7 +64,7 @@
 
 `load_*` 继续复用同键缓存。`reload_asset_bytes` 仅替换缓存版本；已有 Event 内的引用保持原样。要同时更新素材和播放规则，使用 `begin_bank_update` → `load_bytes` → `add_event` → `commit_bank_update`。同一批同键同模式只构建一次，首份内容为准。提交校验所属引擎、素材注册表、同名事件版本、引用身份、配置和预算；出错回滚事件、选片状态与 ID。旧、新版本并存的负载也计入提交预算。暂存期间的解码工作区、并行构建副本和流环不受素材上限统一约束。
 
-Godot 的 `reload_events()` 重读导出的 `events` / `banks`，整批发布，未列出的旧注册不会被删除。`max_event_states` 按整批提交后的注册集合校验，与定义添加次序无关。按需创建 Bus 是独立操作，批次失败时新建的空 Bus 可能保留。后续编译管线需将 `.tres`、版本化的 `CompiledBank`、运行期注册状态分离；当前 `RegisteredEvent` 已将共享冷却历史移出公开定义。
+Godot 的 `reload_events()` 重读导出的 `events` / `banks`，整批发布，未列出的旧注册不会被删除。`max_event_states` 按整批提交后的注册集合校验，与定义添加次序无关。按需创建 Bus 是独立操作，批次失败时新建的空 Bus 可能保留。后续编译管线需将 `.tres`、版本化的 `CompiledBank`、运行期注册状态分离（规划见 [AUTHORING.md](AUTHORING.md)）；当前 `RegisteredEvent` 已将共享冷却历史移出公开定义。
 
 ## 6. 混音与空间（已实现）
 
