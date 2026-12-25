@@ -47,6 +47,15 @@ impl EngineConfig {
         // Arithmetic checked during validate().
         2 * self.retirement_reserve() + self.max_commands + self.lifecycle_reserve() + 32
     }
+    pub(crate) fn instance_capacity(&self) -> usize {
+        // Non-terminal instances are always retained; terminal ones are evicted
+        // FIFO once the registry reaches this bound.
+        self.max_voices
+            .saturating_mul(2)
+            .saturating_add(self.max_commands)
+            .saturating_add(self.lifecycle_reserve())
+            .saturating_add(32)
+    }
     /// Creates a configuration with sensible defaults for `audio`.
     ///
     /// Defaults: 128 voices, 64 buses, 8 effects and 4 sends per bus, 4 effects per voice, 1024 queued

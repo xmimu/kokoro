@@ -96,7 +96,7 @@
 | Audio | Godot `_mix()`、CPAL callback 或离线调用者 | 独占 `EngineRenderer`：消费命令、Voice 管理、混音、DSP、空间化、输出 PCM |
 | Background | `kokoro-stream-*` / `kokoro-loader-*` 线程 | Streaming 后台解码与预读、异步资产解码/重采样 |
 
-Audio Logic 当前按职责拆分：控制侧负责内容选择、对象参数编译、路由校验与混音合成；`logic.rs` 提供到期项收集与接纳判断，运行在 Renderer 上下文。没有额外的逻辑线程。后续低频估值与空间排序放在回调外。
+Audio Logic 当前按职责拆分：控制侧负责内容选择、对象参数编译、路由校验与混音合成；`logic.rs` 提供到期项收集与接纳判断，运行在 Renderer 上下文。`EngineControl::tick_logic` 在回调外由宿主或离线渲染同步驱动，把活跃实例优先级发布为带版本的计划；Renderer 每块从预分配三缓冲无锁读取最新完整计划，过期计划不能复活已停止实例。没有额外的逻辑线程，后续按性能数据决定是否线程化。
 
 ### 3.2 关键拆分：`EngineControl` 与 `EngineRenderer`
 

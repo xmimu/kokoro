@@ -146,8 +146,10 @@ fn batched_poses_mix_and_scheduled_instances_retire_off_thread() {
         .unwrap();
     }
     c.set_object_rtpc(actor, "p", 0.5).unwrap();
+    c.tick_logic();
     realtime(|| r.render_block(64));
     assert_eq!(c.stats().scheduled_voices, 37);
+    c.tick_logic();
     c.destroy_audio_object(actor).unwrap();
     realtime(|| r.render_block(64));
     assert_eq!(c.stats().active_voices, 0);

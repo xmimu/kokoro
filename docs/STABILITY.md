@@ -26,6 +26,27 @@ atomic `state()`. Its terminal state survives notification loss. Dropping the
 ticket does not stop playback. Object destruction cancels pending plays and
 stops live instances. Emitter removal only detaches spatial tracking.
 
+`EngineControl::instance_state` and `instance_reject_reason` (C:
+`kokoro_engine_instance_status`, Godot: `instance_status`) query a bounded
+control-side registry without draining notifications. Non-terminal records are
+always retained; terminal records are evicted FIFO at capacity
+`2 * max_voices + max_commands + lifecycle_reserve + 32`. Unknown or evicted
+instances return `None` / `KOKORO_ERR_INVALID` / an empty dictionary. A full
+registry with no terminal record to evict rejects new submissions with
+`CapacityExceeded`. Rejection reasons are written before the terminal state
+becomes visible.
+
+`EngineControl::tick_logic()` publishes a versioned priority plan outside the
+audio callback into a preallocated triple buffer. The renderer reads the latest
+published plan once per block through atomics only, after processing commands.
+It verifies that the plan is complete, within the entry budget (`2 * max_voices`)
+and matches the object/route versions, then updates priorities only for handles
+whose instance is still live and non-terminal. Entries whose effective frame has
+not been reached yet are retried on later blocks. On a version mismatch or an
+incomplete snapshot the renderer keeps its previous plan and retries next block.
+A stale plan cannot revive a stopped instance. Plan adoption and priority
+updates allocate nothing and never take a lock on the rendering thread.
+
 Emitter IDs are monotonic and never recycled. `destroy_emitter` releases the
 slot and detaches existing voices at the emitter's last known position, falling
 back to the listener pose at removal if the emitter never had a position. Stale IDs

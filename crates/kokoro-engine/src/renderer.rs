@@ -11,6 +11,7 @@ use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::event::{LoopMode, RegisteredEvent};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
+use crate::plan::LogicPlanMailbox;
 use crate::rng::XorShift64;
 use crate::shared::{EngineShared, Notification, Notifications, VoiceEventKind, VoiceRejectReason};
 use crate::stream::StreamHandle;
@@ -43,6 +44,10 @@ pub struct EngineRenderer {
     // Only used on destruction, never while rendering.
     submission: Arc<Mutex<Producer<AudioCommand>>>,
     shared: Arc<EngineShared>,
+    logic_plan: Arc<LogicPlanMailbox>,
+    adopted_plan_version: u64,
+    object_version: u64,
+    route_version: u64,
     garbage: Producer<Garbage>,
     events: Notifications,
     mixer: Mixer,
@@ -68,6 +73,7 @@ impl EngineRenderer {
         commands: Consumer<AudioCommand>,
         submission: Arc<Mutex<Producer<AudioCommand>>>,
         shared: Arc<EngineShared>,
+        logic_plan: Arc<LogicPlanMailbox>,
         garbage: Producer<Garbage>,
         notifications: Producer<Notification>,
     ) -> Self {
@@ -98,6 +104,10 @@ impl EngineRenderer {
                 shared: shared.clone(),
             },
             shared,
+            logic_plan,
+            adopted_plan_version: 0,
+            object_version: 0,
+            route_version: 0,
             garbage,
             mixer,
             voices,
@@ -189,6 +199,7 @@ impl EngineRenderer {
 
         self.process_commands::<OFFLINE>();
         let block_start = self.shared.sample_position.load(Ordering::Relaxed);
+        self.adopt_logic_plan(block_start);
         let first = self.config.max_voices;
         if self.pending_count > 0 {
             if OFFLINE {
@@ -309,7 +320,65 @@ impl EngineRenderer {
         }
     }
 
+    /// Adopts the newest complete logic plan at a block boundary. Any stale
+    /// snapshot, version mismatch or budget overflow leaves the previous
+    /// choices in effect until a later complete plan validates.
+    fn adopt_logic_plan(&mut self, now: u64) {
+        if self.logic_plan.latest_version() == self.adopted_plan_version {
+            return;
+        }
+        let plan = self.logic_plan.read_render();
+        let version = plan.version();
+        if version == self.adopted_plan_version {
+            return;
+        }
+        let budget = self.config.max_voices.saturating_mul(2);
+        if !plan.complete()
+            || plan.len() > budget
+            || plan.object_version() != self.object_version
+            || plan.route_version() != self.route_version
+        {
+            return;
+        }
+        let mut deferred = false;
+        for index in 0..plan.len() {
+            let Some(entry) = plan.entry(index) else {
+                break;
+            };
+            if entry.effective_at > now {
+                deferred = true;
+                continue;
+            }
+            let Some(voice) = self
+                .voices
+                .iter_mut()
+                .find(|voice| voice.active && voice.handle == entry.handle)
+            else {
+                continue;
+            };
+            let Some(ctx) = &voice.instance else {
+                continue;
+            };
+            if ctx.ticket.id != entry.instance
+                || ctx.ticket.generation != entry.generation
+                || ctx.ticket.state().is_terminal()
+            {
+                continue;
+            }
+            voice.priority = entry.priority;
+        }
+        if !deferred {
+            self.adopted_plan_version = version;
+        }
+    }
+
     fn handle_command(&mut self, command: AudioCommand) {
+        if command.changes_objects() {
+            self.object_version = self.object_version.wrapping_add(1);
+        }
+        if command.changes_routes() {
+            self.route_version = self.route_version.wrapping_add(1);
+        }
         match command {
             AudioCommand::SetAttenuationPosition(position) => self.attenuation_position = position,
             AudioCommand::EmitterBatch(updates) => {
@@ -825,7 +894,7 @@ impl EngineRenderer {
             Err(reason) => {
                 self.shared.rejected_plays.fetch_add(1, Ordering::Relaxed);
                 if let Some(ctx) = &self.voices[index].instance {
-                    ctx.ticket.transition(InstanceState::Rejected);
+                    ctx.ticket.reject_with(reason);
                 }
                 self.events.notify_reason(
                     handle,
@@ -847,7 +916,7 @@ impl EngineRenderer {
         reason: VoiceRejectReason,
     ) {
         if let Some(ctx) = &instance {
-            ctx.ticket.transition(InstanceState::Rejected);
+            ctx.ticket.reject_with(reason);
         }
         self.events.notify_reason(
             handle,
@@ -1223,5 +1292,145 @@ mod tests {
         assert_eq!(control.stats().commands_processed - before, 1);
         assert_eq!(renderer.commands.slots(), 1);
         assert_eq!(control.sample_position(), 2);
+    }
+
+    fn plan_entry(
+        instance: &crate::EventInstance,
+        priority: u8,
+        effective_at: u64,
+    ) -> crate::plan::LogicPlanEntry {
+        crate::plan::LogicPlanEntry {
+            instance: instance.id,
+            generation: instance.generation,
+            handle: instance.voice,
+            priority,
+            effective_at,
+        }
+    }
+
+    #[test]
+    fn logic_plan_adoption_updates_priority_and_retries_stale_versions() {
+        let (control, mut renderer) = crate::create_engine(EngineConfig::default()).unwrap();
+        let actor = control.create_audio_object().unwrap();
+        control
+            .register_event(
+                crate::EventDefinition::new("tone", BusId::MASTER)
+                    .with_clip(crate::ClipDefinition::new(
+                        control
+                            .asset(
+                                control
+                                    .load_asset_bytes(
+                                        "tone",
+                                        include_bytes!("../../../testdata/tone_440_1s.wav"),
+                                        Some("wav"),
+                                    )
+                                    .unwrap(),
+                            )
+                            .unwrap(),
+                    ))
+                    .with_priority(10)
+                    .with_fades(0., 0.),
+            )
+            .unwrap();
+        let instance = control
+            .post_event("tone", actor, crate::EventParameters::default())
+            .unwrap();
+        renderer.render_block(16);
+        assert_eq!(renderer.voices[0].priority, 10);
+
+        {
+            let mut plan = renderer.logic_plan.lock_control();
+            plan.version = 1;
+            plan.complete = true;
+            plan.object_version = renderer.object_version + 1;
+            plan.route_version = renderer.route_version;
+            plan.entries.clear();
+            plan.entries.push(plan_entry(&instance, 200, 0));
+            plan.publish(1);
+        }
+        renderer.render_block(1);
+        assert_eq!(renderer.voices[0].priority, 10);
+        assert_eq!(renderer.adopted_plan_version, 0);
+
+        {
+            let mut plan = renderer.logic_plan.lock_control();
+            plan.version = 2;
+            plan.complete = true;
+            plan.object_version = renderer.object_version;
+            plan.route_version = renderer.route_version;
+            plan.entries.clear();
+            plan.entries.push(plan_entry(&instance, 150, 0));
+            plan.publish(2);
+        }
+        renderer.render_block(1);
+        assert_eq!(renderer.voices[0].priority, 150);
+        assert_eq!(renderer.adopted_plan_version, 2);
+
+        {
+            let mut plan = renderer.logic_plan.lock_control();
+            plan.version = 3;
+            plan.complete = true;
+            plan.object_version = renderer.object_version;
+            plan.route_version = renderer.route_version;
+            plan.entries.clear();
+            let mut entry = plan_entry(&instance, 250, 0);
+            entry.generation += 1;
+            plan.entries.push(entry);
+            plan.publish(3);
+        }
+        renderer.render_block(1);
+        assert_eq!(renderer.voices[0].priority, 150);
+        assert_eq!(renderer.adopted_plan_version, 3);
+    }
+
+    #[test]
+    fn future_logic_plan_entries_retry_until_their_effective_frame() {
+        let (control, mut renderer) = crate::create_engine(EngineConfig::default()).unwrap();
+        let actor = control.create_audio_object().unwrap();
+        control
+            .register_event(
+                crate::EventDefinition::new("tone", BusId::MASTER)
+                    .with_clip(crate::ClipDefinition::new(
+                        control
+                            .asset(
+                                control
+                                    .load_asset_bytes(
+                                        "tone",
+                                        include_bytes!("../../../testdata/tone_440_1s.wav"),
+                                        Some("wav"),
+                                    )
+                                    .unwrap(),
+                            )
+                            .unwrap(),
+                    ))
+                    .with_priority(10)
+                    .with_fades(0., 0.),
+            )
+            .unwrap();
+        let instance = control
+            .post_event("tone", actor, crate::EventParameters::default())
+            .unwrap();
+        renderer.render_block(16);
+        let effective_at = control.sample_position() + 64;
+        {
+            let mut plan = renderer.logic_plan.lock_control();
+            plan.version = 1;
+            plan.complete = true;
+            plan.object_version = renderer.object_version;
+            plan.route_version = renderer.route_version;
+            plan.entries.clear();
+            plan.entries.push(plan_entry(&instance, 220, effective_at));
+            plan.publish(1);
+        }
+        renderer.render_block(16);
+        assert_eq!(renderer.voices[0].priority, 10);
+        assert_eq!(renderer.adopted_plan_version, 0);
+        renderer.render_block(48);
+        assert_eq!(control.sample_position(), effective_at);
+        assert_eq!(renderer.voices[0].priority, 10);
+        assert_eq!(renderer.adopted_plan_version, 0);
+        renderer.render_block(1);
+        assert_eq!(renderer.voices[0].priority, 220);
+        assert_eq!(renderer.adopted_plan_version, 1);
     }
 }

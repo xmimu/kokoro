@@ -7,6 +7,25 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Audio Logic and instance observability
+
+- Add `EngineControl::tick_logic()`, publishing a versioned priority plan for
+  active instances. The renderer reads the latest complete plan once per block
+  from a preallocated triple buffer without locks, validates object/route
+  versions and live instances, retries future-effective entries and never
+  revives stopped instances from stale plans.
+- Add a bounded control-side instance registry and `instance_state` /
+  `instance_reject_reason` queries. Terminal records are evicted FIFO at
+  capacity; rejection reasons are written before the terminal state becomes
+  visible.
+- Add C `kokoro_engine_instance_status` with `KOKORO_INSTANCE_*` status codes and
+  Godot `instance_status(instance)`, both queryable without polling
+  notifications.
+
+---
+
 ## [0.2.1] — 2026-12-25
 
 ### Middleware runtime

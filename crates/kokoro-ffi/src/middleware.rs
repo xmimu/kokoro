@@ -205,6 +205,35 @@ pub unsafe extern "C" fn kokoro_engine_stop_instance(engine: *mut KokoroEngine, 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_instance_status(
+    engine: *mut KokoroEngine,
+    instance: u64,
+    out_state: *mut u32,
+    out_reason: *mut u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_state.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let id = EventInstanceId(instance);
+        let Some((state, reason)) = e.control.instance_status(id) else {
+            return KOKORO_ERR_INVALID;
+        };
+        let reason = reason.map_or(0, |r| r as u32);
+        unsafe {
+            *out_state = state as u32;
+            if !out_reason.is_null() {
+                *out_reason = reason;
+            }
+        }
+        KOKORO_OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kokoro_engine_schedule_event_with_policy(
     engine: *mut KokoroEngine,
     name: *const c_char,

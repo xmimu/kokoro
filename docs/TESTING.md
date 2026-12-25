@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**178 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**185 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -49,10 +49,10 @@ cargo doc --workspace --no-deps --open
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 4 | 子 Bus 路由与音量、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | 见下（含运行时效果器参数、RTPC Gain/Pitch/Pan、Switch/State、Sequential/Shuffle、Cooldown、Loop Region、Send/Return、Snapshot 效果参数、Sample-Accurate 调度、每 Voice 效果/尾音） |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
-| 引擎内部 | `crates/kokoro-engine/src` | 9 | 控制锁隔离、开流期间替换、部分线程启动失败后重试、恢复时提前预读、命令消费上限、欠载与 EOF、Seek 时旧流的失败通知 |
+| 引擎内部 | `crates/kokoro-engine/src` | 13 | 控制锁隔离、开流期间替换、部分线程启动失败后重试、恢复时提前预读、命令消费上限、欠载与 EOF、Seek 时旧流的失败通知、计划通道三缓冲交接、Renderer 优先级采用与版本重试、未来生效帧 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
-| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 25 | 对象与实例通知、迟到与取消、同块抢占和冷却、静音、反向建 Bus、整块电平、短音效峰值、混音和效果器快照、批量重载与容量、版本冲突、流上限和并发关停、通知溢出、统计一致性 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态和混音层 |
+| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 28 | 对象与实例通知、迟到与取消、同块抢占和冷却、静音、反向建 Bus、整块电平、短音效峰值、混音和效果器快照、批量重载与容量、版本冲突、流上限和并发关停、通知溢出、统计一致性、实例状态与拒绝原因查询、注册表淘汰、计划版本与过期计划不复活已停止实例 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态、混音层与 `tick_logic` 计划采用 |
 | Streaming | `crates/kokoro-engine/tests/streaming.rs` | 13 | 并发配置、循环、循环区域回绕、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、满预算时命中缓存、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 3 | 离线流式与整段 PCM 对齐、预约与即时起播顺序、暂停和 Seek、16-bit WAV 往返 |
@@ -115,7 +115,7 @@ cargo doc --workspace --no-deps --open
 
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
-| Rust 自动化 | 通过 | 178 项测试、Clippy、fmt、rustdoc、无默认特性、C 头文件程序 |
+| Rust 自动化 | 通过 | 185 项测试、Clippy、fmt、rustdoc、无默认特性、C 头文件程序 |
 | Godot 自动冒烟（Windows） | 通过 | Godot 4.8，Dummy 与 WASAPI 驱动，导入退出码 0 |
 | CPAL 实时播放（Windows） | 通过 | 默认设备 44.1 kHz / 2ch；10 分钟 Streaming 实时验收 `[SOAK] RESULT: PASS`（`underruns=0`、`dropped=0`、后端错误 0、`audio_time_seconds=600.3`，见 4.2） |
 | 人工听感确认 | **待人工执行** | 当前环境仅 Windows 且无法替代人耳确认；按 4.1–4.3 逐项试听并记录 |

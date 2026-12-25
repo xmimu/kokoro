@@ -224,4 +224,30 @@ impl AudioCommand {
                 | Self::DestroyObject(_)
         )
     }
+
+    /// Commands that change object state observable by a logic plan.
+    pub(crate) fn changes_objects(&self) -> bool {
+        matches!(
+            self,
+            Self::DestroyObject(_) | Self::ObjectImportance(..) | Self::ObjectRtpc(..)
+        )
+    }
+
+    /// Commands that change the bus/send graph or mix routing.
+    pub(crate) fn changes_routes(&self) -> bool {
+        matches!(
+            self,
+            Self::AddBus { .. }
+                | Self::SetUserGain(..)
+                | Self::SetMix(_)
+                | Self::SetBusVolume { .. }
+                | Self::SetBusMute { .. }
+                | Self::SetBusSolo { .. }
+                | Self::AddBusEffect { .. }
+                | Self::SetBusSend { .. }
+                | Self::RemoveBusSend { .. }
+                | Self::SetBusEffectParamAt { .. }
+                | Self::ApplySnapshot(_)
+        )
+    }
 }

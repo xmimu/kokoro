@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -15,6 +15,7 @@ use crate::command::{AudioCommand, LatePolicy, PlayOptions};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, RegisteredEvent, SelectionMode};
+use crate::plan::{LogicPlanEntry, LogicPlanMailbox};
 use crate::{
     AudioObjectId, EventInstance, EventInstanceId, EventParameters,
     instance::{AudioObject, InstanceData},
@@ -83,6 +84,11 @@ struct VoiceStream {
     loop_end: Option<u64>,
 }
 
+struct InstanceRecord {
+    ticket: EventInstance,
+    base_priority: u8,
+}
+
 struct ControlState {
     mix: mix::MixStates,
     positions: HashMap<EmitterId, [f32; 3]>,
@@ -92,6 +98,8 @@ struct ControlState {
     objects: HashMap<AudioObjectId, AudioObject>,
     next_object: u64,
     next_instance: u64,
+    next_generation: u64,
+    instances: VecDeque<InstanceRecord>,
     event_names: HashMap<String, EventId>,
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
@@ -114,6 +122,56 @@ struct ControlState {
     rng: XorShift64,
 }
 
+impl ControlState {
+    /// Checks whether a new instance record can be inserted without mutating
+    /// the registry, so a failed submission cannot evict an existing record.
+    fn ensure_instance_capacity(&self, capacity: usize) -> EngineResult<()> {
+        if self.instances.len() < capacity
+            || self
+                .instances
+                .iter()
+                .any(|record| record.ticket.state().is_terminal())
+        {
+            Ok(())
+        } else {
+            Err(EngineError::CapacityExceeded("event instances"))
+        }
+    }
+
+    fn register_instance(
+        &mut self,
+        capacity: usize,
+        ticket: EventInstance,
+        base_priority: u8,
+    ) -> EngineResult<()> {
+        if self.instances.len() >= capacity {
+            // Terminal records are immutable; evict the oldest one. Live
+            // instances are never dropped from the registry.
+            if let Some(pos) = self
+                .instances
+                .iter()
+                .position(|record| record.ticket.state().is_terminal())
+            {
+                self.instances.remove(pos);
+            } else {
+                return Err(EngineError::CapacityExceeded("event instances"));
+            }
+        }
+        self.instances.push_back(InstanceRecord {
+            ticket,
+            base_priority,
+        });
+        Ok(())
+    }
+
+    fn find_instance(&self, id: EventInstanceId) -> Option<&EventInstance> {
+        self.instances
+            .iter()
+            .find(|record| record.ticket.id == id)
+            .map(|record| &record.ticket)
+    }
+}
+
 struct ControlInner {
     stream_manager: OnceLock<StreamManager>,
     stream_init: Mutex<()>,
@@ -124,6 +182,9 @@ struct ControlInner {
     garbage: Mutex<Consumer<Garbage>>,
     notifications: Mutex<Consumer<crate::shared::Notification>>,
     shared: Arc<EngineShared>,
+    logic_plan: Arc<LogicPlanMailbox>,
+    object_version: AtomicU64,
+    route_version: AtomicU64,
     state: Mutex<ControlState>,
     next_voice: AtomicU64,
     next_emitter: AtomicU64,
@@ -144,6 +205,7 @@ impl EngineControl {
         config: EngineConfig,
         commands: Arc<Mutex<Producer<AudioCommand>>>,
         shared: Arc<EngineShared>,
+        logic_plan: Arc<LogicPlanMailbox>,
         garbage: Consumer<Garbage>,
         notifications: Consumer<crate::shared::Notification>,
     ) -> Self {
@@ -171,6 +233,8 @@ impl EngineControl {
             objects: HashMap::new(),
             next_object: 1,
             next_instance: 1,
+            next_generation: 1,
+            instances: VecDeque::new(),
             event_names: HashMap::new(),
             buses,
             bus_names,
@@ -202,6 +266,9 @@ impl EngineControl {
                 garbage: Mutex::new(garbage),
                 notifications: Mutex::new(notifications),
                 shared,
+                logic_plan,
+                object_version: AtomicU64::new(0),
+                route_version: AtomicU64::new(0),
                 state: Mutex::new(state),
                 next_voice: AtomicU64::new(1),
                 next_emitter: AtomicU64::new(1),
@@ -239,9 +306,18 @@ impl EngineControl {
             return Err(EngineError::CommandQueueFull);
         }
         // This producer is serialized. A concurrent pop can only increase space.
+        let changes_objects = command.changes_objects();
+        let changes_routes = command.changes_routes();
         sender
             .push(command)
-            .map_err(|_| EngineError::CommandQueueFull)
+            .map_err(|_| EngineError::CommandQueueFull)?;
+        if changes_objects {
+            self.inner.object_version.fetch_add(1, Ordering::Release);
+        }
+        if changes_routes {
+            self.inner.route_version.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Engine configuration.
@@ -367,6 +443,53 @@ impl EngineControl {
         self.inner
             .shared
             .snapshot(self.inner.config.audio.sample_rate)
+    }
+
+    /// Rebuilds and publishes a complete low-frequency logic plan for all
+    /// non-terminal instances. Call synchronously from the host or from an
+    /// offline driver using the same sample clock. Returns the plan version.
+    ///
+    /// The renderer adopts the newest complete plan at a block boundary and
+    /// keeps its previous choice if the snapshot cannot be taken or its
+    /// object/route versions are stale.
+    pub fn tick_logic(&self) -> u64 {
+        let sample = self.inner.shared.sample_position.load(Ordering::Relaxed);
+        let budget = self.config().max_voices.saturating_mul(2);
+        let state = self.lock_state();
+        let mut plan = self.inner.logic_plan.lock_control();
+        let version = plan.version.wrapping_add(1).max(1);
+        plan.entries.clear();
+        let mut complete = true;
+        for record in &state.instances {
+            let ticket = &record.ticket;
+            if ticket.state().is_terminal() {
+                continue;
+            }
+            if plan.entries.len() >= budget {
+                complete = false;
+                break;
+            }
+            let importance = state
+                .objects
+                .get(&ticket.object)
+                .map_or(0, |object| object.importance);
+            let priority =
+                (i32::from(record.base_priority) + i32::from(importance)).clamp(0, 255) as u8;
+            plan.entries.push(LogicPlanEntry {
+                instance: ticket.id,
+                generation: ticket.generation,
+                handle: ticket.voice,
+                priority,
+                effective_at: sample,
+            });
+        }
+        plan.version = version;
+        plan.sample = sample;
+        plan.object_version = self.inner.object_version.load(Ordering::Acquire);
+        plan.route_version = self.inner.route_version.load(Ordering::Acquire);
+        plan.complete = complete;
+        plan.publish(version);
+        version
     }
 
     /// Current audio clock in sample frames.
@@ -1870,17 +1993,31 @@ impl EngineControl {
                 continue;
             }
             let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
-            let instance = scope.map(|(id, params)| {
-                let ticket = EventInstance::new(EventInstanceId(state.next_instance), id, handle);
-                state.next_instance += 1;
-                Box::new(InstanceData::compile(
-                    ticket,
-                    &state.objects[&id],
-                    params,
-                    &event,
-                ))
-            });
+            let instance = match scope {
+                Some((id, params)) => {
+                    let object = state
+                        .objects
+                        .get(&id)
+                        .ok_or(EngineError::InvalidValue("unknown audio object"))?;
+                    let ticket = EventInstance::new(
+                        EventInstanceId(state.next_instance),
+                        state.next_generation,
+                        id,
+                        handle,
+                    );
+                    Some(Box::new(InstanceData::compile(
+                        ticket, object, params, &event,
+                    )))
+                }
+                None => None,
+            };
             let ticket = instance.as_ref().map(|ctx| ctx.ticket.clone());
+            let base_priority = options.priority.unwrap_or(event.priority);
+            if ticket.is_some() {
+                state.ensure_instance_capacity(self.inner.config.instance_capacity())?;
+                state.next_instance += 1;
+                state.next_generation += 1;
+            }
             let stream = prepared.take().map(|(_, stream, owner)| {
                 let (loop_start, loop_end) = index.map_or((0, None), |i| {
                     let clip = &event.clips[i];
@@ -1921,6 +2058,13 @@ impl EngineControl {
                 drop(state);
                 drop(owner);
                 return Err(err);
+            }
+            if let Some(ref ticket) = ticket {
+                state.register_instance(
+                    self.inner.config.instance_capacity(),
+                    ticket.clone(),
+                    base_priority,
+                )?;
             }
             state.rng = rng;
             if sequential {

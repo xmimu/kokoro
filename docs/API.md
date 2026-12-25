@@ -265,6 +265,9 @@ impl EventDefinition {
 | `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()` |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
+| `instance_state(id) -> Option<InstanceState>` | 查询有界实例注册表中的当前状态；未知或已淘汰返回 `None` |
+| `instance_reject_reason(id) -> Option<VoiceRejectReason>` | 查询被拒绝实例的原因；未知、未拒绝或已淘汰返回 `None` |
+| `tick_logic() -> u64` | 重建并发布低频策略计划（活跃实例优先级），返回递增计划版本；由宿主或离线渲染同步驱动 |
 
 `EngineStats` 字段：`block_number`、`active_voices`、`scheduled_voices`、`peak_voices`、`total_plays`、`late_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`dropped_notifications`、`stream_underruns`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。`active_voices - scheduled_voices` 是已占用的渲染槽数，最大 `max_voices`。等待池另有 `max_voices` 个槽。
 
@@ -284,6 +287,8 @@ control.destroy_audio_object(actor)?;
 
 - `post_event(name, object, parameters)` 与 `schedule_instance(name, object, parameters, at_sample, policy)` 返回 `Result<EventInstance, EngineError>`。`EventParameters` 支持 `with_switch`、`with_rtpc`、`with_options(PlayOptions)`。流预读异步进行。
 - 票据含 `id: EventInstanceId`、`object: AudioObjectId`、`voice: VoiceHandle`。`state()` 返回 `Submitted / Scheduled / Playing / Finished / Stolen / Rejected / Cancelled`；暂停、停止淡出和尾音仍可能显示 `Playing`。票据可克隆，通知队列溢出不影响终态。通过 `voice` 调用已有 Pause/Seek/效果接口。
+- 控制侧另维护有界实例注册表（容量 `2 × max_voices + max_commands + lifecycle_reserve + 32`），`instance_state` / `instance_reject_reason` 可按实例 ID 查询，不依赖轮询通知。非终态记录全部保留；达到容量后按插入顺序淘汰最早终态记录，无终态可淘汰时新提交返回 `CapacityExceeded`。
+- `tick_logic()` 由宿主或离线渲染按低频周期调用，发布带版本、对象/路由版本与生效帧的优先级计划。Renderer 每块从预分配三缓冲无锁读取最新完整计划，校验条目预算与版本，复核实例存活与非终态后才更新 Voice 优先级；版本不匹配、不完整或条目尚未到生效帧时下一块重试，过期计划不会复活已停止实例。
 - `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复全局值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
 - `set_emitter_positions(iter)` 接受 `(EmitterId, [f32; 3])` 批次；同 ID 取最后值。`set_attenuation_position(Some(position))` 单独指定距离参考点，传 `None` 跟随 Listener。
 
@@ -682,7 +687,7 @@ impl CpalStream {
 
 `kokoro_engine_block_stats(engine, &block)` 一次读取 `KokoroBlockStats`，包含兼容的 `stats` 及 `block_number`、`scheduled_voices`、`late_plays`。`kokoro_engine_clear_object_switch`、`kokoro_engine_clear_object_rtpc`、`kokoro_engine_clear_instance_parameter` 可解除对应的局部覆盖。
 
-新增接口保持原有 C 结构布局。以 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 为准，调用示例见 [header.c](../crates/kokoro-ffi/tests/header.c)。`kokoro_engine_post_event` 返回实例 ID，可选 `out_voice` 接收 Voice ID。`kokoro_engine_schedule_event_with_policy` 的 0..3 依次对应立即、跳过、追赶、下一网格。C 的 `push_mix_state` 每层接受一条 Bus。新句柄接口失败返回 0，可查 `kokoro_last_handle_error()`。控制侧须周期调用 `kokoro_engine_maintain`。
+新增接口保持原有 C 结构布局。以 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 为准，调用示例见 [header.c](../crates/kokoro-ffi/tests/header.c)。`kokoro_engine_post_event` 返回实例 ID，可选 `out_voice` 接收 Voice ID。`kokoro_engine_instance_status(engine, instance, &state, &reason)` 查询实例状态与拒绝原因，状态码为 `KOKORO_INSTANCE_SUBMITTED`（0）到 `KOKORO_INSTANCE_CANCELLED`（6），`out_reason` 可为 `NULL`；`out_state` 为空返回 `KOKORO_ERR_NULL`，未知或已淘汰实例返回 `KOKORO_ERR_INVALID`。`kokoro_engine_schedule_event_with_policy` 返回 Voice ID（与旧播放接口相同），不能用于 `kokoro_engine_instance_status` 查询；需要查询状态时使用 `kokoro_engine_post_event` 返回的实例 ID。`kokoro_engine_schedule_event_with_policy` 的 0..3 依次对应立即、跳过、追赶、下一网格。C 的 `push_mix_state` 每层接受一条 Bus。新句柄接口失败返回 0，可查 `kokoro_last_handle_error()`。控制侧须周期调用 `kokoro_engine_maintain`。
 
 头文件：`crates/kokoro-ffi/include/kokoro.h`。核心结构：
 

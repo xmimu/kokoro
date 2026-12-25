@@ -26,6 +26,7 @@ mod instance;
 mod loader;
 mod logic;
 mod parameters;
+mod plan;
 mod renderer;
 mod rng;
 mod shared;
@@ -67,15 +68,19 @@ pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRende
     let (garbage, collect) = RingBuffer::new(config.garbage_capacity());
     let (events, receive) = RingBuffer::new(capacity);
     let shared = Arc::new(shared::EngineShared::new(config.max_buses));
+    let logic_plan = Arc::new(plan::LogicPlanMailbox::new(
+        config.max_voices.saturating_mul(2),
+    ));
     let send = Arc::new(Mutex::new(send));
     let renderer = EngineRenderer::new(
         config.clone(),
         commands,
         send.clone(),
         shared.clone(),
+        logic_plan.clone(),
         garbage,
         events,
     );
-    let control = EngineControl::new(config, send, shared, collect, receive);
+    let control = EngineControl::new(config, send, shared, logic_plan, collect, receive);
     Ok((control, renderer))
 }

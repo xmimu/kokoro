@@ -551,6 +551,183 @@ fn object_importance_and_instance_switch_override() {
 }
 
 #[test]
+fn instance_status_and_reject_reason_are_readable_without_notifications() {
+    let (c, mut r) = create_engine(
+        EngineConfig::new(AudioConfig {
+            channels: 1,
+            ..AudioConfig::default()
+        })
+        .with_max_voices(1),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("sfx", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 4096))
+            .with_concurrency(1, ConcurrencyMode::Reject)
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    let playing = c
+        .post_event("sfx", actor, EventParameters::default())
+        .unwrap();
+    let denied = c
+        .post_event("sfx", actor, EventParameters::default())
+        .unwrap();
+    assert_eq!(c.instance_state(playing.id), Some(InstanceState::Submitted));
+    assert_eq!(c.instance_reject_reason(playing.id), None);
+    r.render_block(16);
+    assert_eq!(c.instance_state(playing.id), Some(InstanceState::Playing));
+    assert_eq!(c.instance_state(denied.id), Some(InstanceState::Rejected));
+    assert_eq!(
+        c.instance_reject_reason(denied.id),
+        Some(VoiceRejectReason::Concurrency)
+    );
+    assert_eq!(c.instance_state(EventInstanceId(999_999)), None);
+    assert_eq!(c.instance_reject_reason(EventInstanceId(999_999)), None);
+    c.stop_instance(playing.id).unwrap();
+    r.render_block(16);
+    assert_eq!(c.instance_state(playing.id), Some(InstanceState::Finished));
+
+    let future = c
+        .schedule_instance(
+            "sfx",
+            actor,
+            EventParameters::default(),
+            1_000_000,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(future.id), Some(InstanceState::Scheduled));
+    let overflow = c
+        .schedule_instance(
+            "sfx",
+            actor,
+            EventParameters::default(),
+            2_000_000,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(overflow.id), Some(InstanceState::Rejected));
+    assert_eq!(
+        c.instance_reject_reason(overflow.id),
+        Some(VoiceRejectReason::ScheduleCapacity)
+    );
+    c.stop_instance(future.id).unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(future.id), Some(InstanceState::Cancelled));
+    let missed = c
+        .schedule_instance(
+            "sfx",
+            actor,
+            EventParameters::default(),
+            0,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(missed.id), Some(InstanceState::Rejected));
+    assert_eq!(
+        c.instance_reject_reason(missed.id),
+        Some(VoiceRejectReason::MissedStart)
+    );
+}
+
+#[test]
+fn instance_registry_evicts_oldest_terminal_and_retains_live_records() {
+    let (c, mut r) = create_engine(
+        EngineConfig::default()
+            .with_max_commands(4)
+            .with_max_voices(1),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(EventDefinition::new("tone", BusId::MASTER).with_clip(clip(&c, 0.5, 1)))
+        .unwrap();
+    let live = c
+        .schedule_instance(
+            "tone",
+            actor,
+            EventParameters::default(),
+            1_000_000,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(live.id), Some(InstanceState::Scheduled));
+    let mut first = None;
+    let mut last = None;
+    for n in 0..48 {
+        let ticket = c
+            .post_event("tone", actor, EventParameters::default())
+            .unwrap();
+        if n == 0 {
+            first = Some(ticket.id);
+        }
+        last = Some(ticket.id);
+        r.render_block(1);
+        c.maintain();
+        assert_eq!(c.instance_state(ticket.id), Some(InstanceState::Finished));
+    }
+    assert_eq!(c.instance_state(first.unwrap()), None);
+    assert_eq!(
+        c.instance_state(last.unwrap()),
+        Some(InstanceState::Finished)
+    );
+    assert_eq!(c.instance_state(live.id), Some(InstanceState::Scheduled));
+}
+
+#[test]
+fn logic_plan_versions_never_revive_stopped_instances() {
+    let (c, mut r) = engine(1);
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 4096))
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    let instance = c
+        .post_event("tone", actor, EventParameters::default())
+        .unwrap();
+    r.render_block(16);
+    assert_eq!(c.instance_state(instance.id), Some(InstanceState::Playing));
+    let first = c.tick_logic();
+    assert_eq!(c.tick_logic(), first + 1);
+    c.set_object_importance(actor, 50).unwrap();
+    let after_importance = c.tick_logic();
+    assert_eq!(after_importance, first + 2);
+    // Publish a plan while the voice is live, then stop it before the renderer
+    // can adopt that plan. Adoption must not revive the stopped voice.
+    let stale = c.tick_logic();
+    assert!(stale > after_importance);
+    c.stop_instance(instance.id).unwrap();
+    r.render_block(16);
+    assert_eq!(c.instance_state(instance.id), Some(InstanceState::Finished));
+    assert_eq!(c.stats().active_voices, 0);
+    assert!(c.tick_logic() > stale);
+    assert_eq!(c.stats().active_voices, 0);
+
+    let pending = c
+        .schedule_instance(
+            "tone",
+            actor,
+            EventParameters::default(),
+            1_000_000,
+            LatePolicy::Skip,
+        )
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(pending.id), Some(InstanceState::Scheduled));
+    c.tick_logic();
+    c.stop_instance(pending.id).unwrap();
+    r.render_block(1);
+    assert_eq!(c.instance_state(pending.id), Some(InstanceState::Cancelled));
+}
+
+#[test]
 fn mix_layers_and_player_preferences_survive_snapshot() {
     let (c, mut r) = engine(1);
     let m = BusId::MASTER;

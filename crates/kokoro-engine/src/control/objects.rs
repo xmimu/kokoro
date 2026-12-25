@@ -198,4 +198,27 @@ impl EngineControl {
     pub fn stop_instance(&self, id: EventInstanceId) -> EngineResult<()> {
         self.send(AudioCommand::StopInstance(id))
     }
+
+    /// Returns the last recorded state of a posted instance. Terminal states
+    /// remain readable after notification loss until the bounded registry
+    /// evicts the oldest terminal record.
+    pub fn instance_state(&self, id: EventInstanceId) -> Option<crate::InstanceState> {
+        self.instance_status(id).map(|(state, _)| state)
+    }
+
+    /// Returns the rejection reason recorded with a `Rejected` instance.
+    pub fn instance_reject_reason(&self, id: EventInstanceId) -> Option<crate::VoiceRejectReason> {
+        self.instance_status(id).and_then(|(_, reason)| reason)
+    }
+
+    /// Reads state and rejection reason from a single registry lookup so the
+    /// pair stays consistent while the renderer updates the ticket.
+    pub fn instance_status(
+        &self,
+        id: EventInstanceId,
+    ) -> Option<(crate::InstanceState, Option<crate::VoiceRejectReason>)> {
+        self.lock_state()
+            .find_instance(id)
+            .map(EventInstance::snapshot)
+    }
 }

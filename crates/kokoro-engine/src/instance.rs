@@ -1,10 +1,10 @@
 //! Control-side object context and render-side state of a posted event.
-use crate::{EventDefinition, PlayOptions, parameters::ShortName};
+use crate::{EventDefinition, PlayOptions, VoiceRejectReason, parameters::ShortName};
 use kokoro_types::{AudioObjectId, EventInstanceId, VoiceHandle};
 use std::collections::HashMap;
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 /// Captured atomically with clip selection. Instance overrides shadow object
@@ -50,20 +50,37 @@ pub enum InstanceState {
     Cancelled,
 }
 
+impl InstanceState {
+    /// Terminal states never transition again and can be evicted from the
+    /// control-side registry in FIFO order.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Submitted | Self::Scheduled | Self::Playing)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EventInstance {
     pub id: EventInstanceId,
     pub object: AudioObjectId,
     pub voice: VoiceHandle,
+    pub(crate) generation: u64,
     status: Arc<AtomicU8>,
+    reason: Arc<AtomicU32>,
 }
 impl EventInstance {
-    pub(crate) fn new(id: EventInstanceId, object: AudioObjectId, voice: VoiceHandle) -> Self {
+    pub(crate) fn new(
+        id: EventInstanceId,
+        generation: u64,
+        object: AudioObjectId,
+        voice: VoiceHandle,
+    ) -> Self {
         Self {
             id,
             object,
             voice,
+            generation,
             status: Arc::new(AtomicU8::new(InstanceState::Submitted as u8)),
+            reason: Arc::new(AtomicU32::new(0)),
         }
     }
     pub fn state(&self) -> InstanceState {
@@ -71,6 +88,44 @@ impl EventInstance {
         [
             Submitted, Scheduled, Playing, Finished, Stolen, Rejected, Cancelled,
         ][self.status.load(Ordering::Acquire) as usize]
+    }
+    /// Reason recorded with a `Rejected` state. Stays readable after the
+    /// notification queue overflows.
+    pub fn reject_reason(&self) -> Option<VoiceRejectReason> {
+        if self.state() != InstanceState::Rejected {
+            return None;
+        }
+        use VoiceRejectReason::*;
+        match self.reason.load(Ordering::Acquire) {
+            1 => Some(Conditions),
+            2 => Some(Cooldown),
+            3 => Some(Concurrency),
+            4 => Some(Priority),
+            5 => Some(SourceUnavailable),
+            6 => Some(UnknownVoice),
+            7 => Some(EffectCapacity),
+            8 => Some(ScheduleCapacity),
+            9 => Some(MissedStart),
+            _ => None,
+        }
+    }
+    pub(crate) fn snapshot(&self) -> (InstanceState, Option<VoiceRejectReason>) {
+        let state = self.state();
+        let reason = if state == InstanceState::Rejected {
+            self.reject_reason()
+        } else {
+            None
+        };
+        (state, reason)
+    }
+    pub(crate) fn reject(&self, reason: VoiceRejectReason) {
+        // Publish the reason before the state so observers that see `Rejected`
+        // can always read the cause.
+        self.reason.store(reason as u32, Ordering::Release);
+    }
+    pub(crate) fn reject_with(&self, reason: VoiceRejectReason) {
+        self.reject(reason);
+        self.transition(InstanceState::Rejected);
     }
     pub(crate) fn transition(&self, state: InstanceState) {
         self.status.store(state as u8, Ordering::Release);

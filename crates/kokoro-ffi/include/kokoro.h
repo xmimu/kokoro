@@ -40,6 +40,15 @@ extern "C" {
 /* Asynchronous asset load is still pending. */
 #define KOKORO_LOAD_PENDING 1
 
+/* Instance status codes returned by kokoro_engine_instance_status(). */
+#define KOKORO_INSTANCE_SUBMITTED 0
+#define KOKORO_INSTANCE_SCHEDULED 1
+#define KOKORO_INSTANCE_PLAYING 2
+#define KOKORO_INSTANCE_FINISHED 3
+#define KOKORO_INSTANCE_STOLEN 4
+#define KOKORO_INSTANCE_REJECTED 5
+#define KOKORO_INSTANCE_CANCELLED 6
+
 #define KOKORO_MASTER_BUS 0
 
 typedef struct KokoroEngine KokoroEngine;
@@ -160,6 +169,9 @@ uint64_t kokoro_engine_post_event(KokoroEngine* engine, const char* name, uint64
 int kokoro_engine_set_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name, float value);
 int kokoro_engine_clear_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name);
 int kokoro_engine_stop_instance(KokoroEngine* engine, uint64_t instance);
+/* Returns KOKORO_ERR_INVALID for an unknown or evicted instance. out_reason
+   may be NULL; 0 means none, otherwise the KokoroVoiceEvent reason code. */
+int kokoro_engine_instance_status(KokoroEngine* engine, uint64_t instance, uint32_t* out_state, uint32_t* out_reason);
 /* policy: 0 immediate, 1 skip, 2 catch up (decoded), 3 next grid (grid > 0). */
 uint64_t kokoro_engine_schedule_event_with_policy(KokoroEngine* engine, const char* name, uint64_t at, uint32_t policy, uint64_t grid);
 int kokoro_engine_set_user_volume(KokoroEngine* engine, uint32_t bus, float gain);

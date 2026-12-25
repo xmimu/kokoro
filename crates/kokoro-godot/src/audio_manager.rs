@@ -879,6 +879,22 @@ impl KokoroAudioManager {
         }
     }
 
+    /// Returns the recorded state and optional rejection reason of an instance.
+    #[func]
+    fn instance_status(&self, instance: i64) -> VarDictionary {
+        let mut result = VarDictionary::new();
+        if let Some(control) = &self.control {
+            let id = EventInstanceId(instance as u64);
+            if let Some((state, reason)) = control.instance_status(id) {
+                result.set("state", format!("{state:?}"));
+                if let Some(reason) = reason {
+                    result.set("reason", format!("{reason:?}"));
+                }
+            }
+        }
+        result
+    }
+
     /// Returns one playback/execution notification, or an empty dictionary.
     #[func]
     fn poll_voice_event(&self) -> VarDictionary {
