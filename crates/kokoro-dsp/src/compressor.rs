@@ -192,8 +192,7 @@ impl AudioEffect for Compressor {
         self.sample_rate = config.sample_rate;
         self.update_coefficients();
         self.envelope_db = 0.0;
-        let current_makeup = self.makeup.current();
-        self.makeup = SmoothedValue::new(current_makeup, config.sample_rate, self.smoothing_ms);
+        self.makeup = SmoothedValue::from_config(self.makeup.target(), config, self.smoothing_ms);
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {

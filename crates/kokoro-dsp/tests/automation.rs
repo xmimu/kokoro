@@ -2,6 +2,22 @@ use kokoro_dsp::{AudioEffect, Biquad, Delay};
 use kokoro_types::{AudioBuffer, AudioConfig};
 
 #[test]
+fn prepare_preserves_targets_set_before_insertion() {
+    use kokoro_dsp::{Chorus, Gain, Pan, Reverb};
+    let mut effects: Vec<(Box<dyn AudioEffect>, &str)> = vec![
+        (Box::new(Gain::new(1.)), "gain"),
+        (Box::new(Pan::new(0.)), "pan"),
+        (Box::new(Chorus::new(1., 2., 5., 0.)), "mix"),
+        (Box::new(Reverb::new(0.5, 0.5, 0.)), "wet"),
+    ];
+    for (mut effect, param) in effects.drain(..) {
+        assert!(effect.set_param(param, 0.75));
+        effect.prepare(&AudioConfig::stereo_44k());
+        assert_eq!(effect.param_value(param), Some(0.75), "{}", effect.name());
+    }
+}
+
+#[test]
 fn filter_retargets_are_finite_and_independent_of_block_size() {
     fn run(block: usize) -> Vec<f32> {
         let mut filter = Biquad::low_pass(600., 0.7);

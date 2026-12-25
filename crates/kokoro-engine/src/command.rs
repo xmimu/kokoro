@@ -20,6 +20,19 @@ pub enum LatePolicy {
     NextGrid(u64),
 }
 
+impl LatePolicy {
+    /// Decode the shared C and Godot policy numbers. NextGrid needs a positive grid.
+    pub fn from_code(code: u32, grid: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::PlayImmediately),
+            1 => Some(Self::Skip),
+            2 => Some(Self::CatchUp),
+            3 if grid > 0 => Some(Self::NextGrid(grid)),
+            _ => None,
+        }
+    }
+}
+
 /// Optional overrides for a single play request.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayOptions {

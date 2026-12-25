@@ -18,8 +18,19 @@ impl BankUpdate {
         self.cached_asset(key, mode)
     }
     pub fn cached_asset(&self, key: &str, mode: LoadMode) -> Option<Arc<AudioAsset>> {
-        let asset = self.staged.get(self.staged.get_by_name(key)?)?;
-        (asset.is_streaming() == (mode == LoadMode::Streaming)).then_some(asset)
+        self.try_cached_asset(key, mode).ok().flatten()
+    }
+
+    /// Ordinary registrations must not replace an asset loaded in another mode.
+    pub fn try_cached_asset(
+        &self,
+        key: &str,
+        mode: LoadMode,
+    ) -> EngineResult<Option<Arc<AudioAsset>>> {
+        Ok(self
+            .staged
+            .cached_bytes(key, mode)?
+            .and_then(|id| self.staged.get(id)))
     }
     /// Repeated references within a bank share one decoded/probed version.
     pub fn load_bytes(
@@ -97,6 +108,7 @@ impl EngineControl {
                 ));
             }
         }
+        self.check_event_capacity(&state, &update.definitions)?;
         let old = (
             state.events.clone(),
             state.event_names.clone(),

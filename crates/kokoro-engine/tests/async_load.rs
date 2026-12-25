@@ -51,6 +51,35 @@ fn wait_load(
 }
 
 #[test]
+fn cached_requests_need_no_extra_payload_and_are_immediately_pollable() {
+    let (c, _r) = create_engine(EngineConfig::default()).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/tone_440_1s.wav"
+    );
+    let file = c.load_asset_file(path).unwrap();
+    let bytes = wav_bytes();
+    let memory = c.load_asset_bytes("test", &bytes, Some("wav")).unwrap();
+    c.load_asset_bytes_streaming("stream", &bytes, Some("wav"))
+        .unwrap();
+    c.set_memory_budget(Some(c.memory_usage_bytes()));
+    let h = c
+        .load_asset_bytes_async("test", &bytes, Some("wav"))
+        .unwrap();
+    assert_eq!(c.poll_asset_load(h).unwrap().unwrap(), memory);
+    let h = c.load_asset_file_async(path).unwrap();
+    assert_eq!(c.poll_asset_load(h).unwrap().unwrap(), file);
+    let h = c.load_asset_file_async(path).unwrap();
+    assert!(c.cancel_asset_load(h));
+    assert!(matches!(
+        c.load_asset_bytes_async("stream", &bytes, Some("wav")),
+        Err(EngineError::Asset(
+            kokoro_assets::AssetError::LoadModeMismatch(_)
+        ))
+    ));
+}
+
+#[test]
 fn loads_asset_file_asynchronously() {
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let path = std::env::temp_dir().join(format!("kokoro_async_load_{}.wav", std::process::id()));

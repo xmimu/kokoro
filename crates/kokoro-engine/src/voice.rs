@@ -224,7 +224,7 @@ impl Voice {
 /// Renders only the active range, then shifts it to its scheduled block offset.
 /// DSP sees exact source/zero-input tail frames, independent of host block size.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_voice(
+pub(crate) fn render_voice<const OFFLINE: bool>(
     voice: &mut Voice,
     frames: usize,
     audio: &AudioConfig,
@@ -255,16 +255,7 @@ pub(crate) fn render_voice(
         return true;
     };
     let first_frame = !voice.has_started;
-    if first_frame {
-        voice.has_started = true;
-        if let Some(state) = &event.playback_state {
-            use std::sync::atomic::Ordering;
-            state
-                .last_trigger
-                .fetch_max(block_start + start as u64, Ordering::Relaxed);
-            state.triggered.store(true, Ordering::Relaxed);
-        }
-    }
+    voice.has_started = true;
     let available = frames - start;
     if !voice.source_finished
         && !voice.stopping
@@ -343,6 +334,9 @@ pub(crate) fn render_voice(
         let rate = (voice.base_pitch * voice.pitch_factor * voice.rtpc_pitch.current())
             .clamp(0.01, 16.0) as f64;
         let region = voice.looping.then_some((voice.loop_start, voice.loop_end));
+        if OFFLINE && let Some(stream) = &voice.stream {
+            voice.source.wait_for_stream_input(stream, rate);
+        }
         let sample = voice
             .source
             .read(&clip.asset.source, voice.stream.as_mut(), rate, region);

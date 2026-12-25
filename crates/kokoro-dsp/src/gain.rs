@@ -58,8 +58,7 @@ impl AudioEffect for Gain {
 
     fn prepare(&mut self, config: &AudioConfig) {
         self.sample_rate = config.sample_rate;
-        let current = self.gain.current();
-        self.gain = SmoothedValue::new(current, config.sample_rate, self.smoothing_ms);
+        self.gain = SmoothedValue::from_config(self.gain.target(), config, self.smoothing_ms);
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {

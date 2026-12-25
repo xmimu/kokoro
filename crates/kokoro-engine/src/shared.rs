@@ -1,4 +1,4 @@
-use kokoro_types::VoiceHandle;
+use kokoro_types::{EventInstanceId, VoiceHandle};
 use rtrb::Producer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -130,29 +130,37 @@ impl EngineShared {
     }
 }
 
+// Carry the association in the same bounded slot as the result. This also
+// works for rejections before admission and after a notification overflow.
+pub(crate) type Notification = (VoiceEvent, Option<EventInstanceId>);
+
 pub(crate) struct Notifications {
-    pub(crate) notifications: Producer<VoiceEvent>,
+    pub(crate) notifications: Producer<Notification>,
     pub(crate) shared: Arc<EngineShared>,
 }
 
 impl Notifications {
-    pub(crate) fn notify(&mut self, handle: VoiceHandle, kind: VoiceEventKind) {
-        self.notify_reason(handle, kind, None);
+    pub(crate) fn notify(&mut self, voice: &crate::voice::Voice, kind: VoiceEventKind) {
+        self.notify_reason(voice.handle, voice.instance.as_deref(), kind, None);
     }
 
     pub(crate) fn notify_reason(
         &mut self,
         handle: VoiceHandle,
+        instance: Option<&crate::instance::InstanceData>,
         kind: VoiceEventKind,
         reason: Option<VoiceRejectReason>,
     ) {
         if self
             .notifications
-            .push(VoiceEvent {
-                handle,
-                kind,
-                reason,
-            })
+            .push((
+                VoiceEvent {
+                    handle,
+                    kind,
+                    reason,
+                },
+                instance.map(|ctx| ctx.ticket.id),
+            ))
             .is_err()
         {
             self.shared

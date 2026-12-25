@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-24 Windows x86_64 / Rust 1.96 本地验证：**158 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**175 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -42,23 +42,24 @@ cargo doc --workspace --no-deps --open
 | --- | --- | ---: | --- |
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、交错化、缩放混音、时间换算、配置校验 |
 | DSP | `crates/kokoro-dsp/src/*.rs` | 18 | 平滑 ramp、内置效果器频响/尾音/reset、非有限参数与数值稳定性 |
-| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 2 | Biquad 连续改参和分块一致性、Delay 平滑与重置历史 |
+| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 3 | Biquad 连续改参和分块一致性、Delay 平滑与重置历史、准备前设置参数 |
 | 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 10 | 内存/文件 WAV、线性重采样、OGG/FLAC/立体声 fixture、增量 Streaming 分块/重采样一致性 |
-| 资源 | `crates/kokoro-assets/src/lib.rs` | 6 | 重采样、同名映射、模式冲突、卸载后保活与预算 |
+| 资源 | `crates/kokoro-assets/src/lib.rs` | 7 | 重采样、同名映射、模式冲突、卸载后保活与预算、缓存命中的元数据一致性 |
 | 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 右向量、声像、behind 判定、衰减模型、Doppler 数学 |
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 4 | 子 Bus 路由与音量、Mute/Solo、效果链、Send/Return 与 Solo 传播 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | 见下（含运行时效果器参数、RTPC Gain/Pitch/Pan、Switch/State、Sequential/Shuffle、Cooldown、Loop Region、Send/Return、Snapshot 效果参数、Sample-Accurate 调度、每 Voice 效果/尾音） |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | 真实 WAV fixture 加载播放、边播边注销事件 |
-| 引擎内部 | `crates/kokoro-engine/src` | 6 | 控制锁隔离、开流期间替换、命令消费上限、欠载与 EOF |
+| 引擎内部 | `crates/kokoro-engine/src` | 7 | 控制锁隔离、开流期间替换、命令消费上限、欠载与 EOF、Seek 时旧流的失败通知 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
-| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 17 | 对象、实例、迟到与取消、抢占时刻、静音、反向建 Bus、整块电平、混音层、批量重载、版本冲突、流上限和关停、通知溢出、统计一致性 |
+| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 25 | 对象与实例通知、迟到与取消、同块抢占和冷却、静音、反向建 Bus、整块电平、短音效峰值、混音和效果器快照、批量重载与容量、版本冲突、流上限和并发关停、通知溢出、统计一致性 |
 | 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态和混音层 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 11 | 循环、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
-| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 7 | 取消、预算、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
-| 后端 | `crates/kokoro-backend/src/lib.rs` | 1 | 离线渲染 + 16-bit WAV 往返 + `render_offline_to_wav` |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 12 | 并发配置、循环、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
+| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、满预算时命中缓存、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
+| 后端 | `crates/kokoro-backend/src/lib.rs` | 3 | 离线流式与整段 PCM 对齐、预约与即时起播顺序、暂停和 Seek、16-bit WAV 往返 |
+| Godot 适配 | `crates/kokoro-godot/src/audio_manager.rs` | 1 | 发声点 ID 转换边界 |
 | FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 5 | C ABI 端到端调用、并发渲染 BUSY、输出初始化、错误码与线程隔离 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
-| 压力测试工具 | `examples/stress-test/src/main.rs` | 4 | TimingStats 分位数/均值、CLI 解析与默认值 |
+| 压力测试工具 | `examples/stress-test/src/main.rs` | 5 | TimingStats 分位数/均值、CLI 解析与默认值、RSS 中间采样失败 |
 
 ### `kokoro-engine/tests/engine.rs` 28 个集成测试覆盖
 
@@ -104,7 +105,7 @@ cargo doc --workspace --no-deps --open
 - [ ] 新命令是否固定大小/移动语义，不携带会在音频线程释放的临时堆对象？
 - [ ] 是否有任何计算依赖当前系统时间而非 `sample_position`？
 
-`kokoro-engine/tests/realtime.rs` 使用线程局部标记的 GlobalAllocator 检测 render 中的分配、扩容和释放，并覆盖垃圾积压场景。压力工具同时记录 deadline misses；超过 1% 回调预算违约或无法完成所请求的 RSS 检查时返回失败。
+`kokoro-engine/tests/realtime.rs` 使用线程局部标记的 GlobalAllocator 检测实时 render 中的分配、扩容和释放，并覆盖垃圾积压场景。压力工具同时记录 deadline misses；超过 1% 回调预算违约时返回失败。所有模式（包括矩阵的每个配置）均检查 `--max-rss-growth-mb`；起始、中间或结束采样任一次失败都会使内存检查失败。
 
 ---
 

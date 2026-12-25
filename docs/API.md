@@ -261,6 +261,7 @@ impl EventDefinition {
 | `audio_config(&self) -> AudioConfig` | 音频格式 |
 | `maintain(&self)` | 回收音频线程返回的 garbage |
 | `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
+| `poll_voice_event_with_instance() -> Option<(VoiceEvent, Option<EventInstanceId>)>` | 从同一队列取出一条通知，附带已知的实例 ID。旧播放接口无实例 ID |
 | `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()` |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
@@ -317,6 +318,8 @@ control.destroy_audio_object(actor)?;
 | `asset_id(name) -> Option<AssetId>` | 按名称/缓存 key 查找 |
 | `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射；已有 Event/Voice/资产引用保活的 payload 仍计入预算，直到最后一个资产引用释放 |
 | `cancel_asset_load(handle) -> bool` | 取消排队/正在解码的异步任务，或丢弃尚未轮询的结果；最多 16 个未完成轮询的加载句柄、2 个工作线程 |
+
+异步加载在提交时检查缓存。文件按规范路径匹配，内存按 key 匹配；同模式命中时返回可立即轮询的句柄，仍占一个句柄名额，无需新增解码预算。轮询前若该 ID 已卸载或已改为流式，轮询返回错误。
 
 #### Event
 
@@ -407,6 +410,9 @@ impl EngineRenderer {
     /// 渲染任意帧数到 planar 输出；通道数必须匹配 Engine。
     pub fn render_planar(&mut self, out: &mut AudioBuffer);
 
+    /// 仅限离线，流式数据不足时会等待解码，禁止在实时回调中使用。
+    pub fn render_planar_offline(&mut self, out: &mut AudioBuffer);
+
     /// 渲染任意帧数到 interleaved f32；返回写入帧数。
     pub fn render_interleaved(&mut self, interleaved: &mut [f32]) -> usize;
 
@@ -417,6 +423,7 @@ impl EngineRenderer {
 ```
 
 - `render_planar` / `render_interleaved` 自动按 `max_block_size` 切块。
+- `render_offline` 与 `render_offline_to_wav` 使用 `render_planar_offline`。导出时请保留 `EngineControl`，以便后台线程持续解码。超时或卡住的文件读取可能延长导出时间。
 - 每次 `render_block` 的顺序：检查余量 → 有界消费命令 → 收集到期项 → 按预约起点分段接纳、渲染和混音 → 发布整块统计。回收使用独立 SPSC 队列。
 
 ---

@@ -13,16 +13,13 @@ pub(crate) fn admit(
     let same = |v: &&Voice| v.active && v.event_id == event.id;
     let cooldown = ms_to_frames(rate, event.cooldown_ms) as u64;
     if cooldown > 0
-        && (event.playback_state.as_ref().is_some_and(|s| {
+        && event.playback_state.as_ref().is_some_and(|s| {
             s.triggered.load(Ordering::Relaxed)
                 && at
                     < s.last_trigger
                         .load(Ordering::Relaxed)
                         .saturating_add(cooldown)
-        }) || voices
-            .iter()
-            .filter(same)
-            .any(|v| !v.has_started && at.abs_diff(v.start_sample) < cooldown))
+        })
     {
         return Err(VoiceRejectReason::Cooldown);
     }

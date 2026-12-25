@@ -260,7 +260,7 @@ fn run(options: &Options) -> Result<bool, String> {
     match options.mode {
         Mode::Steady => {
             let seconds = options.resolved_seconds();
-            let mut summary = run_steady(options, seconds, true, true)?;
+            let mut summary = run_steady(options, seconds)?;
             print_steady_summary(options, &mut summary, "steady");
             Ok(summary.checks.passed() || options.no_assert)
         }
@@ -607,6 +607,7 @@ impl TimingStats {
 }
 
 struct MemoryTracker {
+    missing_sample: bool,
     start_kb: Option<u64>,
     end_kb: Option<u64>,
     min_kb: Option<u64>,
@@ -617,6 +618,7 @@ struct MemoryTracker {
 impl MemoryTracker {
     fn new() -> Self {
         Self {
+            missing_sample: false,
             start_kb: None,
             end_kb: None,
             min_kb: None,
@@ -626,7 +628,7 @@ impl MemoryTracker {
     }
 
     fn start(&mut self) {
-        self.samples_kb.clear();
+        *self = Self::new();
         self.start_kb = current_rss_kb();
         let rss = self.start_kb;
         self.record(rss);
@@ -637,6 +639,8 @@ impl MemoryTracker {
             self.samples_kb.push(kb);
             self.min_kb = Some(self.min_kb.map_or(kb, |min| min.min(kb)));
             self.max_kb = Some(self.max_kb.map_or(kb, |max| max.max(kb)));
+        } else {
+            self.missing_sample = true;
         }
     }
 
@@ -652,11 +656,14 @@ impl MemoryTracker {
     }
 
     fn growth_kb(&self) -> Option<i64> {
+        if self.missing_sample {
+            return None;
+        }
         Some(self.end_kb? as i64 - self.start_kb? as i64)
     }
 
     fn half_avg_growth_kb(&self) -> Option<f64> {
-        if self.samples_kb.len() < 4 {
+        if self.missing_sample || self.samples_kb.len() < 4 {
             return None;
         }
         let mid = self.samples_kb.len() / 2;
@@ -787,12 +794,7 @@ impl RunSummary {
     }
 }
 
-fn run_steady(
-    options: &Options,
-    seconds: f64,
-    collect_samples: bool,
-    sample_memory: bool,
-) -> Result<RunSummary, String> {
+fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let (control, mut renderer) = setup_engine(options, options.voices)?;
     let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
     let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
@@ -815,10 +817,8 @@ fn run_steady(
     }
 
     let mut memory = MemoryTracker::new();
-    if sample_memory {
-        memory.start();
-    }
-    let mut timing = TimingStats::new(collect_samples, blocks);
+    memory.start();
+    let mut timing = TimingStats::new(true, blocks);
     timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
     let mut command_errors = 0usize;
@@ -830,7 +830,7 @@ fn run_steady(
         black_box(&scratch[..]);
         timing.record(start.elapsed().as_nanos() as u64);
         control.maintain();
-        if sample_memory && block > 0 && block % sample_interval == 0 {
+        if block > 0 && block % sample_interval == 0 {
             memory.sample();
         }
     }
@@ -838,13 +838,11 @@ fn run_steady(
     let stats_before_stop = control.stats();
     drain_voices(&control, &mut renderer, &mut scratch)?;
     let stats_after_stop = control.stats();
-    if sample_memory {
-        memory.finish();
-    }
+    memory.finish();
 
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let mut checks = Checks::new();
-    check_runtime_budget(&mut checks, &timing, &memory, sample_memory);
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
     checks.check(
         command_errors == 0,
         format!("feature command errors = {command_errors}"),
@@ -885,57 +883,13 @@ fn run_steady(
         stats_before_stop.rejected_plays == 0,
         format!("rejected_plays = {}", stats_before_stop.rejected_plays),
     );
-    let expected_before = ((warmup_blocks + blocks) * options.block_size) as u64;
-    checks.check(
-        stats_before_stop.sample_position == expected_before,
-        format!(
-            "sample_position before stop = {}, expected {}",
-            stats_before_stop.sample_position, expected_before
-        ),
+    check_drain(
+        &mut checks,
+        &stats_before_stop,
+        &stats_after_stop,
+        warmup_blocks + blocks,
+        options.block_size,
     );
-    checks.check(
-        stats_after_stop.active_voices == 0,
-        format!(
-            "active_voices after drain = {}",
-            stats_after_stop.active_voices
-        ),
-    );
-    checks.check(
-        stats_after_stop.completed_voices + stats_after_stop.stolen_voices
-            == stats_after_stop.total_plays,
-        format!(
-            "completed({}) + stolen({}) != total_plays({})",
-            stats_after_stop.completed_voices,
-            stats_after_stop.stolen_voices,
-            stats_after_stop.total_plays
-        ),
-    );
-    let expected_after = expected_before + (DRAIN_BLOCKS * options.block_size) as u64;
-    checks.check(
-        stats_after_stop.sample_position == expected_after,
-        format!(
-            "sample_position after drain = {}, expected {}",
-            stats_after_stop.sample_position, expected_after
-        ),
-    );
-    checks.check(
-        stats_after_stop.dropped_commands == 0,
-        format!(
-            "dropped_commands after drain = {}",
-            stats_after_stop.dropped_commands
-        ),
-    );
-    if sample_memory && let Some(growth) = memory.growth_kb() {
-        let limit = (options.max_rss_growth_mb * 1024.0) as i64;
-        checks.check(
-            growth <= limit,
-            format!(
-                "RSS growth {} exceeds limit {:.1} MB",
-                format_signed_kb(growth),
-                options.max_rss_growth_mb
-            ),
-        );
-    }
 
     Ok(RunSummary {
         timing,
@@ -1029,7 +983,7 @@ fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let expected_active = options.churn_per_block * blocks.min(lifetime);
     let mut checks = Checks::new();
-    check_runtime_budget(&mut checks, &timing, &memory, true);
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
     checks.check(
         command_errors == 0,
         format!("command errors during churn = {command_errors}"),
@@ -1077,64 +1031,13 @@ fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
             stats_before_stop.total_plays, expected_plays
         ),
     );
-    let expected_before = ((warmup_blocks + blocks) * options.block_size) as u64;
-    checks.check(
-        stats_before_stop.sample_position == expected_before,
-        format!(
-            "sample_position before stop = {}, expected {}",
-            stats_before_stop.sample_position, expected_before
-        ),
+    check_drain(
+        &mut checks,
+        &stats_before_stop,
+        &stats_after_stop,
+        warmup_blocks + blocks,
+        options.block_size,
     );
-    checks.check(
-        stats_after_stop.active_voices == 0,
-        format!(
-            "active_voices after drain = {}",
-            stats_after_stop.active_voices
-        ),
-    );
-    checks.check(
-        stats_after_stop.completed_voices + stats_after_stop.stolen_voices
-            == stats_after_stop.total_plays,
-        format!(
-            "completed({}) + stolen({}) != total_plays({})",
-            stats_after_stop.completed_voices,
-            stats_after_stop.stolen_voices,
-            stats_after_stop.total_plays
-        ),
-    );
-    checks.check(
-        stats_after_stop.total_plays == expected_plays,
-        format!(
-            "total_plays after drain = {}, expected {}",
-            stats_after_stop.total_plays, expected_plays
-        ),
-    );
-    let expected_after = expected_before + (DRAIN_BLOCKS * options.block_size) as u64;
-    checks.check(
-        stats_after_stop.sample_position == expected_after,
-        format!(
-            "sample_position after drain = {}, expected {}",
-            stats_after_stop.sample_position, expected_after
-        ),
-    );
-    checks.check(
-        stats_after_stop.dropped_commands == 0,
-        format!(
-            "dropped_commands after drain = {}",
-            stats_after_stop.dropped_commands
-        ),
-    );
-    if let Some(growth) = memory.growth_kb() {
-        let limit = (options.max_rss_growth_mb * 1024.0) as i64;
-        checks.check(
-            growth <= limit,
-            format!(
-                "RSS growth {} exceeds limit {:.1} MB",
-                format_signed_kb(growth),
-                options.max_rss_growth_mb
-            ),
-        );
-    }
 
     Ok(RunSummary {
         timing,
@@ -1222,7 +1125,7 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
 
     let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
     let mut checks = Checks::new();
-    check_runtime_budget(&mut checks, &timing, &memory, true);
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
     checks.check(
         command_errors == 0,
         format!("command errors during long run = {command_errors}"),
@@ -1263,7 +1166,48 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
             stats_before_stop.total_plays, expected_plays
         ),
     );
-    let expected_before = ((warmup_blocks + blocks) * options.block_size) as u64;
+    check_drain(
+        &mut checks,
+        &stats_before_stop,
+        &stats_after_stop,
+        warmup_blocks + blocks,
+        options.block_size,
+    );
+    if let Some(half_growth) = memory.half_avg_growth_kb() {
+        let limit = options.max_rss_growth_mb * 1024.0;
+        checks.check(
+            half_growth <= limit,
+            format!(
+                "RSS second-half average grew by {:.1} MB (limit {:.1} MB)",
+                half_growth / 1024.0,
+                options.max_rss_growth_mb
+            ),
+        );
+    }
+
+    Ok(RunSummary {
+        timing,
+        stats_before_stop,
+        stats_after_stop,
+        memory,
+        audio_seconds: audio,
+        warmup_blocks,
+        blocks,
+        block_size: options.block_size,
+        sample_rate: options.sample_rate,
+        checks,
+    })
+}
+
+fn check_drain(
+    checks: &mut Checks,
+    stats_before_stop: &EngineStats,
+    stats_after_stop: &EngineStats,
+    rendered_blocks: usize,
+    block_size: usize,
+) {
+    let expected_before = (rendered_blocks * block_size) as u64;
+    let expected_plays = stats_before_stop.total_plays;
     checks.check(
         stats_before_stop.sample_position == expected_before,
         format!(
@@ -1295,7 +1239,7 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
             stats_after_stop.total_plays, expected_plays
         ),
     );
-    let expected_after = expected_before + (DRAIN_BLOCKS * options.block_size) as u64;
+    let expected_after = expected_before + (DRAIN_BLOCKS * block_size) as u64;
     checks.check(
         stats_after_stop.sample_position == expected_after,
         format!(
@@ -1310,41 +1254,6 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
             stats_after_stop.dropped_commands
         ),
     );
-    if let Some(growth) = memory.growth_kb() {
-        let limit = (options.max_rss_growth_mb * 1024.0) as i64;
-        checks.check(
-            growth <= limit,
-            format!(
-                "RSS growth {} exceeds limit {:.1} MB",
-                format_signed_kb(growth),
-                options.max_rss_growth_mb
-            ),
-        );
-    }
-    if let Some(half_growth) = memory.half_avg_growth_kb() {
-        let limit = options.max_rss_growth_mb * 1024.0;
-        checks.check(
-            half_growth <= limit,
-            format!(
-                "RSS second-half average grew by {:.1} MB (limit {:.1} MB)",
-                half_growth / 1024.0,
-                options.max_rss_growth_mb
-            ),
-        );
-    }
-
-    Ok(RunSummary {
-        timing,
-        stats_before_stop,
-        stats_after_stop,
-        memory,
-        audio_seconds: audio,
-        warmup_blocks,
-        blocks,
-        block_size: options.block_size,
-        sample_rate: options.sample_rate,
-        checks,
-    })
 }
 
 fn drain_voices(
@@ -1412,7 +1321,7 @@ fn check_runtime_budget(
     checks: &mut Checks,
     timing: &TimingStats,
     memory: &MemoryTracker,
-    require_memory: bool,
+    max_rss_growth_mb: f64,
 ) {
     checks.check(
         timing.deadline_misses.saturating_mul(100) <= timing.count,
@@ -1421,10 +1330,18 @@ fn check_runtime_budget(
             timing.deadline_misses, timing.count
         ),
     );
-    if require_memory {
+    if let Some(growth) = memory.growth_kb() {
         checks.check(
-            memory.growth_kb().is_some(),
-            "RSS measurement unavailable; memory validation was not performed",
+            growth <= (max_rss_growth_mb * 1024.) as i64,
+            format!(
+                "RSS growth {} exceeds limit {max_rss_growth_mb:.1} MB",
+                format_signed_kb(growth)
+            ),
+        );
+    } else {
+        checks.check(
+            false,
+            "RSS measurement incomplete; memory validation failed",
         );
     }
 }
@@ -1609,7 +1526,7 @@ fn run_matrix(options: &Options) -> Result<bool, String> {
                 cell.block_size = block;
                 cell.sample_rate = rate;
                 cell.seconds = Some(seconds);
-                match run_steady(&cell, seconds, true, false) {
+                match run_steady(&cell, seconds) {
                     Ok(mut summary) => {
                         let passed = summary.checks.passed();
                         if !passed {
@@ -1739,6 +1656,17 @@ fn print_matrix_table(rows: &[MatrixRow], markdown: bool, seconds: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_intermediate_rss_sample_invalidates_measurement() {
+        let mut memory = MemoryTracker::new();
+        memory.start_kb = Some(100);
+        memory.record(Some(100));
+        memory.record(None);
+        memory.record(Some(110));
+        memory.end_kb = Some(110);
+        assert_eq!(memory.growth_kb(), None);
+    }
 
     #[test]
     fn timing_percentiles_and_summary() {

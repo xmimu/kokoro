@@ -24,18 +24,33 @@ pub(crate) struct StreamFrame {
 pub(crate) struct StreamHandle {
     pub id: u64,
     pub consumer: Consumer<StreamFrame>,
+    pub flags: Arc<Flags>,
     pub finished: Arc<AtomicBool>,
     pub failed: Arc<AtomicBool>,
 }
 
 impl StreamHandle {
+    // Change worker state when the renderer actually consumes the pause/seek.
+    // An early producer pause could strand an offline block awaiting input.
+    pub fn set_paused(&self, value: bool) {
+        self.flags.paused.store(value, Ordering::Release);
+    }
+
+    /// Offline only. A worker publishes EOF on success, failure and shutdown.
+    pub fn wait_for_prefill(&self) {
+        while self.preparing() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn preparing(&self) -> bool {
         !self.finished.load(Ordering::Acquire)
             && self.consumer.slots() < PREFILL.min(self.consumer.buffer().capacity())
     }
 }
 
-struct Flags {
+#[derive(Default)]
+pub(crate) struct Flags {
     stopped: AtomicBool,
     paused: AtomicBool,
 }
@@ -44,15 +59,6 @@ pub(crate) struct StreamControl {
     flags: Arc<Flags>,
     scheduler: Arc<Scheduler>,
     _permit: Arc<Permit>,
-}
-impl StreamControl {
-    pub fn is_paused(&self) -> bool {
-        self.flags.paused.load(Ordering::Acquire)
-    }
-    pub fn set_paused(&self, value: bool) {
-        self.flags.paused.store(value, Ordering::Release);
-        self.scheduler.wake.notify_all();
-    }
 }
 impl Drop for StreamControl {
     fn drop(&mut self) {
@@ -281,10 +287,7 @@ impl StreamManager {
             .map_err(|_| EngineError::CapacityExceeded("stream sessions"))?;
         let permit = Arc::new(Permit(scheduler.used.clone()));
         let (producer, consumer) = RingBuffer::new(scheduler.capacity);
-        let flags = Arc::new(Flags {
-            stopped: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
-        });
+        let flags = Arc::new(Flags::default());
         let finished = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
         let owner = StreamControl {
@@ -306,7 +309,7 @@ impl StreamManager {
                 file_frames: 0,
                 finished: finished.clone(),
                 failed: failed.clone(),
-                flags,
+                flags: flags.clone(),
                 startup: wait.then_some(tx),
                 _permit: permit,
             });
@@ -320,6 +323,7 @@ impl StreamManager {
             StreamHandle {
                 id,
                 consumer,
+                flags,
                 finished,
                 failed,
             },

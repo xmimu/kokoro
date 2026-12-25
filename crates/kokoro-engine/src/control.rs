@@ -63,7 +63,12 @@ impl AssetLoadHandle {
     }
 }
 
-struct AsyncLoadEntry {
+enum AsyncLoadEntry {
+    Cached(AssetId),
+    Pending(PendingLoad),
+}
+
+struct PendingLoad {
     receiver: Receiver<Result<LoadedAudio, AssetError>>,
     cancel: Arc<AtomicBool>,
     name: String,
@@ -110,10 +115,11 @@ struct ControlState {
 struct ControlInner {
     stream_manager: std::sync::OnceLock<Result<StreamManager, String>>,
     config: EngineConfig,
-    // Only control callers serialize access to their ends of the SPSC rings.
-    commands: Mutex<Producer<AudioCommand>>,
+    // Control callers serialize access to their ends of the SPSC rings.
+    // Renderer teardown shares the command lock to close the producer.
+    commands: Arc<Mutex<Producer<AudioCommand>>>,
     garbage: Mutex<Consumer<Garbage>>,
-    notifications: Mutex<Consumer<crate::VoiceEvent>>,
+    notifications: Mutex<Consumer<crate::shared::Notification>>,
     shared: Arc<EngineShared>,
     state: Mutex<ControlState>,
     next_voice: AtomicU64,
@@ -133,10 +139,10 @@ pub struct EngineControl {
 impl EngineControl {
     pub(crate) fn new(
         config: EngineConfig,
-        commands: Producer<AudioCommand>,
+        commands: Arc<Mutex<Producer<AudioCommand>>>,
         shared: Arc<EngineShared>,
         garbage: Consumer<Garbage>,
-        notifications: Consumer<crate::VoiceEvent>,
+        notifications: Consumer<crate::shared::Notification>,
     ) -> Self {
         let mut buses = HashMap::new();
         let mut bus_names = HashMap::new();
@@ -188,7 +194,7 @@ impl EngineControl {
             inner: Arc::new(ControlInner {
                 stream_manager: Default::default(),
                 config,
-                commands: Mutex::new(commands),
+                commands,
                 garbage: Mutex::new(garbage),
                 notifications: Mutex::new(notifications),
                 shared,
@@ -207,14 +213,15 @@ impl EngineControl {
     }
 
     fn send(&self, command: AudioCommand) -> EngineResult<()> {
-        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
-            return Err(EngineError::Closed);
-        }
         let mut sender = self
             .inner
             .commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Renderer teardown closes submissions under this same lock.
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
         let reserve = if command.lifecycle() {
             0
         } else {
@@ -260,6 +267,15 @@ impl EngineControl {
     /// Polls an execution result produced by the audio thread.
     /// Monitor `EngineStats::dropped_notifications` if notifications are not polled regularly.
     pub fn poll_voice_event(&self) -> Option<crate::VoiceEvent> {
+        self.poll_voice_event_with_instance()
+            .map(|(event, _)| event)
+    }
+
+    /// Pops from the same queue as `poll_voice_event`, also returning the
+    /// scoped instance ID when known. Legacy plays have no instance ID.
+    pub fn poll_voice_event_with_instance(
+        &self,
+    ) -> Option<(crate::VoiceEvent, Option<EventInstanceId>)> {
         self.inner
             .notifications
             .lock()
@@ -301,12 +317,21 @@ impl EngineControl {
                 "stream budget exceeds handle capacity",
             ));
         }
-        let manager = StreamManager::new(self.audio_config().sample_rate, limit)
-            .map_err(EngineError::Stream)?;
-        self.inner
-            .stream_manager
-            .set(Ok(manager))
-            .map_err(|_| EngineError::InvalidValue("stream manager already initialized"))
+        // Compete with lazy initialization before spawning any workers.
+        let mut initialized = false;
+        let manager = self.inner.stream_manager.get_or_init(|| {
+            initialized = true;
+            StreamManager::new(self.audio_config().sample_rate, limit)
+        });
+        if !initialized {
+            return Err(EngineError::InvalidValue(
+                "stream manager already initialized",
+            ));
+        }
+        manager
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| EngineError::Stream(e.clone()))
     }
 
     /// Number of reserved sessions and their PCM ring payload bytes.
@@ -417,6 +442,9 @@ impl EngineControl {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        // Open the same file key that we checked, even if an alias changes
+        // while the request waits in the decoder queue.
+        let path = path.canonicalize().unwrap_or(path);
         self.submit_load(name, Some(path.clone()), 0, || StreamSource::File(path))
     }
 
@@ -440,31 +468,41 @@ impl EngineControl {
         encoded_bytes: usize,
         make_source: impl FnOnce() -> StreamSource,
     ) -> EngineResult<AssetLoadHandle> {
+        // Cache hits use the same bounded handle table, without a payload
+        // copy or worker job.
         let mut state = self.lock_state();
         if state.async_loads.len() >= MAX_LOADS {
             return Err(EngineError::CapacityExceeded("asset loads"));
         }
-        if state.loader.is_none() {
-            state.loader =
-                Some(AssetLoader::new().map_err(|err| EngineError::Stream(err.to_string()))?);
-        }
-        state.update_load_limit();
-        let (receiver, cancel) = state.loader.as_ref().expect("initialized loader").submit(
-            encoded_bytes,
-            make_source,
-            self.audio_config().sample_rate,
-        )?;
-        let id = state.next_load_id;
-        state.next_load_id += 1;
-        state.async_loads.insert(
-            id,
-            AsyncLoadEntry {
+        let cached = match &path {
+            Some(key) => state.assets.cached_file(key, LoadMode::DecompressOnLoad)?,
+            None => state
+                .assets
+                .cached_bytes(&name, LoadMode::DecompressOnLoad)?,
+        };
+        let entry = if let Some(id) = cached {
+            AsyncLoadEntry::Cached(id)
+        } else {
+            if state.loader.is_none() {
+                state.loader =
+                    Some(AssetLoader::new().map_err(|err| EngineError::Stream(err.to_string()))?);
+            }
+            state.update_load_limit();
+            let (receiver, cancel) = state.loader.as_ref().expect("initialized loader").submit(
+                encoded_bytes,
+                make_source,
+                self.audio_config().sample_rate,
+            )?;
+            AsyncLoadEntry::Pending(PendingLoad {
                 receiver,
                 cancel,
                 name,
                 path,
-            },
-        );
+            })
+        };
+        let id = state.next_load_id;
+        state.next_load_id += 1;
+        state.async_loads.insert(id, entry);
         Ok(AssetLoadHandle(id))
     }
 
@@ -472,7 +510,9 @@ impl EngineControl {
     pub fn cancel_asset_load(&self, handle: AssetLoadHandle) -> bool {
         let mut state = self.lock_state();
         if let Some(entry) = state.async_loads.remove(&handle.0) {
-            if let Some(loader) = &state.loader {
+            if let AsyncLoadEntry::Pending(entry) = entry
+                && let Some(loader) = &state.loader
+            {
                 loader.cancel(&entry.cancel);
             }
             true
@@ -484,15 +524,27 @@ impl EngineControl {
     /// Polls an asynchronous load. Returns `None` while still running.
     pub fn poll_asset_load(&self, handle: AssetLoadHandle) -> Option<EngineResult<AssetId>> {
         let mut state = self.lock_state();
-        let result = match state.async_loads.get(&handle.0) {
-            Some(entry) => entry.receiver.try_recv(),
-            None => {
-                return Some(Err(EngineError::InvalidValue("unknown asset load handle")));
+        let std::collections::hash_map::Entry::Occupied(slot) = state.async_loads.entry(handle.0)
+        else {
+            return Some(Err(EngineError::InvalidValue("unknown asset load handle")));
+        };
+        let result = match slot.get() {
+            AsyncLoadEntry::Cached(id) => {
+                let id = *id;
+                slot.remove();
+                return Some(match state.assets.get(id) {
+                    Some(a) if !a.is_streaming() => Ok(id),
+                    Some(_) => Err(AssetError::LoadModeMismatch(format!("{id:?}")).into()),
+                    None => Err(AssetError::NotFound(format!("{id:?}")).into()),
+                });
             }
+            AsyncLoadEntry::Pending(entry) => entry.receiver.try_recv(),
         };
         match result {
             Ok(load_result) => {
-                let entry = state.async_loads.remove(&handle.0)?;
+                let AsyncLoadEntry::Pending(entry) = slot.remove() else {
+                    unreachable!()
+                };
                 match load_result {
                     Ok(LoadedAudio {
                         buffer,
@@ -519,7 +571,7 @@ impl EngineControl {
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                state.async_loads.remove(&handle.0);
+                slot.remove();
                 Some(Err(EngineError::Stream(
                     "asset load thread disconnected".to_string(),
                 )))
@@ -598,7 +650,31 @@ impl EngineControl {
     }
 
     fn register_event_inner(&self, event: EventDefinition, replace: bool) -> EngineResult<EventId> {
-        self.register_into(&mut self.lock_state(), event, replace)
+        let mut state = self.lock_state();
+        self.check_event_capacity(&state, std::slice::from_ref(&event))?;
+        self.register_into(&mut state, event, replace)
+    }
+
+    // The caller has already ensured that the batch contains distinct names.
+    fn check_event_capacity(
+        &self,
+        state: &ControlState,
+        definitions: &[EventDefinition],
+    ) -> EngineResult<()> {
+        let added = definitions.iter().filter(|e| stateful_event(e)).count();
+        if added == 0 {
+            return Ok(());
+        }
+        let replaced = definitions
+            .iter()
+            .filter_map(|e| state.event_names.get(&e.name))
+            .filter(|id| stateful_event(&state.events[id]))
+            .count();
+        let current = state.events.values().filter(|e| stateful_event(e)).count();
+        if current - replaced + added > self.config().max_event_states {
+            return Err(EngineError::CapacityExceeded("stateful events"));
+        }
+        Ok(())
     }
 
     fn register_into(
@@ -748,16 +824,6 @@ impl EngineControl {
         }
         if !state.buses.contains_key(&event.bus) {
             return Err(EngineError::BusNotFound(format!("{:?}", event.bus)));
-        }
-        if stateful_event(&event)
-            && state
-                .events
-                .values()
-                .filter(|existing| existing.name != event.name && stateful_event(existing))
-                .count()
-                >= self.inner.config.max_event_states
-        {
-            return Err(EngineError::CapacityExceeded("stateful events"));
         }
         let spatial = event.spatial.config;
         let rolloff = match spatial.attenuation {
@@ -1624,13 +1690,6 @@ impl EngineControl {
                 "voice changed while preparing seek",
             ));
         }
-        if state
-            .streams
-            .get(&old_stream_id)
-            .is_some_and(StreamControl::is_paused)
-        {
-            new_control.set_paused(true);
-        }
         state.streams.insert(new_stream_id, new_control);
         if let Err(err) = self.send(AudioCommand::SeekStream {
             handle,
@@ -1960,16 +2019,7 @@ impl EngineControl {
     }
 
     fn set_paused(&self, handle: VoiceHandle, paused: bool) -> EngineResult<()> {
-        let state = self.lock_state();
-        self.send(AudioCommand::SetPaused { handle, paused })?;
-        if let Some(owner) = state
-            .voice_streams
-            .get(&handle)
-            .and_then(|info| state.streams.get(&info.stream_id))
-        {
-            owner.set_paused(paused);
-        }
-        Ok(())
+        self.send(AudioCommand::SetPaused { handle, paused })
     }
 
     /// Sets the user volume of a voice (smoothed on the audio thread).

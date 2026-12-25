@@ -31,7 +31,10 @@ slot and detaches existing voices at the emitter's last known position, falling
 back to the listener pose at removal if the emitter never had a position. Stale IDs
 are rejected. Godot nodes release their IDs on exit; the manager retries releases
 after command-queue backpressure. Renderer destruction makes later command
-submissions fail with `EngineError::Closed`.
+submissions fail with `EngineError::Closed`. Teardown serializes with the
+command producer, closes admission and then drops queued commands outside
+the lock. Unfinished instance tickets become `Cancelled` by the time renderer
+destruction completes, even if control handles remain alive.
 
 ## Realtime work and memory
 
@@ -58,6 +61,14 @@ across all its sub-blocks. `CpalStream::error_count()` tracks device errors.
 Effect `process`, `set_param`, `reset`, `tail_frames` and `latency_frames` must
 obey realtime constraints. Prepare and destroy effects on control threads.
 Destroy renderers/backends outside active audio callbacks.
+
+`render_planar`, `render_interleaved` and `render_block` keep realtime underrun
+behavior. `render_planar_offline` and the backend export helpers may wait for
+stream prefill, further input or EOF. Keep the control handle alive and call
+these offline methods only outside device callbacks. The renderer changes the
+decoder pause flag when it consumes Pause, Resume or Seek, so a queued pause
+cannot starve an offline block already in progress. Seek reports a failure of
+the old session before replacing it.
 
 `tests/realtime.rs` detects allocation, reallocation and deallocation on the
 rendering thread, including bus creation, snapshots, streaming, seek, batched poses,
@@ -104,7 +115,9 @@ keep their old definition. Pending starts use a separate pool of `max_voices`
 slots. Only at onset do they compete for concurrency, cooldown and render slots.
 `Scheduled` is followed by admission (`Started`), cancellation (`Cancelled`),
 or rejection. `active_voices` includes `scheduled_voices`; `total_plays` counts
-only admissions. The late policies are immediate, skip, decoded catch-up at the
+only admissions. Both immediate and scheduled admissions record cooldown at
+`Started`, even if another command steals that slot before mixing. `peak_voices`
+includes voices which finish within a single render segment. The late policies are immediate, skip, decoded catch-up at the
 current rate and next grid. A pending play never steals ahead of its deadline.
 
 ## Mixer transactions and effect identity
@@ -135,6 +148,12 @@ Use a `BankUpdate` to replace assets and event definitions together. Stale build
 invalid references and failed validations preserve the prior registry. The budget
 must cover overlapping payloads at commit. Staging and decoder scratch can raise
 peak RSS before publication. Godot can create empty buses outside this transaction.
+
+Async cache hits return immediately pollable handles without a decoder job or
+payload reservation. A hit consumes a handle until cancellation or polling.
+If the cached ID is unloaded or changed to streaming before polling, polling
+returns an error. Late worker results never change a cached revision's metadata.
+Bank state capacity is checked against all final definitions together.
 
 Async decoding uses two lazily created workers and at most 16 outstanding load
 handles per engine. `cancel_asset_load` removes queued work, cooperatively cancels

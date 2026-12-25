@@ -6,11 +6,11 @@ use kokoro_types::AudioBuffer;
 use crate::BackendError;
 
 /// Renders `frames` frames from the engine into a planar buffer without
-/// touching any audio device.
+/// touching any audio device. Waits for streaming input when necessary.
 pub fn render_offline(renderer: &mut EngineRenderer, frames: usize) -> AudioBuffer {
     let audio = renderer.audio_config();
     let mut out = AudioBuffer::new(audio.channels, frames);
-    renderer.render_planar(&mut out);
+    renderer.render_planar_offline(&mut out);
     out
 }
 

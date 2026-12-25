@@ -237,6 +237,26 @@ impl AssetManager {
         }
     }
 
+    /// Look up a canonical file key without opening or decoding the source.
+    pub fn cached_file(
+        &self,
+        canonical_path: &Path,
+        mode: LoadMode,
+    ) -> Result<Option<AssetId>, AssetError> {
+        self.by_path
+            .get(canonical_path)
+            .map(|&id| self.cached(id, mode))
+            .transpose()
+    }
+
+    /// Distinguish a missing key from a conflicting cache mode.
+    pub fn cached_bytes(&self, key: &str, mode: LoadMode) -> Result<Option<AssetId>, AssetError> {
+        self.by_name
+            .get(key)
+            .map(|&id| self.cached(id, mode))
+            .transpose()
+    }
+
     /// Loads encoded bytes using the requested [`LoadMode`].
     pub fn load_bytes_with_mode(
         &mut self,
@@ -435,6 +455,15 @@ impl AssetManager {
         } else {
             resample_linear(&buffer, original_sample_rate, self.target_sample_rate)
         };
+        self.store_pcm(name, buffer, original_sample_rate)
+    }
+
+    fn store_pcm(
+        &mut self,
+        name: Option<String>,
+        buffer: AudioBuffer,
+        original_sample_rate: u32,
+    ) -> Result<AssetId, AssetError> {
         let frames = buffer.frames();
         let channels = buffer.channels();
         let bytes = buffer.len() * std::mem::size_of::<f32>();
@@ -561,15 +590,23 @@ impl AssetManager {
         buffer: AudioBuffer,
         original_rate: u32,
     ) -> Result<AssetId, AssetError> {
-        let id = if let Some(path) = path {
-            self.insert_decoded_file(path, buffer, self.target_sample_rate)?
-        } else if let Some(id) = self.by_name.get(&name).copied() {
-            return self.cached(id, LoadMode::DecompressOnLoad);
-        } else {
-            self.insert_buffer(Some(name), buffer, self.target_sample_rate)?
+        // A concurrent load can have published a different revision by now.
+        // Never edit metadata on a cache hit, even if its Arc is unique.
+        let path = path.map(|p| p.canonicalize().unwrap_or(p));
+        let cached = match &path {
+            Some(key) => self.cached_file(key, LoadMode::DecompressOnLoad)?,
+            None => self.cached_bytes(&name, LoadMode::DecompressOnLoad)?,
         };
-        if let Some(asset) = self.assets.get_mut(&id).and_then(Arc::get_mut) {
-            asset.metadata.original_sample_rate = original_rate;
+        if let Some(id) = cached {
+            return Ok(id);
+        }
+        if self.target_sample_rate == 0 || original_rate == 0 {
+            return Err(AssetError::InvalidSampleRate(0));
+        }
+        let id = self.store_pcm(Some(name.clone()), buffer, original_rate)?;
+        self.by_name.insert(name, id);
+        if let Some(key) = path {
+            self.by_path.insert(key, id);
         }
         Ok(id)
     }
@@ -589,6 +626,26 @@ fn asset_bytes(asset: &AudioAsset) -> usize {
 mod tests {
     use super::*;
     use std::f32::consts::PI;
+
+    #[test]
+    fn late_decode_cannot_modify_metadata_on_a_file_cache_hit() {
+        let mut assets = AssetManager::new(48000);
+        let path = PathBuf::from("same-file.wav");
+        let id = assets
+            .insert_decoded_file(&path, AudioBuffer::new(1, 441), 44100)
+            .unwrap();
+        let old = assets.get(id).unwrap().metadata;
+        let second = assets
+            .insert_resampled(
+                "same-file".into(),
+                Some(path),
+                AudioBuffer::new(1, 12),
+                32000,
+            )
+            .unwrap();
+        assert_eq!(second, id);
+        assert_eq!(assets.get(id).unwrap().metadata, old);
+    }
 
     fn make_sine(frames: usize, sample_rate: u32) -> AudioBuffer {
         let mut data = Vec::with_capacity(frames);

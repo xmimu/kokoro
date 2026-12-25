@@ -44,6 +44,18 @@ impl SmoothedValue {
         if !target.is_finite() || target == self.target {
             return;
         }
+        self.start_ramp(target);
+    }
+
+    /// Explicitly retime a ramp, even when the target is unchanged.
+    pub fn ramp_to(&mut self, target: f32, duration_ms: f32) {
+        if target.is_finite() {
+            self.set_smoothing_ms(duration_ms);
+            self.start_ramp(target);
+        }
+    }
+
+    fn start_ramp(&mut self, target: f32) {
         self.target = target;
         let delta = target - self.current;
         if delta.abs() <= f32::EPSILON || self.smoothing_frames == 0 {

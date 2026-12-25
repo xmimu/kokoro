@@ -41,6 +41,26 @@ fn wav_bytes(channels: u16, frames: usize, frequency: f32, amplitude: f32) -> Ve
 }
 
 #[test]
+fn stream_configuration_has_only_one_winner() {
+    let (control, _r) = create_engine(EngineConfig::default()).unwrap();
+    let winners = std::thread::scope(|s| {
+        let calls: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| control.configure_streams(2)))
+            .collect();
+        calls
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(Result::is_ok)
+            .count()
+    });
+    assert_eq!(winners, 1);
+    assert!(matches!(
+        control.configure_streams(0),
+        Err(EngineError::InvalidValue(_))
+    ));
+}
+
+#[test]
 fn streaming_asset_plays_once_and_finishes() {
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let bytes = wav_bytes(2, 4_800, 660.0, 0.5);

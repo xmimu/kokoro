@@ -226,8 +226,8 @@ impl AudioEffect for Reverb {
                 self.allpasses.push(AllpassFilter::new(len));
             }
         }
-        let wet = self.wet.current();
-        let dry = self.dry.current();
+        let wet = self.wet.target();
+        let dry = self.dry.target();
         self.wet = SmoothedValue::new(wet, config.sample_rate, self.smoothing_ms);
         self.dry = SmoothedValue::new(dry, config.sample_rate, self.smoothing_ms);
         self.reset();

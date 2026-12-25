@@ -69,16 +69,74 @@ struct EventData {
     clip_switch_values: Vec<String>,
     clip_state_groups: Vec<String>,
     clip_state_values: Vec<String>,
-    rtpc_parameters: Vec<String>,
-    rtpc_targets: Vec<i32>,
-    rtpc_input_min: Vec<f32>,
-    rtpc_input_max: Vec<f32>,
-    rtpc_output_min: Vec<f32>,
-    rtpc_output_max: Vec<f32>,
+    rtpc_bindings: Vec<RtpcBinding>,
     streaming: bool,
     cooldown_ms: f32,
     clip_loop_start_frames: Vec<i32>,
     clip_loop_end_frames: Vec<i32>,
+}
+
+fn checked_emitter_id(value: i64) -> Option<EmitterId> {
+    u32::try_from(value)
+        .ok()
+        .filter(|&id| id != 0)
+        .map(EmitterId)
+}
+
+#[test]
+fn emitter_ids_reject_zero_negative_and_truncation() {
+    assert_eq!(checked_emitter_id(1), Some(EmitterId(1)));
+    assert_eq!(
+        checked_emitter_id(u32::MAX as i64),
+        Some(EmitterId(u32::MAX))
+    );
+    for value in [0, -1, -4294967295, 4294967297, i64::MAX] {
+        assert_eq!(checked_emitter_id(value), None);
+    }
+}
+
+fn read_bindings(event: &AudioEvent) -> Option<Vec<RtpcBinding>> {
+    let names = event.rtpc_parameters.as_slice();
+    let targets = event.rtpc_targets.as_slice();
+    let input_min = event.rtpc_input_min.as_slice();
+    let input_max = event.rtpc_input_max.as_slice();
+    let output_min = event.rtpc_output_min.as_slice();
+    let output_max = event.rtpc_output_max.as_slice();
+    if [
+        targets.len(),
+        input_min.len(),
+        input_max.len(),
+        output_min.len(),
+        output_max.len(),
+    ]
+    .into_iter()
+    .any(|len| len != 0 && len != names.len())
+        || targets.iter().any(|t| !(0..=2).contains(t))
+    {
+        godot_error!("Kokoro: invalid RTPC arrays in '{}'", event.event_name);
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let target = match targets.get(i) {
+                    Some(1) => RtpcTarget::Pitch,
+                    Some(2) => RtpcTarget::Pan,
+                    _ => RtpcTarget::Gain,
+                };
+                RtpcBinding::new(
+                    name.to_string(),
+                    target,
+                    input_min.get(i).copied().unwrap_or(0.),
+                    input_max.get(i).copied().unwrap_or(1.),
+                    output_min.get(i).copied().unwrap_or(0.),
+                    output_max.get(i).copied().unwrap_or(1.),
+                )
+            })
+            .collect(),
+    )
 }
 
 #[godot_api]
@@ -324,15 +382,12 @@ impl KokoroAudioManager {
         let Some(c) = &self.control else {
             return 0;
         };
-        let late = match policy {
-            0 => LatePolicy::PlayImmediately,
-            1 => LatePolicy::Skip,
-            2 => LatePolicy::CatchUp,
-            3 if grid > 0 => LatePolicy::NextGrid(grid as u64),
-            _ => {
-                godot_error!("Kokoro: invalid late policy or grid");
-                return 0;
-            }
+        let Some(late) = u32::try_from(policy)
+            .ok()
+            .and_then(|code| LatePolicy::from_code(code, grid.max(0) as u64))
+        else {
+            godot_error!("Kokoro: invalid late policy or grid");
+            return 0;
         };
         match c.schedule_event_with_policy(
             &name.to_string(),
@@ -355,11 +410,11 @@ impl KokoroAudioManager {
         let Some(control) = &self.control else {
             return 0;
         };
-        if emitter_id <= 0 {
-            godot_error!("Kokoro: play_event_from_emitter expects a positive emitter id");
+        let Some(id) = checked_emitter_id(emitter_id) else {
+            godot_error!("Kokoro: invalid emitter id: {emitter_id}");
             return 0;
-        }
-        let options = PlayOptions::new().on_emitter(EmitterId(emitter_id as u32));
+        };
+        let options = PlayOptions::new().on_emitter(id);
         match control.play_event_with(&name.to_string(), options) {
             Ok(handle) => handle.raw() as i64,
             Err(err) => {
@@ -593,7 +648,10 @@ impl KokoroAudioManager {
     /// Releases an emitter owned by a scene node.
     #[func]
     pub(crate) fn destroy_emitter(&mut self, emitter: i64) {
-        let emitter = EmitterId(emitter as u32);
+        let Some(emitter) = checked_emitter_id(emitter) else {
+            godot_error!("Kokoro: invalid emitter id: {emitter}");
+            return;
+        };
         if let Some(control) = &self.control {
             match control.destroy_emitter(emitter) {
                 Err(kokoro_engine::EngineError::CommandQueueFull) => {
@@ -608,13 +666,14 @@ impl KokoroAudioManager {
     /// Updates an emitter's world-space position.
     #[func]
     pub(crate) fn set_emitter_position(&self, emitter: i64, position: Vector3) {
+        let Some(emitter) = checked_emitter_id(emitter) else {
+            godot_error!("Kokoro: invalid emitter id: {emitter}");
+            return;
+        };
         if let Some(control) = &self.control {
             report(
                 "set_emitter_position",
-                control.set_emitter_position(
-                    EmitterId(emitter.max(0) as u32),
-                    [position.x, position.y, position.z],
-                ),
+                control.set_emitter_position(emitter, [position.x, position.y, position.z]),
             );
         }
     }
@@ -824,12 +883,15 @@ impl KokoroAudioManager {
     #[func]
     fn poll_voice_event(&self) -> VarDictionary {
         let mut result = VarDictionary::new();
-        if let Some(event) = self
+        if let Some((event, instance)) = self
             .control
             .as_ref()
-            .and_then(EngineControl::poll_voice_event)
+            .and_then(EngineControl::poll_voice_event_with_instance)
         {
             result.set("voice", event.handle.raw() as i64);
+            if let Some(instance) = instance {
+                result.set("instance", instance.0 as i64);
+            }
             result.set("kind", format!("{:?}", event.kind));
             if let Some(reason) = event.reason {
                 result.set("reason", format!("{reason:?}"));
@@ -1033,8 +1095,12 @@ impl KokoroAudioManager {
             return 0;
         };
         let mut params = EventParameters::default();
-        if emitter > 0 {
-            params.options = params.options.on_emitter(EmitterId(emitter as u32));
+        if emitter != 0 {
+            let Some(id) = checked_emitter_id(emitter) else {
+                godot_error!("Kokoro: invalid emitter id: {emitter}");
+                return 0;
+            };
+            params.options = params.options.on_emitter(id);
         }
         match c.post_event(&name.to_string(), AudioObjectId(object as u64), params) {
             Ok(instance) => instance.id.0 as i64,
@@ -1206,17 +1272,7 @@ impl KokoroAudioManager {
                     .iter()
                     .map(|value| value.to_string())
                     .collect(),
-                rtpc_parameters: event
-                    .rtpc_parameters
-                    .as_slice()
-                    .iter()
-                    .map(|value| value.to_string())
-                    .collect(),
-                rtpc_targets: event.rtpc_targets.as_slice().to_vec(),
-                rtpc_input_min: event.rtpc_input_min.as_slice().to_vec(),
-                rtpc_input_max: event.rtpc_input_max.as_slice().to_vec(),
-                rtpc_output_min: event.rtpc_output_min.as_slice().to_vec(),
-                rtpc_output_max: event.rtpc_output_max.as_slice().to_vec(),
+                rtpc_bindings: read_bindings(&event)?,
                 streaming: event.streaming,
                 cooldown_ms: event.cooldown_ms,
                 clip_loop_start_frames: event.clip_loop_start_frames.as_slice().to_vec(),
@@ -1229,7 +1285,6 @@ impl KokoroAudioManager {
             return None;
         }
         let n = data.clips.len();
-        let np = data.rtpc_parameters.len();
         if [
             data.weights.len(),
             data.clip_loop_start_frames.len(),
@@ -1253,16 +1308,6 @@ impl KokoroAudioManager {
                 .any(|&frame| frame < 0 || (data.streaming && frame != 0))
             || (data.streaming && data.clip_loop_end_frames.iter().any(|&frame| frame > 0))
             || !(0..=3).contains(&data.attenuation_model)
-            || [
-                data.rtpc_targets.len(),
-                data.rtpc_input_min.len(),
-                data.rtpc_input_max.len(),
-                data.rtpc_output_min.len(),
-                data.rtpc_output_max.len(),
-            ]
-            .into_iter()
-            .any(|len| len != 0 && len != np)
-            || data.rtpc_targets.iter().any(|t| !(0..=2).contains(t))
             || !(0..=4).contains(&data.selection)
         {
             godot_error!("Kokoro: invalid parallel arrays or mode in '{}'", data.name);
@@ -1287,7 +1332,13 @@ impl KokoroAudioManager {
             let cached = if refresh {
                 update.refreshed_asset(path, mode)
             } else {
-                update.cached_asset(path, mode)
+                match update.try_cached_asset(path, mode) {
+                    Ok(asset) => asset,
+                    Err(err) => {
+                        godot_error!("Kokoro: cannot register clip '{path}': {err}");
+                        return None;
+                    }
+                }
             };
             let asset = if let Some(asset) = cached {
                 asset
@@ -1358,21 +1409,7 @@ impl KokoroAudioManager {
         let bus = self.ensure_bus(&data.bus)?;
         let mut definition = EventDefinition::new(data.name.clone(), bus);
         definition.clips = clips;
-        for index in 0..data.rtpc_parameters.len() {
-            let target = match data.rtpc_targets.get(index).copied().unwrap_or(0) {
-                1 => RtpcTarget::Pitch,
-                2 => RtpcTarget::Pan,
-                _ => RtpcTarget::Gain,
-            };
-            definition.add_rtpc_binding(RtpcBinding::new(
-                data.rtpc_parameters[index].clone(),
-                target,
-                data.rtpc_input_min.get(index).copied().unwrap_or(0.0),
-                data.rtpc_input_max.get(index).copied().unwrap_or(1.0),
-                data.rtpc_output_min.get(index).copied().unwrap_or(0.0),
-                data.rtpc_output_max.get(index).copied().unwrap_or(1.0),
-            ));
-        }
+        definition.rtpc_bindings = data.rtpc_bindings;
         definition.volume = data.volume;
         definition.pitch = data.pitch;
         definition.loop_mode = if data.looping {

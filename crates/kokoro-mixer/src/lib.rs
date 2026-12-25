@@ -289,13 +289,7 @@ impl Mixer {
 
     /// Aggregate gain from concurrently active mix states.
     pub fn set_mix_gain(&mut self, bus: BusId, gain: f32, fade_ms: f32) -> Result<(), MixerError> {
-        let ramp = &mut self.slot_mut(bus)?.mix_gain;
-        ramp.set_smoothing_ms(fade_ms);
-        if fade_ms == 0.0 {
-            ramp.set_immediate(gain);
-        } else {
-            ramp.set_target(gain);
-        }
+        self.slot_mut(bus)?.mix_gain.ramp_to(gain, fade_ms);
         Ok(())
     }
 

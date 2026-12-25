@@ -66,8 +66,7 @@ impl AudioEffect for Pan {
     }
 
     fn prepare(&mut self, config: &AudioConfig) {
-        let current = self.pan.current();
-        self.pan = SmoothedValue::new(current, config.sample_rate, self.smoothing_ms);
+        self.pan = SmoothedValue::from_config(self.pan.target(), config, self.smoothing_ms);
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {

@@ -216,13 +216,7 @@ pub unsafe extern "C" fn kokoro_engine_schedule_event_with_policy(
         let c = &unsafe { engine_ref(engine) }
             .ok_or(KOKORO_ERR_NULL)?
             .control;
-        let policy = match policy {
-            0 => LatePolicy::PlayImmediately,
-            1 => LatePolicy::Skip,
-            2 => LatePolicy::CatchUp,
-            3 => LatePolicy::NextGrid(grid),
-            _ => return Err(KOKORO_ERR_INVALID),
-        };
+        let policy = LatePolicy::from_code(policy, grid).ok_or(KOKORO_ERR_INVALID)?;
         c.schedule_event_with_policy(
             unsafe { required_str(name) }?,
             at,

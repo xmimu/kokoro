@@ -29,6 +29,232 @@ fn output(r: &mut EngineRenderer, count: usize) -> Vec<f32> {
 }
 
 #[test]
+fn notifications_carry_scoped_ids_for_admission_rejection_and_completion() {
+    let (c, mut r) = engine(2);
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("sfx", BusId::MASTER)
+            .with_clip(clip(&c, 0.1, 8))
+            .with_concurrency(2, ConcurrencyMode::Reject),
+    )
+    .unwrap();
+    let legacy = c.play_event("sfx").unwrap();
+    let t = c
+        .post_event("sfx", actor, EventParameters::default())
+        .unwrap();
+    let denied = c
+        .post_event("sfx", actor, EventParameters::default())
+        .unwrap();
+    r.render_block(8);
+    let events: Vec<_> = std::iter::from_fn(|| c.poll_voice_event_with_instance())
+        .map(|(e, id)| (e.handle, id, e.kind))
+        .collect();
+    use VoiceEventKind::*;
+    assert_eq!(
+        events,
+        [
+            (legacy, None, Started),
+            (t.voice, Some(t.id), Started),
+            (denied.voice, Some(denied.id), Rejected),
+            (legacy, None, Finished),
+            (t.voice, Some(t.id), Finished)
+        ]
+    );
+}
+
+#[test]
+fn shutdown_racing_with_submission_never_strands_a_ticket() {
+    use std::sync::{Barrier, mpsc};
+    let ready = Barrier::new(2);
+    let done = Barrier::new(2);
+    let (send, receive) = mpsc::sync_channel::<(EngineRenderer, usize)>(1);
+    std::thread::scope(|scope| {
+        let (start, finish) = (&ready, &done);
+        scope.spawn(move || {
+            for (renderer, delay) in receive {
+                start.wait();
+                for _ in 0..delay {
+                    std::hint::spin_loop();
+                }
+                drop(renderer);
+                finish.wait();
+            }
+        });
+        for n in 0..512 {
+            let (c, r) = create_engine(
+                EngineConfig::default()
+                    .with_max_voices(1)
+                    .with_max_buses(1)
+                    .with_max_commands(4),
+            )
+            .unwrap();
+            let actor = c.create_audio_object().unwrap();
+            c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 1., 8)))
+                .unwrap();
+            send.send((r, n % 128)).unwrap();
+            ready.wait();
+            let submitted = c.post_event("x", actor, EventParameters::default());
+            done.wait();
+            match submitted {
+                Ok(t) => assert_eq!(t.state(), InstanceState::Cancelled),
+                Err(EngineError::Closed) => (),
+                other => panic!("unexpected submission: {other:?}"),
+            }
+        }
+        drop(send);
+    });
+}
+
+#[test]
+fn cooldown_survives_stealing_before_the_first_sample() {
+    for scheduled in [false, true] {
+        let (c, mut r) = engine(1);
+        for (name, level) in [("a", 0.25), ("b", 0.5)] {
+            c.register_event(
+                EventDefinition::new(name, BusId::MASTER)
+                    .with_clip(clip(&c, level, 512))
+                    .with_cooldown_ms(100.),
+            )
+            .unwrap();
+        }
+        c.play_event("a").unwrap();
+        c.play_event("b").unwrap();
+        let last = if scheduled {
+            c.schedule_event("a", 1)
+        } else {
+            c.play_event("a")
+        }
+        .unwrap();
+        assert_eq!(output(&mut r, 32), [0.5; 32]);
+        assert_eq!(c.stats().total_plays, 2);
+        assert!(
+            std::iter::from_fn(|| c.poll_voice_event())
+                .any(|ev| ev.handle == last && ev.reason == Some(VoiceRejectReason::Cooldown))
+        );
+    }
+}
+
+#[test]
+fn peak_counts_short_voices_even_when_all_finish_in_one_segment() {
+    let (c, mut r) = engine(4);
+    c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 0.125, 48)))
+        .unwrap();
+    for _ in 0..4 {
+        c.play_event("x").unwrap();
+    }
+    assert_eq!(output(&mut r, 512)[0], 0.5);
+    assert_eq!(c.stats().active_voices, 0);
+    assert_eq!(c.stats().peak_voices, 4);
+}
+
+#[test]
+fn ordinary_bank_cache_lookup_rejects_mode_conflicts() {
+    let (c, _r) = engine(1);
+    let id = c.load_asset_bytes("x", &wav(128), Some("wav")).unwrap();
+    let update = c.begin_bank_update();
+    assert_eq!(
+        update
+            .try_cached_asset("x", LoadMode::DecompressOnLoad)
+            .unwrap()
+            .unwrap()
+            .id,
+        id
+    );
+    assert!(
+        update
+            .try_cached_asset("missing", LoadMode::Streaming)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        update.try_cached_asset("x", LoadMode::Streaming),
+        Err(EngineError::Asset(
+            kokoro_assets::AssetError::LoadModeMismatch(_)
+        ))
+    ));
+    assert_eq!(c.asset(id).unwrap().revision, 1);
+}
+
+#[test]
+fn bank_state_budget_uses_final_definitions_in_either_order() {
+    for order in [["b", "a"], ["a", "b"]] {
+        let (c, _r) = create_engine(EngineConfig {
+            max_event_states: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let sample = clip(&c, 1., 4);
+        let event = |name, mode| {
+            EventDefinition::new(name, BusId::MASTER)
+                .with_clip(sample.clone())
+                .with_selection(mode)
+        };
+        let a = c
+            .register_event(event("a", SelectionMode::Sequential))
+            .unwrap();
+        let mut update = c.begin_bank_update();
+        for name in order {
+            update
+                .add_event(event(
+                    name,
+                    if name == "a" {
+                        SelectionMode::Single
+                    } else {
+                        SelectionMode::Sequential
+                    },
+                ))
+                .unwrap();
+        }
+        let ids = c.commit_bank_update(update).unwrap();
+        assert_eq!(ids, order.map(|name| c.event_id(name).unwrap()));
+        let mut invalid = c.begin_bank_update();
+        invalid
+            .add_event(event("a", SelectionMode::Shuffle))
+            .unwrap();
+        assert!(matches!(
+            c.commit_bank_update(invalid),
+            Err(EngineError::CapacityExceeded(_))
+        ));
+        assert_eq!(c.event(a).unwrap().selection, SelectionMode::Single);
+    }
+}
+
+#[test]
+fn latest_mix_duration_applies_even_if_db_is_already_clamped() {
+    let (c, mut r) = engine(1);
+    c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 1., 1024)))
+        .unwrap();
+    c.play_event("x").unwrap();
+    c.push_mix_state(&[(BusId::MASTER, -144.)], 1000.).unwrap();
+    output(&mut r, 48);
+    c.push_mix_state(&[(BusId::MASTER, -6.)], 10.).unwrap();
+    let pcm = output(&mut r, 480);
+    assert!(pcm[0] > 0.99 && pcm[239] > 0.49 && pcm[239] < 0.51);
+    assert!((pcm[479] - 10f32.powf(-144. / 20.)).abs() < 1e-8);
+}
+
+#[test]
+fn prepared_effect_settings_match_their_snapshot_and_voice_output() {
+    let (c, mut r) = engine(1);
+    c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 0.25, 2048)))
+        .unwrap();
+    let mut compressor = kokoro_dsp::Compressor::new(0., 1., 1., 30.);
+    compressor.set_makeup_db(6.);
+    c.add_bus_effect(BusId::MASTER, Box::new(compressor))
+        .unwrap();
+    c.save_snapshot("base").unwrap();
+    let voice = c.play_event("x").unwrap();
+    let pcm = output(&mut r, 512);
+    assert!((pcm[0] - 0.25 * 10f32.powf(6. / 20.)).abs() < 1e-6);
+    c.apply_snapshot("base").unwrap();
+    assert_eq!(output(&mut r, 512), pcm);
+    let mut gain = kokoro_dsp::Gain::new(1.);
+    gain.set_gain(0.);
+    c.add_voice_effect(voice, Box::new(gain)).unwrap();
+    assert_eq!(output(&mut r, 512), [0.; 512]);
+}
+
+#[test]
 fn cancellation_of_future_replacement_keeps_old_loop_and_sends_no_false_start() {
     let (c, mut r) = engine(1);
     c.register_event(

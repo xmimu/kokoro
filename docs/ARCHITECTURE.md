@@ -76,9 +76,9 @@
 | `kokoro-assets` | `AssetManager`、`AudioAsset`、按路径/名称缓存、卸载 | types, decoder |
 | `kokoro-spatial` | Listener/Emitter 计算、衰减模型、等功率声像、Doppler 数学函数 | types |
 | `kokoro-mixer` | 固定容量 Bus 树、音量/静音/独奏、效果链、混音 | types, dsp |
-| `kokoro-engine` | Control/Renderer 拆分、命令队列、Voice/Event、并发/抢占、Stats | types, dsp, assets, mixer, spatial |
+| `kokoro-engine` | Control/Renderer 拆分、命令队列、Voice/Event、并发/抢占、流式和异步解码、Stats | types, dsp, assets, decoder, mixer, spatial |
 | `kokoro-backend` | CPAL 实时流、离线渲染、WAV 写出 | types, engine, cpal(可选), hound |
-| `kokoro-ffi` | C ABI 包装、`include/kokoro.h` | types, engine, assets, spatial |
+| `kokoro-ffi` | C ABI 包装、内置效果器构造、`include/kokoro.h` | types, engine, assets, dsp, spatial |
 | `kokoro-godot` | GDExtension 类与自定义 AudioStream | godot, engine 等 |
 | `kokoro` | 门面 crate、模块重导出、`prelude` | 所有核心 crate + backend |
 
@@ -110,6 +110,7 @@ let (control, renderer) = kokoro::create_engine(config)?;
 - `EngineRenderer`：**独占所有权**，只由音频线程持有。
   - 持有预分配的 Voice 池、Mixer、Emitter 表、Scratch Buffer、RNG。
   - `render_planar` / `render_interleaved` / `render_block` 均可实时安全调用。
+  - `render_planar_offline` 仅用于离线导出，可等待流式数据。销毁 Renderer 时在回调外与命令生产者同步，关闭入口后再排空队列。正常回调无需获取生产者锁。
 - `EngineShared`：`Arc` 共享，内部为原子统计与存活标记。执行通知由独立环形队列传递。
 
 **拒绝** `Arc<Mutex<AudioEngine>>` 形式：音频线程不能等待控制线程，控制线程也不能在音频回调期间持有任何会阻塞的锁。
@@ -705,7 +706,7 @@ Godot AudioServer
 
 ## 12. Offline Renderer 与确定性
 
-- `kokoro-backend::render_offline(renderer, frames) -> AudioBuffer`：仅调用 `renderer.render_planar`，不需要 Backend。
+- `kokoro-backend::render_offline(renderer, frames) -> AudioBuffer`：调用 `renderer.render_planar_offline`，无需声卡。即时播放按提交顺序等待预读，预约播放到期时等待预读。消费时保留插值和变速跳帧所需的前瞻数据；等待期间采样时钟保持不变。
 - `render_offline_to_wav` / `write_wav_file`：16-bit PCM WAV 写出（`hound`）。
 - `EngineRenderer` 的所有状态（RNG 种子、命令顺序、播放顺序）确定：
   - 相同配置、相同命令序列、相同分块调用 → 相同 PCM 输出。

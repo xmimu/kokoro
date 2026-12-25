@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use kokoro_dsp::AudioEffect;
 use kokoro_mixer::{Mixer, MixerConfig};
@@ -12,7 +12,7 @@ use crate::config::EngineConfig;
 use crate::event::{LoopMode, RegisteredEvent};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
 use crate::rng::XorShift64;
-use crate::shared::{EngineShared, Notifications, VoiceEvent, VoiceEventKind, VoiceRejectReason};
+use crate::shared::{EngineShared, Notification, Notifications, VoiceEventKind, VoiceRejectReason};
 use crate::stream::StreamHandle;
 use crate::voice::{EmitterSlot, SpatialPosition, Voice, VoiceInit, render_voice};
 use crate::{InstanceState, instance::InstanceData};
@@ -34,12 +34,14 @@ pub(crate) enum Garbage {
 /// Audio-thread half of a Kokoro engine.
 ///
 /// `EngineRenderer` is owned exclusively by one audio thread (or driven
-/// synchronously for offline rendering). All method calls are realtime-safe:
-/// no allocation, no blocking, no I/O, no logging.
+/// synchronously for offline rendering). Only the explicit offline entry point
+/// may wait for decoding. Destroy the renderer outside the callback.
 pub struct EngineRenderer {
     config: EngineConfig,
     audio: AudioConfig,
     commands: Consumer<AudioCommand>,
+    // Only used on destruction, never while rendering.
+    submission: Arc<Mutex<Producer<AudioCommand>>>,
     shared: Arc<EngineShared>,
     garbage: Producer<Garbage>,
     events: Notifications,
@@ -64,9 +66,10 @@ impl EngineRenderer {
     pub(crate) fn new(
         config: EngineConfig,
         commands: Consumer<AudioCommand>,
+        submission: Arc<Mutex<Producer<AudioCommand>>>,
         shared: Arc<EngineShared>,
         garbage: Producer<Garbage>,
-        notifications: Producer<VoiceEvent>,
+        notifications: Producer<Notification>,
     ) -> Self {
         let audio = config.audio;
         let mixer = Mixer::new(MixerConfig {
@@ -89,6 +92,7 @@ impl EngineRenderer {
             config,
             audio,
             commands,
+            submission,
             events: Notifications {
                 notifications,
                 shared: shared.clone(),
@@ -126,6 +130,16 @@ impl EngineRenderer {
     /// frames is supported; the renderer splits the request into internal
     /// blocks of at most `max_block_size`.
     pub fn render_planar(&mut self, out: &mut AudioBuffer) {
+        self.render_planar_impl::<false>(out);
+    }
+
+    /// For non-realtime export only. Waits for streaming input without advancing
+    /// the sample clock. Never call this from a device callback.
+    pub fn render_planar_offline(&mut self, out: &mut AudioBuffer) {
+        self.render_planar_impl::<true>(out);
+    }
+
+    fn render_planar_impl<const OFFLINE: bool>(&mut self, out: &mut AudioBuffer) {
         assert_eq!(
             out.channels(),
             self.audio.channels,
@@ -136,7 +150,7 @@ impl EngineRenderer {
         let mut offset = 0;
         while offset < total {
             let chunk = (total - offset).min(max_block);
-            self.render_block(chunk);
+            self.render_block_impl::<OFFLINE>(chunk);
             out.copy_prefix_into_at(offset, &self.output_scratch, chunk);
             offset += chunk;
         }
@@ -164,15 +178,30 @@ impl EngineRenderer {
 
     /// Renders a single internal block of at most `max_block_size` frames.
     pub fn render_block(&mut self, frames: usize) {
+        self.render_block_impl::<false>(frames);
+    }
+
+    fn render_block_impl<const OFFLINE: bool>(&mut self, frames: usize) {
         let frames = frames.min(self.audio.max_block_size);
         if frames == 0 {
             return;
         }
 
-        self.process_commands();
+        self.process_commands::<OFFLINE>();
         let block_start = self.shared.sample_position.load(Ordering::Relaxed);
         let first = self.config.max_voices;
         if self.pending_count > 0 {
+            if OFFLINE {
+                for voice in &self.voices[first..] {
+                    if voice.active
+                        && !voice.paused
+                        && voice.start_sample < block_start + frames as u64
+                        && let Some(stream) = &voice.stream
+                    {
+                        stream.wait_for_prefill();
+                    }
+                }
+            }
             let missed = logic::collect_starts(
                 &mut self.voices[first..],
                 block_start,
@@ -197,7 +226,7 @@ impl EngineRenderer {
                 count = (at - now) as usize;
             }
             self.mixer.begin_block(count);
-            self.render_voices(count, now);
+            self.render_voices::<OFFLINE>(count, now);
             if count == frames {
                 self.mixer.process(count, &mut self.output_scratch);
             } else {
@@ -244,7 +273,7 @@ impl EngineRenderer {
         self.shared.publish();
     }
 
-    fn process_commands(&mut self) {
+    fn process_commands<const OFFLINE: bool>(&mut self) {
         let mut processed = 0u64;
         // Bound both work and ownership transfers. One command can retire all
         // voices; keep a second reserve for voices finishing in this block.
@@ -259,6 +288,17 @@ impl EngineRenderer {
             let Ok(command) = self.commands.pop() else {
                 break;
             };
+            // During export decoder timing must not let a later immediate play
+            // overtake a scoped stream. Future starts wait only when due.
+            if OFFLINE
+                && let AudioCommand::Play {
+                    stream: Some(stream),
+                    scheduled_at: None,
+                    ..
+                } = &command
+            {
+                stream.wait_for_prefill();
+            }
             processed += 1;
             self.handle_command(command);
         }
@@ -420,6 +460,9 @@ impl EngineRenderer {
                 if let Some(index) = self.find_voice(handle) {
                     let voice = &mut self.voices[index];
                     voice.paused = paused;
+                    if let Some(stream) = &voice.stream {
+                        stream.set_paused(paused);
+                    }
                 }
             }
             AudioCommand::SetVoiceVolume { handle, volume } => {
@@ -483,16 +526,19 @@ impl EngineRenderer {
                         self.push_garbage(Garbage::Effect(effect));
                         self.events.notify_reason(
                             handle,
+                            self.voices[index].instance.as_deref(),
                             VoiceEventKind::EffectRejected,
                             Some(VoiceRejectReason::EffectCapacity),
                         );
                     } else {
-                        self.events.notify(handle, VoiceEventKind::EffectAdded);
+                        self.events
+                            .notify(&self.voices[index], VoiceEventKind::EffectAdded);
                     }
                 } else {
                     self.push_garbage(Garbage::Effect(effect));
                     self.events.notify_reason(
                         handle,
+                        None,
                         VoiceEventKind::EffectRejected,
                         Some(VoiceRejectReason::UnknownVoice),
                     );
@@ -500,7 +546,12 @@ impl EngineRenderer {
             }
             AudioCommand::SeekStream { handle, stream } => {
                 if let Some(index) = self.find_voice(handle) {
+                    stream.set_paused(self.voices[index].paused);
                     if let Some(old) = self.voices[index].stream.replace(stream) {
+                        if old.failed.load(Ordering::Acquire) {
+                            self.events
+                                .notify(&self.voices[index], VoiceEventKind::StreamFailed);
+                        }
                         self.push_garbage(Garbage::Stream(old));
                     }
                     self.voices[index].reset_stream_state();
@@ -685,21 +736,32 @@ impl EngineRenderer {
             self.deactivate_voice(slot, true);
         }
         self.voices[slot].activate(init);
-        if let Some(ctx) = &self.voices[slot].instance {
-            ctx.ticket.transition(if pending {
-                InstanceState::Scheduled
-            } else {
-                InstanceState::Playing
-            });
-        }
         if pending {
+            if let Some(ctx) = &self.voices[slot].instance {
+                ctx.ticket.transition(InstanceState::Scheduled);
+            }
             self.voices[slot].late = scheduled_at.map(|(_, policy)| policy);
             self.pending_count += 1;
-            self.events.notify(handle, VoiceEventKind::Scheduled);
+            self.events
+                .notify(&self.voices[slot], VoiceEventKind::Scheduled);
         } else {
-            self.events.notify(handle, VoiceEventKind::Started);
-            self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
+            self.start_admitted(slot, now);
         }
+    }
+
+    fn start_admitted(&mut self, index: usize, now: u64) {
+        let voice = &mut self.voices[index];
+        voice.start_sample = now;
+        // A later command may steal this slot before the first sample is mixed.
+        if let Some(state) = &voice.event.as_ref().expect("admitted event").playback_state {
+            state.last_trigger.store(now, Ordering::Relaxed);
+            state.triggered.store(true, Ordering::Relaxed);
+        }
+        if let Some(ctx) = &voice.instance {
+            ctx.ticket.transition(InstanceState::Playing);
+        }
+        self.events.notify(voice, VoiceEventKind::Started);
+        self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
     }
 
     fn activate_scheduled(&mut self, index: usize, now: u64) {
@@ -758,20 +820,19 @@ impl EngineRenderer {
                 }
                 self.voices.swap(index, target);
                 self.pending_count -= 1;
-                self.voices[target].start_sample = now;
-                if let Some(ctx) = &self.voices[target].instance {
-                    ctx.ticket.transition(InstanceState::Playing);
-                }
-                self.events.notify(handle, VoiceEventKind::Started);
-                self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
+                self.start_admitted(target, now);
             }
             Err(reason) => {
                 self.shared.rejected_plays.fetch_add(1, Ordering::Relaxed);
                 if let Some(ctx) = &self.voices[index].instance {
                     ctx.ticket.transition(InstanceState::Rejected);
                 }
-                self.events
-                    .notify_reason(handle, VoiceEventKind::Rejected, Some(reason));
+                self.events.notify_reason(
+                    handle,
+                    voice.instance.as_deref(),
+                    VoiceEventKind::Rejected,
+                    Some(reason),
+                );
                 self.retire(index);
             }
         }
@@ -785,12 +846,18 @@ impl EngineRenderer {
         instance: Option<Box<InstanceData>>,
         reason: VoiceRejectReason,
     ) {
-        if let Some(ctx) = instance {
+        if let Some(ctx) = &instance {
             ctx.ticket.transition(InstanceState::Rejected);
+        }
+        self.events.notify_reason(
+            handle,
+            instance.as_deref(),
+            VoiceEventKind::Rejected,
+            Some(reason),
+        );
+        if let Some(ctx) = instance {
             self.push_garbage(Garbage::Instance(ctx));
         }
-        self.events
-            .notify_reason(handle, VoiceEventKind::Rejected, Some(reason));
         self.shared.rejected_plays.fetch_add(1, Ordering::Relaxed);
         if let Some(stream) = stream {
             self.push_garbage(Garbage::Stream(stream));
@@ -807,7 +874,7 @@ impl EngineRenderer {
             if let Some(ctx) = &voice.instance {
                 ctx.ticket.transition(InstanceState::Cancelled);
             }
-            self.events.notify(voice.handle, VoiceEventKind::Cancelled);
+            self.events.notify(voice, VoiceEventKind::Cancelled);
             self.retire(index);
             return;
         }
@@ -816,8 +883,7 @@ impl EngineRenderer {
             .as_ref()
             .is_some_and(|s| s.failed.load(Ordering::Acquire))
         {
-            self.events
-                .notify(voice.handle, VoiceEventKind::StreamFailed);
+            self.events.notify(voice, VoiceEventKind::StreamFailed);
         }
         let (state, kind) = if stolen {
             self.shared.stolen_voices.fetch_add(1, Ordering::Relaxed);
@@ -830,7 +896,7 @@ impl EngineRenderer {
         if let Some(ctx) = &voice.instance {
             ctx.ticket.transition(state);
         }
-        self.events.notify(voice.handle, kind);
+        self.events.notify(voice, kind);
         self.retire(index);
     }
 
@@ -904,14 +970,15 @@ impl EngineRenderer {
         }
     }
 
-    fn render_voices(&mut self, frames: usize, block_start: u64) {
+    fn render_voices<const OFFLINE: bool>(&mut self, frames: usize, block_start: u64) {
         let mut active_count = self.pending_count as u32;
+        let mut finished_count = 0;
         for index in 0..self.config.max_voices {
             let voice = &mut self.voices[index];
             if !voice.active {
                 continue;
             }
-            let finished = render_voice(
+            let finished = render_voice::<OFFLINE>(
                 voice,
                 frames,
                 &self.audio,
@@ -928,6 +995,7 @@ impl EngineRenderer {
             }
             self.mixer.add_to_bus(bus, &self.voice_scratch, frames);
             if finished {
+                finished_count += 1;
                 self.deactivate_voice(index, false);
             } else {
                 active_count += 1;
@@ -938,7 +1006,7 @@ impl EngineRenderer {
             .store(active_count, Ordering::Relaxed);
         self.shared
             .peak_voices
-            .fetch_max(active_count, Ordering::Relaxed);
+            .fetch_max(active_count + finished_count, Ordering::Relaxed);
     }
 
     fn push_garbage(&mut self, item: Garbage) {
@@ -953,7 +1021,12 @@ impl EngineRenderer {
 
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
-        self.shared.renderer_alive.store(false, Ordering::Release);
+        {
+            // Wait for any in-flight publisher. Release the guard before running
+            // user destructors, which can themselves submit commands.
+            let _guard = self.submission.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.renderer_alive.store(false, Ordering::Release);
+        }
         // A control handle can outlive its renderer. Release queued instance
         // tickets now, even if the producer end remains alive.
         while let Ok(command) = self.commands.pop() {
@@ -966,6 +1039,44 @@ impl Drop for EngineRenderer {
 mod tests {
     use super::*;
     use crate::parameters::ShortName;
+
+    #[test]
+    fn seek_reports_failure_of_the_replaced_stream_once() {
+        let (c, mut r) = crate::create_engine(EngineConfig::default()).unwrap();
+        let id = c
+            .load_asset_bytes_streaming(
+                "tone",
+                include_bytes!("../../../testdata/tone_440_1s.wav"),
+                Some("wav"),
+            )
+            .unwrap();
+        c.register_event(
+            crate::EventDefinition::new("tone", BusId::MASTER)
+                .with_clip(crate::ClipDefinition::new(c.asset(id).unwrap())),
+        )
+        .unwrap();
+        let voice = c.play_event("tone").unwrap();
+        r.render_block(1);
+        r.voices[0]
+            .stream
+            .as_ref()
+            .unwrap()
+            .failed
+            .store(true, Ordering::Release);
+        c.seek_voice(voice, 0.).unwrap();
+        c.stop_immediately(voice).unwrap();
+        r.render_block(1);
+        assert_eq!(
+            std::iter::from_fn(|| c.poll_voice_event())
+                .map(|e| e.kind)
+                .collect::<Vec<_>>(),
+            [
+                VoiceEventKind::Started,
+                VoiceEventKind::StreamFailed,
+                VoiceEventKind::Finished
+            ]
+        );
+    }
 
     #[test]
     fn stalled_stream_cannot_hold_a_stopping_voice() {
@@ -994,6 +1105,7 @@ mod tests {
         let stream = StreamHandle {
             id: 1,
             consumer,
+            flags: Default::default(),
             finished: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
         };

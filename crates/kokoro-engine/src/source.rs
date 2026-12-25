@@ -19,6 +19,15 @@ pub(crate) struct SourceReader {
 }
 
 impl SourceReader {
+    /// Keep lookahead through the next source position, so even a fast pitch
+    /// that skips the last frame sees EOF before this output sample completes.
+    pub(crate) fn wait_for_stream_input(&self, stream: &StreamHandle, rate: f64) {
+        let needed = (self.fraction + rate).ceil() as usize + 2;
+        if stream.consumer.slots() < needed {
+            stream.wait_for_prefill();
+        }
+    }
+
     pub(crate) fn set_decoded_cursor(&mut self, cursor: f64) {
         self.cursor = cursor;
     }
@@ -226,6 +235,7 @@ mod tests {
             let mut handle = StreamHandle {
                 id: 1,
                 consumer,
+                flags: Default::default(),
                 finished: Arc::new(AtomicBool::new(true)),
                 failed: Arc::new(AtomicBool::new(false)),
             };
@@ -259,6 +269,7 @@ mod tests {
         let mut handle = StreamHandle {
             id: 1,
             consumer,
+            flags: Default::default(),
             finished: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
         };

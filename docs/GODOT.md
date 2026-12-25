@@ -130,7 +130,7 @@ func _ready() -> void:
     manager.add_event(event)
 ```
 
-`add_event(event)` 立即注册一个事件，返回 `bool`，同路径同模式复用缓存。它不会自动把资源追加到导出的 `events` 数组。
+`add_event(event)` 立即注册一个事件，返回 `bool`，同路径同模式复用缓存。若已缓存路径的 `streaming` 模式不同，注册返回 `false` 并保留原缓存。需要换模式时请显式重载或换用其他路径。它不会自动把资源追加到导出的 `events` 数组。
 
 ### 4.2 在编辑器中配置资源
 
@@ -486,6 +486,7 @@ if actor > 0:
 
 - `clear_object_switch(actor, group)`、`clear_object_rtpc(actor, name)` 和 `clear_instance_parameter(instance, name)` 清除覆盖。Switch 在下一次选片时生效，RTPC 同时影响当前实例。
 - `schedule_event_with_policy(name, at_sample, policy, grid)`：绝对帧；策略 0 立即、1 跳过、2 内存音频追赶、3 移到下一网格（`grid > 0`）。`poll_voice_event()` 可观察 `Scheduled`、`Started`、`Rejected`、`Cancelled` 等结果。
+- `post_event` 的播放通知同时包含 `instance` 与 `voice`。用 `notification.get("instance")` 匹配返回的实例 ID，旧播放接口的通知没有这个键。Emitter ID 有效范围为 1 到 4294967295，`post_event` 另允许 0 表示不绑定；超出范围的 ID 会被拒绝。
 - `set_user_volume("Music", 0.4)` 设置玩家偏好。`var layer := AudioManager.push_mix_state("Music", -6.0, 80.0)` 在 80ms 内压低音乐，`set_mix_weight(layer, 0.5, 50.0)` 调整权重，`pop_mix_state(layer, 120.0)` 移除此层。返回 0 表示创建失败。快照不覆盖这两类设置。
 - `set_attenuation_position(player.global_position)` 使用玩家位置计算距离，摄像机仍控制方向。`follow_listener_for_attenuation()` 恢复默认。
 - `bus_meter("Master")` 返回最近内部块的 `peak` / `rms`，未知 Bus 返回空字典。`stats()` 补充 `block_number`、`scheduled_voices`、`late_plays`、`stream_sessions` 和 `stream_buffer_bytes`。Manager 每帧自动维护回收队列。

@@ -172,6 +172,15 @@ func _run_smoke_test(music_event: AudioEvent) -> void:
 		ok = false
 	var instance := manager.post_event("SFX.Footstep", actor, emitter.get_emitter_id())
 	await get_tree().create_timer(0.08).timeout
+	var scoped_voice := 0
+	notification = manager.poll_voice_event()
+	while not notification.is_empty():
+		if notification.get("instance") == instance and notification.get("kind") == "Started":
+			scoped_voice = notification.get("voice", 0)
+		notification = manager.poll_voice_event()
+	if scoped_voice <= 0:
+		print("[SMOKE] FAIL: missing scoped voice notification")
+		ok = false
 	if instance == 0 or not manager.stop_instance(instance) or not manager.destroy_audio_object(actor) or not manager.pop_mix_state(layer, 5.0):
 		ok = false
 	if manager.bus_meter("Master").get("rms", 0.0) <= 0.0:

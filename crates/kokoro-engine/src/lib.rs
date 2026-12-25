@@ -9,7 +9,8 @@
 //!   bounded queue.
 //! * [`EngineRenderer`] is owned exclusively by the audio thread (or by an
 //!   offline renderer). It consumes commands, renders voices, runs the mixer
-//!   and writes PCM. It never allocates, blocks, performs I/O or logs.
+//!   and writes PCM. Device callback entry points never allocate, block,
+//!   perform I/O or log. Offline export can wait for decoder input.
 //! * `EngineShared` holds only atomics for statistics and the audio clock.
 //!
 //! Create the pair with [`create_engine`].
@@ -48,7 +49,7 @@ pub use renderer::EngineRenderer;
 pub use shared::{EngineStats, VoiceEvent, VoiceEventKind, VoiceRejectReason};
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rtrb::RingBuffer;
 
@@ -66,7 +67,15 @@ pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRende
     let (garbage, collect) = RingBuffer::new(config.garbage_capacity());
     let (events, receive) = RingBuffer::new(capacity);
     let shared = Arc::new(shared::EngineShared::new(config.max_buses));
-    let renderer = EngineRenderer::new(config.clone(), commands, shared.clone(), garbage, events);
+    let send = Arc::new(Mutex::new(send));
+    let renderer = EngineRenderer::new(
+        config.clone(),
+        commands,
+        send.clone(),
+        shared.clone(),
+        garbage,
+        events,
+    );
     let control = EngineControl::new(config, send, shared, collect, receive);
     Ok((control, renderer))
 }

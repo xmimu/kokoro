@@ -47,6 +47,7 @@
 - **合并**：相同 Listener/Emitter 姿态去重，`set_emitter_positions` 在一批中取每个 ID 最后一项并整批验证。Play、Seek、Stop、快照是时序边界，禁止跨调用重排。队列满时不更新控制侧镜像。
 - **等待**：另有 `max_voices` 个待启动槽，可持有已选 Clip、参数、效果和预读会话。每块扫描一次，按 `(目标帧, handle)` 排列到期项，用预留空间原地排序。`[start,end)` 内按起点切段；前段 PCM 和尾音完成后再交接。`at == end` 留给下一块。更多起点会增加混音调用次数。
 - **提交**：即时播放沿用收到命令时接纳的语义；预约或尚在预读的实例先发 `Scheduled`。到点才检查并提交替换，成功发 `Started`。`Started` 表示进入播放状态，不能证明设备已输出非零采样。等待期间停止发 `Cancelled`；拒播发 `Rejected(reason)`；接纳后结束或永久抢占分别发 `Finished` / `Stolen`。
+- **冷却和峰值**：发出 `Started` 时记录冷却起点，即使同一块内又被抢占也保留记录。每段渲染开始时的活跃数参与 `peak_voices` 统计，因此在段内结束的短音效也能计入峰值。
 
 | `LatePolicy` | 错过目标帧时 | 适用示例 |
 | --- | --- | --- |
@@ -63,7 +64,7 @@
 
 `load_*` 继续复用同键缓存。`reload_asset_bytes` 仅替换缓存版本；已有 Event 内的引用保持原样。要同时更新素材和播放规则，使用 `begin_bank_update` → `load_bytes` → `add_event` → `commit_bank_update`。同一批同键同模式只构建一次，首份内容为准。提交校验所属引擎、素材注册表、同名事件版本、引用身份、配置和预算；出错回滚事件、选片状态与 ID。旧、新版本并存的负载也计入提交预算。暂存期间的解码工作区、并行构建副本和流环不受素材上限统一约束。
 
-Godot 的 `reload_events()` 重读导出的 `events` / `banks`，整批发布，未列出的旧注册不会被删除。按需创建 Bus 是独立操作，批次失败时新建的空 Bus 可能保留。后续编译管线需将 `.tres`、版本化的 `CompiledBank`、运行期注册状态分离；当前 `RegisteredEvent` 已将共享冷却历史移出公开定义。
+Godot 的 `reload_events()` 重读导出的 `events` / `banks`，整批发布，未列出的旧注册不会被删除。`max_event_states` 按整批提交后的注册集合校验，与定义添加次序无关。按需创建 Bus 是独立操作，批次失败时新建的空 Bus 可能保留。后续编译管线需将 `.tres`、版本化的 `CompiledBank`、运行期注册状态分离；当前 `RegisteredEvent` 已将共享冷却历史移出公开定义。
 
 ## 6. 混音与空间（已实现）
 

@@ -145,11 +145,11 @@ impl AudioEffect for Chorus {
         self.write_pos = 0;
         self.phase = 0.0;
 
-        let rate = self.rate_hz.current();
-        let depth = self.depth_ms.current();
-        let delay = self.delay_ms.current();
-        let mix = self.mix.current();
-        let feedback = self.feedback.current();
+        let rate = self.rate_hz.target();
+        let depth = self.depth_ms.target();
+        let delay = self.delay_ms.target();
+        let mix = self.mix.target();
+        let feedback = self.feedback.target();
         self.rate_hz = SmoothedValue::new(rate, config.sample_rate, SMOOTHING_MS);
         self.depth_ms = SmoothedValue::new(depth, config.sample_rate, SMOOTHING_MS);
         self.delay_ms = SmoothedValue::new(delay, config.sample_rate, SMOOTHING_MS);
