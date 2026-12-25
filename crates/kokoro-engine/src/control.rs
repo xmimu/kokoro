@@ -79,6 +79,8 @@ struct VoiceStream {
     stream_id: u64,
     source: Arc<StreamingSource>,
     looping: bool,
+    loop_start: u64,
+    loop_end: Option<u64>,
 }
 
 struct ControlState {
@@ -1657,19 +1659,26 @@ impl EngineControl {
     ///
     /// Returns `InvalidValue` for non-streaming/unknown voices or invalid
     /// positions. The new stream is pre-filled before the seek command is sent;
-    /// looping streams continue to loop from the source start after reaching EOF.
+    /// looping streams wrap at the clip's loop end (or source EOF) and return
+    /// to its loop start.
     pub fn seek_voice(&self, handle: VoiceHandle, position_seconds: f32) -> EngineResult<()> {
         if !position_seconds.is_finite() || position_seconds < 0.0 {
             return Err(EngineError::InvalidValue(
                 "seek position must be finite and >= 0",
             ));
         }
-        let (source, looping, old_stream_id) = {
+        let (source, looping, loop_start, loop_end, old_stream_id) = {
             let state = self.lock_state();
             let Some(info) = state.voice_streams.get(&handle) else {
                 return Err(EngineError::InvalidValue("voice is not a streaming voice"));
             };
-            (Arc::clone(&info.source), info.looping, info.stream_id)
+            (
+                Arc::clone(&info.source),
+                info.looping,
+                info.loop_start,
+                info.loop_end,
+                info.stream_id,
+            )
         };
         let target_frame =
             (position_seconds as f64 * source.target_sample_rate as f64).round() as u64;
@@ -1683,6 +1692,7 @@ impl EngineControl {
             new_stream_id,
             Arc::clone(&source),
             looping,
+            (loop_start, loop_end),
             target_frame,
             true,
         )?;
@@ -1713,6 +1723,8 @@ impl EngineControl {
                 stream_id: new_stream_id,
                 source,
                 looping,
+                loop_start,
+                loop_end,
             },
         );
         // The old producer stays alive until the renderer has actually replaced
@@ -1727,8 +1739,8 @@ impl EngineControl {
         scheduled_at: Option<(u64, LatePolicy)>,
     ) -> EngineResult<VoiceHandle> {
         self.validate_options(&options)?;
-        self.prepare_play(event, options, scheduled_at, None, |id, s, l, f| {
-            self.streams()?.open(id, s, l, f, true)
+        self.prepare_play(event, options, scheduled_at, None, |id, s, l, ls, le, f| {
+            self.streams()?.open(id, s, l, (ls, le), f, true)
         })
         .map(|(handle, _)| handle)
     }
@@ -1768,6 +1780,8 @@ impl EngineControl {
             u64,
             Arc<StreamingSource>,
             bool,
+            u64,
+            Option<u64>,
             u64,
         ) -> EngineResult<(crate::stream::StreamHandle, StreamControl)>,
     ) -> EngineResult<(VoiceHandle, Option<EventInstance>)> {
@@ -1843,7 +1857,15 @@ impl EngineControl {
                 let stream_id = state.next_stream_id;
                 state.next_stream_id += 1;
                 drop(state);
-                let (stream, owner) = open(stream_id, source.clone(), looping, 0)?;
+                let clip = &event.clips[i];
+                let (stream, owner) = open(
+                    stream_id,
+                    source.clone(),
+                    looping,
+                    clip.loop_start_frames,
+                    clip.loop_end_frames,
+                    0,
+                )?;
                 prepared = Some((i, stream, owner));
                 continue;
             }
@@ -1860,6 +1882,10 @@ impl EngineControl {
             });
             let ticket = instance.as_ref().map(|ctx| ctx.ticket.clone());
             let stream = prepared.take().map(|(_, stream, owner)| {
+                let (loop_start, loop_end) = index.map_or((0, None), |i| {
+                    let clip = &event.clips[i];
+                    (clip.loop_start_frames, clip.loop_end_frames)
+                });
                 state.streams.insert(stream.id, owner);
                 state.voice_streams.insert(
                     handle,
@@ -1867,6 +1893,8 @@ impl EngineControl {
                         stream_id: stream.id,
                         source: source.expect("prepared source"),
                         looping,
+                        loop_start,
+                        loop_end,
                     },
                 );
                 stream
@@ -2160,10 +2188,11 @@ mod tests {
             PlayOptions::default(),
             None,
             None,
-            |sid, source, looping, start| {
+            |sid, source, looping, loop_start, loop_end, start| {
                 assert!(c.inner.state.try_lock().is_ok());
                 assert_eq!(c.replace_event(event.clone()).unwrap(), id);
-                c.streams()?.open(sid, source, looping, start, true)
+                c.streams()?
+                    .open(sid, source, looping, (loop_start, loop_end), start, true)
             },
         );
         assert!(result.is_err());

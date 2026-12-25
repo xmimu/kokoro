@@ -155,6 +155,61 @@ fn streaming_loop_can_be_stopped() {
 }
 
 #[test]
+fn streaming_loop_region_wraps_at_clip_bounds() {
+    let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
+    let bytes = wav_constant_segments(&[(2_400, 0.25), (2_400, 0.75), (2_400, 0.5)]);
+    let asset_id = control
+        .load_asset_bytes_streaming("stream_region.wav", &bytes, Some("wav"))
+        .unwrap();
+    let asset = control.asset(asset_id).unwrap();
+    let event = EventDefinition::new("Stream.Region", BusId::MASTER)
+        .with_clip(ClipDefinition::new(asset).with_loop_region(2_400, Some(4_800)))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    control.register_event(event).unwrap();
+    let handle = control.play_event("Stream.Region").unwrap();
+
+    let mut out = AudioBuffer::new(2, 256);
+    let mut rendered = Vec::new();
+    for _ in 0..80 {
+        renderer.render_planar(&mut out);
+        rendered.extend_from_slice(&out.channel(0)[..out.frames()]);
+        control.maintain();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(rendered.len() > 5_200);
+    assert!(
+        (rendered[100] - 0.25).abs() < 0.02,
+        "start {}",
+        rendered[100]
+    );
+    assert!(
+        (rendered[3_000] - 0.75).abs() < 0.02,
+        "region {}",
+        rendered[3_000]
+    );
+    assert!(
+        (rendered[5_000] - 0.75).abs() < 0.02,
+        "wrapped to loop start, got {}",
+        rendered[5_000]
+    );
+    assert!(
+        rendered.iter().all(|sample| (sample - 0.5).abs() > 0.02),
+        "audio after the loop end leaked into the output"
+    );
+    assert_eq!(control.stats().active_voices, 1);
+
+    control.stop_immediately(handle).unwrap();
+    for _ in 0..8 {
+        renderer.render_planar(&mut out);
+        control.maintain();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(control.stats().active_voices, 0);
+}
+
+#[test]
 fn streaming_clip_selection_uses_switch_state() {
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let bytes = wav_bytes(1, 4_800, 550.0, 0.5);

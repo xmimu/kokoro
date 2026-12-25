@@ -1,9 +1,16 @@
 # Kokoro 开发进度（Progress Snapshot）
 
-> **快照时间**：2026-12-23  
-> **当前版本**：`0.1.0` 基线完成；`0.2.0` 核心范围完成（已完成：DSP 扩展、RTPC / State / Switch、Send / Return / Snapshot、Streaming + Seek / 异步加载 / 内存预算、Event 增强、Sample-Accurate 调度、每 Voice 效果链、C ABI 同步）  
-> **代码规模**：50 个 Rust 源文件，约 17,400 行（含测试与示例）  
-> **历史自动化测试**：`92 passed / 0 failed`（`cargo test --workspace`）
+> **快照时间**：2026-12-25  
+> **当前版本**：`0.2.1`（`0.2.0` 功能基线 + 稳定性修订；`0.1.0` 基线保留）  
+> **代码规模**：50 个 Rust 源文件（含测试与示例）  
+> **当前自动化测试**：`178 passed / 0 failed`（`cargo test --workspace --locked`）
+
+**2026-12-25 0.2.0 / 0.2.1 发布快照**：
+
+- 发布 `0.2.0`（Streaming、RTPC/State/Switch、Send/Return、Snapshot、Sample-Accurate 调度、每 Voice 效果、异步加载轮询、C ABI 同步）与 `0.2.1`（对象/实例、共享流线程、生命周期与背压修复、静音与路由修正、原子重载、可观测性）。
+- 稳定性修订：命令/垃圾/通知分离 SPSC 环；每引擎最多 2 个共享流线程，流启动失败可重试，恢复时唤醒预读；流式循环区域按 Clip 边界回绕并支持 Seek；C ABI 并发渲染返回 `BUSY`、新增错误码与按线程状态。
+- 测试与验收：Rust 178 项全部通过；严格 Clippy、rustfmt、rustdoc、`kokoro` 无默认特性、C 头文件程序通过；Godot 4.8 Windows 首次导入退出码 0，Dummy/WASAPI 冒烟 PASS；CPAL 默认设备（44.1 kHz / 2ch）冒烟与 10 分钟实时 Streaming 验收通过（600.1 s 音频，`underruns=0`、`dropped_commands=0`、后端错误 0，见 [TESTING.md](TESTING.md) 4.0/4.2）。
+- 仍需人工完成：真实设备人工听感确认、macOS/Linux 本轮复测、CPAL 设备热插拔/多采样率实机验证（详见 [TESTING.md](TESTING.md) 4.0）。异步加载仍为 `AssetLoadHandle` 轮询，不提供 Future/回调风格 API。
 
 **2026-12-24 未发布改动**：已接入对象与实例、局部参数、延迟接纳、流管理器、独立用户音量与混音层、原子批量重载。Windows 测试从 138 增至 158 项；C 头文件程序、Godot 4.8 Dummy/WASAPI、Release 矩阵 36/36、60 秒高频启停与 10 分钟离线音频通过。见 [中间件设计](MIDDLEWARE.md)、[测试](TESTING.md) 和 [基准](BENCHMARKS.md)。下文第 1–6 节为 2026-12-23 的历史快照，线程、路由和调度以新设计为准。
 
@@ -230,16 +237,16 @@
 
 仍需后续（不阻塞 0.2 核心完成）：
 
-- Streaming 长时（10 分钟）实时压力验收与 Streaming 循环区域；异步 Future/回调风格 API。
+- Streaming 长时（10 分钟）实时压力验收与 Streaming 循环区域：0.2.1 已实现循环区域并记录实时验收；异步 Future/回调风格 API 仍待后续。
 - Event Instance 解耦：Layered / Multi-track / Blend Container；Steal 淡出细化。
-- Backend: 设备切换错误处理、真实设备 CPAL 复测与 Bus Meter；动态 Bus 删除/重建。
+- Backend: 设备切换错误处理、真实设备 CPAL 复测与 Bus Meter；动态 Bus 删除/重建（Bus Meter 已在 0.2.1 提供）。
 - DSP：带限/多相重采样；动态 DSP Graph；RTPC 滤波器映射。
 - 交互式音乐 / Beat/Bar 段落切换原列入 0.3，最新规划见下节。
 
 ## 7. 下一步（建议顺序）
 
 1. 0.3 完善低频策略更新、跨宿主实例状态与密集对象测试。已分离控制端选片、接纳判断和实时提交，尚未引入独立逻辑线程。
-2. 0.4 按 [Voice 设计第 8 节](VOICE_MANAGEMENT.md) 从两条逻辑播放共用一个真实槽开始，验证降级、恢复与虚拟期间停止。共享流池已有会话上限，虚拟恢复和十分钟实时流式验收待做。
+2. 0.4 按 [Voice 设计第 8 节](VOICE_MANAGEMENT.md) 从两条逻辑播放共用一个真实槽开始，验证降级、恢复与虚拟期间停止。共享流池已有会话上限与 0.2.1 十分钟实时流式验收，虚拟恢复与预算调度待做。
 3. 0.5 深化混音与自动化，0.6 空间，0.7 音乐和多层容器，0.8 Bank 编译，0.9 Godot Editor。以 [路线图](ROADMAP.md) 为准。
 
 ## 8. 维护约定

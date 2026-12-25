@@ -175,7 +175,7 @@ impl EngineControl {
             parameters.options,
             at,
             Some((object, &parameters)),
-            |id, s, l, f| self.streams()?.open(id, s, l, f, false),
+            |id, s, l, ls, le, f| self.streams()?.open(id, s, l, (ls, le), f, false),
         )?;
         Ok(ticket.expect("scoped play creates an instance"))
     }

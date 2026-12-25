@@ -4,9 +4,9 @@
 
 | 目标 | 核心交付 | 当前进展 |
 | --- | --- | --- |
-| 0.1 | 独立核心、Godot、CPAL、C、离线渲染 | 已有基线；人工听感仍需确认 |
-| 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 主要功能已有；长时间实时流式验收待做 |
-| 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已实现，未发布 |
+| 0.1 | 独立核心、Godot、CPAL、C、离线渲染 | 已发布（2026-12-23）；人工听感待确认 |
+| 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 已发布（2026-12-25，`0.2.0`）；10 分钟实时流式验收见 `TESTING.md` |
+| 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已发布（2026-12-25） |
 | 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 单 Voice 实例和决策模块已接入；低频策略调度待做 |
 | 0.4 | Voice 管理、虚拟化、流式预算 | 共享流管理器已接入；[虚拟化为提案](VOICE_MANAGEMENT.md) |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 用户音量、混音层、拓扑排序、电平与部分平滑已接入 |
@@ -19,7 +19,7 @@
 ## 0.1–0.2：保留的兼容基线
 
 - Rust Runtime 独立于宿主。CPAL、Godot、离线和 C 共用同一 Renderer。保留 `create_engine`、`play_event*`、`VoiceHandle` 和既有 C 结构布局。
-- WAV/OGG/FLAC、线性重采样、随机/顺序/Shuffle 选片、并发和冷却、内存循环区域、流式整段循环和 Seek、异步素材加载、效果链与尾音为回归范围。
+- WAV/OGG/FLAC、线性重采样、随机/顺序/Shuffle 选片、并发和冷却、内存与流式循环区域、流式 Seek、异步素材加载、效果链与尾音为回归范围。
 - 历史性能见 [BENCHMARKS](BENCHMARKS.md)。离线十分钟只验证对应音频时长的计算；设备连续播放、数据供给和听感需单独测量。
 
 ## 0.2.1：先固定可观察行为
@@ -32,7 +32,7 @@
 | 同路径内容变化未更新、坏 Clip 部分生效 | 显式新版本，批量发布素材和定义。失败保留原版本，存量声音不中断 |
 | 统计读取触发回收、通知溢出 | 按完整块发布统计，显式维护；保留 Rust 票据能查终态，设备错误可计数 |
 
-验收入口：[middleware.rs](../crates/kokoro-engine/tests/middleware.rs)、[realtime.rs](../crates/kokoro-engine/tests/realtime.rs)、C 头文件程序与 Godot Demo。发布前按 [TESTING](TESTING.md) 重跑平台检查。
+验收入口：[middleware.rs](../crates/kokoro-engine/tests/middleware.rs)、[realtime.rs](../crates/kokoro-engine/tests/realtime.rs)、[streaming.rs](../crates/kokoro-engine/tests/streaming.rs)、C 头文件程序与 Godot Demo。发布前按 [TESTING](TESTING.md) 重跑平台检查。
 
 ## 0.3：游戏对象、实例与 Audio Logic
 

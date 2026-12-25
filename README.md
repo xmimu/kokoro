@@ -4,7 +4,7 @@
 > 它拥有**完全独立于游戏引擎的实时运行时**，并将 Godot 4 作为第一个官方宿主（Host）。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.1-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 [![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
 
@@ -21,7 +21,7 @@
 
 ---
 
-## 当前状态：v0.1.0
+## 当前状态：v0.2.1
 
 **第一阶段（0.1）目标：对标 FMOD Core 的播放、Mixer、DSP、3D、Event 能力，能在 Godot 中承载中小型游戏的基础音频。**
 
@@ -38,6 +38,7 @@
 | 0.2 第三阶段：Send / Return Bus 与 Snapshot | 已完成 |
 | 0.2 第四阶段：Streaming / 后台解码 | 已完成 |
 | 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成 |
+| 0.2.1：调度、静音、背压、热重载、共享流线程与流式循环区域修复 | 已完成（178 项测试，见 `CHANGELOG.md`） |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
@@ -298,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 当前限制
 
-- 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API、Streaming 循环区域与 10 分钟长时 Streaming 压测。
+- 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环区域 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API。10 分钟实时 Streaming 验收已通过（Windows，见 `docs/TESTING.md`），人工听感确认待执行。
 - 重采样使用**线性插值**（非带限重采样）。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
 - 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
@@ -306,7 +307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - Godot 适配层使用**单个全局 AudioStreamPlayer/Playback**；`get_length()` 返回 0；`_mix` 的 `rate_scale` 被忽略；尚未提供 Editor 插件与自定义 Inspector。
 - Godot 4.5+ 内置了 `AudioListener3D`，因此 Kokoro 节点类使用 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`（Autoload 仍为 `AudioManager`，Rust 类为 `KokoroAudioManager`）。
-- Godot 4.7 在退出时若全局 Playback 仍活跃，可能打印 1 个 ObjectDB 泄漏警告；退出前调用 `AudioManager.shutdown()` 并等待一帧即可避免（Demo 冒烟测试已这样做）。
+- Godot 在退出时若全局 Playback 仍活跃，可能打印 ObjectDB 泄漏警告；退出前调用 `AudioManager.shutdown()` 并等待一帧即可避免（Demo 冒烟测试已这样做）。
 - 等待池与渲染槽已分开；抢占（Steal）会立即终止播放，之后不会自动恢复。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
 - C ABI 尚未冻结；已同步 0.2 的效果器/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载与每 Voice 效果接口（见 `include/kokoro.h`）。

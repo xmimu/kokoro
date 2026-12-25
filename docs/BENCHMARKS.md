@@ -1,4 +1,4 @@
-# Kokoro 性能基准（0.1.0）
+# Kokoro 性能基准（0.2.1）
 
 > 测试日期：2026-12-23  
 > 工具：`examples/stress-test`（离线渲染，无音频设备参与）  
@@ -183,7 +183,7 @@ cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 
    - 单 Block 内突发 512+ 命令（例如同一帧加载整关音频）未单独计时；
    - 真实音频设备回调抖动与 Godot 调度开销需结合 Godot/CoreAudio 实机验证；
    - 仅使用合成正弦测试音频，未包含解码/重采样（解码已由 `kokoro-decoder` 测试覆盖，加载耗时应在资源管线中单独评估）；
-   - 每 Voice 效果器、Streaming 长时运行与动态 DSP Graph 尚未纳入压测工具（0.2 `--features` 覆盖 Bus 效果器/Send/RTPC/Switch/State/Snapshot；每 Voice 效果器与 Streaming 由集成测试覆盖）。
+   - 每 Voice 效果器、Streaming 长时运行与动态 DSP Graph 尚未纳入离线压测工具（0.2 `--features` 覆盖 Bus 效果器/Send/RTPC/Switch/State/Snapshot；每 Voice 效果器与 Streaming 由集成测试覆盖；10 分钟实时 Streaming 由 `standalone-player --soak-seconds 600` 单独验收：Windows 默认设备 44.1 kHz / 2ch 下 600.1 s 音频、`underruns=0`、`dropped_commands=0`、后端错误 0，见 `docs/TESTING.md`）。
 5. **复现命令**：
 
 ```bash

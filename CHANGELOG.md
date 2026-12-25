@@ -7,7 +7,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [0.2.1] — 2026-12-25
 
 ### Middleware runtime
 
@@ -34,6 +34,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Open and prefill streams outside the registry lock, revalidate the selected
   definition and commit selection state only after submission. Park paused
   producers, advance stop fades through underruns and retire fast streams at EOF.
+- Wrap streaming clip loop regions at the clip's loop bounds (including Seek and
+  region-bounded EOF), retry stream worker startup and wake prefetch on resume.
 - Reject empty audio before stealing. Cancel scheduled starts at the exact block
   boundary, detach unpositioned emitters and preserve event identity, concurrency
   and cooldown history across reloads.
@@ -72,6 +74,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Live-asset and pending-load payload accounting; documented budget scope.
 - PCM, concurrency and allocator regressions; cross-platform CI and a real C
   header compile/link/run smoke test. Stress PASS includes deadline/RSS checks.
+- `standalone-player --soak-seconds <seconds>` realtime streaming soak mode with
+  loop-region wrapping, underrun/drop/backend-error and device-clock checks.
 
 ### Compatibility
 
@@ -80,6 +84,132 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - `max_event_states` limits registered stateful events; clip selection occurs at
   submission for both source modes. Construct definitions with `EventDefinition::new`.
 - Snapshot effect parameters now carry an insertion `index`.
+
+## [0.2.0] — 2026-12-25
+
+### Added
+
+- `examples/stress-test`: custom stress/benchmark tool (no extra dependencies)
+  - `--mode matrix`: 36 cells (100/256/512 voices x 64/128/256/512 block sizes
+    x 44.1/48/192 kHz), Markdown table output.
+  - `--mode churn`: high-frequency Play/Stop with invariant and RSS checks.
+  - `--mode long`: long-run memory stability with periodic voice replacement.
+  - `--mode steady`: single configuration with `--spatial` / `--effects` options.
+- `docs/BENCHMARKS.md`: environment, full matrix table, churn and 10-minute
+  long-run results, interpretation and limitations.
+- 4 unit tests for the stress tool (timing percentiles/mean, CLI parsing).
+- 0.2 stage 1: runtime effect parameters and new DSP effects:
+  - `AudioCommand::SetBusEffectParam` with fixed-size inline names;
+    `EngineControl::set_bus_effect_param` / `set_master_effect_param` with
+    validation (unknown bus, non-finite value, empty/too-long names).
+  - New effects: `Compressor` (stereo-linked feed-forward, soft knee, smoothed
+    makeup), `Reverb` (Freeverb-style 8 combs + 4 allpasses per channel),
+    `Chorus` (stereo modulated delay, smoothed parameters, feedback).
+  - Godot `KokoroAudioManager`: `add_compressor_effect`,
+    `add_reverb_effect`, `add_chorus_effect`, `set_bus_effect_param`; demo
+    uses the new effects and runtime parameter update.
+  - 13 new tests (10 DSP + 3 engine integration/validation).
+- 0.2 stage 2: RTPC / State / Switch parameter systems:
+  - `AudioCommand::SetRtpc` / `SetSwitch` / `SetState` and
+    `EngineControl::set_rtpc` / `set_switch` / `set_state`; preallocated
+    renderer slot tables (`EngineConfig.max_rtpcs/max_switches/max_states`,
+    default 64), fixed-size inline names, zero allocation on the audio thread.
+  - `RtpcBinding` / `RtpcTarget::{Gain, Pitch, Pan}`: continuous RTPC values
+    mapped linearly to voice gain/pitch/pan with 5 ms smoothing, applied to
+    existing voices in real time and used to initialize new voices.
+  - `ClipDefinition::with_switch` / `with_state` and `SwitchRequirement` /
+    `StateRequirement`: clips are filtered by active global switch/state at play
+    time (Single/Random/WeightedRandom); unmatched plays are rejected and counted.
+  - Godot `KokoroAudioManager`: `set_rtpc`, `set_switch`, `set_state`;
+    `AudioEvent` exported clip condition arrays and RTPC parallel arrays; demo
+    drives music gain with `MusicEnergy` RTPC.
+  - 4 new engine tests (RTPC gain/pan, RTPC pitch rate, switch/state selection,
+    validation).
+- 0.2 stage 3: Send/Return buses and Snapshots:
+  - Preallocated per-bus send slots (`MixerConfig.max_sends_per_bus`,
+    `EngineConfig.max_sends_per_bus`, default 4); post-fader sends with 5 ms
+    gain smoothing; target bus must be created before source (return buses
+    created first); master cannot be a source; solo propagates through sends.
+  - `EngineControl::set_bus_send` / `AudioCommand::SetBusSend`; Godot
+    `KokoroAudioManager::set_bus_send`.
+  - Control-side bus state tracking and named snapshots
+    (`save_snapshot` / `apply_snapshot` / `remove_snapshot` / `snapshot`),
+    covering bus volume/mute/solo and send gains; applying a snapshot uses the
+    regular commands (5 ms smoothing) and mutes sends absent from the snapshot.
+    Godot exposes `save_snapshot` / `apply_snapshot` / `remove_snapshot`.
+  - Demo creates a `Reverb` return bus and sends `SFX` into it; smoke test
+    covers snapshot save/apply/remove.
+  - 3 new tests (1 mixer send routing + solo propagation, 2 engine send and
+    snapshot integration).
+- 0.2 stage 4: Streaming / background decoding MVP:
+  - `kokoro-decoder`: `StreamDecoder` incremental decode + stateful linear
+    resampling, `StreamSource::{File, Bytes}`, `StreamChunk`, metadata helpers.
+  - `kokoro-assets`: `AssetSource::{Decoded, Streaming}`, `StreamingSource`;
+    `load_file_streaming` / `load_bytes_streaming`; accessors
+    `decoded_buffer` / `streaming_source` / `is_streaming`.
+  - `kokoro-engine`: `load_asset_file_streaming` / `load_asset_bytes_streaming`;
+    per-stream background decoder thread with `rtrb` lock-free ring buffer,
+    ~0.25 s capacity, 2048-frame prefill, automatic looping in the producer;
+    control-side streaming clip preselection (mirrored switch/state + RNG);
+    stream handles returned through the garbage queue; voice streaming
+    interpolation/rate/RTPC/fade/spatial with underrun silence handling.
+  - `kokoro-godot`: `AudioEvent.streaming`; manager loads clips through the
+    streaming asset path; demo music uses streaming.
+  - 8 new tests (3 decoder stream, 1 assets streaming, 4 engine streaming);
+    total workspace tests: 76 passed.
+  - C ABI still covers only 0.1 functionality. Streaming MVP does not yet
+    include seek, async load callbacks/futures or memory-budget policies
+    (completed in stage 5 below).
+- 0.2 stage 5: event/scheduler/voice-effect/async/C ABI completion:
+  - Streaming: `EngineControl::seek_voice` restarts a streaming voice at a
+    target frame using a prefilled replacement StreamSession, `SeekStream`
+    command, old stream returned through garbage; control-side voice-stream
+    mapping; `LoadMode::{DecompressOnLoad, Streaming}` and
+    `load_*_with_mode`; async loading via `AssetLoadHandle` +
+    `load_asset_file_async` / `load_asset_bytes_async` / `poll_asset_load`;
+    memory budget via `set_memory_budget` / `memory_usage_bytes` and
+    `AssetError::MemoryBudgetExceeded`.
+  - Events: `SelectionMode::{Sequential, Shuffle}` (affine permutation with
+    random offset per cycle), clip loop regions (`with_loop_region`), event
+    cooldown (`with_cooldown_ms`), event state slots and cooldown accounting.
+  - Scheduling: `schedule_event*` with sample-accurate in-block start,
+    `schedule_event_after*`, `schedule_event_quantized` next-grid helper.
+  - Per-voice effects: preallocated `EffectChain` per voice
+    (`max_effects_per_voice`), `add_voice_effect`, effect tail frames keep
+    voices alive, `EffectChain::pop` returns effects through garbage; Godot
+    `add_voice_*_effect` convenience methods.
+  - Snapshot tracks and restores effect parameters set via
+    `set_bus_effect_param` (`EffectParamState`).
+  - C ABI parity: config/event/RTPC descriptors extended; effect add/param,
+    RTPC/state/switch, send/snapshot, streaming/seek, async load polling,
+    memory budget, scheduling, per-voice effects and header declarations.
+  - Stress test `--features` exercises 0.2 DSP/send/RTPC/switch/state/snapshot;
+    512 voices @ 48 kHz / block 128 (3 s) passed with RTF 8.68x, load 11.5%,
+    RSS +0.0 MB.
+  - Godot `AudioEvent` supports cooldown/loop regions/selection modes 3/4;
+    manager exposes `schedule_event`, `seek_voice` and per-voice effect
+    methods; headless smoke PASS with streaming music.
+  - 16 new tests (8 engine, 2 streaming, 4 async load, 1 assets budget,
+    1 FFI extended) -> total workspace tests: 92 passed.
+  - Remaining limitations: Future/callback async style (polling only),
+    layered/multi-track containers, steal fade refinement, band-limited
+    resampling, dynamic DSP graph, RTPC-to-filter mapping, interactive music (0.3).
+- Verified baselines on Apple M5 Pro (release build): 36/36 matrix PASS,
+  worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
+  333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =
+  RSS +0.2 MB.
+- Godot demo export validation on Godot 4.7.2 (macOS):
+  - WAV imports switched to `importer="keep"` so raw audio files are packed
+    into the PCK (required by `FileAccess`-based loading); `include_filter="*.wav"`.
+  - Added macOS export preset (`examples/godot-demo/export_presets.cfg`,
+    bundle id `com.kokoro.demo`) and enabled
+    `rendering/textures/vram_compression/import_etc2_astc=true` in
+    `project.godot` (required by Godot 4.7.2 for universal/arm64 macOS export).
+  - `--export-release "macOS"` produced a ~166 MB `.app` containing the PCK and
+    `Contents/Frameworks/libkokoro_godot.dylib`; exported app passed `--headless`
+    and CoreAudio `--smoke-test` (`[SMOKE] RESULT: PASS`).
+
+---
 
 ## [0.1.0] — 2026-12-23
 
@@ -218,138 +348,3 @@ Rust audio middleware with a Godot 4 adapter).
   `docs/PROGRESS.md`).
 
 ---
-
-## [Unreleased]
-
-### Added
-
-- `examples/stress-test`: custom stress/benchmark tool (no extra dependencies)
-  - `--mode matrix`: 36 cells (100/256/512 voices x 64/128/256/512 block sizes
-    x 44.1/48/192 kHz), Markdown table output.
-  - `--mode churn`: high-frequency Play/Stop with invariant and RSS checks.
-  - `--mode long`: long-run memory stability with periodic voice replacement.
-  - `--mode steady`: single configuration with `--spatial` / `--effects` options.
-- `docs/BENCHMARKS.md`: environment, full matrix table, churn and 10-minute
-  long-run results, interpretation and limitations.
-- 4 unit tests for the stress tool (timing percentiles/mean, CLI parsing).
-- 0.2 stage 1: runtime effect parameters and new DSP effects:
-  - `AudioCommand::SetBusEffectParam` with fixed-size inline names;
-    `EngineControl::set_bus_effect_param` / `set_master_effect_param` with
-    validation (unknown bus, non-finite value, empty/too-long names).
-  - New effects: `Compressor` (stereo-linked feed-forward, soft knee, smoothed
-    makeup), `Reverb` (Freeverb-style 8 combs + 4 allpasses per channel),
-    `Chorus` (stereo modulated delay, smoothed parameters, feedback).
-  - Godot `KokoroAudioManager`: `add_compressor_effect`,
-    `add_reverb_effect`, `add_chorus_effect`, `set_bus_effect_param`; demo
-    uses the new effects and runtime parameter update.
-  - 13 new tests (10 DSP + 3 engine integration/validation).
-- 0.2 stage 2: RTPC / State / Switch parameter systems:
-  - `AudioCommand::SetRtpc` / `SetSwitch` / `SetState` and
-    `EngineControl::set_rtpc` / `set_switch` / `set_state`; preallocated
-    renderer slot tables (`EngineConfig.max_rtpcs/max_switches/max_states`,
-    default 64), fixed-size inline names, zero allocation on the audio thread.
-  - `RtpcBinding` / `RtpcTarget::{Gain, Pitch, Pan}`: continuous RTPC values
-    mapped linearly to voice gain/pitch/pan with 5 ms smoothing, applied to
-    existing voices in real time and used to initialize new voices.
-  - `ClipDefinition::with_switch` / `with_state` and `SwitchRequirement` /
-    `StateRequirement`: clips are filtered by active global switch/state at play
-    time (Single/Random/WeightedRandom); unmatched plays are rejected and counted.
-  - Godot `KokoroAudioManager`: `set_rtpc`, `set_switch`, `set_state`;
-    `AudioEvent` exported clip condition arrays and RTPC parallel arrays; demo
-    drives music gain with `MusicEnergy` RTPC.
-  - 4 new engine tests (RTPC gain/pan, RTPC pitch rate, switch/state selection,
-    validation).
-- 0.2 stage 3: Send/Return buses and Snapshots:
-  - Preallocated per-bus send slots (`MixerConfig.max_sends_per_bus`,
-    `EngineConfig.max_sends_per_bus`, default 4); post-fader sends with 5 ms
-    gain smoothing; target bus must be created before source (return buses
-    created first); master cannot be a source; solo propagates through sends.
-  - `EngineControl::set_bus_send` / `AudioCommand::SetBusSend`; Godot
-    `KokoroAudioManager::set_bus_send`.
-  - Control-side bus state tracking and named snapshots
-    (`save_snapshot` / `apply_snapshot` / `remove_snapshot` / `snapshot`),
-    covering bus volume/mute/solo and send gains; applying a snapshot uses the
-    regular commands (5 ms smoothing) and mutes sends absent from the snapshot.
-    Godot exposes `save_snapshot` / `apply_snapshot` / `remove_snapshot`.
-  - Demo creates a `Reverb` return bus and sends `SFX` into it; smoke test
-    covers snapshot save/apply/remove.
-  - 3 new tests (1 mixer send routing + solo propagation, 2 engine send and
-    snapshot integration).
-- 0.2 stage 4: Streaming / background decoding MVP:
-  - `kokoro-decoder`: `StreamDecoder` incremental decode + stateful linear
-    resampling, `StreamSource::{File, Bytes}`, `StreamChunk`, metadata helpers.
-  - `kokoro-assets`: `AssetSource::{Decoded, Streaming}`, `StreamingSource`;
-    `load_file_streaming` / `load_bytes_streaming`; accessors
-    `decoded_buffer` / `streaming_source` / `is_streaming`.
-  - `kokoro-engine`: `load_asset_file_streaming` / `load_asset_bytes_streaming`;
-    per-stream background decoder thread with `rtrb` lock-free ring buffer,
-    ~0.25 s capacity, 2048-frame prefill, automatic looping in the producer;
-    control-side streaming clip preselection (mirrored switch/state + RNG);
-    stream handles returned through the garbage queue; voice streaming
-    interpolation/rate/RTPC/fade/spatial with underrun silence handling.
-  - `kokoro-godot`: `AudioEvent.streaming`; manager loads clips through the
-    streaming asset path; demo music uses streaming.
-  - 8 new tests (3 decoder stream, 1 assets streaming, 4 engine streaming);
-    total workspace tests: 76 passed.
-  - C ABI still covers only 0.1 functionality. Streaming MVP does not yet
-    include seek, async load callbacks/futures or memory-budget policies
-    (completed in stage 5 below).
-- 0.2 stage 5: event/scheduler/voice-effect/async/C ABI completion:
-  - Streaming: `EngineControl::seek_voice` restarts a streaming voice at a
-    target frame using a prefilled replacement StreamSession, `SeekStream`
-    command, old stream returned through garbage; control-side voice-stream
-    mapping; `LoadMode::{DecompressOnLoad, Streaming}` and
-    `load_*_with_mode`; async loading via `AssetLoadHandle` +
-    `load_asset_file_async` / `load_asset_bytes_async` / `poll_asset_load`;
-    memory budget via `set_memory_budget` / `memory_usage_bytes` and
-    `AssetError::MemoryBudgetExceeded`.
-  - Events: `SelectionMode::{Sequential, Shuffle}` (affine permutation with
-    random offset per cycle), clip loop regions (`with_loop_region`), event
-    cooldown (`with_cooldown_ms`), event state slots and cooldown accounting.
-  - Scheduling: `schedule_event*` with sample-accurate in-block start,
-    `schedule_event_after*`, `schedule_event_quantized` next-grid helper.
-  - Per-voice effects: preallocated `EffectChain` per voice
-    (`max_effects_per_voice`), `add_voice_effect`, effect tail frames keep
-    voices alive, `EffectChain::pop` returns effects through garbage; Godot
-    `add_voice_*_effect` convenience methods.
-  - Snapshot tracks and restores effect parameters set via
-    `set_bus_effect_param` (`EffectParamState`).
-  - C ABI parity: config/event/RTPC descriptors extended; effect add/param,
-    RTPC/state/switch, send/snapshot, streaming/seek, async load polling,
-    memory budget, scheduling, per-voice effects and header declarations.
-  - Stress test `--features` exercises 0.2 DSP/send/RTPC/switch/state/snapshot;
-    512 voices @ 48 kHz / block 128 (3 s) passed with RTF 8.68x, load 11.5%,
-    RSS +0.0 MB.
-  - Godot `AudioEvent` supports cooldown/loop regions/selection modes 3/4;
-    manager exposes `schedule_event`, `seek_voice` and per-voice effect
-    methods; headless smoke PASS with streaming music.
-  - 16 new tests (8 engine, 2 streaming, 4 async load, 1 assets budget,
-    1 FFI extended) -> total workspace tests: 92 passed.
-  - Remaining limitations: 10-minute realtime streaming soak, streaming loop
-    regions, Future/callback async style, layered/multi-track containers,
-    steal fade refinement, bus meters, band-limited resampling, dynamic DSP
-    graph, RTPC-to-filter mapping, interactive music (0.3).
-- Verified baselines on Apple M5 Pro (release build): 36/36 matrix PASS,
-  worst case 512 voices @ 192 kHz / block 64 = RTF 2.75x (p99 143.1 us vs
-  333.3 us budget); 60 s churn = 180,000 voices, RSS +0.1 MB; 10 min audio =
-  RSS +0.2 MB.
-- Godot demo export validation on Godot 4.7.2 (macOS):
-  - WAV imports switched to `importer="keep"` so raw audio files are packed
-    into the PCK (required by `FileAccess`-based loading); `include_filter="*.wav"`.
-  - Added macOS export preset (`examples/godot-demo/export_presets.cfg`,
-    bundle id `com.kokoro.demo`) and enabled
-    `rendering/textures/vram_compression/import_etc2_astc=true` in
-    `project.godot` (required by Godot 4.7.2 for universal/arm64 macOS export).
-  - `--export-release "macOS"` produced a ~166 MB `.app` containing the PCK and
-    `Contents/Frameworks/libkokoro_godot.dylib`; exported app passed `--headless`
-    and CoreAudio `--smoke-test` (`[SMOKE] RESULT: PASS`).
-
-### Planned — 0.2.0
-
-- Streaming assets, background decode, loop points, memory budget.
-- RTPC, State, Switch, Snapshot, Send/Return buses.
-- Sample-accurate scheduling and enhanced audio clock.
-- Runtime effect parameter commands; Compressor / Reverb / Chorus; per-voice effects.
-- Band-limited resampling upgrade.
-- Extend stress tests to 0.2 features (Streaming / RTPC / Snapshot / effects).
-- Godot export validation and human listening checks.

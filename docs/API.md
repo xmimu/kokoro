@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.1 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
+本文档汇总 Kokoro 0.2.1 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -319,7 +319,7 @@ control.destroy_audio_object(actor)?;
 | `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射；已有 Event/Voice/资产引用保活的 payload 仍计入预算，直到最后一个资产引用释放 |
 | `cancel_asset_load(handle) -> bool` | 取消排队/正在解码的异步任务，或丢弃尚未轮询的结果；最多 16 个未完成轮询的加载句柄、2 个工作线程 |
 
-异步加载在提交时检查缓存。文件按规范路径匹配，内存按 key 匹配；同模式命中时返回可立即轮询的句柄，仍占一个句柄名额，无需新增解码预算。轮询前若该 ID 已卸载或已改为流式，轮询返回错误。
+异步加载在提交时检查缓存。文件按规范路径匹配，内存按 key 匹配；同模式命中时返回可立即轮询的句柄，仍占一个句柄名额，无需新增解码预算。轮询前若该 ID 已卸载或已改为流式，轮询返回错误。当前仅提供轮询式 `AssetLoadHandle`，Future/回调风格 API 推迟到后续版本。
 
 #### Event
 
@@ -383,7 +383,7 @@ control.destroy_audio_object(actor)?;
 | `schedule_event_with(name, at_sample, PlayOptions)` / `schedule_event_id(id, at_sample, PlayOptions)` | 带选项/按 ID 调度 |
 | `schedule_event_after(name, delay_seconds)` / `schedule_event_after_with(...)` | 相对当前音频时钟延迟调度 |
 | `schedule_event_quantized(name, quantum_frames) -> Result<VoiceHandle, EngineError>` | 调度到当前时钟之后的下一个 Grid/Beat/Bar 边界 |
-| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 重启 Streaming Voice 到源起点后指定秒数（创建预填充的新 StreamSession，重置插值状态；非 Streaming Unknown Voice 返回 `InvalidValue`） |
+| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 重启 Streaming Voice 到源起点后指定秒数（创建预填充的新 StreamSession，重置插值状态；循环时在循环终点回绕到循环起点；非 Streaming/Unknown Voice 返回 `InvalidValue`） |
 | `stop(handle) -> Result<(), EngineError>` | 使用事件默认淡出 |
 | `stop_with_fade(handle, fade_ms) -> Result<(), EngineError>` | 自定义淡出；0 立即 |
 | `stop_immediately(handle) -> Result<(), EngineError>` | 立即停止 |

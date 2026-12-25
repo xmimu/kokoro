@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**177 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**178 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -53,7 +53,7 @@ cargo doc --workspace --no-deps --open
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
 | 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 25 | 对象与实例通知、迟到与取消、同块抢占和冷却、静音、反向建 Bus、整块电平、短音效峰值、混音和效果器快照、批量重载与容量、版本冲突、流上限和并发关停、通知溢出、统计一致性 |
 | 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态和混音层 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 12 | 并发配置、循环、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 13 | 并发配置、循环、循环区域回绕、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、满预算时命中缓存、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 3 | 离线流式与整段 PCM 对齐、预约与即时起播顺序、暂停和 Seek、16-bit WAV 往返 |
 | Godot 适配 | `crates/kokoro-godot/src/audio_manager.rs` | 1 | 发声点 ID 转换边界 |
@@ -111,6 +111,18 @@ cargo doc --workspace --no-deps --open
 
 ## 4. 手动验收清单
 
+### 4.0 验收状态（2026-12-25）
+
+| 项目 | 状态 | 说明 |
+| --- | --- | --- |
+| Rust 自动化 | 通过 | 178 项测试、Clippy、fmt、rustdoc、无默认特性、C 头文件程序 |
+| Godot 自动冒烟（Windows） | 通过 | Godot 4.8，Dummy 与 WASAPI 驱动，导入退出码 0 |
+| CPAL 实时播放（Windows） | 通过 | 默认设备 44.1 kHz / 2ch；10 分钟 Streaming 实时验收 `[SOAK] RESULT: PASS`（`underruns=0`、`dropped=0`、后端错误 0、`audio_time_seconds=600.3`，见 4.2） |
+| 人工听感确认 | **待人工执行** | 当前环境仅 Windows 且无法替代人耳确认；按 4.1–4.3 逐项试听并记录 |
+| macOS 平台 | 历史已验证 | Godot 4.7.2 导入、Dummy/CoreAudio 冒烟与 macOS 导出包通过（见 4.3/4.5） |
+| Linux 平台 | 仅 CI | CI 运行测试/编译/C 头文件；未做真实音频设备播放验证 |
+| CPAL 设备切换/错误 | **待实机复测** | 设备热插拔、系统切换默认设备、多采样率回退与错误计数需在真实声卡环境确认；当前 API 无设备选择接口 |
+
 ### 4.1 离线渲染
 
 ```bash
@@ -129,15 +141,26 @@ cargo run -p offline-render -- /tmp/kokoro_offline.wav
 
 ```bash
 cargo run -p standalone-player
+
+# 10 分钟实时 Streaming 验收（真实设备，循环区域，输出 [SOAK] RESULT）
+cargo run --release -p standalone-player -- --soak-seconds 600
 ```
 
 期望：
 
-- 打印默认设备格式（如 `48000 Hz, 2 ch`）
+- 打印默认设备格式（如 `44100 Hz, 2 ch`）
 - 播放约 1.2 秒后打印 `Stats: EngineStats { ... }`
 - 无爆音、无断音；停止后程序正常退出
+- `--soak-seconds` 模式每 10 秒打印进度，结束时要求 `stream_underruns=0`、`dropped_commands=0`、后端错误为 0，且设备时钟音频时长达到请求时长的 95% 以上；结果为 `[SOAK] RESULT: PASS`
 
-若设备不支持引擎格式：`CpalBackend::start` 会查找匹配配置或返回 `BackendError::ConfigMismatch`；`default_output_audio_config()` 可作为推荐创建配置。
+2026-12-25 Windows x86_64 / Rust 1.96 Release 实测（默认设备 44100 Hz / 2ch）：
+
+```text
+Soak final: EngineStats { block_number: 60031, dropped_notifications: 0, stream_underruns: 0, active_voices: 0, scheduled_voices: 0, late_plays: 0, peak_voices: 1, total_plays: 1, completed_voices: 1, stolen_voices: 0, rejected_plays: 0, dropped_commands: 0, commands_processed: 3, sample_position: 26473759, audio_time_seconds: 600.3119954648527, master_peak: 0.35642582, last_block_frames: 441 }
+[SOAK] RESULT: PASS (600.0s realtime streaming, 600.1s audio, underruns=0, dropped=0)
+```
+
+若设备不支持引擎格式：`CpalBackend::start` 会查找匹配配置或返回 `BackendError::ConfigMismatch`；`default_output_audio_config()` 可作为推荐创建配置。设备切换/热插拔与多采样率回退尚未在实机覆盖（见 4.0）。
 
 ### 4.3 Godot Demo
 
@@ -147,12 +170,20 @@ cargo run -p standalone-player
 ./examples/godot-demo/build.sh
 godot --headless --path examples/godot-demo --import
 
-# 自动化冒烟测试（无需图形界面，Dummy 音频 / 真实 CoreAudio 两种驱动）
+# 自动化冒烟测试（无需图形界面，Dummy 音频 / 真实驱动两种模式）
 godot --headless --path examples/godot-demo -- --smoke-test
 godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
+# Windows 使用 WASAPI：
+godot --display-driver headless --audio-driver WASAPI --path examples/godot-demo -- --smoke-test
 
 # 或交互运行：用 Godot 4.5+ 打开 examples/godot-demo/project.godot
 ```
+
+已在 Godot 4.8（Windows，2026-12-25）验证：
+
+- 全新副本首次 `--import` 返回 0（`build.ps1` / `build.sh` 清理退出）。
+- `--headless -- --smoke-test`（Dummy，44100 Hz）：`[SMOKE] RESULT: PASS`。
+- `--display-driver headless --audio-driver WASAPI -- --smoke-test`（默认设备 44100 Hz）：`[SMOKE] RESULT: PASS`，无 ObjectDB 泄漏警告。
 
 已在 Godot 4.7.2（macOS）验证：
 
@@ -169,8 +200,12 @@ godot --display-driver headless --audio-driver CoreAudio --path examples/godot-d
 - [ ] `F`：在环绕移动的 Emitter 位置播放空间音效，左右声道随位置变化
 - [ ] `M`：Music Bus 静音/恢复
 - [ ] `L`：所有 Voice 淡出停止，HUD `Voices` 回落到 0
+- [ ] 试听 Music：Delay + Chorus 效果可辨，`MusicEnergy` RTPC 使音量随 Emitter 环绕缓慢起伏，无爆音
+- [ ] 试听 SFX：`Space` 枪声经 Lowpass 与 Compressor/Limiter 后无削波，SFX→Reverb Send 产生可辨尾音
 - [ ] 场景切换/重新加载无崩溃
 - [ ] （可选）导出 PCK 后运行，确认 `res://audio/*.wav` 可通过 `FileAccess` 读取（需按 Godot 导出规则包含非资源文件）
+
+> 人工听感确认目前为待办：请在真实输出设备上按上述清单试听，并在提交验收记录时注明平台、Godot 版本、输出设备与结果。
 
 ### 4.4 压力测试与性能基准
 
@@ -200,6 +235,7 @@ cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 12
 | 最紧组合 | 512 Voice / 192 kHz / Block 64 | 平均 121.1 µs，p99 143.1 µs，预算 333.3 µs，Load 36.3%，RTF 2.75× |
 | 高频 Play/Stop | 60 秒音频，8 plays/Block | 180,000 次播放/停止，`dropped_commands=0`，RSS +0.1 MB |
 | 长时运行 | 10 分钟音频，256 Voice，每秒替换 1 个 Voice | 112,500 Block，RSS +0.2 MB，前后半段均值 +0.0 MB |
+| 实时 Streaming | `standalone-player --soak-seconds 600`，44.1 kHz / 2ch，循环区域 | 600.1 s 音频，`underruns=0`，`dropped_commands=0`，后端错误 0，PASS |
 | 空间化 / 效果器 | 256 Voice 稳态抽检 | 仍远低于实时预算，全部 PASS |
 | 不变量 | `active_voices` 回落、`completed + stolen == total_plays`、时钟一致 | 全部 PASS |
 

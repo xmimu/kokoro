@@ -380,7 +380,7 @@ Game Thread                                   Audio Thread
   - 源 mono → 输出 stereo：左右相同。
   - 源 stereo → 输出 stereo：L/R 独立。
   - 源 stereo → 输出 mono：`(L+R) * 0.5`。
-- **循环**：内存源按半开区间 `[loop_start, loop_end)` 回绕，流式整段循环。`LoopMode::Once` 到达末尾后停止读源，有尾音时继续排尾。
+- **循环**：内存源与流式源都按半开区间 `[loop_start, loop_end)` 回绕；未设置循环终点时流式源在 EOF 后回到循环起点（整段循环）。`LoopMode::Once` 到达末尾后停止读源，有尾音时继续排尾。
 - **增益**：
   `sample_out = sample_in * base_gain * user_volume_smoothed * fade_in * fade_out * rtpc_gain_smoothed * spatial_gain * rtpc_pan_balance`
   （`rtpc_pan_balance` 仅立体声；Mono 忽略）
@@ -542,11 +542,11 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 
 - 支持的容器/编码：WAV、OGG/Vorbis、FLAC、PCM（由 workspace `symphonia` features 启用）。
 - 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。
-- Streaming：每路有独立立体声环（`target_rate / 4`，限 2048..65536 帧），共享 worker 按缓冲水位轮转，每次最多 1024 帧。欠载输出静音并保留游标，循环到 EOF 后由生产者重开。兼容播放等待预填充，实例接口异步预读。`maintain()` 释放旧会话，销毁流管理器时统一 join。
-- `seek_voice(handle, seconds)` 锁外开新会话，从头跳帧，循环时按长度取模。复核旧 `stream_id` 后提交替换并重置插值，失败保留旧会话。新旧会话重叠计费。
+- Streaming：每路有独立立体声环（`target_rate / 4`，限 2048..65536 帧），共享 worker 按缓冲水位轮转，每次最多 1024 帧。欠载输出静音并保留游标；循环在 EOF 或循环终点回到循环起点，由生产者重开。兼容播放等待预填充，实例接口异步预读。`maintain()` 释放旧会话，销毁流管理器时统一 join。
+- `seek_voice(handle, seconds)` 锁外开新会话，从头跳帧；循环时到循环终点回绕到循环起点（未设置循环终点则在 EOF 回绕）。复核旧 `stream_id` 后提交替换并重置插值，失败保留旧会话。新旧会话重叠计费。
 - 异步加载：使用按需启动的 2 个工作线程、最多 16 个未轮询完成的句柄。分块解码支持协作取消；完成结果在 `poll_asset_load` 时注册，保留原始采样率。
 - 内存预算：统计已注册/仍被引用的资产 payload 与异步加载暂存 payload。`unload` 只移除映射，仍被资产/Event/Voice 引用保活的资产继续计费。此预算不等同进程 RSS，详细范围见稳定性说明。
-- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载。实时长时流式验收仍待执行。
+- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载。10 分钟实时流式验收通过 `standalone-player --soak-seconds 600` 执行，结果见 `docs/TESTING.md`。
 - `AssetManager`：
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。
@@ -559,7 +559,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 ### 8.1 Event 选择、调度与 Voice 效果
 
 - **Event 运行时状态**：Control 统一执行两种源模式的 Clip 选择与 Sequential/Shuffle 推进；`max_event_states` 限制同时注册的有状态事件。同名替换保留 `EventId`、并发组与已有冷却记录，重置选片序列。注销时释放注册额度，存量 Voice 保留旧定义。
-- **Loop Region**：`ClipDefinition.loop_start_frames` / `loop_end_frames` 在 Voice 渲染解码资产时于 `loop_end_frames` 回绕到 `loop_start_frames`；Streaming 资产暂不支持循环区域，循环为整段素材循环。
+- **Loop Region**：`ClipDefinition.loop_start_frames` / `loop_end_frames` 在 Voice 渲染解码资产时于 `loop_end_frames` 回绕到 `loop_start_frames`；Streaming 资产由生产者在循环终点（或 EOF）回到循环起点，与 Seek 及整段循环一致。
 - **Sample-Accurate Scheduler**：`collect_starts` 每块一次，收集半开区间内到期且未暂停的项，按采样位置和句柄排序，使用预分配的分段缓冲。`schedule_event_after` 提供相对时间；`schedule_event_quantized` 迟到时移到下一格。其余迟到策略见 [中间件设计](MIDDLEWARE.md)。
 - **每 Voice 效果**：每个 Voice 预分配 `EffectChain::new(max_effects_per_voice)`；`add_voice_effect` 在控制线程 `prepare` 后通过命令插入；渲染来源后对 Voice scratch 运行效果链。有尾音的效果会延长 Voice 生命周期（`tail_remaining` 按 `EffectChain::tail_frames()` 消耗静音尾音），Voice 结束/抢占/被拒绝时效果通过 `EffectChain::pop` 逐个归还 garbage，避免音频线程 drop。Voice 重用前会清空/重置状态，防止效果泄漏。
 

@@ -111,8 +111,11 @@ struct Job {
     source: Arc<StreamingSource>,
     decoder: Option<StreamDecoder>,
     looping: bool,
+    loop_start: u64,
+    loop_end: Option<u64>,
     skip: u64,
-    file_frames: u64,
+    pass_pos: u64,
+    pass_emitted: u64,
     finished: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     flags: Arc<Flags>,
@@ -132,6 +135,12 @@ impl Job {
             let _ = sender.send(result);
         }
     }
+    fn restart_pass(&mut self, position: u64) {
+        self.decoder = None;
+        self.skip = position;
+        self.pass_pos = position;
+        self.pass_emitted = 0;
+    }
     /// Return true to put this session back in the scheduler.
     fn step(&mut self, capacity: usize) -> Result<bool, String> {
         if self.decoder.is_none() {
@@ -144,22 +153,41 @@ impl Job {
         if free == 0 {
             return Ok(true);
         }
+        let mut want = free.min(CHUNK);
+        if self.looping
+            && let Some(end) = self.loop_end
+        {
+            let remaining = end.saturating_sub(self.pass_pos);
+            if remaining == 0 {
+                let start = self.loop_start;
+                self.restart_pass(start);
+                return Ok(true);
+            }
+            want = want.min(remaining.min(usize::MAX as u64) as usize);
+        }
         let Some(chunk) = self
             .decoder
             .as_mut()
             .unwrap()
-            .read_chunk(free.min(CHUNK))
+            .read_chunk(want)
             .map_err(|e| e.to_string())?
         else {
-            if self.looping && self.file_frames > 0 {
-                self.skip %= self.file_frames;
-                self.file_frames = 0;
-                self.decoder = None;
+            if self.looping {
+                if self.pass_emitted == 0 {
+                    if self.pass_pos > 0 {
+                        self.loop_start = 0;
+                        self.loop_end = None;
+                        self.restart_pass(0);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                let start = self.loop_start;
+                self.restart_pass(start);
                 return Ok(true);
             }
             return Ok(false);
         };
-        self.file_frames += chunk.frames as u64;
         let skip = self.skip.min(chunk.frames as u64) as usize;
         self.skip -= skip as u64;
         let left = chunk.channel(0);
@@ -172,6 +200,9 @@ impl Job {
                 })
                 .expect("single producer reserved the chunk");
         }
+        let emitted = (chunk.frames - skip) as u64;
+        self.pass_pos += emitted;
+        self.pass_emitted += emitted;
         if capacity - self.producer.slots() >= PREFILL {
             self.signal(Ok(()));
         }
@@ -310,9 +341,11 @@ impl StreamManager {
         id: u64,
         source: Arc<StreamingSource>,
         looping: bool,
+        loop_region: (u64, Option<u64>),
         start_frame: u64,
         wait: bool,
     ) -> Result<(StreamHandle, StreamControl), EngineError> {
+        let (loop_start, loop_end) = loop_region;
         let scheduler = &self.scheduler;
         scheduler
             .used
@@ -340,8 +373,11 @@ impl StreamManager {
                 source,
                 decoder: None,
                 looping,
+                loop_start: if looping { loop_start } else { 0 },
+                loop_end: if looping { loop_end } else { None },
                 skip: start_frame,
-                file_frames: 0,
+                pass_pos: start_frame,
+                pass_emitted: 0,
                 finished: finished.clone(),
                 failed: failed.clone(),
                 flags: flags.clone(),

@@ -177,10 +177,10 @@ func _ready() -> void:
 | `rtpc_targets` | `PackedInt32Array` | 空 | RTPC 目标：0 gain、1 pitch、2 pan |
 | `rtpc_input_min` / `rtpc_input_max` | `PackedFloat32Array` | 空 | RTPC 输入范围 |
 | `rtpc_output_min` / `rtpc_output_max` | `PackedFloat32Array` | 空 | RTPC 输出范围 |
-| `streaming` | `bool` | `false` | 为 `true` 时通过 `load_asset_bytes_streaming` 加载 Clip（后台解码 + 环形缓冲；适合音乐/长音频）。支持 `seek_voice`；Clip 循环区域仅对解码到内存的资产生效。 |
+| `streaming` | `bool` | `false` | 为 `true` 时通过 `load_asset_bytes_streaming` 加载 Clip（后台解码 + 环形缓冲；适合音乐/长音频）。支持 `seek_voice` 与 Clip 循环区域。 |
 | `cooldown_ms` | `float` | `0.0` | 同一 Event 两次成功播放之间的最小间隔（ms） |
-| `clip_loop_start_frames` | `PackedInt32Array` | 空 | 按 Clip 对齐的循环起点（帧，0 表示素材开头）；仅解码资产生效 |
-| `clip_loop_end_frames` | `PackedInt32Array` | 空 | 按 Clip 对齐的循环终点（帧，`<=0` 表示素材结尾）；仅解码资产生效 |
+| `clip_loop_start_frames` | `PackedInt32Array` | 空 | 按 Clip 对齐的循环起点（帧，0 表示素材开头）；解码与 Streaming 资产均生效 |
+| `clip_loop_end_frames` | `PackedInt32Array` | 空 | 按 Clip 对齐的循环终点（帧，`<=0` 表示素材结尾）；解码与 Streaming 资产均生效 |
 
 ### 4.4 音频文件与导出
 
@@ -463,7 +463,7 @@ AudioManager (Rust Node, autoload)
 - 无 Editor 插件/自定义 Inspector/Preview。
 - 无 AudioBank 二进制编译；资源以 `.tres` 或 GDScript 配置。
 - Streaming 使用最多两条共享工作线程，每路独立环形缓冲。`play_event` 和 `seek_voice` 等待预填充；`post_event` 异步预读。
-- 循环区域（`clip_loop_start_frames` / `clip_loop_end_frames`）目前只作用于解码到内存的资产，Streaming Voice 的循环仍按整段素材循环。
+- 循环区域（`clip_loop_start_frames` / `clip_loop_end_frames`）同时作用于解码资产与 Streaming Voice；Streaming 在循环终点（或 EOF）回到循环起点。
 - 已提供每 Voice 效果便捷方法（gain/lowpass/highpass/delay/limiter/compressor/reverb/chorus）；效果尾音会延长 Voice 生命周期，但跨 Block 的精确尾音长度仍是近似值。
 - Event 已支持 Sequential/Shuffle、Cooldown、Loop Region 与 Sample-Accurate `schedule_event`；Layered/Multi-track Container 与交互式音乐尚未实现。
 - 已支持 RTPC / State / Switch、Snapshot、混音层和运行时 Bus 效果器改参。单个实例目前只驱动一个音源。
