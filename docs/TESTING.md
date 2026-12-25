@@ -56,7 +56,6 @@ cargo doc --workspace --no-deps --open
 | Streaming | `crates/kokoro-engine/tests/streaming.rs` | 13 | 并发配置、循环、循环区域回绕、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、满预算时命中缓存、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 4 | 离线流式与整段 PCM 对齐、预约与即时起播顺序、暂停和 Seek、16-bit WAV 往返、离线 `tick_logic` 驱动 |
-| Godot 适配 | `crates/kokoro-godot/src/audio_manager.rs` | 1 | 发声点 ID 转换边界 |
 | FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 5 | C ABI 端到端调用、并发渲染 BUSY、输出初始化、错误码与线程隔离 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
 | 压力测试工具 | `examples/stress-test/src/main.rs` | 6 | TimingStats 分位数/均值、CLI 解析与默认值、logic 模式参数与默认秒数、RSS 中间采样失败 |
@@ -162,50 +161,9 @@ Soak final: EngineStats { block_number: 60031, dropped_notifications: 0, stream_
 
 若设备不支持引擎格式：`CpalBackend::start` 会查找匹配配置或返回 `BackendError::ConfigMismatch`；`default_output_audio_config()` 可作为推荐创建配置。设备切换/热插拔与多采样率回退尚未在实机覆盖（见 4.0）。
 
-### 4.3 Godot Demo
+### 4.3 Godot 适配层
 
-在没有 `.godot/` 的全新 Demo 副本中验证首次导入，Windows PowerShell 使用 `./examples/godot-demo/build.ps1`。要求第一次 `--import` 即返回 0，并确认重复构建保留非空的扩展清单。
-
-```bash
-./examples/godot-demo/build.sh
-godot --headless --path examples/godot-demo --import
-
-# 自动化冒烟测试（无需图形界面，Dummy 音频 / 真实驱动两种模式）
-godot --headless --path examples/godot-demo -- --smoke-test
-godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
-# Windows 使用 WASAPI：
-godot --display-driver headless --audio-driver WASAPI --path examples/godot-demo -- --smoke-test
-
-# 或交互运行：用 Godot 4.5+ 打开 examples/godot-demo/project.godot
-```
-
-已在 Godot 4.8（Windows，2026-12-25）验证：
-
-- 全新副本首次 `--import` 返回 0（`build.ps1` / `build.sh` 清理退出）。
-- `--headless -- --smoke-test`（Dummy，44100 Hz）：`[SMOKE] RESULT: PASS`。
-- `--display-driver headless --audio-driver WASAPI -- --smoke-test`（默认设备 44100 Hz）：`[SMOKE] RESULT: PASS`，无 ObjectDB 泄漏警告。
-
-已在 Godot 4.7.2（macOS）验证：
-
-- `--import` 成功加载 GDExtension（API v4.5 / runtime v4.7.2）。
-- `--headless -- --smoke-test`（Dummy，44100 Hz）：`[SMOKE] RESULT: PASS`。
-- `--display-driver headless --audio-driver CoreAudio -- --smoke-test`（192000 Hz）：`[SMOKE] RESULT: PASS`，无 ObjectDB 泄漏警告。
-- 冒烟测试检查：Autoload 创建、4 个事件注册、Music 循环 Voice 活跃、`SFX.Shoot` 与空间事件播放完成、音频时钟推进、`total_plays`、`dropped_commands == 0`。
-
-手动交互逐项检查：
-
-- [ ] 扩展加载无错误；HUD 显示 Voices / Plays / Audio time / Peak
-- [ ] `R`：Music 循环开始播放
-- [ ] `Space`：枪声随机 Clip + 随机音高/音量；连续按触发并发 `StealOldest`
-- [ ] `F`：在环绕移动的 Emitter 位置播放空间音效，左右声道随位置变化
-- [ ] `M`：Music Bus 静音/恢复
-- [ ] `L`：所有 Voice 淡出停止，HUD `Voices` 回落到 0
-- [ ] 试听 Music：Delay + Chorus 效果可辨，`MusicEnergy` RTPC 使音量随 Emitter 环绕缓慢起伏，无爆音
-- [ ] 试听 SFX：`Space` 枪声经 Lowpass 与 Compressor/Limiter 后无削波，SFX→Reverb Send 产生可辨尾音
-- [ ] 场景切换/重新加载无崩溃
-- [ ] （可选）导出 PCK 后运行，确认 `res://audio/*.wav` 可通过 `FileAccess` 读取（需按 Godot 导出规则包含非资源文件）
-
-> 人工听感确认目前为待办：请在真实输出设备上按上述清单试听，并在提交验收记录时注明平台、Godot 版本、输出设备与结果。
+Godot Demo 的首次导入与冒烟测试位于独立仓库 `kokoro-godot/demo`，详见该仓库 `docs/GODOT.md`。
 
 ### 4.4 压力测试与性能基准
 
@@ -247,30 +205,7 @@ cargo run --release -p stress-test -- --mode logic --objects 64 --schedule-burst
 
 ### 4.5 Godot 导出验证
 
-已使用 Godot 4.7.2 + macOS 导出模板 4.7.2.stable 完成验证（详细步骤见 [docs/GODOT.md](GODOT.md) 第 6 节）：
-
-```bash
-# 仅导出 PCK
-godot --headless --path examples/godot-demo --export-pack "macOS" /tmp/kokoro_demo.pck
-
-# 导出完整 macOS .app
-godot --headless --path examples/godot-demo --export-release "macOS" /tmp/kokoro_export/KokoroDemo.app
-
-# 运行导出应用冒烟测试
-"/tmp/kokoro_export/KokoroDemo.app/Contents/MacOS/Kokoro Audio Demo" --headless -- --smoke-test
-"/tmp/kokoro_export/KokoroDemo.app/Contents/MacOS/Kokoro Audio Demo" --display-driver headless --audio-driver CoreAudio -- --smoke-test
-```
-
-验证要点与结果：
-
-- 音频 `.wav` 的 `.import` 设为 `importer="keep"`（Import As → `Keep File (exported as is)`），否则 PCK 中只有导入 `.sample`，导出后 `FileAccess` 读不到原始音频。
-- `export_presets.cfg` 包含 macOS 预设、`include_filter="*.wav"` 与 `application/bundle_identifier="com.kokoro.demo"`。
-- `project.godot` 启用 `rendering/textures/vram_compression/import_etc2_astc=true`（Godot 4.7.2 universal/arm64 macOS 导出要求）。
-- 导出 `.app` 约 166 MB，包含 `Contents/Resources/Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib`。
-- 导出应用在 Dummy 音频（44100 Hz）与 CoreAudio（48000 Hz）下均为 `[SMOKE] RESULT: PASS`。
-- 导出使用 ad-hoc 签名，Godot 自动处理 `Disable Library Validation` 授权；正式分发需签名与 notarization。
-
----
+Godot 导出验证流程与结果已迁移至 `kokoro-godot` 仓库 `docs/GODOT.md`。
 
 ## 5. FFI 边界测试
 
@@ -298,16 +233,11 @@ jobs:
       - cargo test --workspace
       - cargo check --workspace --all-targets
       - cargo doc --workspace --no-deps
-  godot-build:
-    steps:
-      - cargo build --release -p kokoro-godot
-      # 可选：下载 Godot headless 运行 Demo 脚本验收
 ```
 
 注意：
 
-- `kokoro-godot` 需要 Rust 1.94+ 与 Godot 4.5 API 代码生成（cargo 会自动下载 crates.io 依赖）；无需安装 Godot 即可编译动态库。
-- 运行 Godot 自动冒烟测试需要安装 Godot 4.5+；`--headless` 可配合 `--audio-driver CoreAudio` 做真实音频驱动验证（已验证 Godot 4.7.2）。
+- Godot 适配层的构建与冒烟测试在独立仓库 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 的 CI 中运行。
 - CPAL 测试在无音频设备的 CI 上只做编译检查；声卡播放放在手动/专用 runner。
 
 ---

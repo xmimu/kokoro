@@ -10,7 +10,6 @@ members = [
     "crates/kokoro-engine",
     "crates/kokoro-backend",
     "crates/kokoro-ffi",
-    "crates/kokoro-godot",
     "crates/kokoro",
     "examples/offline-render",
     "examples/standalone-player",
@@ -39,7 +38,6 @@ kokoro-backend = { path = "crates/kokoro-backend", default-features = false }
 kokoro = { path = "crates/kokoro" }
 
 cpal = "0.18"
-godot = "0.5"
 hound = "3.5"
 rtrb = "0.4"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "ogg", "vorbis", "flac", "pcm"] }

@@ -261,4 +261,4 @@
 - 每次版本发布更新 `CHANGELOG.md` 与 `docs/PROGRESS.md` 快照。
 - 新增音频线程代码必须检查 `docs/TESTING.md` 的实时安全清单。
 - 新增 crate 必须更新 `README.md` 与 `docs/ARCHITECTURE.md` 的 crate 表。
-- 修改公共 API 同步更新 `docs/API.md` 与 `docs/GODOT.md`。
+- 修改公共 API 同步更新 `docs/API.md`；Godot 适配层文档在独立仓库 `kokoro-godot`。

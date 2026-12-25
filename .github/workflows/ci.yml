@@ -23,7 +23,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo check -p kokoro --no-default-features --locked
-      - run: cargo build -p kokoro-ffi -p kokoro-godot --locked
+      - run: cargo build -p kokoro-ffi --locked
       - name: C header compile and link (Unix)
         if: runner.os != 'Windows'
         run: |

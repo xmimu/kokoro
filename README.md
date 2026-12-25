@@ -6,7 +6,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
-[![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](docs/GODOT.md)
+[![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](https://github.com/xmimu/kokoro-godot)
 
 ---
 
@@ -46,7 +46,7 @@
 | 离线渲染 + WAV 导出 | 已完成 |
 | 压力测试与性能基线（36 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
 | C ABI（FFI） | 已完成 |
-| Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
+| Godot 4 GDExtension 适配层 | 已拆分至 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 独立仓库 |
 | 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Switch/RTPC、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
 | Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
@@ -99,15 +99,13 @@ kokoro/
 │   ├── kokoro-engine/     Runtime 核心：控制/渲染拆分、Voice、Event、Command、Stats
 │   ├── kokoro-backend/    CPAL 实时输出 + 离线渲染/WAV 导出
 │   ├── kokoro-ffi/        C ABI（include/kokoro.h）
-│   ├── kokoro-godot/      Godot 4 GDExtension 适配层
 │   └── kokoro/            门面 crate，重导出所有模块与 prelude
 ├── examples/
 │   ├── offline-render/    离线合成 5 秒 Demo，输出 WAV
 │   ├── standalone-player/ CPAL 实时播放 Demo
-│   ├── stress-test/       压力测试与性能基准工具（matrix / churn / long / steady）
-│   └── godot-demo/        Godot 4 演示工程
+│   └── stress-test/       压力测试与性能基准工具（matrix / churn / long / steady）
 ├── testdata/              WAV / OGG / FLAC 测试音频
-└── docs/                  架构、路线图、进度、基准、测试、Godot、API 文档
+└── docs/                  架构、路线图、进度、基准、测试、API 文档
 ```
 
 依赖方向严格单向，核心层不依赖 Godot 或 CPAL：
@@ -121,8 +119,7 @@ kokoro-types
                                         │
                                   kokoro-engine
                                    ├── kokoro-backend (CPAL / offline)
-                                   ├── kokoro-ffi
-                                   └── kokoro-godot (Godot 4)
+                                   └── kokoro-ffi
 ```
 
 ---
@@ -132,7 +129,7 @@ kokoro-types
 ### 环境要求
 
 - Rust 1.94+（当前环境 1.98 已验证）
-- 可选：Godot 4.5+（已在 Godot 4.7.2 实测）
+- Godot 4.5+ 适配层见独立仓库 [kokoro-godot](https://github.com/xmimu/kokoro-godot)
 - 可选：系统音频输出设备（用于 CPAL 实时示例）
 
 ### 1. 运行全部测试
@@ -185,35 +182,11 @@ cargo run --release -p stress-test -- --mode logic
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-### 5. Godot 4 Demo
+### 5. Godot 4 适配层
 
-Windows PowerShell 使用 `./examples/godot-demo/build.ps1`；Bash 使用下方脚本。构建脚本会为首次导入准备扩展清单，详见 [Godot 集成](docs/GODOT.md)。
+Godot 4 GDExtension 适配层与演示工程已拆分到独立仓库：[kokoro-godot](https://github.com/xmimu/kokoro-godot)。
 
-```bash
-# 构建 GDExtension 并复制动态库到 examples/godot-demo/bin/
-./examples/godot-demo/build.sh
-
-# 然后用 Godot 4.5+ 打开 examples/godot-demo/project.godot
-
-# 或运行自动化冒烟测试（无需图形界面）
-godot --headless --path examples/godot-demo --import
-godot --headless --path examples/godot-demo -- --smoke-test
-godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test
-```
-
-> 已验证：Godot 4.7.2 下扩展加载、Autoload、事件注册、`_mix` 音频回调与音频时钟均正常；`--smoke-test` 输出 `[SMOKE] RESULT: PASS`。macOS 导出包验证也已通过（音频导入方式设为 `Keep File (exported as is)`，PCK 包含原始 wav，导出 `.app` 冒烟测试 PASS）。导出步骤见 [docs/GODOT.md](docs/GODOT.md)。
-
-Demo 操作：
-
-| 按键 | 行为 |
-| --- | --- |
-| `Space` | 播放 `SFX.Shoot`（随机 Clip + 随机音高/音量 + 并发抢占） |
-| `F` | 在移动的 `KokoroAudioEmitter3D` 位置播放空间音频 |
-| `M` | 静音/取消静音 Music Bus |
-| `L` | 停止全部 Voice |
-| `R` | 重新播放循环音乐 |
-
-Godot 集成细节、属性说明与 GDScript API 见 [docs/GODOT.md](docs/GODOT.md)。
+核心引擎仓库不再依赖 `godot` crate，C ABI 与引擎 Runtime 保持宿主无关。
 
 ### 6. 最小 Rust 用法
 
@@ -287,17 +260,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源/Godot 适配层详解 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源详解 |
 | [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载；五卷参考资料与验收依据 |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | 游戏音频术语表：对象、事件、播放、混音与虚拟通道 |
 | [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 从 0.1 到 1.0 的路线图、版本范围与验收标准 |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 当前进度快照、8 周计划对照、测试证据、已知限制与下一步 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | 压力测试与性能基线：环境、36 组矩阵、churn、长时运行与结论 |
-| [docs/API.md](docs/API.md) | Rust API 指南、C ABI 参考、Godot GDScript API |
+| [docs/API.md](docs/API.md) | Rust API 指南、C ABI 参考 |
 | [docs/TESTING.md](docs/TESTING.md) | 测试策略、离线渲染验证、实时安全检查清单、手动验收步骤 |
 | [docs/STABILITY.md](docs/STABILITY.md) | 并发、容量背压、播放生命周期、原子快照、异步加载预算与回归契约 |
-| [docs/GODOT.md](docs/GODOT.md) | Godot 4.5+ 集成指南、资源属性、Demo 说明、故障排查 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
 
 ---
@@ -310,9 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
-- Godot 适配层使用**单个全局 AudioStreamPlayer/Playback**；`get_length()` 返回 0；`_mix` 的 `rate_scale` 被忽略；尚未提供 Editor 插件与自定义 Inspector。
-- Godot 4.5+ 内置了 `AudioListener3D`，因此 Kokoro 节点类使用 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`（Autoload 仍为 `AudioManager`，Rust 类为 `KokoroAudioManager`）。
-- Godot 在退出时若全局 Playback 仍活跃，可能打印 ObjectDB 泄漏警告；退出前调用 `AudioManager.shutdown()` 并等待一帧即可避免（Demo 冒烟测试已这样做）。
+- Godot 4 适配层限制见 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 仓库文档。
 - 等待池与渲染槽已分开；抢占（Steal）会立即终止播放，之后不会自动恢复。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
 - C ABI 尚未冻结；已同步 0.2 的效果器/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载与每 Voice 效果接口（见 `include/kokoro.h`）。

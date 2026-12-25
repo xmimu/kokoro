@@ -79,7 +79,7 @@
 | `kokoro-engine` | Control/Renderer 拆分、命令队列、Voice/Event、并发/抢占、流式和异步解码、Stats | types, dsp, assets, decoder, mixer, spatial |
 | `kokoro-backend` | CPAL 实时流、离线渲染、WAV 写出 | types, engine, cpal(可选), hound |
 | `kokoro-ffi` | C ABI 包装、内置效果器构造、`include/kokoro.h` | types, engine, assets, dsp, spatial |
-| `kokoro-godot` | GDExtension 类与自定义 AudioStream | godot, engine 等 |
+| `kokoro-godot`（独立仓库） | GDExtension 类与自定义 AudioStream | godot, engine 等 |
 | `kokoro` | 门面 crate、模块重导出、`prelude` | 所有核心 crate + backend |
 
 > **约束**：`kokoro-engine` 及其以下 crate 永远不依赖 `godot` 或 `cpal`。
@@ -608,6 +608,8 @@ pub enum AttenuationModel {
 
 ## 10. Godot Adapter
 
+> 代码与独立文档已迁移至 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 仓库，以下保留适配层架构说明。
+
 ### 10.1 设计原则：一个全局 AudioStream
 
 ```text
@@ -650,7 +652,7 @@ Godot AudioServer
 | 类 | 基类 | 职责 |
 | --- | --- | --- |
 | `KokoroAudioManager` | `Node` | 作为 `AudioManager` Autoload 使用；创建引擎、加载事件、启动全局输出；暴露播放/Bus/空间/效果器/Stats API |
-| `AudioEvent` | `Resource` | 数据驱动事件定义（导出属性，见 docs/GODOT.md） |
+| `AudioEvent` | `Resource` | 数据驱动事件定义（导出属性，见 kokoro-godot 仓库 docs/GODOT.md） |
 | `AudioBank` | `Resource` | 一组 `AudioEvent` |
 | `KokoroAudioEmitter3D` | `Node3D` | 分配 `EmitterId`，每帧同步全局位置，提供 `play_event()` |
 | `KokoroAudioListener3D` | `Node3D` | 每帧根据全局 Transform 更新 Listener（`forward = -basis.col_c()`，`up = basis.col_b()`） |
@@ -675,7 +677,7 @@ Godot AudioServer
 
 - `godot` crate 0.5.6，启用 `api-4-5`；`.gdextension` 的 `compatibility_minimum = 4.5`。
 - 输出库类型 `cdylib`，入口符号 `gdext_rust_init`。
-- `examples/godot-demo/build.sh` 和 `build.ps1` 编译并复制动态库到 `examples/godot-demo/bin/`，首次构建时准备扩展清单，让 Godot 在扫描项目之前加载扩展。
+- Godot 适配层的构建脚本位于独立仓库 `kokoro-godot/demo/build.sh` 与 `build.ps1`，编译并复制动态库到 `demo/bin/`，首次构建时准备扩展清单。
 
 ---
 
@@ -734,15 +736,13 @@ kokoro/
 │   │                              + tests/{engine,pipeline}.rs
 │   ├── kokoro-backend/src/{lib,error,offline,cpal_backend}.rs
 │   ├── kokoro-ffi/src/lib.rs + include/kokoro.h + tests/ffi.rs
-│   ├── kokoro-godot/src/{lib,audio_stream,audio_event,audio_manager,nodes}.rs
 │   └── kokoro/src/lib.rs
 ├── examples/
 │   ├── offline-render/src/main.rs
 │   ├── standalone-player/src/main.rs
-│   ├── stress-test/src/main.rs
-│   └── godot-demo/{project.godot,kokoro.gdextension,build.sh,main.gd,main.tscn,addons/,audio/,bin/}
+│   └── stress-test/src/main.rs
 ├── testdata/{tone_440_1s.wav,tone_440_1s.ogg,tone_440_1s.flac,stereo_tone.wav}
-└── docs/{ARCHITECTURE,VOICE_MANAGEMENT,STABILITY,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING,GODOT}.md
+└── docs/{ARCHITECTURE,VOICE_MANAGEMENT,STABILITY,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING}.md
 ```
 
 ---
