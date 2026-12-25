@@ -531,6 +531,100 @@ fn object_parameters_and_instances_are_isolated() {
 }
 
 #[test]
+fn rtpc_clear_falls_back_through_layers_and_zero_is_an_override() {
+    let (c, mut r) = engine(1);
+    let a = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(clip(&c, 1.0, 4096))
+            .with_rtpc_binding(RtpcBinding::new("speed", RtpcTarget::Gain, 0., 1., 0., 1.))
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    c.set_rtpc("speed", 0.2).unwrap();
+    c.set_object_rtpc(a, "speed", 0.4).unwrap();
+    let instance = c
+        .post_event(
+            "tone",
+            a,
+            EventParameters::default().with_rtpc("speed", 0.8),
+        )
+        .unwrap();
+    assert_eq!(output(&mut r, 1), [0.8]);
+
+    // Zero is a real instance override, not an absent value.
+    c.set_instance_parameter(instance.id, "speed", 0.0).unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.0);
+
+    // Clearing the instance layer falls back to the object layer.
+    c.clear_instance_parameter(instance.id, "speed").unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.4);
+
+    // Clearing the object layer falls back to the global value.
+    c.clear_object_rtpc(a, "speed").unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.2);
+
+    // Zero at the object layer also overrides the global value.
+    c.set_object_rtpc(a, "speed", 0.0).unwrap();
+    assert_eq!(output(&mut r, 256)[255], 0.0);
+}
+
+#[test]
+fn instance_status_stays_consistent_when_notifications_overflow() {
+    let (c, mut r) = create_engine(
+        EngineConfig::new(AudioConfig {
+            channels: 1,
+            ..AudioConfig::default()
+        })
+        .with_max_commands(2)
+        .with_max_voices(1),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("sfx", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 4096))
+            .with_concurrency(1, ConcurrencyMode::Reject)
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    let playing = c
+        .post_event("sfx", actor, EventParameters::default())
+        .unwrap();
+    let mut denied = Vec::new();
+    for _ in 0..40 {
+        let ticket = c
+            .post_event("sfx", actor, EventParameters::default())
+            .unwrap();
+        denied.push(ticket.id);
+        r.render_block(16);
+        c.maintain();
+    }
+    assert!(c.stats().dropped_notifications > 0);
+    assert_eq!(
+        c.instance_status(playing.id),
+        Some((InstanceState::Playing, None))
+    );
+    // The oldest terminal records may be evicted, but every retained rejected
+    // record keeps both its state and reason without any polled notification.
+    let mut retained = 0usize;
+    for id in &denied {
+        match c.instance_status(*id) {
+            Some((InstanceState::Rejected, Some(VoiceRejectReason::Concurrency))) => {
+                retained += 1;
+            }
+            Some(other) => panic!("inconsistent instance status: {other:?}"),
+            None => (),
+        }
+    }
+    assert!(retained >= 20);
+    assert_eq!(
+        c.instance_reject_reason(*denied.last().unwrap()),
+        Some(VoiceRejectReason::Concurrency)
+    );
+}
+
+#[test]
 fn object_importance_and_instance_switch_override() {
     let (c, mut r) = engine(1);
     c.register_event(
@@ -933,4 +1027,53 @@ fn scoped_streams_are_prepared_by_bounded_workers() {
         assert!(std::time::Instant::now() < end);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn pending_commands_tracks_queue_depth_until_renderer_consumes() {
+    let (c, mut r) = engine(4);
+    c.register_event(
+        EventDefinition::new("p", BusId::MASTER)
+            .with_clip(clip(&c, 0.1, 8))
+            .with_loop_mode(LoopMode::Once),
+    )
+    .unwrap();
+    let object = c.create_audio_object().unwrap();
+    assert_eq!(c.stats().pending_commands, 0);
+    c.post_event("p", object, EventParameters::default())
+        .unwrap();
+    assert!(c.stats().pending_commands > 0);
+    r.render_block(16);
+    assert_eq!(c.stats().pending_commands, 0);
+    assert_eq!(c.stats().commands_processed, 1);
+    drop(r);
+    assert_eq!(c.stats().pending_commands, 0);
+}
+
+#[test]
+fn paused_instance_keeps_policy_state_across_logic_ticks_and_resumes() {
+    let (c, mut r) = engine(2);
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("loop", BusId::MASTER)
+            .with_clip(clip(&c, 0.5, 4096))
+            .with_fades(0., 0.)
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let instance = c
+        .post_event("loop", actor, EventParameters::default())
+        .unwrap();
+    r.render_block(16);
+    assert_eq!(output(&mut r, 4), [0.5; 4]);
+    c.pause(instance.voice).unwrap();
+    r.render_block(16);
+    c.tick_logic();
+    assert!(output(&mut r, 16).iter().all(|s| s.abs() < 1e-6));
+    assert_eq!(c.stats().active_voices, 1);
+    c.tick_logic();
+    c.resume(instance.voice).unwrap();
+    r.render_block(16);
+    assert_eq!(output(&mut r, 4), [0.5; 4]);
+    assert_eq!(c.stats().active_voices, 1);
 }

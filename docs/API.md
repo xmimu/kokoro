@@ -262,14 +262,14 @@ impl EventDefinition {
 | `maintain(&self)` | 回收音频线程返回的 garbage |
 | `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
 | `poll_voice_event_with_instance() -> Option<(VoiceEvent, Option<EventInstanceId>)>` | 从同一队列取出一条通知，附带已知的实例 ID。旧播放接口无实例 ID |
-| `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()` |
+| `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()`。`pending_commands` 为控制侧命令队列中尚未被 Renderer 消费的命令数（实时原子读取），不改变 C `KokoroStats` 布局 |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
 | `instance_state(id) -> Option<InstanceState>` | 查询有界实例注册表中的当前状态；未知或已淘汰返回 `None` |
 | `instance_reject_reason(id) -> Option<VoiceRejectReason>` | 查询被拒绝实例的原因；未知、未拒绝或已淘汰返回 `None` |
 | `tick_logic() -> u64` | 重建并发布低频策略计划（活跃实例优先级），返回递增计划版本；由宿主或离线渲染同步驱动 |
 
-`EngineStats` 字段：`block_number`、`active_voices`、`scheduled_voices`、`peak_voices`、`total_plays`、`late_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`dropped_notifications`、`stream_underruns`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。`active_voices - scheduled_voices` 是已占用的渲染槽数，最大 `max_voices`。等待池另有 `max_voices` 个槽。
+`EngineStats` 字段：`block_number`、`active_voices`、`scheduled_voices`、`peak_voices`、`total_plays`、`late_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`pending_commands`、`dropped_notifications`、`stream_underruns`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。`active_voices - scheduled_voices` 是已占用的渲染槽数，最大 `max_voices`。等待池另有 `max_voices` 个槽。
 
 #### 对象和事件实例
 
@@ -429,6 +429,7 @@ impl EngineRenderer {
 
 - `render_planar` / `render_interleaved` 自动按 `max_block_size` 切块。
 - `render_offline` 与 `render_offline_to_wav` 使用 `render_planar_offline`。导出时请保留 `EngineControl`，以便后台线程持续解码。超时或卡住的文件读取可能延长导出时间。
+- `render_offline_with_logic` 在每个内部块前调用 `control.tick_logic()`，渲染后调用 `control.maintain()`，适合离线宿主按块驱动低频计划；`offline-render` 示例同样每块显式调用 `tick_logic`。
 - 每次 `render_block` 的顺序：检查余量 → 有界消费命令 → 收集到期项 → 按预约起点分段接纳、渲染和混音 → 发布整块统计。回收使用独立 SPSC 队列。
 
 ---
@@ -655,6 +656,7 @@ impl Mixer {
 
 ```rust
 pub fn render_offline(renderer: &mut EngineRenderer, frames: usize) -> AudioBuffer;
+pub fn render_offline_with_logic(control: &EngineControl, renderer: &mut EngineRenderer, frames: usize) -> AudioBuffer;
 pub fn render_offline_to_wav(renderer: &mut EngineRenderer, frames: usize, path) -> Result<AudioBuffer, BackendError>;
 pub fn write_wav_file(path, buffer: &AudioBuffer, sample_rate: u32) -> Result<(), BackendError>;
 ```

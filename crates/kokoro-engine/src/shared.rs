@@ -59,6 +59,7 @@ pub(crate) struct EngineShared {
     pub(crate) stolen_voices: AtomicU64,
     pub(crate) rejected_plays: AtomicU64,
     pub(crate) dropped_commands: AtomicU64,
+    pub(crate) pending_commands: AtomicU64,
     pub(crate) commands_processed: AtomicU64,
     pub(crate) sample_position: AtomicU64,
     pub(crate) last_block_frames: AtomicU32,
@@ -92,6 +93,8 @@ pub struct EngineStats {
     pub rejected_plays: u64,
     /// Commands rejected because the queue was full.
     pub dropped_commands: u64,
+    /// Commands currently waiting in the queue for the audio thread.
+    pub pending_commands: u64,
     /// Commands processed by the audio thread.
     pub commands_processed: u64,
     /// Total frames rendered since engine start.
@@ -122,6 +125,7 @@ impl EngineShared {
             stolen_voices: AtomicU64::new(0),
             rejected_plays: AtomicU64::new(0),
             dropped_commands: AtomicU64::new(0),
+            pending_commands: AtomicU64::new(0),
             commands_processed: AtomicU64::new(0),
             sample_position: AtomicU64::new(0),
             last_block_frames: AtomicU32::new(0),
@@ -222,6 +226,7 @@ impl EngineShared {
                 sample_rate,
                 start,
                 self.dropped_commands.load(Ordering::Relaxed),
+                self.pending_commands.load(Ordering::Relaxed),
             );
             std::sync::atomic::fence(Ordering::Acquire);
             if start == self.revision.load(Ordering::Relaxed) {
@@ -236,6 +241,7 @@ impl Published {
         sample_rate: u32,
         block_number: u64,
         dropped_commands: u64,
+        pending_commands: u64,
     ) -> EngineStats {
         let sample_position = self.sample_position.load(Ordering::Relaxed);
         let master_peak = f32::from_bits(self.master_peak_bits.load(Ordering::Relaxed));
@@ -252,6 +258,7 @@ impl Published {
             stolen_voices: self.stolen_voices.load(Ordering::Relaxed),
             rejected_plays: self.rejected_plays.load(Ordering::Relaxed),
             dropped_commands,
+            pending_commands,
             commands_processed: self.commands_processed.load(Ordering::Relaxed),
             sample_position,
             audio_time_seconds: if sample_rate == 0 {

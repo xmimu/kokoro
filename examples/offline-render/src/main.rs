@@ -118,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             control.stop_all_with_fade(300.0)?;
         }
 
+        control.tick_logic();
         let mut rendered = AudioBuffer::new(2, frames);
         renderer.render_planar(&mut rendered);
         output.copy_prefix_into_at(offset, &rendered, frames);

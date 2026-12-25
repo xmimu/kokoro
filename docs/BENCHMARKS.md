@@ -32,6 +32,22 @@ Release 默认矩阵共 **36 组**（3 种采样率 × 4 种 Block × 3 种 Voic
 
 默认矩阵主要覆盖原速、声道匹配、恒定增益的连续 PCM 复制路径。变速、空间化、逐 Voice 效果和尾音使用逐帧路径，性能需单独评估。长测使用内存资产，未验证 10 分钟实时 Streaming。以下为原始 macOS 历史基线。
 
+## 0.3 Audio Logic 基准（2026-12-25，Windows x86_64 / Rust 1.96）
+
+`stress-test --mode logic` 每块对全部对象轮换 `set_object_rtpc` / `set_object_switch` / `set_object_importance`（3 × objects 条命令），并向未来采样点集中预约 `schedule_burst` 个 one-shot 实例；随后调用 `tick_logic`、渲染一个块并 `maintain`。两块配置均渲染 5 秒音频（938 块，预热 47 块），超时 0，`dropped_commands=0`，排空后 `pending_commands=0`，RSS 稳定（增量来自对象与注册表一次性初始化）。
+
+| 配置（48 kHz / Block 256） | 渲染平均 / p99 | 对象更新 p50 / p99 | 预约批次 p50 / p99 | `tick_logic` p50 / p99 | 峰值待处理命令 | 预约实例数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 Voice，64 对象，64 预约/块 | 201.9 / 233.4 µs | 13.9 / 19.1 µs | 18.2 / 25.1 µs | 3.5 / 6.9 µs | 192 | 60,032 |
+| 512 Voice，128 对象，128 预约/块 | 511.2 / 588.1 µs | 27.7 / 38.6 µs | 35.2 / 49.3 µs | 7.2 / 13.6 µs | 384 | 120,064 |
+
+说明：表中时间为控制线程侧批次耗时与 Renderer 块耗时分开计时；峰值待处理命令在每块提交压力批次后、Renderer 消费前读取。两组配置的峰值活跃 Voice 分别达到 256 和 512，均未发生抢占或拒绝。复现命令：
+
+```bash
+cargo run --release -p stress-test -- --mode logic
+cargo run --release -p stress-test -- --mode logic --voices 512 --objects 128 --schedule-burst 128
+```
+
 ## 1. 测试环境
 
 | 项目 | 值 |
@@ -194,4 +210,6 @@ cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 12
 cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5 --effects
 cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5 --features
 cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 128 --sample-rate 48000 --seconds 3 --features
+cargo run --release -p stress-test -- --mode logic
+cargo run --release -p stress-test -- --mode logic --voices 512 --objects 128 --schedule-burst 128
 ```

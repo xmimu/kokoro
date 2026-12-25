@@ -311,6 +311,10 @@ impl EngineControl {
         sender
             .push(command)
             .map_err(|_| EngineError::CommandQueueFull)?;
+        self.inner
+            .shared
+            .pending_commands
+            .fetch_add(1, Ordering::Relaxed);
         if changes_objects {
             self.inner.object_version.fetch_add(1, Ordering::Release);
         }

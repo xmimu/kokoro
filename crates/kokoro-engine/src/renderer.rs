@@ -299,6 +299,7 @@ impl EngineRenderer {
             let Ok(command) = self.commands.pop() else {
                 break;
             };
+            self.shared.pending_commands.fetch_sub(1, Ordering::Relaxed);
             // During export decoder timing must not let a later immediate play
             // overtake a scoped stream. Future starts wait only when due.
             if OFFLINE
@@ -1099,6 +1100,7 @@ impl Drop for EngineRenderer {
         // A control handle can outlive its renderer. Release queued instance
         // tickets now, even if the producer end remains alive.
         while let Ok(command) = self.commands.pop() {
+            self.shared.pending_commands.fetch_sub(1, Ordering::Relaxed);
             drop(command);
         }
     }

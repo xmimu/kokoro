@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use kokoro_engine::EngineRenderer;
+use kokoro_engine::{EngineControl, EngineRenderer};
 use kokoro_types::AudioBuffer;
 
 use crate::BackendError;
@@ -12,6 +12,21 @@ pub fn render_offline(renderer: &mut EngineRenderer, frames: usize) -> AudioBuff
     let mut out = AudioBuffer::new(audio.channels, frames);
     renderer.render_planar_offline(&mut out);
     out
+}
+
+/// Renders one offline block while driving the control side on the same
+/// thread. Publishes a fresh low-frequency logic plan before rendering and
+/// drains garbage afterwards so hosts without an audio device still advance
+/// priority decisions on the offline sample clock.
+pub fn render_offline_with_logic(
+    control: &EngineControl,
+    renderer: &mut EngineRenderer,
+    frames: usize,
+) -> AudioBuffer {
+    control.tick_logic();
+    let buffer = render_offline(renderer, frames);
+    control.maintain();
+    buffer
 }
 
 /// Renders `frames` frames offline and writes them to a 16-bit PCM WAV file.

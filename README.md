@@ -47,6 +47,7 @@
 | C ABI（FFI） | 已完成 |
 | Godot 4 GDExtension（KokoroAudioManager / AudioEvent / AudioBank / KokoroAudioEmitter3D / KokoroAudioListener3D） | 已完成（Godot 4.7.2 实机加载 + headless/CoreAudio 冒烟测试 + macOS 导出包验证通过） |
 | 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Switch/RTPC、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
+| Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | [0.4 设计提案](docs/VOICE_MANAGEMENT.md)，尚未实现 |
@@ -176,6 +177,9 @@ cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 
 
 # 稳态单配置（可加 --spatial / --effects）
 cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64 --sample-rate 192000 --seconds 5
+
+# Audio Logic：密集对象更新 + 集中预约
+cargo run --release -p stress-test -- --mode logic
 ```
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。

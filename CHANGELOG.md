@@ -24,6 +24,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   Godot `instance_status(instance)`, both queryable without polling
   notifications.
 
+- Add `EngineStats::pending_commands`, exposing the control-side command queue
+  depth without changing the C `KokoroStats` layout.
+- Add `kokoro-backend::render_offline_with_logic` and drive `tick_logic` per
+  block in the `offline-render` example. Add `stress-test --mode logic` for
+  dense object updates and concentrated scheduling benchmarks.
+
 ---
 
 ## [0.2.1] — 2026-12-25

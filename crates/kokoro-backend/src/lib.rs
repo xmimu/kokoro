@@ -19,7 +19,9 @@ mod offline;
 mod cpal_backend;
 
 pub use error::BackendError;
-pub use offline::{render_offline, render_offline_to_wav, write_wav_file};
+pub use offline::{
+    render_offline, render_offline_to_wav, render_offline_with_logic, write_wav_file,
+};
 
 #[cfg(feature = "cpal")]
 pub use cpal_backend::{CpalBackend, CpalStream};
@@ -174,5 +176,36 @@ mod tests {
         assert!(path2.exists());
         let _ = std::fs::remove_file(&path2);
         assert_eq!(control.sample_position(), 512 + 256);
+    }
+
+    #[test]
+    fn offline_logic_driver_ticks_the_control_side_once_per_block() {
+        let (control, mut renderer) =
+            create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+        let actor = control.create_audio_object().unwrap();
+        let pcm = control
+            .register_asset_buffer(
+                None,
+                AudioBuffer::from_planar(1, 4096, vec![0.5; 4096]),
+                48_000,
+            )
+            .unwrap();
+        let asset = control.asset(pcm).unwrap();
+        control
+            .register_event(
+                EventDefinition::new("tone", BusId::MASTER)
+                    .with_clip(ClipDefinition::new(asset))
+                    .with_fades(0., 0.),
+            )
+            .unwrap();
+        let instance = control
+            .post_event("tone", actor, Default::default())
+            .unwrap();
+        let first = control.tick_logic();
+        let buffer = render_offline_with_logic(&control, &mut renderer, 16);
+        assert_eq!(buffer.frames(), 16);
+        assert_eq!(instance.state(), InstanceState::Playing);
+        // One tick before the helper's render plus the explicit tick after it.
+        assert_eq!(control.tick_logic(), first + 2);
     }
 }

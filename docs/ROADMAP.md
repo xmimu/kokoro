@@ -7,7 +7,7 @@
 | 0.1 | 独立核心、Godot、CPAL、C、离线渲染 | 已发布（2026-12-23）；人工听感待确认 |
 | 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 已发布（2026-12-25，`0.2.0`）；10 分钟实时流式验收见 `TESTING.md` |
 | 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已发布（2026-12-25） |
-| 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 对象、实例、参数作用域、带版本低频策略 `tick_logic` 与跨宿主实例状态/拒绝原因查询已接入；密集更新性能记录待补 |
+| 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 对象、实例、参数作用域、带版本低频策略 `tick_logic`、跨宿主实例状态/拒绝原因查询、离线驱动与密集更新/集中预约基准已接入（见 `BENCHMARKS.md`）；验收项覆盖见 `TESTING.md` |
 | 0.4 | Voice 管理、虚拟化、流式预算 | 共享流管理器已接入；[虚拟化为提案](VOICE_MANAGEMENT.md) |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 用户音量、混音层、拓扑排序、电平与部分平滑已接入 |
 | 0.6 | 高级空间音频 | 距离参考点已独立；多监听和遮挡待做 |
@@ -41,6 +41,8 @@
 3. 引入可由宿主或离线驱动的低频策略更新，传递带版本的计划，过期计划不能复活已停止的实例。若游戏线程实测超预算，再增加专用线程。补齐跨宿主的可靠状态查询和拒绝原因。
 
 **验收**：同一事件的两个角色并发播放，Switch 不串扰，RTPC 清除后按层回落。覆盖对象销毁、同帧命令、通知丢失、策略暂停与恢复。记录密集对象更新和集中预约的 p99 及命令积压。
+
+2026-12-25 验收记录：上述场景由 `kokoro-engine/tests/middleware.rs`、`realtime.rs` 与 `kokoro-backend` 离线驱动测试覆盖（含 RTPC 分层回落、通知溢出下实例状态一致、暂停实例跨 `tick_logic` 保持状态并可恢复、离线 `tick_logic` 驱动）；密集对象更新与集中预约基准见 [BENCHMARKS.md](BENCHMARKS.md)「0.3 Audio Logic 基准」。
 
 ## 0.4：Voice 管理与虚拟化
 

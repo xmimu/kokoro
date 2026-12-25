@@ -8,6 +8,7 @@ use kokoro::prelude::*;
 
 const CHANNELS: u16 = 2;
 const EVENT_NAME: &str = "Bench.Tone";
+const SCHEDULED_EVENT_NAME: &str = "Bench.Scheduled";
 const DRAIN_BLOCKS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,7 @@ enum Mode {
     Churn,
     Long,
     Matrix,
+    Logic,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +30,8 @@ struct Options {
     minutes: f64,
     churn_per_block: usize,
     churn_lifetime_blocks: usize,
+    objects: usize,
+    schedule_burst: usize,
     warmup_seconds: f64,
     spatial: bool,
     effects: bool,
@@ -48,6 +52,8 @@ impl Default for Options {
             minutes: 10.0,
             churn_per_block: 8,
             churn_lifetime_blocks: 16,
+            objects: 64,
+            schedule_burst: 64,
             warmup_seconds: 0.25,
             spatial: false,
             effects: false,
@@ -66,6 +72,7 @@ impl Options {
             Mode::Churn => 60.0,
             Mode::Long => self.minutes * 60.0,
             Mode::Matrix => 2.0,
+            Mode::Logic => 5.0,
         })
     }
 
@@ -112,15 +119,17 @@ Usage:
   cargo run --release -p stress-test -- [options]
 
 Options:
-  --mode <steady|churn|long|matrix>  Workload mode (default: steady)
+  --mode <steady|churn|long|matrix|logic>  Workload mode (default: steady)
   --voices <n>                       Active voices / voice pool size (default: 256)
   --block-size <n>                   Internal block size in frames (default: 256)
   --sample-rate <hz>                 Sample rate (default: 48000)
-  --seconds <s>                      Audio seconds for steady/churn/matrix
-                                     (defaults: steady 5, churn 60, matrix 2)
+  --seconds <s>                      Audio seconds for steady/churn/matrix/logic
+                                     (defaults: steady 5, churn 60, matrix 2, logic 5)
   --minutes <m>                      Audio minutes for long mode (default: 10)
   --churn-per-block <n>              Play batch size per block in churn mode (default: 8)
   --churn-lifetime-blocks <n>        Blocks before a churn voice is stopped (default: 16)
+  --objects <n>                      Audio objects updated every block in logic mode (default: 64)
+  --schedule-burst <n>               Scheduled instances per reservation burst in logic mode (default: 64)
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
@@ -135,6 +144,7 @@ Examples:
   cargo run --release -p stress-test -- --mode matrix
   cargo run --release -p stress-test -- --mode churn --seconds 60
   cargo run --release -p stress-test -- --mode long --minutes 10
+  cargo run --release -p stress-test -- --mode logic --objects 64 --schedule-burst 64
   cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64 --sample-rate 192000
 "
     );
@@ -152,9 +162,10 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                     "churn" => Mode::Churn,
                     "long" => Mode::Long,
                     "matrix" => Mode::Matrix,
+                    "logic" => Mode::Logic,
                     other => {
                         return Err(format!(
-                            "unknown mode '{other}' (expected steady|churn|long|matrix)"
+                            "unknown mode '{other}' (expected steady|churn|long|matrix|logic)"
                         ));
                     }
                 };
@@ -206,6 +217,16 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                 options.churn_lifetime_blocks = parse_positive_usize(
                     &next_value(&mut iter, "--churn-lifetime-blocks")?,
                     "--churn-lifetime-blocks",
+                )?;
+            }
+            "--objects" => {
+                options.objects =
+                    parse_positive_usize(&next_value(&mut iter, "--objects")?, "--objects")?;
+            }
+            "--schedule-burst" => {
+                options.schedule_burst = parse_positive_usize(
+                    &next_value(&mut iter, "--schedule-burst")?,
+                    "--schedule-burst",
                 )?;
             }
             "--warmup-seconds" => {
@@ -276,6 +297,12 @@ fn run(options: &Options) -> Result<bool, String> {
             Ok(summary.checks.passed() || options.no_assert)
         }
         Mode::Matrix => run_matrix(options),
+        Mode::Logic => {
+            let seconds = options.resolved_seconds();
+            let mut summary = run_logic(options, seconds)?;
+            print_logic_summary(options, &mut summary);
+            Ok(summary.summary.checks.passed() || options.no_assert)
+        }
     }
 }
 
@@ -348,11 +375,21 @@ fn setup_engine(
 
     let max_commands = 1024usize
         .max(max_voices.saturating_mul(4))
-        .max(options.churn_per_block.saturating_mul(4) + 64);
-    let config = EngineConfig::new(audio)
+        .max(options.churn_per_block.saturating_mul(4) + 64)
+        .max(
+            options
+                .objects
+                .saturating_mul(4)
+                .saturating_add(options.schedule_burst.saturating_mul(2))
+                .saturating_add(64),
+        );
+    let mut config = EngineConfig::new(audio)
         .with_max_voices(max_voices)
         .with_max_buses(8)
         .with_max_commands(max_commands);
+    if options.mode == Mode::Logic {
+        config.max_emitters = config.max_emitters.max(options.objects);
+    }
     let (control, renderer) = create_engine(config).map_err(|err| err.to_string())?;
 
     let sfx = if options.extended_features {
@@ -1053,6 +1090,221 @@ fn run_churn(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     })
 }
 
+struct LogicSummary {
+    summary: RunSummary,
+    object_updates: TimingStats,
+    schedule_burst: TimingStats,
+    tick_logic: TimingStats,
+    peak_pending_commands: u64,
+    object_update_batches: u64,
+    scheduled_instances: u64,
+}
+
+fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
+    let burst = options.schedule_burst;
+    if burst.saturating_mul(4) > options.voices {
+        return Err(format!(
+            "logic mode requires schedule_burst * 4 ({}) <= --voices ({})",
+            burst.saturating_mul(4),
+            options.voices
+        ));
+    }
+
+    let (control, mut renderer) = setup_engine(options, options.voices)?;
+    let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let warmup_blocks = blocks_for_seconds(
+        options.warmup_seconds,
+        options.sample_rate,
+        options.block_size,
+    );
+
+    let mut objects = Vec::with_capacity(options.objects);
+    for index in 0..options.objects {
+        let object = control
+            .create_audio_object()
+            .map_err(|err| format!("create audio object {index}: {err}"))?;
+        objects.push(object);
+    }
+
+    let clip_frames = (options.block_size * 2).max(1);
+    let buffer = AudioBuffer::from_planar(
+        CHANNELS,
+        clip_frames,
+        vec![0.02_f32; clip_frames * CHANNELS as usize],
+    );
+    let scheduled_asset_id = control
+        .register_asset_buffer(Some("logic_one_shot".into()), buffer, options.sample_rate)
+        .map_err(|err| format!("register scheduled asset: {err}"))?;
+    let scheduled_asset = control
+        .asset(scheduled_asset_id)
+        .ok_or_else(|| "registered scheduled asset missing".to_string())?;
+    control
+        .register_event(
+            EventDefinition::new(SCHEDULED_EVENT_NAME, BusId::MASTER)
+                .with_clip(ClipDefinition::new(scheduled_asset))
+                .with_fades(0.0, 0.0)
+                .with_priority(128),
+        )
+        .map_err(|err| format!("register scheduled event: {err}"))?;
+
+    let mut command_errors = 0usize;
+    for block in 0..warmup_blocks {
+        let value = (block % 16) as f32 / 15.0;
+        if control
+            .set_object_rtpc(objects[0], "BenchDensity", value)
+            .is_err()
+        {
+            command_errors += 1;
+        }
+        control.tick_logic();
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        control.maintain();
+    }
+
+    let mut memory = MemoryTracker::new();
+    memory.start();
+    let mut timing = TimingStats::new(true, blocks);
+    timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
+    let mut object_updates = TimingStats::new(true, blocks);
+    let mut schedule_burst = TimingStats::new(true, blocks);
+    let mut tick_logic = TimingStats::new(true, blocks);
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+    let mut peak_pending_commands = 0u64;
+    let mut object_update_batches = 0u64;
+    let mut scheduled_instances = 0u64;
+
+    for block in 0..blocks {
+        let start = Instant::now();
+        for (index, object) in objects.iter().enumerate() {
+            let value = ((block + index) % 16) as f32 / 15.0;
+            if control
+                .set_object_rtpc(*object, "BenchDensity", value)
+                .is_err()
+            {
+                command_errors += 1;
+            }
+            let surface = if (block + index) % 2 == 0 {
+                "Metal"
+            } else {
+                "Wood"
+            };
+            if control
+                .set_object_switch(*object, "BenchSurface", surface)
+                .is_err()
+            {
+                command_errors += 1;
+            }
+            let bias = (((block + index) % 3) as i16 - 1) * 8;
+            if control.set_object_importance(*object, bias).is_err() {
+                command_errors += 1;
+            }
+        }
+        object_updates.record(start.elapsed().as_nanos() as u64);
+        object_update_batches += 1;
+
+        let start = Instant::now();
+        let at = control.sample_position() + (options.block_size as u64 * 2);
+        for index in 0..burst {
+            let object = objects[(block * burst + index) % objects.len()];
+            let parameters =
+                EventParameters::default().with_rtpc("BenchDensity", (index % 16) as f32 / 15.0);
+            match control.schedule_instance(
+                SCHEDULED_EVENT_NAME,
+                object,
+                parameters,
+                at,
+                LatePolicy::PlayImmediately,
+            ) {
+                Ok(_) => scheduled_instances += 1,
+                Err(_) => command_errors += 1,
+            }
+        }
+        schedule_burst.record(start.elapsed().as_nanos() as u64);
+        peak_pending_commands = peak_pending_commands.max(control.stats().pending_commands);
+
+        let start = Instant::now();
+        control.tick_logic();
+        tick_logic.record(start.elapsed().as_nanos() as u64);
+
+        let start = Instant::now();
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        timing.record(start.elapsed().as_nanos() as u64);
+        control.maintain();
+        if block > 0 && block % sample_interval == 0 {
+            memory.sample();
+        }
+    }
+
+    let stats_before_stop = control.stats();
+    drain_voices(&control, &mut renderer, &mut scratch)?;
+    let stats_after_stop = control.stats();
+    memory.finish();
+
+    let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
+    let mut checks = Checks::new();
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
+    checks.check(
+        command_errors == 0,
+        format!("logic command errors = {command_errors}"),
+    );
+    checks.check(
+        stats_before_stop.dropped_commands == 0,
+        format!(
+            "dropped_commands before stop = {}",
+            stats_before_stop.dropped_commands
+        ),
+    );
+    checks.check(
+        stats_after_stop.pending_commands == 0,
+        format!(
+            "pending_commands after drain = {}",
+            stats_after_stop.pending_commands
+        ),
+    );
+    checks.check(
+        scheduled_instances > 0 && stats_before_stop.total_plays > 0,
+        format!(
+            "scheduled_instances = {scheduled_instances}, total_plays = {}",
+            stats_before_stop.total_plays
+        ),
+    );
+    checks.check(
+        peak_pending_commands > 0,
+        "pending command backlog was never observed",
+    );
+    check_drain(
+        &mut checks,
+        &stats_before_stop,
+        &stats_after_stop,
+        warmup_blocks + blocks,
+        options.block_size,
+    );
+
+    Ok(LogicSummary {
+        summary: RunSummary {
+            timing,
+            stats_before_stop,
+            stats_after_stop,
+            memory,
+            audio_seconds: audio,
+            warmup_blocks,
+            blocks,
+            block_size: options.block_size,
+            sample_rate: options.sample_rate,
+            checks,
+        },
+        object_updates,
+        schedule_burst,
+        tick_logic,
+        peak_pending_commands,
+        object_update_batches,
+        scheduled_instances,
+    })
+}
+
 fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
     let seconds = minutes * 60.0;
     let (control, mut renderer) = setup_engine(options, options.voices)?;
@@ -1493,6 +1745,85 @@ fn print_long_summary(options: &Options, summary: &mut RunSummary) {
     print_common_checks(summary, options);
 }
 
+fn print_phase(label: &str, timing: &mut TimingStats, batches: u64) {
+    let (p50, p95, p99) = timing.percentiles_us().unwrap_or((0.0, 0.0, 0.0));
+    println!(
+        "  {label}: {batches} batches, {:.2} ms total, avg {:.1} us, p50 {:.1} us, p95 {:.1} us, p99 {:.1} us, max {:.1} us",
+        timing.render_seconds() * 1000.0,
+        timing.avg_us(),
+        p50,
+        p95,
+        p99,
+        timing.max_us()
+    );
+}
+
+fn print_logic_summary(options: &Options, logic: &mut LogicSummary) {
+    let summary = &mut logic.summary;
+    println!();
+    println!(
+        "=== logic ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, objects={}, schedule_burst={}\n  audio={:.3}s ({} blocks, warmup {} blocks), scheduled instances={}",
+        options.sample_rate,
+        options.block_size,
+        options.budget_us(),
+        options.voices,
+        options.objects,
+        options.schedule_burst,
+        summary.audio_seconds,
+        summary.blocks,
+        summary.warmup_blocks,
+        logic.scheduled_instances
+    );
+    print_timing(
+        "Timing",
+        &mut summary.timing,
+        summary.audio_seconds,
+        options.budget_us(),
+    );
+    print_phase(
+        "control object updates",
+        &mut logic.object_updates,
+        logic.object_update_batches,
+    );
+    print_phase(
+        "control schedule bursts",
+        &mut logic.schedule_burst,
+        logic.object_update_batches,
+    );
+    print_phase(
+        "tick_logic",
+        &mut logic.tick_logic,
+        logic.object_update_batches,
+    );
+    println!(
+        "  command backlog: peak pending={}, dropped={}, processed={}",
+        logic.peak_pending_commands,
+        summary.stats_before_stop.dropped_commands,
+        summary.stats_before_stop.commands_processed
+    );
+    println!("{}", summary.memory.report());
+    println!(
+        "Stats before stop: active={}, peak={}, plays={}, completed={}, stolen={}, rejected={}, dropped={}, clock={} frames",
+        summary.stats_before_stop.active_voices,
+        summary.stats_before_stop.peak_voices,
+        summary.stats_before_stop.total_plays,
+        summary.stats_before_stop.completed_voices,
+        summary.stats_before_stop.stolen_voices,
+        summary.stats_before_stop.rejected_plays,
+        summary.stats_before_stop.dropped_commands,
+        summary.stats_before_stop.sample_position
+    );
+    println!(
+        "Stats after drain: active={}, completed={}, stolen={}, plays={}, clock={} frames",
+        summary.stats_after_stop.active_voices,
+        summary.stats_after_stop.completed_voices,
+        summary.stats_after_stop.stolen_voices,
+        summary.stats_after_stop.total_plays,
+        summary.stats_after_stop.sample_position
+    );
+    print_common_checks(summary, options);
+}
+
 struct MatrixRow {
     rate: u32,
     block: usize,
@@ -1723,6 +2054,27 @@ mod tests {
         assert_eq!(parsed.seconds, Some(12.5));
         assert!(parsed.spatial);
         assert!(parsed.effects);
+    }
+
+    #[test]
+    fn logic_mode_options_and_seconds_default() {
+        let options = Options {
+            mode: Mode::Logic,
+            ..Options::default()
+        };
+        assert_eq!(options.resolved_seconds(), 5.0);
+        let parsed = parse_args_from(vec![
+            "--mode".into(),
+            "logic".into(),
+            "--objects".into(),
+            "32".into(),
+            "--schedule-burst".into(),
+            "16".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Logic);
+        assert_eq!(parsed.objects, 32);
+        assert_eq!(parsed.schedule_burst, 16);
     }
 
     #[test]
