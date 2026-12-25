@@ -36,8 +36,6 @@ kokoro-spatial = { path = "crates/kokoro-spatial" }
 kokoro-mixer = { path = "crates/kokoro-mixer" }
 kokoro-engine = { path = "crates/kokoro-engine" }
 kokoro-backend = { path = "crates/kokoro-backend", default-features = false }
-kokoro-ffi = { path = "crates/kokoro-ffi" }
-kokoro-godot = { path = "crates/kokoro-godot" }
 kokoro = { path = "crates/kokoro" }
 
 cpal = "0.18"
@@ -46,7 +44,6 @@ hound = "3.5"
 rtrb = "0.4"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "ogg", "vorbis", "flac", "pcm"] }
 thiserror = "2"
-tracing = "0.1"
 
 [profile.release]
 lto = "thin"

@@ -220,6 +220,23 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    fn acquire_permit(&self) -> Result<Arc<Permit>, EngineError> {
+        // Rust 1.94 lacks stable try_update, and 1.101 deprecates fetch_update.
+        let mut used = self.used.load(Ordering::Acquire);
+        while used < self.limit {
+            match self.used.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Arc::new(Permit(self.used.clone()))),
+                Err(current) => used = current,
+            }
+        }
+        Err(EngineError::CapacityExceeded("stream sessions"))
+    }
+
     fn take(&self) -> Option<Job> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -347,13 +364,7 @@ impl StreamManager {
     ) -> Result<(StreamHandle, StreamControl), EngineError> {
         let (loop_start, loop_end) = loop_region;
         let scheduler = &self.scheduler;
-        scheduler
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < scheduler.limit).then_some(n + 1)
-            })
-            .map_err(|_| EngineError::CapacityExceeded("stream sessions"))?;
-        let permit = Arc::new(Permit(scheduler.used.clone()));
+        let permit = scheduler.acquire_permit()?;
         let (producer, consumer) = RingBuffer::new(scheduler.capacity);
         let flags = Arc::new(Flags::default());
         let finished = Arc::new(AtomicBool::new(false));

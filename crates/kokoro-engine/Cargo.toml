@@ -17,7 +17,6 @@ kokoro-mixer.workspace = true
 kokoro-spatial.workspace = true
 rtrb.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 hound.workspace = true

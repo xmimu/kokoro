@@ -372,7 +372,6 @@ dependencies = [
  "kokoro-decoder",
  "kokoro-types",
  "thiserror 2.0.24",
- "tracing",
 ]
 
 [[package]]
@@ -384,7 +383,6 @@ dependencies = [
  "kokoro-engine",
  "kokoro-types",
  "thiserror 2.0.24",
- "tracing",
 ]
 
 [[package]]
@@ -417,7 +415,6 @@ dependencies = [
  "kokoro-types",
  "rtrb",
  "thiserror 2.0.24",
- "tracing",
 ]
 
 [[package]]
@@ -456,9 +453,6 @@ dependencies = [
 [[package]]
 name = "kokoro-spatial"
 version = "0.3.0"
-dependencies = [
- "kokoro-types",
-]
 
 [[package]]
 name = "kokoro-types"
@@ -1023,34 +1017,6 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
-
-[[package]]
-name = "tracing"
-version = "0.1.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
-dependencies = [
- "pin-project-lite",
- "tracing-attributes",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-attributes"
-version = "0.1.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "tracing-core"
-version = "0.1.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "unicode-ident"

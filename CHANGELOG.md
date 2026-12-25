@@ -30,6 +30,13 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   block in the `offline-render` example. Add `stress-test --mode logic` for
   dense object updates and concentrated scheduling benchmarks.
 
+### Build compatibility
+
+- Fix the Rust 1.101 Clippy failure in stream session accounting while keeping
+  Rust 1.94 support and the existing session limit.
+- Remove unused dependencies and inherit the workspace keywords and categories
+  in the `kokoro` crate.
+
 ---
 
 ## [0.2.1] — 2026-12-25

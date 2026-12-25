@@ -16,6 +16,5 @@ cpal = ["dep:cpal"]
 kokoro-types.workspace = true
 kokoro-engine.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 hound.workspace = true
 cpal = { workspace = true, optional = true }
