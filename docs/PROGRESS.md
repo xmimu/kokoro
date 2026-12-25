@@ -1,11 +1,11 @@
 # Kokoro 开发进度（Progress Snapshot）
 
 > **快照时间**：2026-12-25  
-> **当前版本**：`0.2.1`（`0.2.0` 功能基线 + 稳定性修订；`0.1.0` 基线保留）  
+> **当前版本**：`0.3.0`（Audio Object、Event Instance、参数作用域与 Audio Logic；`0.2.1` 稳定性修订；`0.1.0` 基线保留）  
 > **代码规模**：63 个 Rust 源文件（含测试与示例）  
 > **当前自动化测试**：`191 passed / 0 failed`（`cargo test --workspace --locked`）
 
-**2026-12-25 0.3 未发布改动**：
+**2026-12-25 0.3.0 发布快照**：
 
 - 低频策略：`EngineControl::tick_logic` 在回调外重建并发布带版本计划（实例 ID、代次、VoiceHandle、优先级、生效帧）；Renderer 每块从预分配三缓冲无锁读取最新完整计划，校验对象/路由版本、条目预算和实例存活，过期计划不复活已停止实例，版本不匹配或不完整时下一块重试。
 - 实例可观测性：控制侧有界实例注册表保留非终态记录，按 FIFO 淘汰终态；Rust `instance_state` / `instance_reject_reason`、C `kokoro_engine_instance_status` 与状态常量、Godot `instance_status` 均可不依赖通知队列查询，拒绝原因在终态可见前写入。

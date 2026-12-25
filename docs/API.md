@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.2.1 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
+本文档汇总 Kokoro 0.3.0 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
 
 ```bash
 cargo doc --workspace --no-deps --open
