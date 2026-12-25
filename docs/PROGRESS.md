@@ -29,7 +29,7 @@
 
 - 11 个 Cargo crate（10 个核心/适配 crate + 1 个门面 crate）
 - 3 个 Rust 示例程序（离线渲染、CPAL 独立播放、压力测试）
-- 1 个 Godot 4.5+ Demo 工程与 GDExtension 构建脚本（已在 Godot 4.7.2 实测）
+- Godot 4.5+ Demo 与 GDExtension 适配层（已拆分至独立仓库 `kokoro-godot`，曾在 Godot 4.7.2 实测）
 - 4 个测试音频 fixture（WAV / OGG / FLAC / 立体声 WAV）
 - 完整的文档体系（README + 7 篇 docs + CHANGELOG）
 - 48 个自动化测试（0.1 基线）；0.2 完成后增至 92 个，覆盖 DSP、解码、资源、Mixer、引擎线程模型、空间音频、FFI、Streaming/Async、调度与压力测试工具
@@ -43,7 +43,7 @@
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过，0 warning |
 | `cargo run -p offline-render -- /tmp/kokoro_offline.wav` | 成功：加载 44.1 kHz WAV → 重采样 48 kHz；渲染 240,000 帧（5.0 s）；输出 WAV 峰值 0.950（Limiter 生效）；`peak_voices=5`、`total_plays=15`、`dropped_commands=0` |
 | `cargo build -p kokoro-godot` | 成功：生成 `target/debug/libkokoro_godot.dylib`（6.4 MB，dev profile） |
-| `./examples/godot-demo/build.sh` | 成功：release 构建 51.5s，生成 4.0 MB `libkokoro_godot.dylib`；release 库下 Dummy/CoreAudio 冒烟测试仍 PASS |
+| `kokoro-godot/tools/build.sh`（拆分前为 `./examples/godot-demo/build.sh`） | 成功：release 生成 4.0 MB `libkokoro_godot.dylib`；release 库下 Dummy/CoreAudio 冒烟测试仍 PASS |
 | `cargo check -p standalone-player` | 通过 |
 | Godot 4.7.2 `--import`（加载 GDExtension） | 成功：`Initialize godot-rust (API v4.5, runtime v4.7.2)`，无类冲突/注册错误 |
 | Godot 4.7.2 `--headless -- --smoke-test`（Dummy 音频） | 成功：44100 Hz，`[SMOKE] RESULT: PASS`，音频时钟推进到 32768 帧，3 个事件播放、峰值 0.458 |
@@ -130,10 +130,10 @@
    - `--import` 成功初始化 `godot-rust (API v4.5, runtime v4.7.2)`。
    - 发现并修复 Godot 4.5+ 内置 `AudioListener3D` 类名冲突：Kokoro 节点改名为 `KokoroAudioListener3D` / `KokoroAudioEmitter3D`；管理器改为 `KokoroAudioManager`（Autoload 名仍为 `AudioManager`）。
 2. **Godot headless 冒烟测试**
-   - 命令：`godot --headless --path examples/godot-demo -- --smoke-test`
+   - 命令：`godot --headless --path kokoro-godot/demo -- --smoke-test`（拆分前路径为 `examples/godot-demo`）
    - 结果：`[SMOKE] RESULT: PASS`；音频时钟从 0 推进到 32768 帧；Music 循环 1 个 Voice 持续活跃；`SFX.Shoot` 与空间事件各播放一次并完成；`dropped_commands=0`。
 3. **Godot + CoreAudio 实机音频驱动**
-   - 命令：`godot --display-driver headless --audio-driver CoreAudio --path examples/godot-demo -- --smoke-test`
+   - 命令：`godot --display-driver headless --audio-driver CoreAudio --path kokoro-godot/demo -- --smoke-test`（拆分前路径为 `examples/godot-demo`）
    - Engine 自动匹配 `AudioServer` 混音率 192000 Hz；`[SMOKE] RESULT: PASS`；时钟 147456 帧（0.768s）；无 ObjectDB 泄漏警告。
 4. **CPAL 独立播放**
    - `cargo run -p standalone-player` 在 192000 Hz / 2ch 设备上成功播放 1.2s，两个 Voice 完成，峰值 0.714，无丢命令。
@@ -155,7 +155,7 @@
 ### 已完成 Godot 导出包验证（2026-12-23，Godot 4.7.2 + macOS 模板）
 
 - 解决导出关键问题：Godot 默认把 WAV 作为资源导入，PCK 中不包含原始文件，导致导出后 `FileAccess` 读不到音频。已将 Demo 的 `audio/*.wav.import` 改为 `importer="keep"`（Godot Import 面板选择 `Keep File (exported as is)`），PCK 即包含原始 `audio/*.wav`。
-- 导出配置：`examples/godot-demo/export_presets.cfg`（macOS 预设、`include_filter="*.wav"`、bundle id `com.kokoro.demo`）；`project.godot` 启用 `rendering/textures/vram_compression/import_etc2_astc=true`（Godot 4.7.2 universal/arm64 macOS 导出必需）。
+- 导出配置：`kokoro-godot/demo/export_presets.cfg`（拆分前为 `examples/godot-demo/`；macOS 预设、`include_filter="*.wav"`、bundle id `com.kokoro.demo`）；`project.godot` 启用 `rendering/textures/vram_compression/import_etc2_astc=true`（Godot 4.7.2 universal/arm64 macOS 导出必需）。
 - 本地安装了 Godot 4.7.2 导出模板（仅 macOS 模板：`~/Library/Application Support/Godot/export_templates/4.7.2.stable/macos.zip` + `version.txt`）。
 - 验证结果：`--export-pack` 生成 193 KB PCK 且包含原始 wav；`--export-release "macOS"` 生成约 166 MB `.app`，包含 `Contents/Resources/Kokoro Audio Demo.pck` 与 `Contents/Frameworks/libkokoro_godot.dylib`；导出应用在 `--headless`（44100 Hz）与 CoreAudio（48000 Hz）冒烟测试均为 `[SMOKE] RESULT: PASS`。
 - 说明：导出使用 ad-hoc 签名，Godot 自动写入 `Disable Library Validation` 授权；正式分发仍需开发者签名与公证。

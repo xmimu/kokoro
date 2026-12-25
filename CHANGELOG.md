@@ -7,6 +7,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Repository split
+
+- Move the Godot 4 GDExtension adapter, demo project, and Godot documentation
+  to the separate `kokoro-godot` repository.
+- Remove the `godot` workspace dependency and Godot build steps from the core
+  repository; the core remains host-independent and keeps the C ABI.
+- Update core documentation and links to reference the new repository.
+
+---
+
 ## [0.3.0] — 2026-12-25
 
 ### Audio Logic and instance observability

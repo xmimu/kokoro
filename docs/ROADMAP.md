@@ -13,7 +13,7 @@
 | 0.6 | 高级空间音频 | 距离参考点已独立；多监听和遮挡待做 |
 | 0.7 | 音乐与容器 | 固定网格可用；多轨、节拍映射待做 |
 | 0.8 | Authoring、Bank 编译与热更新 | 运行时版本发布已有；离线编译待做 |
-| 0.9 | Godot 编辑器、Profiler | 基础指标可查询；编辑器待做 |
+| 0.9 | Godot 编辑器（适配层在独立仓库）、Profiler | 基础指标可查询；编辑器待做 |
 | 1.0 | 稳定 API、平台验证、发布 | 待做 |
 
 ## 0.1–0.2：保留的兼容基线
@@ -32,7 +32,7 @@
 | 同路径内容变化未更新、坏 Clip 部分生效 | 显式新版本，批量发布素材和定义。失败保留原版本，存量声音不中断 |
 | 统计读取触发回收、通知溢出 | 按完整块发布统计，显式维护；保留 Rust 票据能查终态，设备错误可计数 |
 
-验收入口：[middleware.rs](../crates/kokoro-engine/tests/middleware.rs)、[realtime.rs](../crates/kokoro-engine/tests/realtime.rs)、[streaming.rs](../crates/kokoro-engine/tests/streaming.rs)、C 头文件程序与 Godot Demo。发布前按 [TESTING](TESTING.md) 重跑平台检查。
+验收入口：[middleware.rs](../crates/kokoro-engine/tests/middleware.rs)、[realtime.rs](../crates/kokoro-engine/tests/realtime.rs)、[streaming.rs](../crates/kokoro-engine/tests/streaming.rs)、C 头文件程序与独立仓库 `kokoro-godot` 的 Demo。发布前按 [TESTING](TESTING.md) 重跑平台检查。
 
 ## 0.3：游戏对象、实例与 Audio Logic
 

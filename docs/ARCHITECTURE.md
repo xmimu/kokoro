@@ -677,7 +677,7 @@ Godot AudioServer
 
 - `godot` crate 0.5.6，启用 `api-4-5`；`.gdextension` 的 `compatibility_minimum = 4.5`。
 - 输出库类型 `cdylib`，入口符号 `gdext_rust_init`。
-- Godot 适配层的构建脚本位于独立仓库 `kokoro-godot/demo/build.sh` 与 `build.ps1`，编译并复制动态库到 `demo/bin/`，首次构建时准备扩展清单。
+- Godot 适配层的构建脚本位于独立仓库 `kokoro-godot/tools/build.sh` 与 `build.ps1`，编译并输出动态库到 `addons/kokoro/bin/`，同步到 `demo/addons/kokoro/`，首次构建时准备扩展清单。
 
 ---
 
