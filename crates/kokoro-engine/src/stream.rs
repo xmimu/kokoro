@@ -6,7 +6,7 @@ use kokoro_decoder::StreamDecoder;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -15,6 +15,8 @@ use std::time::Instant;
 
 const CHUNK: usize = 1024;
 const PREFILL: usize = 2048;
+const PREFILL_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_POLL: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 thread_local! {
@@ -52,6 +54,7 @@ impl StreamHandle {
 
     pub fn preparing(&self) -> bool {
         !self.finished.load(Ordering::Acquire)
+            && !self.flags.stopped.load(Ordering::Acquire)
             && self.consumer.slots() < PREFILL.min(self.consumer.buffer().capacity())
     }
 }
@@ -121,12 +124,20 @@ struct Job {
     failed: Arc<AtomicBool>,
     flags: Arc<Flags>,
     startup: Option<mpsc::SyncSender<Result<(), String>>>,
+    progress: Arc<AtomicU64>,
     _permit: Arc<Permit>,
+}
+
+struct StepOutcome {
+    keep: bool,
+    decoded: usize,
+    ready: bool,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         self.finished.store(true, Ordering::Release);
+        self.signal(Err("stream session stopped".into()));
     }
 }
 
@@ -142,8 +153,9 @@ impl Job {
         self.pass_pos = position;
         self.pass_emitted = 0;
     }
-    /// Return true to put this session back in the scheduler.
-    fn step(&mut self, capacity: usize, allowance: usize) -> Result<bool, String> {
+    /// Return whether to put this session back in the scheduler, the number of
+    /// frames actually decoded (including skipped frames), and whether prefill is complete.
+    fn step(&mut self, capacity: usize, allowance: usize) -> Result<StepOutcome, String> {
         if self.decoder.is_none() {
             self.decoder = Some(
                 StreamDecoder::open(&self.source.source, self.source.target_sample_rate)
@@ -152,7 +164,11 @@ impl Job {
         }
         let free = self.producer.slots();
         if free == 0 {
-            return Ok(true);
+            return Ok(StepOutcome {
+                keep: true,
+                decoded: 0,
+                ready: false,
+            });
         }
         let mut want = free.min(CHUNK).min(allowance);
         if self.looping
@@ -162,7 +178,11 @@ impl Job {
             if remaining == 0 {
                 let start = self.loop_start;
                 self.restart_pass(start);
-                return Ok(true);
+                return Ok(StepOutcome {
+                    keep: true,
+                    decoded: 0,
+                    ready: false,
+                });
             }
             want = want.min(remaining.min(usize::MAX as u64) as usize);
         }
@@ -179,21 +199,41 @@ impl Job {
                         self.loop_start = 0;
                         self.loop_end = None;
                         self.restart_pass(0);
-                        return Ok(true);
+                        return Ok(StepOutcome {
+                            keep: true,
+                            decoded: 0,
+                            ready: false,
+                        });
                     }
-                    return Ok(false);
+                    return Ok(StepOutcome {
+                        keep: false,
+                        decoded: 0,
+                        ready: false,
+                    });
                 }
                 let start = self.loop_start;
                 self.restart_pass(start);
-                return Ok(true);
+                return Ok(StepOutcome {
+                    keep: true,
+                    decoded: 0,
+                    ready: false,
+                });
             }
-            return Ok(false);
+            return Ok(StepOutcome {
+                keep: false,
+                decoded: 0,
+                ready: false,
+            });
         };
-        let skip = self.skip.min(chunk.frames as u64) as usize;
+        let decoded = chunk.frames;
+        if decoded > 0 {
+            self.progress.fetch_add(decoded as u64, Ordering::Release);
+        }
+        let skip = self.skip.min(decoded as u64) as usize;
         self.skip -= skip as u64;
         let left = chunk.channel(0);
         let right = chunk.channel(usize::from(chunk.channels > 1));
-        for i in skip..chunk.frames {
+        for i in skip..decoded {
             self.producer
                 .push(StreamFrame {
                     left: left[i],
@@ -201,13 +241,14 @@ impl Job {
                 })
                 .expect("single producer reserved the chunk");
         }
-        let emitted = (chunk.frames - skip) as u64;
+        let emitted = (decoded - skip) as u64;
         self.pass_pos += emitted;
         self.pass_emitted += emitted;
-        if capacity - self.producer.slots() >= PREFILL {
-            self.signal(Ok(()));
-        }
-        Ok(true)
+        Ok(StepOutcome {
+            keep: true,
+            decoded,
+            ready: capacity - self.producer.slots() >= PREFILL,
+        })
     }
 }
 
@@ -228,6 +269,12 @@ struct BandwidthBudget {
 }
 
 impl Scheduler {
+    // Keep enough credit across worker wakeups even when many sessions share
+    // the 2 ms scheduler timer. Individual dispatches remain capped at CHUNK.
+    fn burst_frames(&self) -> f64 {
+        (self.bandwidth_frames_per_second as f64 * 0.020).max(CHUNK as f64)
+    }
+
     fn acquire_permit(&self) -> Result<Arc<Permit>, EngineError> {
         // Rust 1.94 lacks stable try_update, and 1.101 deprecates fetch_update.
         let mut used = self.used.load(Ordering::Acquire);
@@ -283,7 +330,7 @@ impl Scheduler {
                 let now = Instant::now();
                 let elapsed = now.duration_since(budget.updated).as_secs_f64();
                 budget.tokens = (budget.tokens + elapsed * self.bandwidth_frames_per_second as f64)
-                    .min(CHUNK as f64);
+                    .min(self.burst_frames());
                 budget.updated = now;
                 let allowance = (budget.tokens.floor() as usize)
                     .min(jobs[index].producer.slots())
@@ -303,34 +350,98 @@ impl Scheduler {
             };
         }
     }
+    /// Refund the part of a reserved allowance that was not actually decoded.
+    fn settle(&self, reserved: usize, decoded: usize) {
+        let refund = reserved.saturating_sub(decoded);
+        let extra = decoded.saturating_sub(reserved);
+        if refund == 0 && extra == 0 {
+            return;
+        }
+        let mut budget = self.bandwidth.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let elapsed = now.duration_since(budget.updated).as_secs_f64();
+        budget.tokens =
+            (budget.tokens + elapsed * self.bandwidth_frames_per_second as f64 + refund as f64
+                - extra as f64)
+                .clamp(0.0, self.burst_frames());
+        budget.updated = now;
+        drop(budget);
+        self.wake.notify_one();
+    }
     fn run(&self) {
         while let Some((mut job, allowance)) = self.take() {
             if job.flags.stopped.load(Ordering::Acquire) {
+                self.settle(allowance, 0);
                 continue;
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 job.step(self.capacity, allowance)
-            }))
-            .unwrap_or_else(|_| Err("stream decoder panicked".into()));
-            match result {
-                Ok(true) => {
-                    let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    jobs.push(job);
-                    self.wake.notify_one();
-                }
-                Ok(false) => {
-                    job.finished.store(true, Ordering::Release);
-                    let any = job.producer.slots() < self.capacity;
-                    job.signal(if any {
-                        Ok(())
-                    } else {
-                        Err("no samples at stream start".into())
-                    });
-                }
-                Err(err) => {
+            }));
+            let outcome = match result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(err)) => {
+                    self.settle(allowance, 0);
                     job.failed.store(true, Ordering::Release);
                     job.finished.store(true, Ordering::Release);
                     job.signal(Err(err));
+                    continue;
+                }
+                Err(_) => {
+                    self.settle(allowance, 0);
+                    job.failed.store(true, Ordering::Release);
+                    job.finished.store(true, Ordering::Release);
+                    job.signal(Err("stream decoder panicked".into()));
+                    continue;
+                }
+            };
+            self.settle(allowance, outcome.decoded);
+            if outcome.ready {
+                job.signal(Ok(()));
+            }
+            if outcome.keep {
+                let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.push(job);
+                self.wake.notify_one();
+            } else {
+                job.finished.store(true, Ordering::Release);
+                let any = job.producer.slots() < self.capacity;
+                job.signal(if any {
+                    Ok(())
+                } else {
+                    Err("no samples at stream start".into())
+                });
+            }
+        }
+    }
+}
+
+fn wait_for_startup(
+    rx: &mpsc::Receiver<Result<(), String>>,
+    progress: &AtomicU64,
+    stall_timeout: Duration,
+) -> Result<(), EngineError> {
+    let mut seen = progress.load(Ordering::Acquire);
+    let mut last_progress = Instant::now();
+    loop {
+        let poll = stall_timeout
+            .min(STARTUP_POLL)
+            .max(Duration::from_millis(1));
+        match rx.recv_timeout(poll) {
+            Ok(result) => return result.map_err(EngineError::Stream),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(EngineError::Stream(
+                    "stream worker stopped before prefill".into(),
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let current = progress.load(Ordering::Acquire);
+                if current != seen {
+                    seen = current;
+                    last_progress = Instant::now();
+                } else if last_progress.elapsed() >= stall_timeout {
+                    return Err(EngineError::Stream(
+                        "stream prefill timed out without progress".into(),
+                    ));
                 }
             }
         }
@@ -407,6 +518,7 @@ impl StreamManager {
             _permit: permit.clone(),
         };
         let (tx, rx) = mpsc::sync_channel(1);
+        let progress = Arc::new(AtomicU64::new(0));
         scheduler
             .jobs
             .lock()
@@ -425,13 +537,12 @@ impl StreamManager {
                 failed: failed.clone(),
                 flags: flags.clone(),
                 startup: wait.then_some(tx),
+                progress: progress.clone(),
                 _permit: permit,
             });
         scheduler.wake.notify_one();
         if wait {
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|err| EngineError::Stream(err.to_string()))?
-                .map_err(EngineError::Stream)?;
+            wait_for_startup(&rx, &progress, PREFILL_STALL_TIMEOUT)?;
         }
         Ok((
             StreamHandle {
@@ -508,5 +619,181 @@ mod tests {
                 Err(EngineError::InvalidValue(_))
             ));
         }
+    }
+
+    fn test_wav(frames: usize) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for _ in 0..frames {
+                writer
+                    .write_sample((0.5_f32 * i16::MAX as f32) as i16)
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn streaming_source(frames: usize) -> Arc<StreamingSource> {
+        Arc::new(StreamingSource {
+            source: kokoro_decoder::StreamSource::Bytes {
+                data: test_wav(frames).into(),
+                extension: Some("wav".into()),
+            },
+            target_sample_rate: 48_000,
+        })
+    }
+
+    fn test_job(
+        source: Arc<StreamingSource>,
+        looping: bool,
+        loop_region: (u64, Option<u64>),
+        start_frame: u64,
+        capacity: usize,
+    ) -> (Job, Consumer<StreamFrame>) {
+        let (producer, consumer) = RingBuffer::new(capacity);
+        let job = Job {
+            producer,
+            source,
+            decoder: None,
+            looping,
+            loop_start: if looping { loop_region.0 } else { 0 },
+            loop_end: if looping { loop_region.1 } else { None },
+            skip: start_frame,
+            pass_pos: start_frame,
+            pass_emitted: 0,
+            finished: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            flags: Arc::new(Flags::default()),
+            startup: None,
+            progress: Arc::new(AtomicU64::new(0)),
+            _permit: Arc::new(Permit(Arc::new(AtomicUsize::new(1)))),
+        };
+        (job, consumer)
+    }
+
+    fn test_scheduler(tokens: f64, bandwidth_frames_per_second: u64) -> Scheduler {
+        Scheduler {
+            jobs: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            capacity: 4096,
+            limit: 1,
+            used: Arc::new(AtomicUsize::new(0)),
+            bandwidth_frames_per_second,
+            bandwidth: Mutex::new(BandwidthBudget {
+                tokens,
+                updated: Instant::now(),
+            }),
+        }
+    }
+
+    #[test]
+    fn step_bills_decoded_frames_including_skip_and_loop_restart() {
+        let (mut job, consumer) = test_job(streaming_source(500), true, (20, Some(100)), 20, 4096);
+        let first = job.step(4096, 1024).unwrap();
+        assert!(first.keep);
+        assert_eq!(first.decoded, 80);
+        assert_eq!(consumer.slots(), 60);
+        assert_eq!(job.progress.load(Ordering::Acquire), 80);
+
+        let scheduler = test_scheduler(0.0, 0);
+        scheduler.settle(1024, first.decoded);
+        assert_eq!(scheduler.bandwidth.lock().unwrap().tokens, 944.0);
+
+        let second = job.step(4096, 1024).unwrap();
+        assert!(second.keep);
+        assert_eq!(second.decoded, 20);
+        assert_eq!(consumer.slots(), 80);
+
+        let wrap = job.step(4096, 1024).unwrap();
+        assert!(wrap.keep);
+        assert_eq!(wrap.decoded, 0);
+        assert_eq!(consumer.slots(), 80);
+        assert_eq!(job.progress.load(Ordering::Acquire), 100);
+    }
+
+    #[test]
+    fn short_read_refunds_unrequested_allowance() {
+        let (mut job, consumer) = test_job(streaming_source(50), false, (0, None), 0, 4096);
+        let first = job.step(4096, 1024).unwrap();
+        assert!(first.keep);
+        assert_eq!(first.decoded, 50);
+        assert_eq!(consumer.slots(), 50);
+        let scheduler = test_scheduler(0.0, 0);
+        scheduler.settle(1024, first.decoded);
+        assert_eq!(scheduler.bandwidth.lock().unwrap().tokens, 974.0);
+
+        let eof = job.step(4096, 1024).unwrap();
+        assert!(!eof.keep);
+        assert_eq!(eof.decoded, 0);
+    }
+
+    #[test]
+    fn settle_refunds_unused_allowance() {
+        let scheduler = test_scheduler(0.0, 0);
+        scheduler.settle(1024, 0);
+        assert_eq!(scheduler.bandwidth.lock().unwrap().tokens, 1024.0);
+        scheduler.bandwidth.lock().unwrap().tokens = 0.0;
+        scheduler.settle(1024, 1024);
+        assert_eq!(scheduler.bandwidth.lock().unwrap().tokens, 0.0);
+    }
+
+    #[test]
+    fn looping_prefill_recovers_unused_tokens_under_low_bandwidth() {
+        let manager = StreamManager::new(48_000, 2, 4_000).unwrap();
+        let started = Instant::now();
+        let (handle, _control) = manager
+            .open(1, streaming_source(64), true, (0, Some(64)), 0, true)
+            .unwrap();
+        assert!(handle.consumer.slots() >= PREFILL);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "prefill took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn startup_wait_extends_while_progress_continues() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let progress = Arc::new(AtomicU64::new(0));
+        let feeder = progress.clone();
+        let sender = thread::spawn(move || {
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(15));
+                feeder.fetch_add(1, Ordering::Release);
+            }
+            thread::sleep(Duration::from_millis(10));
+            tx.send(Ok(())).unwrap();
+        });
+        let started = Instant::now();
+        wait_for_startup(&rx, &progress, Duration::from_millis(40)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn startup_wait_times_out_without_progress_and_reports_disconnect() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let progress = AtomicU64::new(0);
+        let started = Instant::now();
+        let err = wait_for_startup(&rx, &progress, Duration::from_millis(30)).unwrap_err();
+        assert!(matches!(err, EngineError::Stream(_)));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(tx);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        let err = wait_for_startup(&rx, &progress, Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(err, EngineError::Stream(ref msg) if msg.contains("stopped")));
     }
 }

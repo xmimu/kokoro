@@ -625,6 +625,145 @@ mod managed {
     }
 
     #[test]
+    fn restart_policy_preserves_explicit_seek_for_active_and_virtual_voices() {
+        use kokoro_engine::RealizePolicy;
+
+        fn setup_restart() -> (EngineControl, EngineRenderer) {
+            let (c, r) = create_engine_with_voice_management(
+                EngineConfig::new(audio_config()).with_max_voices(1),
+                VoiceManagementConfig::new(3),
+            )
+            .unwrap();
+            c.configure_streams_with_bandwidth(1, 4_800_000).unwrap();
+            let id = c
+                .load_asset_bytes_streaming(
+                    "restart",
+                    &wav_constant_segments(&[(512, 0.25), (2048, 0.75), (4096, 0.5)]),
+                    Some("wav"),
+                )
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("restart", BusId::MASTER)
+                    .with_clip(
+                        ClipDefinition::new(c.asset(id).unwrap()).with_loop_region(512, Some(6144)),
+                    )
+                    .with_loop_mode(LoopMode::Loop)
+                    .with_on_realize(RealizePolicy::Restart)
+                    .with_priority(10),
+            )
+            .unwrap();
+            (c, r)
+        }
+
+        let (c, mut r) = setup_restart();
+        let h = c.play_event("restart").unwrap();
+        render(&mut r);
+        assert!((render(&mut r) - 0.25).abs() < 0.001);
+        c.seek_voice(h, 0.08).unwrap();
+        assert_eq!(render(&mut r), 0.);
+        ready(&c);
+        let active = render(&mut r);
+        assert!(
+            (active - 0.5).abs() < 0.001,
+            "active Restart seek lost target: {active}"
+        );
+        c.stop_immediately(h).unwrap();
+        render(&mut r);
+        closed(&c);
+
+        let (c, mut r) = setup_restart();
+        let h = c
+            .play_event_with("restart", PlayOptions::new().with_volume(0.))
+            .unwrap();
+        assert_eq!(render(&mut r), 0.);
+        assert_eq!(c.stream_usage(), (0, 0));
+        c.seek_voice(h, 0.08).unwrap();
+        render(&mut r);
+        closed(&c);
+        c.set_voice_volume(h, 1.).unwrap();
+        render(&mut r);
+        ready(&c);
+        let virtual_first = render(&mut r);
+        assert!(
+            (virtual_first - 0.5).abs() < 0.001,
+            "virtual Restart seek lost target: {virtual_first}"
+        );
+        let virtual_next = render(&mut r);
+        assert!(
+            (virtual_next - 0.5).abs() < 0.001,
+            "virtual Restart seek cursor drifted: {virtual_next}"
+        );
+        c.stop_immediately(h).unwrap();
+        render(&mut r);
+        closed(&c);
+    }
+
+    #[test]
+    fn scheduled_stream_seek_prefills_and_starts_at_target() {
+        let (c, mut r) = setup();
+        let h = c.schedule_event("music", 512).unwrap();
+        render(&mut r);
+        c.seek_voice(h, 0.08).unwrap();
+        render(&mut r);
+        ready(&c);
+        let sample = render(&mut r);
+        assert!(
+            (sample - 0.5).abs() < 0.001,
+            "scheduled stream seek did not start at target: {sample}"
+        );
+        assert_eq!(c.stats().scheduled_voices, 0);
+        c.stop_immediately(h).unwrap();
+        render(&mut r);
+        closed(&c);
+    }
+
+    #[test]
+    fn awaiting_prefill_instance_seek_prefills_and_starts_at_target() {
+        use kokoro_engine::{EventParameters, RealizePolicy};
+
+        let (c, mut r) = create_engine_with_voice_management(
+            EngineConfig::new(audio_config()).with_max_voices(1),
+            VoiceManagementConfig::new(3),
+        )
+        .unwrap();
+        c.configure_streams_with_bandwidth(1, 12_000).unwrap();
+        let id = c
+            .load_asset_bytes_streaming(
+                "instance",
+                &wav_constant_segments(&[(512, 0.25), (2048, 0.75), (4096, 0.5)]),
+                Some("wav"),
+            )
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("instance", BusId::MASTER)
+                .with_clip(
+                    ClipDefinition::new(c.asset(id).unwrap()).with_loop_region(512, Some(6144)),
+                )
+                .with_loop_mode(LoopMode::Loop)
+                .with_on_realize(RealizePolicy::Restart),
+        )
+        .unwrap();
+        let object = c.create_audio_object().unwrap();
+        let ticket = c
+            .post_event("instance", object, EventParameters::default())
+            .unwrap();
+        assert_eq!(render(&mut r), 0.);
+        assert_eq!(c.stats().scheduled_voices, 1);
+        c.seek_voice(ticket.voice, 0.08).unwrap();
+        render(&mut r);
+        ready(&c);
+        let sample = render(&mut r);
+        assert!(
+            (sample - 0.5).abs() < 0.001,
+            "preparing instance seek did not start at target: {sample}"
+        );
+        assert_eq!(c.stats().scheduled_voices, 0);
+        c.stop_immediately(ticket.voice).unwrap();
+        render(&mut r);
+        closed(&c);
+    }
+
+    #[test]
     fn queued_ready_loses_to_stop_seek_and_new_blocker() {
         for action in ["stop", "seek", "blocker", "pause"] {
             let (c, mut r) = setup();

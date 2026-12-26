@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
@@ -158,6 +158,7 @@ pub struct Mixer {
     marked: Vec<bool>,
     route_audible: RefCell<Vec<bool>>,
     route_gains: RefCell<Vec<f32>>,
+    route_cache_valid: Cell<bool>,
 }
 
 /// Levels at the bus output after effects, user gain and mute.
@@ -195,7 +196,8 @@ impl Mixer {
             order,
             marked: vec![false; max_buses],
             route_audible: RefCell::new(vec![false; max_buses]),
-            route_gains: RefCell::new(vec![f32::NAN; max_buses]),
+            route_gains: RefCell::new(vec![0.0; max_buses]),
+            route_cache_valid: Cell::new(false),
         }
     }
 
@@ -217,6 +219,10 @@ impl Mixer {
     /// Number of allocated bus slots.
     pub fn capacity(&self) -> usize {
         self.buses.len()
+    }
+
+    fn invalidate_route_cache(&self) {
+        self.route_cache_valid.set(false);
     }
 
     fn find_index(&self, bus: BusId) -> Option<usize> {
@@ -283,18 +289,21 @@ impl Mixer {
         }
         slot.scratch.clear();
         self.order.push(index);
+        self.invalidate_route_cache();
         Ok(())
     }
 
     /// Independent player preference, intentionally outside snapshots.
     pub fn set_user_gain(&mut self, bus: BusId, gain: f32) -> Result<(), MixerError> {
         self.slot_mut(bus)?.user_gain.set_target(gain);
+        self.invalidate_route_cache();
         Ok(())
     }
 
     /// Aggregate gain from concurrently active mix states.
     pub fn set_mix_gain(&mut self, bus: BusId, gain: f32, fade_ms: f32) -> Result<(), MixerError> {
         self.slot_mut(bus)?.mix_gain.ramp_to(gain, fade_ms);
+        self.invalidate_route_cache();
         Ok(())
     }
 
@@ -304,8 +313,10 @@ impl Mixer {
 
     /// Sets the target volume of a bus (smoothed over 5 ms).
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError> {
-        let slot = self.slot_mut(bus)?;
-        slot.volume.set_target(volume.clamp(0.0, 16.0));
+        self.slot_mut(bus)?
+            .volume
+            .set_target(volume.clamp(0.0, 16.0));
+        self.invalidate_route_cache();
         Ok(())
     }
 
@@ -318,6 +329,7 @@ impl Mixer {
     /// Mutes or unmutes a bus.
     pub fn set_bus_mute(&mut self, bus: BusId, muted: bool) -> Result<(), MixerError> {
         self.slot_mut(bus)?.muted = muted;
+        self.invalidate_route_cache();
         Ok(())
     }
 
@@ -329,6 +341,7 @@ impl Mixer {
     /// Solos or unsolos a bus.
     pub fn set_bus_solo(&mut self, bus: BusId, solo: bool) -> Result<(), MixerError> {
         self.slot_mut(bus)?.solo = solo;
+        self.invalidate_route_cache();
         Ok(())
     }
 
@@ -362,6 +375,7 @@ impl Mixer {
             .find(|s| s.active && s.target == target)
         {
             send.gain.set_target(gain);
+            self.invalidate_route_cache();
             return Ok(());
         }
         let free = slot
@@ -409,6 +423,7 @@ impl Mixer {
         send.active = true;
         send.target = target;
         send.gain.set_immediate(gain);
+        self.invalidate_route_cache();
         Ok(())
     }
 
@@ -433,24 +448,34 @@ impl Mixer {
     /// Removes a send route, making its fixed slot available for reuse.
     pub fn remove_bus_send(&mut self, bus: BusId, target: BusId) {
         if let Some(index) = self.find_index(bus) {
+            let mut removed = false;
             for send in &mut self.buses[index].sends {
                 if send.active && send.target == target {
                     send.active = false;
                     send.gain.set_immediate(0.0);
+                    removed = true;
                 }
+            }
+            if removed {
+                self.invalidate_route_cache();
             }
         }
     }
 
     /// Releases sends absent from an atomically applied routing snapshot.
     pub fn retain_sends(&mut self, keep: impl Fn(BusId, BusId) -> bool) {
+        let mut removed = false;
         for bus in &mut self.buses {
             for send in &mut bus.sends {
                 if send.active && !keep(bus.id, send.target) {
                     send.active = false;
                     send.gain.set_immediate(0.0);
+                    removed = true;
                 }
             }
+        }
+        if removed {
+            self.invalidate_route_cache();
         }
     }
 
@@ -465,7 +490,11 @@ impl Mixer {
         let Some(index) = self.find_index(bus) else {
             return Err(effect);
         };
-        self.buses[index].effects.push(effect)
+        let result = self.buses[index].effects.push(effect);
+        if result.is_ok() {
+            self.invalidate_route_cache();
+        }
+        result
     }
 
     /// Returns the number of effects on a bus.
@@ -483,12 +512,16 @@ impl Mixer {
         param: &str,
         value: f32,
     ) -> bool {
-        match self.find_index(bus) {
+        let changed = match self.find_index(bus) {
             Some(index) => self.buses[index]
                 .effects
                 .set_effect_param(effect_name, param, value),
             None => false,
+        };
+        if changed {
+            self.invalidate_route_cache();
         }
+        changed
     }
 
     /// Updates one effect instance identified by insertion index.
@@ -499,12 +532,16 @@ impl Mixer {
         param: &str,
         value: f32,
     ) -> bool {
-        match self.find_index(bus) {
+        let changed = match self.find_index(bus) {
             Some(bus_index) => self.buses[bus_index]
                 .effects
                 .set_param_at(index, param, value),
             None => false,
+        };
+        if changed {
+            self.invalidate_route_cache();
         }
+        changed
     }
 
     /// Estimated linear gain from this bus through parents/sends to output.
@@ -513,10 +550,16 @@ impl Mixer {
         let Some(root) = self.find_index(bus) else {
             return 0.0;
         };
+        if !self.route_cache_valid.get() {
+            self.rebuild_route_cache();
+        }
+        self.route_gains.borrow()[root]
+    }
+
+    fn rebuild_route_cache(&self) {
         let any_solo = self.buses.iter().any(|slot| slot.active && slot.solo);
         {
             let mut audible = self.route_audible.borrow_mut();
-            audible.fill(false);
             for (index, slot) in self.buses.iter().enumerate() {
                 audible[index] = slot.active && if any_solo { slot.solo } else { true };
             }
@@ -548,13 +591,17 @@ impl Mixer {
                 }
             }
         }
+
+        let audible = self.route_audible.borrow();
         let mut gains = self.route_gains.borrow_mut();
-        gains.fill(f32::NAN);
-        fn gain_of(mixer: &Mixer, index: usize, gains: &mut [f32], audible: &[bool]) -> f32 {
-            if !gains[index].is_nan() {
-                return gains[index];
+        gains.fill(0.0);
+        // `order` is topological: parent and send targets precede the buses
+        // that route into them, so every dependency is already cached.
+        for &index in &self.order {
+            let slot = &self.buses[index];
+            if !slot.active {
+                continue;
             }
-            let slot = &mixer.buses[index];
             let effective = audible[index] && !slot.muted;
             let self_gain = if effective {
                 let volume = slot.volume.current().max(slot.volume.target());
@@ -569,30 +616,27 @@ impl Mixer {
             } else {
                 let mut downstream = 0.0_f32;
                 if let Some(parent_id) = slot.parent
-                    && let Some(parent_index) = mixer.find_index(parent_id)
+                    && let Some(parent_index) = self.find_index(parent_id)
                 {
-                    downstream += gain_of(mixer, parent_index, gains, audible);
+                    downstream += gains[parent_index];
                 }
                 for send in &slot.sends {
                     if send.active
-                        && let Some(target_index) = mixer.find_index(send.target)
+                        && let Some(target_index) = self.find_index(send.target)
                     {
                         let send_gain = send.gain.current().max(send.gain.target());
-                        downstream += send_gain * gain_of(mixer, target_index, gains, audible);
+                        downstream += send_gain * gains[target_index];
                     }
                 }
                 self_gain * downstream
             };
-            let result = if result.is_finite() {
+            gains[index] = if result.is_finite() {
                 result.max(0.0)
             } else {
                 0.0
             };
-            gains[index] = result;
-            result
         }
-        let audible = self.route_audible.borrow();
-        gain_of(self, root, &mut gains, &audible)
+        self.route_cache_valid.set(true);
     }
 
     fn slot_mut(&mut self, bus: BusId) -> Result<&mut BusSlot, MixerError> {
@@ -756,6 +800,8 @@ impl Mixer {
                 }
             }
         }
+        // Smoothing advanced every ramp; route estimates depend on current values.
+        self.invalidate_route_cache();
     }
 }
 
@@ -896,5 +942,113 @@ mod tests {
                 target: BusId(1)
             })
         );
+    }
+
+    #[test]
+    fn estimated_route_gain_caches_and_invalidates_on_changes_and_process() {
+        let audio = config();
+        let mut mixer = Mixer::new(MixerConfig::new(audio));
+        mixer.add_bus(BusId(1), Arc::from("A"), None).unwrap();
+
+        assert!((mixer.estimated_route_gain(BusId(1)) - 1.0).abs() < 1e-6);
+        assert!(mixer.route_cache_valid.get());
+        assert!((mixer.estimated_route_gain(BusId(1)) - 1.0).abs() < 1e-6);
+        assert!(mixer.route_cache_valid.get());
+
+        mixer.set_bus_volume(BusId(1), 2.0).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        assert!((mixer.estimated_route_gain(BusId(1)) - 2.0).abs() < 1e-6);
+
+        // The estimate uses max(current, target): current is still 1 here.
+        mixer.set_bus_volume(BusId(1), 0.25).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        assert!((mixer.estimated_route_gain(BusId(1)) - 1.0).abs() < 1e-6);
+        assert!(mixer.route_cache_valid.get());
+        let mut out = AudioBuffer::new(2, 256);
+        mixer.begin_block(256);
+        mixer.process(256, &mut out);
+        assert!(!mixer.route_cache_valid.get());
+        assert!((mixer.estimated_route_gain(BusId(1)) - 0.25).abs() < 1e-6);
+
+        mixer.set_user_gain(BusId(1), 0.5).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        assert!((mixer.estimated_route_gain(BusId(1)) - 0.25).abs() < 1e-6);
+        mixer.begin_block(256);
+        mixer.process(256, &mut out);
+        assert!(!mixer.route_cache_valid.get());
+        assert!((mixer.estimated_route_gain(BusId(1)) - 0.125).abs() < 1e-6);
+
+        mixer.set_mix_gain(BusId(1), 0.5, 5.0).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+
+        mixer.set_bus_mute(BusId(1), true).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        assert_eq!(mixer.estimated_route_gain(BusId(1)), 0.0);
+        mixer.set_bus_mute(BusId(1), false).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+
+        mixer.set_bus_solo(BusId(1), true).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+
+        mixer.add_bus(BusId(2), Arc::from("B"), None).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        mixer.set_bus_solo(BusId(1), false).unwrap();
+        mixer.set_bus_send(BusId(1), BusId(2), 0.5).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+
+        mixer.set_bus_send(BusId(1), BusId(2), 0.25).unwrap();
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+
+        mixer.remove_bus_send(BusId(1), BusId(2));
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+
+        mixer.set_bus_send(BusId(1), BusId(2), 0.5).unwrap();
+        let _ = mixer.estimated_route_gain(BusId(1));
+        mixer.retain_sends(|_, _| false);
+        assert!(!mixer.route_cache_valid.get());
+        let _ = mixer.estimated_route_gain(BusId(1));
+    }
+
+    #[test]
+    fn estimated_route_gain_uses_topological_order_and_sends() {
+        let audio = config();
+        let mut mixer = Mixer::new(MixerConfig::new(audio));
+        for id in 1..=3 {
+            mixer
+                .add_bus(BusId(id), Arc::from(format!("Bus{id}")), None)
+                .unwrap();
+        }
+        // Add sends from earlier to later buses; the mixer reorders the
+        // processing topology so targets are estimated first.
+        mixer.set_bus_send(BusId(1), BusId(2), 0.5).unwrap();
+        mixer.set_bus_send(BusId(2), BusId(3), 0.5).unwrap();
+
+        // C = 1; B = 1 + 0.5 * C = 1.5; A = 1 + 0.5 * B = 1.75.
+        assert!((mixer.estimated_route_gain(BusId(3)) - 1.0).abs() < 1e-6);
+        assert!((mixer.estimated_route_gain(BusId(2)) - 1.5).abs() < 1e-6);
+        assert!((mixer.estimated_route_gain(BusId(1)) - 1.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn estimated_route_gain_send_bypasses_muted_parent() {
+        let audio = config();
+        let mut mixer = Mixer::new(MixerConfig::new(audio));
+        mixer.add_bus(BusId(1), Arc::from("Parent"), None).unwrap();
+        mixer.add_bus(BusId(2), Arc::from("Return"), None).unwrap();
+        mixer
+            .add_bus(BusId(3), Arc::from("Source"), Some(BusId(1)))
+            .unwrap();
+        mixer.set_bus_send(BusId(3), BusId(2), 0.5).unwrap();
+        mixer.set_bus_mute(BusId(1), true).unwrap();
+
+        // Direct parent path is muted, but the post-fader send still reaches
+        // the audible return bus.
+        assert!((mixer.estimated_route_gain(BusId(3)) - 0.5).abs() < 1e-6);
     }
 }

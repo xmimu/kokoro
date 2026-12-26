@@ -540,6 +540,10 @@ fn ffi_voice_management_config_diagnostics_and_control() {
     assert!(event > 0);
     let mut policy = kokoro_event_voice_policy_default();
     assert_eq!(policy.version, KOKORO_EVENT_VOICE_POLICY_VERSION);
+    assert_eq!(
+        policy.size,
+        std::mem::size_of::<KokoroEventVoicePolicy>() as u32
+    );
     policy.below_threshold = 2;
     policy.over_limit = 3;
     policy.on_realize = 1;
@@ -575,6 +579,49 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         },
         KOKORO_ERR_INVALID
     );
+    assert_eq!(
+        unsafe {
+            kokoro_engine_replace_event_with_voice_group_and_policy(
+                engine,
+                &desc,
+                5,
+                true,
+                ptr::null(),
+                &mut replaced,
+            )
+        },
+        KOKORO_ERR_NULL
+    );
+    let mut bad_version = policy;
+    bad_version.version = 99;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_replace_event_with_voice_group_and_policy(
+                engine,
+                &desc,
+                5,
+                true,
+                &bad_version,
+                &mut replaced,
+            )
+        },
+        KOKORO_ERR_INVALID
+    );
+    let mut bad_size = policy;
+    bad_size.size = 1;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_replace_event_with_voice_group_and_policy(
+                engine,
+                &desc,
+                5,
+                true,
+                &bad_size,
+                &mut replaced,
+            )
+        },
+        KOKORO_ERR_INVALID
+    );
     let first = unsafe { kokoro_engine_play_event_at(engine, name.as_ptr(), 0.0, 0.0, 0.0) };
     let second = unsafe { kokoro_engine_play_event_at(engine, name.as_ptr(), 1.0, 0.0, 0.0) };
     assert!(first > 0 && second > 0);
@@ -589,6 +636,10 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         KOKORO_OK
     );
     assert_eq!(stats.version, KOKORO_VOICE_MANAGEMENT_VERSION);
+    assert_eq!(
+        stats.size,
+        std::mem::size_of::<KokoroVoiceManagementStats>() as u32
+    );
     assert_eq!((stats.real_voices, stats.virtual_voices), (1, 1));
     assert!(stats.virtualizations >= 1);
     assert!(stats.peak_real_voices >= 1);
@@ -614,4 +665,612 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         KOKORO_OK
     );
     unsafe { kokoro_engine_destroy(engine) };
+}
+
+fn pcm_wav(samples: &[f32]) -> Vec<u8> {
+    let mut wav = Vec::new();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = std::io::Cursor::new(&mut wav);
+    let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+    for &sample in samples {
+        writer
+            .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    wav
+}
+
+fn load_pcm_wav(engine: *mut KokoroEngine, key: &str, samples: &[f32]) -> u64 {
+    let wav = pcm_wav(samples);
+    let key = CString::new(key).unwrap();
+    let ext = CString::new("wav").unwrap();
+    let mut asset = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes(
+                engine,
+                key.as_ptr(),
+                wav.as_ptr(),
+                wav.len(),
+                ext.as_ptr(),
+                &mut asset,
+            )
+        },
+        KOKORO_OK
+    );
+    assert!(asset > 0);
+    asset
+}
+
+fn event_desc<'a>(
+    name: &'a CString,
+    asset_ids: &'a [u64],
+    loop_mode: u32,
+    volume: f32,
+    priority: u32,
+) -> KokoroEventDesc {
+    KokoroEventDesc {
+        name: name.as_ptr(),
+        bus_id: 0,
+        clip_count: asset_ids.len() as u32,
+        asset_ids: asset_ids.as_ptr(),
+        clip_volumes: ptr::null(),
+        clip_pitches: ptr::null(),
+        clip_weights: ptr::null(),
+        volume,
+        pitch: 1.0,
+        selection_mode: 0,
+        loop_mode,
+        priority,
+        max_instances: 0,
+        concurrency_mode: 0,
+        spatial_enabled: 0,
+        fade_in_ms: 0.0,
+        fade_out_ms: 0.0,
+        volume_randomization: 0.0,
+        pitch_randomization: 0.0,
+        cooldown_ms: 0.0,
+        clip_loop_starts: ptr::null(),
+        clip_loop_ends: ptr::null(),
+        rtpc_binding_count: 0,
+        rtpc_bindings: ptr::null(),
+        clip_switch_groups: ptr::null(),
+        clip_switch_values: ptr::null(),
+        clip_state_groups: ptr::null(),
+        clip_state_values: ptr::null(),
+    }
+}
+
+fn render_frames(engine: *mut KokoroEngine, frames: usize) -> Vec<f32> {
+    let mut pcm = vec![0.0_f32; frames * 2];
+    assert_eq!(
+        unsafe { kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), frames as u32) },
+        frames as i32
+    );
+    pcm
+}
+
+fn vm_stats(engine: *mut KokoroEngine) -> KokoroVoiceManagementStats {
+    let mut stats = KokoroVoiceManagementStats::default();
+    assert_eq!(
+        unsafe { kokoro_engine_voice_management_stats(engine, &mut stats) },
+        KOKORO_OK
+    );
+    stats
+}
+
+fn poll_events(engine: *mut KokoroEngine) -> Vec<(u64, u32, u32)> {
+    let mut events = Vec::new();
+    loop {
+        let mut event = KokoroVoiceEvent::default();
+        let rc = unsafe { kokoro_engine_poll_voice_event(engine, &mut event) };
+        assert!(rc >= 0);
+        if rc == 0 {
+            return events;
+        }
+        events.push((event.handle, event.kind, event.reason));
+    }
+}
+
+#[test]
+fn ffi_voice_group_reserved_real_voices_are_enforced() {
+    let mut cfg = kokoro_engine_config_default();
+    cfg.max_voices = 1;
+    let mut vm = kokoro_voice_management_config_default(2);
+    let over_group = [KokoroVoiceGroupBudget {
+        id: 1,
+        max_real_voices: 1,
+        radius: 0.0,
+        max_within_radius: 0,
+        reserved_real_voices: 2,
+    }];
+    vm.group_count = 1;
+    vm.groups = over_group.as_ptr();
+    assert!(unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) }.is_null());
+
+    let over_sum = [
+        KokoroVoiceGroupBudget {
+            id: 1,
+            max_real_voices: 1,
+            radius: 0.0,
+            max_within_radius: 0,
+            reserved_real_voices: 1,
+        },
+        KokoroVoiceGroupBudget {
+            id: 2,
+            max_real_voices: 1,
+            radius: 0.0,
+            max_within_radius: 0,
+            reserved_real_voices: 1,
+        },
+    ];
+    vm.group_count = 2;
+    vm.groups = over_sum.as_ptr();
+    assert!(unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) }.is_null());
+
+    let samples = vec![0.25_f32; 2_000];
+    cfg.max_voices = 2;
+    let mut vm = kokoro_voice_management_config_default(3);
+    let groups = [
+        KokoroVoiceGroupBudget {
+            id: 1,
+            max_real_voices: 2,
+            radius: 0.0,
+            max_within_radius: 0,
+            reserved_real_voices: 1,
+        },
+        KokoroVoiceGroupBudget {
+            id: 2,
+            max_real_voices: 3,
+            radius: 0.0,
+            max_within_radius: 0,
+            reserved_real_voices: 0,
+        },
+    ];
+    vm.group_count = groups.len() as u32;
+    vm.groups = groups.as_ptr();
+    let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+    assert!(!engine.is_null());
+    let asset = load_pcm_wav(engine, "loop", &samples);
+    let reserved_name = CString::new("Reserved").unwrap();
+    let borrow_name = CString::new("Borrow").unwrap();
+    let ids = [asset];
+    let reserved_desc = event_desc(&reserved_name, &ids, 1, 1.0, 10);
+    let borrow_desc = event_desc(&borrow_name, &ids, 1, 1.0, 200);
+    let mut event = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group(
+                engine,
+                &reserved_desc,
+                1,
+                true,
+                &mut event,
+            )
+        },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group(engine, &borrow_desc, 2, true, &mut event)
+        },
+        KOKORO_OK
+    );
+    let b1 = unsafe { kokoro_engine_play_event(engine, borrow_name.as_ptr()) };
+    let b2 = unsafe { kokoro_engine_play_event(engine, borrow_name.as_ptr()) };
+    assert!(b1 > 0 && b2 > 0);
+    render_frames(engine, 1);
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (2, 0));
+    let _ = poll_events(engine);
+
+    // Group 1's reserved slot is claimed by displacing a borrowable group 2 loop.
+    let reserved = unsafe { kokoro_engine_play_event(engine, reserved_name.as_ptr()) };
+    assert!(reserved > 0);
+    render_frames(engine, 1);
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (2, 1));
+    let events = poll_events(engine);
+    assert!(
+        events
+            .iter()
+            .any(|&(handle, kind, _)| kind == 9 && (handle == b1 || handle == b2))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|&(handle, kind, _)| handle == reserved && kind == 9)
+    );
+    let mut engine_stats = KokoroStats::default();
+    assert_eq!(
+        unsafe { kokoro_engine_stats(engine, &mut engine_stats) },
+        KOKORO_OK
+    );
+    assert_eq!(engine_stats.stolen_voices, 0);
+    unsafe { kokoro_engine_destroy(engine) };
+
+    // A Kill-policy candidate cannot borrow another group's unused reserved slot.
+    let mut cfg = kokoro_engine_config_default();
+    cfg.max_voices = 1;
+    let mut vm = kokoro_voice_management_config_default(2);
+    let groups = [KokoroVoiceGroupBudget {
+        id: 3,
+        max_real_voices: 1,
+        radius: 0.0,
+        max_within_radius: 0,
+        reserved_real_voices: 1,
+    }];
+    vm.group_count = 1;
+    vm.groups = groups.as_ptr();
+    let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+    assert!(!engine.is_null());
+    let asset = load_pcm_wav(engine, "loop", &samples);
+    let strict_name = CString::new("Strict").unwrap();
+    let reserved_name = CString::new("Reserved").unwrap();
+    let ids = [asset];
+    let strict_desc = event_desc(&strict_name, &ids, 1, 1.0, 128);
+    let reserved_desc = event_desc(&reserved_name, &ids, 1, 1.0, 128);
+    let mut policy = kokoro_event_voice_policy_default();
+    policy.over_limit = 1;
+    let mut event = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group_and_policy(
+                engine,
+                &strict_desc,
+                4,
+                true,
+                &policy,
+                &mut event,
+            )
+        },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group(
+                engine,
+                &reserved_desc,
+                3,
+                true,
+                &mut event,
+            )
+        },
+        KOKORO_OK
+    );
+    let rejected = unsafe { kokoro_engine_play_event(engine, strict_name.as_ptr()) };
+    assert!(rejected > 0);
+    render_frames(engine, 1);
+    assert!(
+        poll_events(engine)
+            .iter()
+            .any(|&(handle, kind, _)| handle == rejected && kind == 1)
+    );
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (0, 0));
+
+    let reserved = unsafe { kokoro_engine_play_event(engine, reserved_name.as_ptr()) };
+    assert!(reserved > 0);
+    render_frames(engine, 1);
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (1, 0));
+    unsafe { kokoro_engine_destroy(engine) };
+}
+
+#[test]
+fn ffi_event_policy_controls_below_threshold_and_over_limit_behavior() {
+    let samples = vec![0.25_f32; 2_000];
+    for (below, expected_real, expected_virtual, audible, rejected) in [
+        (0u32, 1u32, 0u32, true, false),
+        (1, 0, 0, false, true),
+        (2, 0, 1, false, false),
+    ] {
+        let mut cfg = kokoro_engine_config_default();
+        cfg.max_voices = 1;
+        let mut vm = kokoro_voice_management_config_default(2);
+        vm.virtualize_below_db = -20.0;
+        vm.realize_above_db = -10.0;
+        let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+        assert!(!engine.is_null());
+        let asset = load_pcm_wav(engine, "quiet", &samples);
+        let name = CString::new("Quiet").unwrap();
+        let ids = [asset];
+        let desc = event_desc(&name, &ids, 1, 0.05, 128);
+        let mut policy = kokoro_event_voice_policy_default();
+        policy.below_threshold = below;
+        let mut event = 0u64;
+        assert_eq!(
+            unsafe {
+                kokoro_engine_register_event_with_voice_group_and_policy(
+                    engine, &desc, 0, false, &policy, &mut event,
+                )
+            },
+            KOKORO_OK
+        );
+        let handle = unsafe { kokoro_engine_play_event(engine, name.as_ptr()) };
+        assert!(handle > 0);
+        let pcm = render_frames(engine, 64);
+        let stats = vm_stats(engine);
+        assert_eq!(
+            (stats.real_voices, stats.virtual_voices),
+            (expected_real, expected_virtual),
+            "below_threshold={below}"
+        );
+        assert_eq!(
+            pcm.iter().any(|sample| sample.abs() > 0.005),
+            audible,
+            "below_threshold={below}"
+        );
+        let events = poll_events(engine);
+        let rejected_event = events
+            .iter()
+            .find(|&&(event_handle, kind, _)| event_handle == handle && kind == 1)
+            .copied();
+        if rejected {
+            // BelowThreshold = 11: Kill rejects a new quiet request directly.
+            assert_eq!(
+                rejected_event,
+                Some((handle, 1, 11)),
+                "below_threshold={below}"
+            );
+            let mut engine_stats = KokoroStats::default();
+            assert_eq!(
+                unsafe { kokoro_engine_stats(engine, &mut engine_stats) },
+                KOKORO_OK
+            );
+            assert_eq!(engine_stats.rejected_plays, 1);
+            assert_eq!(engine_stats.total_plays, 0);
+            assert_eq!(engine_stats.completed_voices, 0);
+        } else {
+            assert_eq!(rejected_event, None, "below_threshold={below}");
+        }
+        unsafe { kokoro_engine_destroy(engine) };
+    }
+
+    for (over_limit, rejected, expected_virtual) in [(1u32, true, 0u32), (2, false, 1)] {
+        let mut cfg = kokoro_engine_config_default();
+        cfg.max_voices = 1;
+        let vm = kokoro_voice_management_config_default(2);
+        let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+        assert!(!engine.is_null());
+        let asset = load_pcm_wav(engine, "loop", &samples);
+        let blocker_name = CString::new("Blocker").unwrap();
+        let target_name = CString::new("Target").unwrap();
+        let ids = [asset];
+        let blocker_desc = event_desc(&blocker_name, &ids, 1, 1.0, 200);
+        let target_desc = event_desc(&target_name, &ids, 1, 1.0, 100);
+        let mut event = 0u64;
+        assert_eq!(
+            unsafe {
+                kokoro_engine_register_event_with_voice_group(
+                    engine,
+                    &blocker_desc,
+                    0,
+                    false,
+                    &mut event,
+                )
+            },
+            KOKORO_OK
+        );
+        let mut policy = kokoro_event_voice_policy_default();
+        policy.over_limit = over_limit;
+        assert_eq!(
+            unsafe {
+                kokoro_engine_register_event_with_voice_group_and_policy(
+                    engine,
+                    &target_desc,
+                    0,
+                    false,
+                    &policy,
+                    &mut event,
+                )
+            },
+            KOKORO_OK
+        );
+        let blocker = unsafe { kokoro_engine_play_event(engine, blocker_name.as_ptr()) };
+        assert!(blocker > 0);
+        render_frames(engine, 64);
+        let _ = poll_events(engine);
+        let target = unsafe { kokoro_engine_play_event(engine, target_name.as_ptr()) };
+        assert!(target > 0);
+        render_frames(engine, 64);
+        let stats = vm_stats(engine);
+        assert_eq!(
+            (stats.real_voices, stats.virtual_voices),
+            (1, expected_virtual)
+        );
+        let events = poll_events(engine);
+        assert_eq!(
+            events
+                .iter()
+                .any(|&(handle, kind, _)| handle == target && kind == 1),
+            rejected,
+            "over_limit={over_limit}"
+        );
+        unsafe { kokoro_engine_destroy(engine) };
+    }
+}
+
+#[test]
+fn ffi_managed_mode_keeps_real_slot_holder_on_equal_score() {
+    let samples = vec![0.25_f32; 2_000];
+    let mut cfg = kokoro_engine_config_default();
+    cfg.max_voices = 1;
+    let vm = kokoro_voice_management_config_default(3);
+    let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+    assert!(!engine.is_null());
+    let asset = load_pcm_wav(engine, "loop", &samples);
+    let holder_name = CString::new("Holder").unwrap();
+    let challenger_name = CString::new("Challenger").unwrap();
+    let strict_name = CString::new("Strict").unwrap();
+    let ids = [asset];
+    let holder_desc = event_desc(&holder_name, &ids, 1, 1.0, 128);
+    let challenger_desc = event_desc(&challenger_name, &ids, 1, 1.0, 128);
+    let strict_desc = event_desc(&strict_name, &ids, 1, 1.0, 128);
+    let mut event = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group(
+                engine,
+                &holder_desc,
+                0,
+                false,
+                &mut event,
+            )
+        },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group(
+                engine,
+                &challenger_desc,
+                0,
+                false,
+                &mut event,
+            )
+        },
+        KOKORO_OK
+    );
+    let mut strict_policy = kokoro_event_voice_policy_default();
+    strict_policy.over_limit = 1;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group_and_policy(
+                engine,
+                &strict_desc,
+                0,
+                false,
+                &strict_policy,
+                &mut event,
+            )
+        },
+        KOKORO_OK
+    );
+
+    let holder = unsafe { kokoro_engine_play_event(engine, holder_name.as_ptr()) };
+    assert!(holder > 0);
+    render_frames(engine, 64);
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (1, 0));
+    let _ = poll_events(engine);
+
+    // Same priority, gain and loop policy: the challenge is admitted virtual,
+    // while the existing real-slot holder keeps rendering.
+    let challenger = unsafe { kokoro_engine_play_event(engine, challenger_name.as_ptr()) };
+    assert!(challenger > 0);
+    render_frames(engine, 64);
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (1, 1));
+    let events = poll_events(engine);
+    assert!(
+        !events
+            .iter()
+            .any(|&(handle, kind, _)| handle == holder && kind == 9),
+        "equal-score challenger virtualized the real-slot holder"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|&(handle, kind, _)| handle == challenger && kind == 9)
+    );
+
+    // A non-virtualizable equal-score challenger is rejected instead of
+    // displacing the real-slot holder.
+    let strict = unsafe { kokoro_engine_play_event(engine, strict_name.as_ptr()) };
+    assert!(strict > 0);
+    render_frames(engine, 64);
+    let stats = vm_stats(engine);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (1, 1));
+    let events = poll_events(engine);
+    assert!(
+        !events
+            .iter()
+            .any(|&(handle, kind, _)| handle == holder && kind == 9),
+        "strict equal-score challenger virtualized the real-slot holder"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|&(handle, kind, _)| handle == strict && kind == 1)
+    );
+    unsafe { kokoro_engine_destroy(engine) };
+}
+
+#[test]
+fn ffi_event_policy_on_realize_selects_restored_source_position() {
+    let mut samples = vec![0.25_f32; 500];
+    samples.extend(vec![0.5_f32; 500]);
+    samples.extend(vec![0.75_f32; 1_000]);
+
+    let restored_sample = |on_realize: u32, replace: bool| {
+        let mut cfg = kokoro_engine_config_default();
+        cfg.max_voices = 1;
+        let mut vm = kokoro_voice_management_config_default(2);
+        vm.realize_fade_ms = 0.0;
+        let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+        assert!(!engine.is_null());
+        let asset = load_pcm_wav(engine, "loop", &samples);
+        let name = CString::new("Policy.Loop").unwrap();
+        let ids = [asset];
+        let desc = event_desc(&name, &ids, 1, 1.0, 128);
+        let mut policy = kokoro_event_voice_policy_default();
+        policy.on_realize = on_realize;
+        let mut event = 0u64;
+        if replace {
+            assert_eq!(
+                unsafe { kokoro_engine_register_event(engine, &desc, &mut event) },
+                KOKORO_OK
+            );
+            assert_eq!(
+                unsafe {
+                    kokoro_engine_replace_event_with_voice_group_and_policy(
+                        engine, &desc, 0, false, &policy, &mut event,
+                    )
+                },
+                KOKORO_OK
+            );
+        } else {
+            assert_eq!(
+                unsafe {
+                    kokoro_engine_register_event_with_voice_group_and_policy(
+                        engine, &desc, 0, false, &policy, &mut event,
+                    )
+                },
+                KOKORO_OK
+            );
+        }
+        let handle = unsafe { kokoro_engine_play_event(engine, name.as_ptr()) };
+        assert!(handle > 0);
+        render_frames(engine, 900);
+        assert_eq!(
+            unsafe { kokoro_engine_virtualize_voice(engine, handle) },
+            KOKORO_OK
+        );
+        render_frames(engine, 500);
+        assert_eq!(vm_stats(engine).virtual_voices, 1);
+        assert_eq!(
+            unsafe { kokoro_engine_realize_voice(engine, handle) },
+            KOKORO_OK
+        );
+        let pcm = render_frames(engine, 64);
+        let stats = vm_stats(engine);
+        assert_eq!((stats.real_voices, stats.virtual_voices), (1, 0));
+        let sample = pcm[10 * 2];
+        unsafe { kokoro_engine_destroy(engine) };
+        sample
+    };
+
+    let restarted = restored_sample(0, false);
+    let resumed = restored_sample(1, true);
+    let elapsed = restored_sample(2, false);
+    assert!((restarted - 0.25).abs() < 0.05, "restarted {restarted}");
+    assert!((resumed - 0.5).abs() < 0.05, "resumed {resumed}");
+    assert!((elapsed - 0.75).abs() < 0.05, "elapsed {elapsed}");
 }

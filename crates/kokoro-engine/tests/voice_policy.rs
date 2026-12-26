@@ -127,8 +127,13 @@ fn below_threshold_policies_continue_kill_and_virtualize() {
     render(&mut r, 300);
     assert_eq!(c.stats().active_voices, 0);
     assert_eq!(c.stats().virtual_voices, 0);
-    assert_eq!(c.stats().completed_voices, 2);
-    assert!(events(&c).contains(&(killed, VoiceEventKind::Finished)));
+    assert_eq!(c.stats().completed_voices, 1);
+    let rejected = c.poll_voice_event().unwrap();
+    assert_eq!(
+        (rejected.handle, rejected.kind),
+        (killed, VoiceEventKind::Rejected)
+    );
+    assert_eq!(rejected.reason, Some(VoiceRejectReason::BelowThreshold));
 
     let default = c
         .play_event_with("default", PlayOptions::new().with_volume(0.05))

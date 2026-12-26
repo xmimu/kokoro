@@ -1003,15 +1003,20 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
     let frames = options.block_size * CHANNELS as usize;
     let mut scratch = vec![0.0_f32; frames];
     let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
-    let interval = Duration::from_secs_f64(options.block_size as f64 / options.sample_rate as f64);
+    let interval = options.block_size as f64 / options.sample_rate as f64;
     let started = Instant::now();
     let mut peak = 0.0_f32;
-    for _ in 0..blocks {
+    for block in 0..blocks {
         renderer.render_interleaved(&mut scratch);
         peak = peak.max(scratch.iter().fold(0.0_f32, |p, value| p.max(value.abs())));
         control.maintain();
-        std::thread::sleep(interval);
+        let target = Duration::from_secs_f64(interval * (block + 1) as f64);
+        let elapsed = started.elapsed();
+        if target > elapsed {
+            std::thread::sleep(target - elapsed);
+        }
     }
+    let wall_seconds = started.elapsed().as_secs_f64();
     let before_stop = control.stats();
     for handle in handles {
         control
@@ -1035,7 +1040,7 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
         options.block_size,
         options.voices,
         bandwidth,
-        started.elapsed().as_secs_f64(),
+        wall_seconds,
         peak,
         initial_usage.0,
         initial_usage.1,
@@ -1047,11 +1052,15 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
     let passed = initial_usage.0 == options.voices
         && initial_usage.1 > 0
         && peak > 0.01
+        && before_stop.stream_underruns == 0
         && before_stop.active_voices == options.voices as u32
+        && wall_seconds >= seconds * 0.95
         && after_stop.active_voices == 0
         && usage_after == (0, 0);
     if !passed {
-        eprintln!("  FAIL: streaming budget, output, or retirement invariant failed");
+        eprintln!(
+            "  FAIL: streaming budget, underrun, pacing, output, or retirement invariant failed"
+        );
     } else {
         println!("Assertions: PASS");
     }
@@ -1150,6 +1159,8 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
     let mut callback_allocs = 0u64;
     let mut max_callback_allocs = 0u64;
     let mut recoveries = Vec::new();
+    let complete_cycles = blocks / cycle_blocks;
+    let mut cycle_recovered = vec![false; blocks.div_ceil(cycle_blocks).max(1)];
     let mut demote_misses = 0usize;
     let mut cycle = 0usize;
     let mut last_phase = 0usize;
@@ -1227,6 +1238,9 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
                 && usage.0 == real
             {
                 recoveries.push(start.elapsed().as_secs_f64() * 1000.0);
+                if let Some(recovered) = cycle_recovered.get_mut(cycle) {
+                    *recovered = true;
+                }
                 restore_recorded = true;
             }
         }
@@ -1332,9 +1346,21 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
             diagnostics.peak_real_voices
         ),
     );
+    let missing_complete_cycles = cycle_recovered[..complete_cycles]
+        .iter()
+        .filter(|&&recovered| !recovered)
+        .count();
     checks.check(
-        !recoveries.is_empty(),
-        "no virtual recovery latency samples recorded",
+        complete_cycles > 0,
+        format!(
+            "no complete virtualization cycles in {blocks} blocks (cycle={cycle_blocks} blocks)"
+        ),
+    );
+    checks.check(
+        missing_complete_cycles == 0,
+        format!(
+            "virtual recoveries missing for {missing_complete_cycles} of {complete_cycles} complete cycles"
+        ),
     );
     checks.check(
         demote_misses == 0,
@@ -1408,8 +1434,18 @@ struct ManagedSummary {
     peak_sessions: usize,
     peak_ring_bytes: usize,
     move_batches: u64,
+    move_noops: u64,
     restore_batches: u64,
+    restore_misses: u64,
+    radius_demotions: u64,
+    callback_allocs: u64,
+    max_callback_allocs: u64,
     command_errors: usize,
+}
+
+fn managed_move_plan(step: usize, batch: usize, logical: usize) -> (usize, bool) {
+    let offset = (step / 2).saturating_mul(batch) % logical;
+    (offset, step.is_multiple_of(2))
 }
 
 fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String> {
@@ -1511,9 +1547,11 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
 
     let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
     let move_interval = blocks_for_seconds(0.25, options.sample_rate, options.block_size).max(1);
+    let move_offset = move_interval / 2;
     let restore_interval = blocks_for_seconds(1.0, options.sample_rate, options.block_size).max(8);
     let restore_half = restore_interval / 2;
     let move_batch = (logical / 64).max(4).min(logical);
+    let cluster_extent = 0.1_f32 * move_batch.saturating_sub(1) as f32;
     let mut updates: Vec<(EmitterId, [f32; 3])> = Vec::with_capacity(move_batch);
     let mut memory = MemoryTracker::new();
     memory.start();
@@ -1521,17 +1559,26 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
     timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
     let mut command_errors = 0usize;
+    let mut callback_allocs = 0u64;
+    let mut max_callback_allocs = 0u64;
+    let mut move_attempts = 0u64;
     let mut move_batches = 0u64;
+    let mut move_noops = 0u64;
     let mut restore_batches = 0u64;
+    let mut restore_attempts = 0u64;
+    let mut restore_misses = 0u64;
+    let mut restore_check: Option<(u64, Option<u32>)> = None;
+    let mut radius_demotions = 0u64;
     let mut peak_sessions = 0usize;
     let mut peak_ring_bytes = 0usize;
     let mut move_step = 0usize;
+    let mut clustered_batch = false;
 
     for block in 0..blocks {
-        if block % move_interval == 0 {
+        if block % move_interval == move_offset {
+            move_attempts += 1;
             updates.clear();
-            let offset = (move_step * move_batch) % logical;
-            let clustered = move_step.is_multiple_of(2);
+            let (offset, clustered) = managed_move_plan(move_step, move_batch, real);
             for j in 0..move_batch {
                 let index = (offset + j) % logical;
                 let position = if clustered {
@@ -1541,11 +1588,19 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
                 };
                 updates.push((emitters[index], position));
             }
+            let pending_before = control.stats().pending_commands;
             match control.set_emitter_positions(updates.iter().copied()) {
-                Ok(()) => move_batches += 1,
+                Ok(()) => {
+                    if control.stats().pending_commands > pending_before {
+                        move_batches += 1;
+                    } else {
+                        move_noops += 1;
+                    }
+                }
                 Err(_) => command_errors += 1,
             }
             move_step += 1;
+            clustered_batch = clustered;
         }
         if block % restore_interval == 0 {
             for &handle in &handles {
@@ -1555,18 +1610,49 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
             }
             restore_batches += 1;
         } else if block % restore_interval == restore_half {
+            let realizations_before = control.voice_management_diagnostics().realizations;
             for &handle in &handles {
                 if control.realize_voice(handle).is_err() {
                     command_errors += 1;
                 }
             }
+            restore_attempts += 1;
+            let expected_real = if !use_radius || !clustered_batch {
+                Some(real as u32)
+            } else if options.radius >= cluster_extent {
+                let within_cluster = options.max_within_radius.min(move_batch);
+                let bound = logical
+                    .saturating_sub(move_batch)
+                    .saturating_add(within_cluster);
+                Some(real.min(bound) as u32)
+            } else {
+                None
+            };
+            restore_check = Some((realizations_before, expected_real));
         }
         let start = Instant::now();
-        renderer.render_interleaved(&mut scratch);
-        black_box(&scratch[..]);
+        let allocs = render_tracked(&mut renderer, &mut scratch);
+        callback_allocs = callback_allocs.saturating_add(allocs);
+        max_callback_allocs = max_callback_allocs.max(allocs);
         timing.record(start.elapsed().as_nanos() as u64);
         control.maintain();
-        while control.poll_voice_event().is_some() {}
+        while let Some(event) = control.poll_voice_event() {
+            if event.kind == VoiceEventKind::Virtualized
+                && event.transition == Some(VoiceTransitionCause::Radius)
+            {
+                radius_demotions += 1;
+            }
+        }
+        if let Some((realizations_before, expected_real)) = restore_check.take() {
+            let diagnostics = control.voice_management_diagnostics();
+            let stats = control.stats();
+            let realized = diagnostics.realizations.saturating_sub(realizations_before);
+            let expected_ok =
+                expected_real.is_none_or(|expected| diagnostics.real_voices == expected);
+            if realized == 0 || !expected_ok || stats.active_voices != logical as u32 {
+                restore_misses += 1;
+            }
+        }
         let usage = control.stream_usage();
         peak_sessions = peak_sessions.max(usage.0);
         peak_ring_bytes = peak_ring_bytes.max(usage.1);
@@ -1620,6 +1706,35 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
         ),
     );
     checks.check(
+        callback_allocs == 0,
+        format!("managed render callback allocator operations = {callback_allocs}"),
+    );
+    checks.check(
+        move_attempts > 0 && move_batches == move_attempts && move_noops == 0,
+        format!(
+            "move batches applied={}, attempts={}, noops={}",
+            move_batches, move_attempts, move_noops
+        ),
+    );
+    checks.check(
+        restore_attempts > 0 && restore_misses == 0,
+        format!(
+            "batch restores succeeded={}, attempts={}, misses={}",
+            restore_attempts.saturating_sub(restore_misses),
+            restore_attempts,
+            restore_misses
+        ),
+    );
+    if use_radius
+        && options.max_within_radius < move_batch.min(real)
+        && options.radius >= cluster_extent
+    {
+        checks.check(
+            radius_demotions > 0,
+            format!("radius demotions from moving batches = {radius_demotions}"),
+        );
+    }
+    checks.check(
         diagnostics.virtualizations > 0 && diagnostics.realizations > 0,
         format!(
             "virtualizations={}, realizations={}",
@@ -1665,7 +1780,12 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
         peak_sessions,
         peak_ring_bytes,
         move_batches,
+        move_noops,
         restore_batches,
+        restore_misses,
+        radius_demotions,
+        callback_allocs,
+        max_callback_allocs,
         command_errors,
     })
 }
@@ -1718,6 +1838,14 @@ fn print_managed_summary(options: &Options, managed: &mut ManagedSummary) {
         managed.diagnostics.dsp_calls,
         managed.peak_sessions,
         managed.peak_ring_bytes,
+    );
+    println!(
+        "  callback allocator ops={} (max/callback={}), radius_demotions={}, move_noops={}, restore_misses={}",
+        managed.callback_allocs,
+        managed.max_callback_allocs,
+        managed.radius_demotions,
+        managed.move_noops,
+        managed.restore_misses,
     );
     println!("{}", summary.memory.report());
     println!(
@@ -3020,6 +3148,18 @@ mod tests {
         assert_eq!(parsed.max_within_radius, 3);
         assert!(parse_args_from(vec!["--cycle-seconds".into(), "0".into()]).is_err());
         assert!(parse_args_from(vec!["--radius".into(), "-1".into()]).is_err());
+    }
+
+    #[test]
+    fn managed_move_batches_toggle_the_same_emitters() {
+        assert_eq!(managed_move_plan(0, 16, 1024), (0, true));
+        assert_eq!(managed_move_plan(1, 16, 1024), (0, false));
+        assert_eq!(managed_move_plan(2, 16, 1024), (16, true));
+        assert_eq!(managed_move_plan(3, 16, 1024), (16, false));
+        assert_eq!(managed_move_plan(128, 16, 1024), (0, true));
+        assert_eq!(managed_move_plan(129, 16, 1024), (0, false));
+        assert_eq!(managed_move_plan(0, 4, 4), (0, true));
+        assert_eq!(managed_move_plan(1, 4, 4), (0, false));
     }
 
     #[test]

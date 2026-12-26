@@ -96,7 +96,7 @@ fn group_real_budget_is_hard_for_loops_and_finite_events() {
     }
     let first = c.play_event("g1").unwrap();
     let second = c.play_event("g2").unwrap();
-    assert_eq!(render(&mut r, 1), [0.2]);
+    assert_eq!(render(&mut r, 1), [0.1]);
     assert_eq!(c.stats().virtual_voices, 1);
     assert_eq!(c.stats().stolen_voices, 0);
 

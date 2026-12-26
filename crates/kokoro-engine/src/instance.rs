@@ -107,6 +107,7 @@ impl EventInstance {
             8 => Some(ScheduleCapacity),
             9 => Some(MissedStart),
             10 => Some(LogicalCapacity),
+            11 => Some(BelowThreshold),
             _ => None,
         }
     }

@@ -473,7 +473,8 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
             let raw = unsafe { std::slice::from_raw_parts(vm.groups, vm.group_count as usize) };
             for group in raw {
                 let mut budget =
-                    kokoro_engine::VoiceGroupBudget::new(group.id, group.max_real_voices as usize);
+                    kokoro_engine::VoiceGroupBudget::new(group.id, group.max_real_voices as usize)
+                        .with_reserved_real_voices(group.reserved_real_voices as usize);
                 if group.max_within_radius > 0 {
                     budget = budget
                         .with_max_within_radius(group.radius, group.max_within_radius as usize);

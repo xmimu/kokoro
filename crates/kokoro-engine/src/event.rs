@@ -58,6 +58,8 @@ impl VoicePolicy {
 /// Source timeline position when a virtual voice returns to a real slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RealizePolicy {
+    /// Select the default policy from the loop mode and source type.
+    Auto,
     /// Restart the source from the beginning when realized.
     #[default]
     Restart,
@@ -353,7 +355,7 @@ impl EventDefinition {
             voice_group: None,
             below_threshold: VoicePolicy::default(),
             over_limit: VoicePolicy::default(),
-            on_realize: RealizePolicy::PlayFromElapsedTime,
+            on_realize: RealizePolicy::Auto,
             max_virtual_ms: None,
             on_realize_explicit: false,
         }
@@ -398,7 +400,7 @@ impl EventDefinition {
     /// Sets the loop mode.
     pub fn with_loop_mode(mut self, loop_mode: LoopMode) -> Self {
         self.loop_mode = loop_mode;
-        if !self.on_realize_explicit && !self.clips.iter().any(|clip| clip.asset.is_streaming()) {
+        if !self.on_realize_explicit && self.on_realize == RealizePolicy::Auto {
             self.on_realize = if loop_mode == LoopMode::Loop {
                 RealizePolicy::Restart
             } else {

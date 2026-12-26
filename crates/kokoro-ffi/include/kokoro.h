@@ -61,7 +61,8 @@ typedef struct KokoroVoiceEvent {
     uint32_t kind;
     /* 0 none, 1 conditions, 2 cooldown, 3 concurrency, 4 priority,
        5 source unavailable, 6 unknown voice, 7 effect capacity,
-       8 schedule capacity, 9 missed start, 10 logical capacity. */
+       8 schedule capacity, 9 missed start, 10 logical capacity,
+       11 below threshold. */
     uint32_t reason;
 } KokoroVoiceEvent;
 typedef struct KokoroDiagnostics {
@@ -321,7 +322,9 @@ int kokoro_engine_diagnostics(KokoroEngine* engine, KokoroDiagnostics* out_diagn
 void kokoro_engine_maintain(KokoroEngine* engine);
 double kokoro_engine_audio_time_seconds(KokoroEngine* engine);
 
-/* Additive Voice management API (0.4). Version 1 structures are layout-stable. */
+/* Additive Voice management API (0.4). Version 1 structures are layout-stable.
+   Managed selection ranks real slots by priority then estimated audibility;
+   equal scores keep voices that already hold a real slot. */
 #define KOKORO_VOICE_MANAGEMENT_VERSION 1u
 
 typedef struct KokoroVoiceGroupBudget {
@@ -386,7 +389,8 @@ int kokoro_engine_realize_voice(KokoroEngine* engine, uint64_t voice);
 typedef struct KokoroEventVoicePolicy {
     uint32_t version;
     uint32_t size;
-    uint32_t below_threshold; /* 0 Continue, 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual. */
+    uint32_t below_threshold; /* 0 Continue, 1 Kill (reject new quiet requests with reason 11),
+                                 2 Virtualize, 3 KillIfFiniteElseVirtual. */
     uint32_t over_limit;      /* 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual. */
     uint32_t on_realize;      /* 0 Restart, 1 Resume, 2 PlayFromElapsedTime, 3 Auto. */
     uint32_t has_max_virtual_ms;

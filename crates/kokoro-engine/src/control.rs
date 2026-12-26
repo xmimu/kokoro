@@ -1050,7 +1050,7 @@ impl EngineControl {
                 "cooldown_ms must be finite and >= 0",
             ));
         }
-        if !event.on_realize_explicit {
+        if !event.on_realize_explicit || event.on_realize == RealizePolicy::Auto {
             let streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
             event.on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
                 if streaming {

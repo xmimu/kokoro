@@ -1,0 +1,354 @@
+use kokoro_engine::*;
+use kokoro_types::{AudioBuffer, AudioConfig, BusId};
+
+const SR: u32 = 48_000;
+
+fn audio(max_block_size: usize) -> AudioConfig {
+    AudioConfig {
+        sample_rate: SR,
+        channels: 1,
+        max_block_size,
+    }
+}
+
+fn managed(
+    real: usize,
+    max_block_size: usize,
+    management: VoiceManagementConfig,
+) -> (EngineControl, EngineRenderer) {
+    create_engine_with_voice_management(
+        EngineConfig::new(audio(max_block_size)).with_max_voices(real),
+        management,
+    )
+    .unwrap()
+}
+
+fn render(renderer: &mut EngineRenderer, frames: usize) -> Vec<f32> {
+    let mut samples = vec![0.0; frames];
+    renderer.render_interleaved(&mut samples);
+    samples
+}
+
+fn fade_ms(frames: usize) -> f32 {
+    frames as f32 * 1000.0 / SR as f32
+}
+
+fn add_loop(control: &EngineControl, name: &str, value: f32, priority: u8) {
+    let asset = control
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 32, vec![value; 32]), SR)
+        .unwrap();
+    control
+        .register_event(
+            EventDefinition::new(name, BusId::MASTER)
+                .with_clip(ClipDefinition::new(control.asset(asset).unwrap()))
+                .with_loop_mode(LoopMode::Loop)
+                .with_fades(0.0, 0.0)
+                .with_priority(priority),
+        )
+        .unwrap();
+}
+
+fn poll_events(control: &EngineControl) -> Vec<VoiceEvent> {
+    std::iter::from_fn(|| control.poll_voice_event()).collect()
+}
+
+#[test]
+fn play_from_elapsed_time_eof_is_block_split_invariant() {
+    #[derive(Debug, PartialEq)]
+    struct Run {
+        samples: Vec<f32>,
+        events: Vec<(VoiceEventKind, u64)>,
+        stats: (u32, u32, u64, u64, u64),
+    }
+
+    fn run(step: usize, realize: bool) -> Run {
+        let mut management = VoiceManagementConfig::new(3);
+        management.virtualize_fade_ms = 0.0;
+        management.realize_fade_ms = 0.0;
+        let (control, mut renderer) = managed(1, 512, management);
+        add_loop(&control, "blocker", 0.1, 200);
+        let asset = control
+            .register_asset_buffer(None, AudioBuffer::from_planar(1, 300, vec![0.25; 300]), SR)
+            .unwrap();
+        control
+            .register_event(
+                EventDefinition::new("travel", BusId::MASTER)
+                    .with_clip(ClipDefinition::new(control.asset(asset).unwrap()))
+                    .with_loop_mode(LoopMode::Once)
+                    .with_fades(0.0, 0.0)
+                    .with_over_limit(VoicePolicy::Virtualize)
+                    .with_on_realize(RealizePolicy::PlayFromElapsedTime)
+                    .with_priority(100),
+            )
+            .unwrap();
+        let blocker = control.play_event("blocker").unwrap();
+        let _travel = control.play_event("travel").unwrap();
+
+        let mut samples = Vec::new();
+        let mut position = 0usize;
+        let mut stopped = false;
+        while position < 400 {
+            let mut next = (position + step).min(400);
+            if realize && !stopped && next > 100 {
+                next = 100;
+            }
+            samples.extend(render(&mut renderer, next - position));
+            position = next;
+            if realize && !stopped && position == 100 {
+                control.stop_immediately(blocker).unwrap();
+                stopped = true;
+            }
+        }
+        let events = poll_events(&control)
+            .into_iter()
+            .map(|event| (event.kind, event.sample_position))
+            .collect();
+        let stats = control.stats();
+        Run {
+            samples,
+            events,
+            stats: (
+                stats.active_voices,
+                stats.virtual_voices,
+                stats.completed_voices,
+                stats.total_plays,
+                stats.sample_position,
+            ),
+        }
+    }
+
+    use VoiceEventKind::*;
+    for realize in [false, true] {
+        let baseline = run(1, realize);
+        if realize {
+            assert_eq!(
+                baseline.events,
+                [
+                    (Started, 0),
+                    (Started, 0),
+                    (Virtualized, 0),
+                    (Finished, 100),
+                    (Realized, 100),
+                    (Finished, 300),
+                ]
+            );
+            assert_eq!(baseline.stats, (0, 0, 2, 2, 400));
+        } else {
+            assert_eq!(
+                baseline.events,
+                [
+                    (Started, 0),
+                    (Started, 0),
+                    (Virtualized, 0),
+                    (Finished, 300),
+                ]
+            );
+            assert_eq!(baseline.stats, (1, 0, 1, 2, 400));
+        }
+        for step in [64, 257] {
+            assert_eq!(
+                run(step, realize),
+                baseline,
+                "realize={realize} step={step} diverged from single-frame blocks"
+            );
+        }
+    }
+}
+
+#[test]
+fn scheduled_and_realize_notifications_report_exact_sample_positions() {
+    // Scheduled is emitted at submission processing, Started at the target frame.
+    let mut management = VoiceManagementConfig::new(2);
+    management.virtualize_fade_ms = 0.0;
+    management.realize_fade_ms = 0.0;
+    let (control, mut renderer) = managed(1, 512, management);
+    add_loop(&control, "hit", 0.5, 128);
+    let hit = control.schedule_event("hit", 70).unwrap();
+    let _ = render(&mut renderer, 128);
+    let events: Vec<_> = poll_events(&control)
+        .into_iter()
+        .map(|event| (event.handle, event.kind, event.sample_position))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (hit, VoiceEventKind::Scheduled, 0),
+            (hit, VoiceEventKind::Started, 70),
+        ]
+    );
+
+    // Realization caused by a blocker fade ending mid-block reports that frame.
+    let mut management = VoiceManagementConfig::new(2);
+    management.virtualize_fade_ms = 0.0;
+    management.realize_fade_ms = 0.0;
+    let (control, mut renderer) = managed(1, 512, management);
+    add_loop(&control, "blocker", 0.1, 200);
+    add_loop(&control, "target", 0.5, 100);
+    let blocker = control.play_event("blocker").unwrap();
+    let target = control.play_event("target").unwrap();
+    let _ = render(&mut renderer, 64);
+    let _ = poll_events(&control);
+
+    control.stop_with_fade(blocker, fade_ms(70)).unwrap();
+    let out = render(&mut renderer, 128);
+    assert!(
+        (out[70] - 0.5).abs() < 1e-4,
+        "realize landed at wrong frame"
+    );
+    let events: Vec<_> = poll_events(&control)
+        .into_iter()
+        .map(|event| (event.handle, event.kind, event.sample_position))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (blocker, VoiceEventKind::Finished, 134),
+            (target, VoiceEventKind::Realized, 134),
+        ]
+    );
+    assert_eq!(control.stats().virtual_voices, 0);
+    assert_eq!(control.voice_management_diagnostics().real_voices, 1);
+}
+
+#[test]
+fn fade_finishing_exactly_inside_block_updates_block_stats() {
+    let (control, mut renderer) = managed(1, 64, VoiceManagementConfig::new(2));
+    add_loop(&control, "tone", 0.5, 128);
+    let handle = control.play_event("tone").unwrap();
+    let _ = render(&mut renderer, 64);
+    assert_eq!(control.stats().sample_position, 64);
+
+    control.stop_with_fade(handle, fade_ms(64)).unwrap();
+    let out = render(&mut renderer, 64);
+    assert!((out[0] - 0.5).abs() < 1e-5);
+    assert!((out[63] - 0.5 / 64.0).abs() < 1e-5);
+    let stats = control.stats();
+    assert_eq!(
+        (
+            stats.active_voices,
+            stats.virtual_voices,
+            stats.scheduled_voices,
+            stats.completed_voices,
+            stats.last_block_frames,
+        ),
+        (0, 0, 0, 1, 64)
+    );
+    assert_eq!(stats.sample_position, 128);
+    let events: Vec<_> = poll_events(&control)
+        .into_iter()
+        .map(|event| (event.handle, event.kind, event.sample_position))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (handle, VoiceEventKind::Started, 0),
+            (handle, VoiceEventKind::Finished, 128),
+        ]
+    );
+
+    assert_eq!(render(&mut renderer, 64), vec![0.0; 64]);
+    assert_eq!(control.stats().completed_voices, 1);
+}
+
+#[test]
+fn stop_interrupts_virtualize_fade_without_revival() {
+    let mut management = VoiceManagementConfig::new(2);
+    management.virtualize_fade_ms = 5.0;
+    management.realize_fade_ms = 0.0;
+    let (control, mut renderer) = managed(1, 64, management);
+    add_loop(&control, "tone", 0.5, 128);
+    let handle = control.play_event("tone").unwrap();
+    let _ = render(&mut renderer, 64);
+
+    control.virtualize_voice(handle).unwrap();
+    let _ = render(&mut renderer, 64);
+    assert_eq!(control.stats().active_voices, 1);
+    assert_eq!(control.stats().virtual_voices, 0);
+
+    control.stop_with_fade(handle, fade_ms(480)).unwrap();
+    let _ = render(&mut renderer, 600);
+    let stats = control.stats();
+    assert_eq!(
+        (
+            stats.active_voices,
+            stats.virtual_voices,
+            stats.completed_voices
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(stats.sample_position, 128 + 600);
+    let events: Vec<_> = poll_events(&control)
+        .into_iter()
+        .map(|event| (event.handle, event.kind, event.sample_position))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (handle, VoiceEventKind::Started, 0),
+            (handle, VoiceEventKind::Finished, 128 + 480),
+        ]
+    );
+
+    control.realize_voice(handle).unwrap();
+    assert!(
+        render(&mut renderer, 128)
+            .iter()
+            .all(|&sample| sample == 0.0)
+    );
+    let stats = control.stats();
+    assert_eq!(
+        (
+            stats.active_voices,
+            stats.virtual_voices,
+            stats.completed_voices
+        ),
+        (0, 0, 1)
+    );
+}
+
+#[test]
+fn realized_real_slot_can_still_auto_virtualize() {
+    let mut management = VoiceManagementConfig::new(2);
+    management.virtualize_below_db = -20.0;
+    management.realize_above_db = -10.0;
+    management.virtualize_fade_ms = 0.0;
+    management.realize_fade_ms = 0.0;
+    let (control, mut renderer) = managed(1, 64, management);
+    add_loop(&control, "tone", 0.5, 128);
+    let handle = control.play_event("tone").unwrap();
+    let _ = render(&mut renderer, 64);
+    assert_eq!(control.voice_management_diagnostics().real_voices, 1);
+
+    control.virtualize_voice(handle).unwrap();
+    let _ = render(&mut renderer, 64);
+    assert_eq!(control.stats().virtual_voices, 1);
+
+    control.realize_voice(handle).unwrap();
+    let _ = render(&mut renderer, 64);
+    let diagnostics = control.voice_management_diagnostics();
+    assert_eq!(
+        (diagnostics.real_voices, diagnostics.virtual_voices),
+        (1, 0)
+    );
+    let _ = poll_events(&control);
+
+    control.realize_voice(handle).unwrap();
+    control.set_voice_volume(handle, 0.05).unwrap();
+    let _ = render(&mut renderer, 320);
+    let stats = control.stats();
+    assert_eq!((stats.active_voices, stats.virtual_voices), (1, 1));
+    let diagnostics = control.voice_management_diagnostics();
+    assert_eq!(
+        (diagnostics.real_voices, diagnostics.virtual_voices),
+        (0, 1)
+    );
+    let events = poll_events(&control);
+    assert!(
+        events.iter().any(|event| {
+            event.handle == handle
+                && event.kind == VoiceEventKind::Virtualized
+                && event.transition == Some(VoiceTransitionCause::BelowThreshold)
+        }),
+        "realized voice did not auto-virtualize: {events:?}"
+    );
+}

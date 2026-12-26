@@ -28,6 +28,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   clock realization, finite virtual timeouts, `reserved_real` group guarantees,
   mixer route-gain aware audibility, and per-voice effect resident memory
   budgets with handoff reset declarations.
+- Add `RealizePolicy::Auto` for source-aware defaults while preserving explicit
+  Rust/C policy choices; reject below-threshold `Kill` requests before they can
+  steal a slot or trigger cooldown. Correct managed group/reservation admission,
+  stream seek handoff and virtual fade transitions, and restore lowest-priority
+  victims in the legacy engine.
+- Cache mixer route-gain estimates and settle streaming decode bandwidth by
+  actual decoded frames. Strengthen realtime, admission, timeline and host ABI
+  regression coverage.
 - Add `stress-test --mode virtual` real-time streaming virtualization soak and
   `--mode managed` dynamic movement/batch-recovery benchmark modes, including
   callback allocation detection.

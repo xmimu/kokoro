@@ -16,7 +16,7 @@ pub(crate) enum PolicyTrigger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VirtualAdvance {
     Continue,
-    Finished,
+    Finished(usize),
 }
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
 use kokoro_spatial::{Listener, SpatialConfig, spatialize_from};
@@ -105,6 +105,7 @@ pub(crate) struct Voice {
     spatial_initialized: bool,
     fade_in_frames: u32,
     fade_in_pos: u32,
+    fade_in_from: f32,
     pub(crate) fade_out_frames: u32,
     pub(crate) fade_out_remaining: u32,
     pub(crate) default_fade_out_frames: u32,
@@ -117,8 +118,10 @@ pub(crate) struct Voice {
     pub(crate) effects: EffectChain,
     pub(crate) stream: Option<StreamHandle>,
     pub(crate) stream_generation: u64,
+    pub(crate) explicit_seek: bool,
     pub(crate) stream_restore_pending: bool,
     pub(crate) selected: bool,
+    pub(crate) score_gain: f32,
     pub(crate) forced_virtual: bool,
     pub(crate) realize_requested: bool,
     pub(crate) rendered_frames: u32,
@@ -153,9 +156,15 @@ impl Voice {
     }
 
     pub(crate) fn realize_policy(&self) -> RealizePolicy {
-        self.event
+        let policy = self
+            .event
             .as_ref()
-            .map_or(RealizePolicy::Restart, |event| event.on_realize)
+            .map_or(RealizePolicy::Restart, |event| event.on_realize);
+        if policy == RealizePolicy::Auto {
+            RealizePolicy::Restart
+        } else {
+            policy
+        }
     }
 
     pub(crate) fn is_draining(&self) -> bool {
@@ -182,12 +191,13 @@ impl Voice {
     }
 
     pub(crate) fn restart(&mut self, transition_frames: u32) {
-        if self.realize_policy() == RealizePolicy::Restart {
+        if !self.streaming() && self.realize_policy() == RealizePolicy::Restart {
             self.source.reset();
         }
         self.effects.reset_handoff();
         self.fade_in_frames = self.fade_in_frames.max(transition_frames);
         self.fade_in_pos = 0;
+        self.fade_in_from = 0.0;
         self.spatial_initialized = false;
         self.has_started = false;
         self.virtual_elapsed_frames = 0;
@@ -208,13 +218,29 @@ impl Voice {
         if !self.virtualizing {
             return;
         }
+        let fade_in = self.fade_in_gain();
+        let virtual_fade = self.virtualize_remaining as f32 / self.virtualize_total.max(1) as f32;
         self.virtualizing = false;
         self.virtualize_remaining = 0;
         self.virtualize_total = 0;
         self.virtualize_from_threshold = false;
         self.virtualize_cause = VoiceTransitionCause::OverLimit;
-        self.fade_in_frames = self.fade_in_frames.max(fade_in_frames);
+        self.fade_in_frames = fade_in_frames;
         self.fade_in_pos = 0;
+        self.fade_in_from = (fade_in * virtual_fade).clamp(0.0, 1.0);
+    }
+
+    fn fade_in_gain(&self) -> f32 {
+        if self.fade_in_pos < self.fade_in_frames {
+            let progress = self.fade_in_pos as f32 / self.fade_in_frames as f32;
+            self.fade_in_from + (1.0 - self.fade_in_from) * progress
+        } else {
+            1.0
+        }
+    }
+
+    fn pitch_rate(&self, rtpc_pitch: f32) -> f64 {
+        (self.base_pitch * self.pitch_factor * rtpc_pitch).clamp(0.01, 16.0) as f64
     }
 
     pub(crate) fn advance_virtual_time(
@@ -225,33 +251,36 @@ impl Voice {
         let Some(event) = self.event.clone() else {
             return VirtualAdvance::Continue;
         };
+        let mut outcome = VirtualAdvance::Continue;
+        let mut frames = frames;
         if let Some(max_ms) = event.max_virtual_ms {
             let timeout = ((max_ms as f64 / 1000.0 * self.sample_rate as f64).ceil() as u64).max(1);
-            self.virtual_elapsed_frames = self.virtual_elapsed_frames.saturating_add(frames as u64);
-            if self.virtual_elapsed_frames >= timeout {
-                return VirtualAdvance::Finished;
+            let remaining = timeout.saturating_sub(self.virtual_elapsed_frames);
+            if remaining <= frames as u64 {
+                frames = remaining as usize;
+                outcome = VirtualAdvance::Finished(frames);
             }
+            self.virtual_elapsed_frames = self.virtual_elapsed_frames.saturating_add(frames as u64);
         }
         if event.on_realize != RealizePolicy::PlayFromElapsedTime {
-            return VirtualAdvance::Continue;
+            return outcome;
         }
         if self.source_finished {
-            return VirtualAdvance::Finished;
+            return VirtualAdvance::Finished(0);
         }
         let total = event.clips[self.clip_index].asset.frames() as f64;
         let (_, rtpc_pitch, _) =
             eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
         self.rtpc_pitch.set_target(rtpc_pitch);
-        let base = (self.base_pitch * self.pitch_factor).clamp(0.01, 16.0) as f64;
         let mut cursor = self.source.cursor();
         if self.rtpc_pitch.is_smoothing() {
-            for _ in 0..frames {
-                let rate = (base * f64::from(self.rtpc_pitch.current())).clamp(0.01, 16.0);
+            for frame in 0..frames {
+                let rate = self.pitch_rate(self.rtpc_pitch.current());
                 cursor += rate;
                 self.rtpc_pitch.next();
                 if !self.wrap_or_finish_cursor(cursor, total) {
                     self.source.set_decoded_cursor(cursor);
-                    return VirtualAdvance::Finished;
+                    return VirtualAdvance::Finished(frame + 1);
                 }
                 if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64
                 {
@@ -261,19 +290,19 @@ impl Voice {
                 }
             }
         } else {
-            let rate = (base * f64::from(self.rtpc_pitch.current())).clamp(0.01, 16.0);
+            let rate = self.pitch_rate(self.rtpc_pitch.current());
             cursor += rate * frames as f64;
             if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64 {
                 cursor = self.loop_start as f64
                     + (cursor - self.loop_start as f64)
                         .rem_euclid((self.loop_end - self.loop_start) as f64);
             } else if !self.wrap_or_finish_cursor(cursor, total) {
-                self.source.set_decoded_cursor(cursor);
-                return VirtualAdvance::Finished;
+                let elapsed = ((total - self.source.cursor()) / rate).ceil() as usize;
+                return VirtualAdvance::Finished(elapsed.min(frames));
             }
         }
         self.source.set_decoded_cursor(cursor);
-        VirtualAdvance::Continue
+        outcome
     }
 
     fn wrap_or_finish_cursor(&self, cursor: f64, total: f64) -> bool {
@@ -288,11 +317,16 @@ impl Voice {
         if self.source_finished {
             return frames.min(self.tail_remaining.max(1));
         }
-        let frames = if self.stopping {
-            frames.min((self.fade_out_remaining as usize).max(1))
-        } else {
-            frames
-        };
+        let mut frames = frames;
+        if self.stopping {
+            frames = frames.min((self.fade_out_remaining as usize).max(1));
+        }
+        if self.virtualizing {
+            frames = frames.min((self.virtualize_remaining as usize).max(1));
+        }
+        if self.underrun && (self.stopping || self.virtualizing) {
+            return frames;
+        }
         if self.looping
             && self
                 .stream
@@ -308,7 +342,7 @@ impl Voice {
         if !event.rtpc_bindings.is_empty() {
             return 1;
         }
-        let rate = (self.base_pitch * self.pitch_factor).clamp(0.01, 16.0) as f64;
+        let rate = self.pitch_rate(self.rtpc_pitch.current());
         let end = event.clips[self.clip_index].asset.frames() as f64;
         frames.min(self.source.decoded_span(end, rate))
     }
@@ -316,6 +350,9 @@ impl Voice {
     pub(crate) fn catch_up(&mut self, cursor: f64, frames: u64) {
         self.source.set_decoded_cursor(cursor);
         self.fade_in_pos = frames.min(self.fade_in_frames as u64) as u32;
+        if self.fade_in_pos >= self.fade_in_frames {
+            self.fade_in_from = 0.0;
+        }
     }
     pub(crate) fn inactive(sample_rate: u32, max_effects: usize) -> Self {
         let smooth = |value| SmoothedValue::new(value, sample_rate, 5.0);
@@ -350,6 +387,7 @@ impl Voice {
             spatial_initialized: false,
             fade_in_frames: 0,
             fade_in_pos: 0,
+            fade_in_from: 0.0,
             fade_out_frames: 0,
             fade_out_remaining: 0,
             default_fade_out_frames: 0,
@@ -362,8 +400,10 @@ impl Voice {
             effects: EffectChain::new(max_effects),
             stream: None,
             stream_generation: 0,
+            explicit_seek: false,
             stream_restore_pending: false,
             selected: false,
+            score_gain: 0.0,
             forced_virtual: false,
             realize_requested: false,
             rendered_frames: 0,
@@ -408,6 +448,7 @@ impl Voice {
         self.spatial_initialized = false;
         self.fade_in_frames = init.fade_in_frames;
         self.fade_in_pos = 0;
+        self.fade_in_from = 0.0;
         self.fade_out_frames = 0;
         self.fade_out_remaining = 0;
         self.default_fade_out_frames = init.default_fade_out_frames;
@@ -423,6 +464,7 @@ impl Voice {
         self.virtualize_from_threshold = false;
         self.virtualize_cause = VoiceTransitionCause::OverLimit;
         self.stream_generation = 1;
+        self.explicit_seek = false;
         self.stream_restore_pending = false;
         self.selected = false;
         self.forced_virtual = false;
@@ -571,8 +613,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             processed = frame + 1;
             continue;
         }
-        let rate = (voice.base_pitch * voice.pitch_factor * voice.rtpc_pitch.current())
-            .clamp(0.01, 16.0) as f64;
+        let rate = voice.pitch_rate(voice.rtpc_pitch.current());
         let region = voice.looping.then_some((voice.loop_start, voice.loop_end));
         if OFFLINE && let Some(stream) = &voice.stream {
             voice.source.wait_for_stream_input(stream, rate);
@@ -584,19 +625,33 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             ReadResult::Sample { stereo, ended } => (stereo, ended),
             ReadResult::Underrun => {
                 voice.underrun = true;
-                // The source cursor stalls during starvation, but a stop is
-                // timed against the output clock, including silent frames.
+                // The source cursor stalls during starvation, but stop and
+                // virtualization fades are timed against the output clock,
+                // including silent frames.
+                let remaining = available - frame;
+                let mut elapsed = remaining;
                 if voice.stopping {
-                    let remaining = available - frame;
-                    let elapsed = remaining.min(voice.fade_out_remaining as usize);
+                    elapsed = elapsed.min(voice.fade_out_remaining as usize);
+                }
+                if voice.virtualizing {
+                    elapsed = elapsed.min(voice.virtualize_remaining as usize);
+                }
+                if voice.stopping {
                     voice.fade_out_remaining -= elapsed as u32;
-                    if voice.fade_out_remaining == 0 {
-                        voice.finish_source();
-                        let tail = (remaining - elapsed).min(voice.tail_remaining);
-                        voice.tail_remaining -= tail;
-                        processed = frame + elapsed + tail;
-                        break;
-                    }
+                }
+                if voice.virtualizing {
+                    voice.virtualize_remaining -= elapsed as u32;
+                }
+                if voice.stopping && voice.fade_out_remaining == 0 {
+                    voice.finish_source();
+                    let tail = (remaining - elapsed).min(voice.tail_remaining);
+                    voice.tail_remaining -= tail;
+                    processed = frame + elapsed + tail;
+                    break;
+                }
+                if voice.virtualizing && voice.virtualize_remaining == 0 {
+                    processed = frame + elapsed;
+                    break;
                 }
                 processed = available;
                 break;
@@ -613,7 +668,9 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         };
         let fade_in = if voice.fade_in_pos < voice.fade_in_frames {
             voice.fade_in_pos += 1;
-            voice.fade_in_pos as f32 / voice.fade_in_frames as f32
+            voice.fade_in_from
+                + (1.0 - voice.fade_in_from)
+                    * (voice.fade_in_pos as f32 / voice.fade_in_frames as f32)
         } else {
             1.0
         };

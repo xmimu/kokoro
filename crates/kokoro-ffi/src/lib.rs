@@ -690,7 +690,7 @@ pub(crate) unsafe fn register_event(
             event.below_threshold = below;
             event.over_limit = over;
             if let Some(on_realize) = on_realize {
-                event.on_realize = on_realize;
+                event.set_on_realize(on_realize);
             }
             event.max_virtual_ms = max_virtual_ms;
         }

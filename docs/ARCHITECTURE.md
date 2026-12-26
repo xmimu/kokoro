@@ -358,9 +358,9 @@ Game Thread                                   Audio Thread
    - `Reject`：拒绝新请求，`rejected_plays += 1`，事件 Arc 进 garbage。
    - `StealOldest`：替换该事件 `(start_sample, handle)` 最小的 Voice，`stolen_voices += 1`。
 2. **全局 Voice 池**：若没有空槽：
-   - 选出 `(priority, start_sample, handle)` 最小的 Voice。有效优先级为基础值加对象偏移，限制到 0..255。
+   - 选出 `(priority, start_sample, handle)` 最小的 Voice。有效优先级为基础值加对象偏移，限制到 0..255；优先级数值越大越重要。
    - 若 `victim.priority <= 新 Voice priority`，抢占该 Voice；否则拒绝新请求。
-   - 抢占为立即停止（不淡出），保证活跃数不超过 `max_voices`。
+   - 默认模式的抢占为立即停止（不淡出），保证活跃数不超过 `max_voices`。启用 Voice Management 后，组预算与保留额度参与受害者选择，允许虚拟化的旧 Voice 可通过配置淡出后让位；短音不会迟到补播。
 
 ### 停止、暂停与淡出
 

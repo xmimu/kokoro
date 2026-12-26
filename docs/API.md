@@ -223,7 +223,7 @@ pub struct EventDefinition {
     pub max_virtual_ms: Option<f32>,     // 有限 Restart/Resume 虚拟化必填正值
 }
 pub enum VoicePolicy { ContinueToPlay, Kill, Virtualize, KillIfFiniteElseVirtual }
-pub enum RealizePolicy { Restart, Resume, PlayFromElapsedTime }
+pub enum RealizePolicy { Auto, Restart, Resume, PlayFromElapsedTime }
 
 pub struct ConcurrencySettings {
     pub max_instances: u32,              // 0 = 不限制
@@ -433,9 +433,9 @@ let (control, renderer) = create_engine_with_voice_management(config, management
 
 | 方法 / 字段 | 说明 |
 | --- | --- |
-| `VoiceManagementConfig { max_logical_voices, virtualize_below_db, realize_above_db, virtualize_fade_ms, realize_fade_ms, evaluation_interval_ms, groups, radius_buckets, radius_bucket_capacity, max_radius_checks }` | 显式启用虚拟化；阈值进入低于恢复，淡化/评估周期非负/正，半径/桶/检查预算为正。默认阈值 -60/-54 dB、virtualize fade 0 ms、realize fade 5 ms、evaluation 20 ms |
+| `VoiceManagementConfig { max_logical_voices, virtualize_below_db, realize_above_db, virtualize_fade_ms, realize_fade_ms, evaluation_interval_ms, groups, radius_buckets, radius_bucket_capacity, max_radius_checks }` | 显式启用虚拟化；阈值进入低于恢复，淡化/评估周期非负/正，半径/桶/检查预算为正。默认阈值 -60/-54 dB、virtualize fade 0 ms、realize fade 5 ms、evaluation 20 ms。恢复候选的竞争按该周期评估；明确 Realize 请求会触发立即复核 |
 | `VoiceGroupBudget::{new(id, max_real_voices), with_reserved_real_voices(n), with_max_within_radius(radius, max_count)}` | 组真实槽硬上限、保留真实槽（总和不超过 R）和可选同组半径上限（边界计入） |
-| `EventDefinition::{with_below_threshold, with_over_limit, with_on_realize, with_max_virtual_ms}` | 每事件策略 `VoicePolicy::{ContinueToPlay, Kill, Virtualize, KillIfFiniteElseVirtual}` 与 `RealizePolicy::{Restart, Resume, PlayFromElapsedTime}`；有限音 Restart/Resume 虚拟化须提供正的 `max_virtual_ms`；`over_limit` 禁止 ContinueToPlay |
+| `EventDefinition::{with_below_threshold, with_over_limit, with_on_realize, with_max_virtual_ms}` | 每事件策略 `VoicePolicy::{ContinueToPlay, Kill, Virtualize, KillIfFiniteElseVirtual}` 与 `RealizePolicy::{Auto, Restart, Resume, PlayFromElapsedTime}`；`Auto` 按循环模式和素材类型选择默认策略；有限音 Restart/Resume 虚拟化须提供正的 `max_virtual_ms`；`over_limit` 禁止 ContinueToPlay |
 | `EngineConfig::max_effect_memory_bytes / with_max_effect_memory_bytes` | per-Voice 效果器常驻字节预算（默认 16 MiB）；`AudioEffect::resident_bytes` 计费，交接时按 `supports_handoff_reset` 调用 `reset` |
 | `control.voice_management_config() -> Option<VoiceManagementConfig>` | 查询创建策略 |
 | `control.voice_management_diagnostics() -> VoiceManagementDiagnostics` | `real_voices / virtual_voices / scheduled_voices`、峰值、`virtualizations / realizations`、`radius_checks / radius_deferred / radius_bucket_overflows`、`source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams` |

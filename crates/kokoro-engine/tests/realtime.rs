@@ -120,6 +120,7 @@ fn pcm_virtualization_and_recovery_do_not_touch_allocator() {
         c.register_event(
             EventDefinition::new(name, BusId::MASTER)
                 .with_loop_mode(mode)
+                .with_priority(if mode == LoopMode::Once { 200 } else { 10 })
                 .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
         )
         .unwrap();

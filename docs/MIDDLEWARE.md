@@ -26,7 +26,7 @@
 | Switch | 提交时选 Clip | 本次 `EventParameters` → 对象 → 全局；只影响后续选片 |
 | State | 提交时选 Clip | 全局，所有要求同时满足 |
 | RTPC | 首帧初始化，后续分段求目标并平滑 | 实例 → 对象 → 全局 → 0。清除覆盖回落到**最新**上一级值，0 是有效覆盖 |
-| Priority | 作出抢占决定时 | `clamp(PlayOptions.priority 或 Event.priority + 对象偏移, 0, 255)`，先选基础值再相加。偏移改变会更新已播放和等待中的实例 |
+| Priority | 作出抢占决定时 | `clamp(PlayOptions.priority 或 Event.priority + 对象偏移, 0, 255)`，先选基础值再相加。偏移改变会更新已播放和等待中的实例。默认模式由最低优先级 Voice 让位；管理模式按优先级、估计可听性稳定选择，分数相同优先保留当前真实 Voice |
 
 实例只为当前定义绑定的 RTPC 存储值；设置未绑定名称不会添加新绑定。对象和实例更新按 ID 匹配，过期的实例命令不会命中新 Voice。命令返回成功表示已入队。需要判定最终结果时在 Rust 保留票据。
 
@@ -46,7 +46,7 @@
 - **顺序**：保留一个 FIFO。Stop、StopAll、StopInstance、Pause/Resume、销毁对象与发声点可用额外的 `min(max_commands / 4, max_voices + 1)` 个槽。普通命令不能用掉这部分空间。小于 4 条时无额外槽，生命周期命令也可能失败；宿主按返回值重试。
 - **合并**：相同 Listener/Emitter 姿态去重，`set_emitter_positions` 在一批中取每个 ID 最后一项并整批验证。Play、Seek、Stop、快照是时序边界，禁止跨调用重排。队列满时不更新控制侧镜像。
 - **等待**：另有 `max_voices` 个待启动槽，可持有已选 Clip、参数、效果和预读会话。每块扫描一次，按 `(目标帧, handle)` 排列到期项，用预留空间原地排序。`[start,end)` 内按起点切段；前段 PCM 和尾音完成后再交接。`at == end` 留给下一块。更多起点会增加混音调用次数。
-- **提交**：即时播放沿用收到命令时接纳的语义；预约或尚在预读的实例先发 `Scheduled`。到点才检查并提交替换，成功发 `Started`。`Started` 表示进入播放状态，不能证明设备已输出非零采样。等待期间停止发 `Cancelled`；拒播发 `Rejected(reason)`；接纳后结束或永久抢占分别发 `Finished` / `Stolen`。
+- **提交**：即时播放沿用收到命令时接纳的语义；预约或尚在预读的实例先发 `Scheduled`（带命令处理时的采样位置）。到点才检查并提交替换，成功发 `Started`（带实际起播采样位置）。`Started` 表示进入播放状态，不能证明设备已输出非零采样。低于阈值且 `below_threshold=Kill` 的新请求直接发 `Rejected(BelowThreshold)`，不触发冷却或抢占。等待期间停止发 `Cancelled`；其他拒播发 `Rejected(reason)`；接纳后结束或永久抢占分别发 `Finished` / `Stolen`。
 - **冷却和峰值**：发出 `Started` 时记录冷却起点，即使同一块内又被抢占也保留记录。每段渲染开始时的活跃数参与 `peak_voices` 统计，因此在段内结束的短音效也能计入峰值。
 
 | `LatePolicy` | 错过目标帧时 | 适用示例 |

@@ -77,14 +77,14 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 4.1 事件策略（已实现）
 
-`EventDefinition` 暴露 `below_threshold`、`over_limit`（`VoicePolicy`）、`on_realize`（`RealizePolicy`）与 `max_virtual_ms`。默认 `KillIfFiniteElseVirtual`：有限音终止、循环音可虚拟化；循环音默认 `Restart`，流式循环默认 `Resume`，有限音默认 `PlayFromElapsedTime`。有限音显式选择 `Restart/Resume` 必须提供有限正的 `max_virtual_ms`，否则注册报错；`ContinueToPlay` 只允许用于 `below_threshold`。
+`EventDefinition` 暴露 `below_threshold`、`over_limit`（`VoicePolicy`）、`on_realize`（`RealizePolicy`）与 `max_virtual_ms`。默认 `KillIfFiniteElseVirtual`：有限音低于阈值时拒绝/结束、循环音可虚拟化；循环音默认 `Restart`，流式循环默认 `Resume`，有限音默认 `PlayFromElapsedTime`。`RealizePolicy::Auto` 表示按素材类型选择此默认值；使用 `with_on_realize` / `set_on_realize` 或直接赋值指定策略时，注册不会覆盖显式选择。有限音显式选择 `Restart/Resume` 必须提供有限正的 `max_virtual_ms`，否则注册报错；`ContinueToPlay` 只允许用于 `below_threshold`。
 
 分开配置 `below_threshold`（可听性不足）、`over_limit`（真实预算或组额度不足）和 `on_realize`（恢复位置）。`PlayOptions` 第一版只沿用现有优先级、位置等覆盖项。事件未指定策略时，建议短音效终止、循环音虚拟化；有序长音效由设计师显式配置。
 
 | 决策 | 语义 |
 | --- | --- |
 | `ContinueToPlay` | 仅用于低于阈值，仍参与预算竞争。需要严格同步的音乐用保留名额，不能绕过硬上限 |
-| `Kill` | 新请求无资格时拒绝，已接纳实例永久终止；短促脚步、枪声不在稍后补播 |
+| `Kill` | 新请求低于阈值时以 `BelowThreshold` 拒绝，不触发冷却或抢占；已接纳实例永久终止。预算不足的新请求拒绝；短促脚步、枪声不在稍后补播 |
 | `Virtualize` | 允许直接虚拟起播或降级，保留 handle；必须指定恢复策略 |
 | `KillIfFiniteElseVirtual` | `LoopMode::Once` 走 Kill，`LoopMode::Loop` 走 Virtualize；两类决策的建议默认值 |
 
@@ -134,11 +134,11 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 按混音处理顺序的逆序，从 Master 向上游计算路径增益。每条 Bus 的自身系数为基础推子 × 混音层 × 玩家设置，乘以 `父路径 + Σ(send 增益 × 目标路径)`；Master 只取自身系数。静音或被 Solo 排除的节点路径为零。有效的 post-fader Send 可以绕过静音父 Bus。上式的用户音量指 Voice 倍率，Bus 玩家设置只乘一次。读取平滑值不调用 `next()`。自定义增益、旁链、计量和严格同步源可跳过阈值规则。
 
 - 初次评估与已有真实播放：`≤ -60 dB` 可降级。已虚拟：`≥ -54 dB` 且距离回到范围内才允许恢复。中间区域保持原状态。阈值为示例，可配置；预算交接过程中用独立淡化包络。
-- 先处理明确保留名额，再按 **优先级降序 → 预计可听性降序 → 已持槽优先 → handle 升序** 确定稳定顺序。使用预分配索引和原地排序，固定比较规则，浮点输入须校验。兼容模式继续采用原有的同优先级抢占最老规则。
+- 先处理明确保留名额，再按 **优先级降序 → 预计可听性降序 → 已持槽优先 → handle 升序** 确定稳定顺序。同分时优先保留已经持有真实槽的 Voice；争用受害者按最低优先级、最低可听性选出。使用预分配索引和原地排序，固定比较规则，浮点输入须校验。兼容模式继续采用原有的最低优先级、同优先级最老抢占规则。
 - 按顺序检查组、局部、全局和流式额度；候选必须满足全部硬限制。保留额度从 R 内划分，总和不得超过 R。组保留不足时可借给可虚拟化的实例；要求采样同步的专用名额不可外借。落选者按 `over_limit` 处理，**真实预算降级不能触发 `StealOldest` 这样的逻辑终止规则**。
 - 交接期间旧 Voice 仍计入 R。普通候选等待淡出完成再绑定；不可延迟的短音效按策略拒绝或使用预留槽，禁止迟到补播。需要精确起播的流必须在截止时间前预读并取得保留额度，否则报告 `MissedStart`。首版零淡化允许同一采样点直接交接。
 
-**已实现：** 可听性使用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × Mixer 路径增益`；`Mixer::estimated_route_gain` 从目标 Bus 沿父链和 post-fader Send 递归求和，包含 Bus 推子、用户音量、混音层、Mute/Solo、Send 旁路静音父 Bus，且只读当前/目标较大值、不推进平滑。`VoiceGroupBudget::reserved_real_voices` 保证组的保留真实槽（总和不超过 R）：保护候选可替换未保留且可虚拟化的真实槽，虚拟化候选可临时借用未使用保留额，`Kill/严格` 候选不能借用；恢复排序先处理需要保留额度的候选。
+**已实现：** 可听性使用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × Mixer 路径增益`；`Mixer::estimated_route_gain` 从目标 Bus 沿父链和 post-fader Send 递归求和，包含 Bus 推子、用户音量、混音层、Mute/Solo、Send 旁路静音父 Bus，且只读当前/目标较大值、不推进平滑。路由估值按 Mixer 状态缓存，相关参数或平滑推进后失效。`VoiceGroupBudget::reserved_real_voices` 保证组的保留真实槽（总和不超过 R）：保护候选可替换未保留且可虚拟化的真实槽，虚拟化候选可临时借用未使用保留额，`Kill/严格` 候选不能借用；恢复排序先处理需要保留额度的候选。
 
 ### 5.3 分组与 Max Within Radius
 
@@ -190,7 +190,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
   total_plays = completed_voices + stolen_voices + active_voices - scheduled_voices
   ```
 
-- `Started` 表示通过接纳，等待时只发 `Scheduled`，撤销发 `Cancelled`，检查失败发 `Rejected`。直接虚拟起播还会发 `Virtualized`。真实槽交接只发 `Virtualized / Realized`，附原因和采样位置；撤销尚未完成的淡出不发转换对。永久抢占发 `Stolen`，其他正常终止发 `Finished`。溢出时通过计数与实例状态恢复观察，不能依赖通知完成内部回收。
+- `Scheduled` 在命令被处理时发出，`Started` 在目标采样帧发出。新请求低于阈值且策略为 `Kill` 时直接发 `Rejected(BelowThreshold)`，不触发冷却、不计入 `total_plays`，也不抢占已有 Voice。直接虚拟起播还会发 `Virtualized`。真实槽交接只发 `Virtualized / Realized`，附原因和精确采样位置；撤销尚未完成的淡出不发转换对。永久抢占发 `Stolen`，其他正常终止发 `Finished`。溢出时通过计数与实例状态恢复观察，不能依赖通知完成内部回收。
 - **已实现（Rust）**：`EngineControl::voice_management_config()`、`voice_management_diagnostics()` 返回互斥占用、峰值及 `virtualizations / realizations / radius_checks / radius_deferred / radius_bucket_overflows / source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams`。`set_voice_virtual(handle, bool)`、`virtualize_voice(handle)`、`realize_voice(handle)` 提供显式控制；Renderer 仍强制真实槽、组、半径和效果内存预算。`VoiceEvent` 增加 `sample_position` 与 `transition`（`Virtualized/Realized` 原因：阈值、预算、半径、宿主或恢复）。
 - **已实现（C）**：新增与旧布局隔离的 `KokoroVoiceGroupBudget`（含 `reserved_real_voices`）、`KokoroVoiceManagementConfig`（含 `version`/`size`、淡化/评估周期、效果内存预算）、`KokoroVoiceManagementStats`（含效果驻留与交叉诊断），以及 `kokoro_voice_management_config_default`、`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_voice_management_enabled`、`kokoro_engine_set_voice_virtual` / `virtualize_voice` / `realize_voice`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_register/replace_event_with_voice_group_and_policy` 与版本化 `KokoroEventVoicePolicy`。旧 `KokoroEngineConfig`、`KokoroStats`、`KokoroEventDesc`、`KokoroVoiceEvent` 布局不变。
 - **已实现（Godot）**：`KokoroAudioManager` 增加 `voice_management_enabled`、`max_logical_voices`、迟滞/淡化/评估参数、效果内存预算和组/保留/半径并行数组导出属性，提供 `voice_management_config()`、`virtualize_voice()` / `realize_voice()` / `set_voice_virtual()`，`stats()` 增加全部诊断字段；`AudioEvent` 增加 `voice_group`、`below_threshold_policy`、`over_limit_policy`、`on_realize_policy` 与 `max_virtual_ms`。Demo 用 `V` 切换音乐循环虚拟化、`G` 在半径边界内播放 3 条 `SFX.Garden`，HUD 显示真实/虚拟与半径计数；Godot 4.7.2 Dummy/CoreAudio Smoke 覆盖创建策略、诊断字段、虚拟化/恢复、半径组与阈值/事件策略配置。CPAL 和离线输出仍调用相同 Renderer。

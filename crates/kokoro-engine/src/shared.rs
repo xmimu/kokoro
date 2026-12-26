@@ -38,6 +38,7 @@ pub enum VoiceRejectReason {
     ScheduleCapacity = 8,
     MissedStart = 9,
     LogicalCapacity = 10,
+    BelowThreshold = 11,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +253,7 @@ impl EngineShared {
 pub(crate) type Notification = (VoiceEvent, Option<EventInstanceId>);
 
 pub(crate) struct Notifications {
+    pub(crate) sample_position: u64,
     pub(crate) notifications: Producer<Notification>,
     pub(crate) shared: Arc<EngineShared>,
 }
@@ -267,7 +269,7 @@ impl Notifications {
         kind: VoiceEventKind,
         cause: VoiceTransitionCause,
     ) {
-        let sample_position = self.shared.sample_position.load(Ordering::Relaxed);
+        let sample_position = self.sample_position;
         if self
             .notifications
             .push((
@@ -295,7 +297,7 @@ impl Notifications {
         kind: VoiceEventKind,
         reason: Option<VoiceRejectReason>,
     ) {
-        let sample_position = self.shared.sample_position.load(Ordering::Relaxed);
+        let sample_position = self.sample_position;
         if self
             .notifications
             .push((

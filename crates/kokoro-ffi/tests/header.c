@@ -70,5 +70,48 @@ int main(void) {
     assert(kokoro_engine_stop_instance(engine, instance) == KOKORO_OK);
     assert(kokoro_engine_destroy_audio_object(engine, object) == KOKORO_OK);
     kokoro_engine_destroy(engine);
+
+    KokoroEngineConfig managed_config = config;
+    managed_config.max_voices = 2;
+    KokoroVoiceGroupBudget managed_group;
+    memset(&managed_group, 0, sizeof(managed_group));
+    managed_group.id = 1;
+    managed_group.max_real_voices = 2;
+    managed_group.reserved_real_voices = 1;
+    KokoroVoiceManagementConfig management = kokoro_voice_management_config_default(4);
+    management.group_count = 1;
+    management.groups = &managed_group;
+    KokoroEngine* managed = kokoro_engine_create_with_voice_management(&managed_config, &management);
+    assert(managed != NULL);
+    assert(kokoro_engine_voice_management_enabled(managed));
+    KokoroVoiceManagementStats vm_stats;
+    memset(&vm_stats, 0, sizeof(vm_stats));
+    assert(kokoro_engine_voice_management_stats(managed, &vm_stats) == KOKORO_OK);
+    assert(vm_stats.version == KOKORO_VOICE_MANAGEMENT_VERSION);
+    assert(vm_stats.size == (uint32_t)sizeof(vm_stats));
+    KokoroEventVoicePolicy policy = kokoro_event_voice_policy_default();
+    assert(policy.version == KOKORO_EVENT_VOICE_POLICY_VERSION);
+    assert(policy.size == (uint32_t)sizeof(policy));
+    uint64_t managed_asset = 0, managed_event = 0;
+    assert(kokoro_engine_load_asset_file(managed, "testdata/tone_440_1s.wav", &managed_asset) == KOKORO_OK);
+    KokoroEventDesc managed_desc;
+    memset(&managed_desc, 0, sizeof(managed_desc));
+    managed_desc.name = "C.Managed";
+    managed_desc.clip_count = 1;
+    managed_desc.asset_ids = &managed_asset;
+    managed_desc.volume = managed_desc.pitch = 1.0f;
+    managed_desc.loop_mode = 1;
+    assert(kokoro_engine_register_event_with_voice_group_and_policy(
+               managed, &managed_desc, 1, true, &policy, &managed_event) == KOKORO_OK);
+    uint64_t managed_voice = kokoro_engine_play_event(managed, managed_desc.name);
+    assert(managed_voice != 0);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_virtualize_voice(managed, managed_voice) == KOKORO_OK);
+    assert(kokoro_engine_realize_voice(managed, managed_voice) == KOKORO_OK);
+    assert(kokoro_engine_set_voice_virtual(managed, managed_voice, false) == KOKORO_OK);
+    kokoro_engine_destroy(managed);
+
+    managed_group.reserved_real_voices = 3;
+    assert(kokoro_engine_create_with_voice_management(&managed_config, &management) == NULL);
     return 0;
 }
