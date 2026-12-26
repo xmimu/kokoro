@@ -39,6 +39,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add `stress-test --mode virtual` real-time streaming virtualization soak and
   `--mode managed` dynamic movement/batch-recovery benchmark modes, including
   callback allocation detection.
+- Validate C ABI slice lengths before constructing Rust slices and reject
+  unknown event and RTPC enum values with `KOKORO_ERR_INVALID`.
 
 ### Repository split
 

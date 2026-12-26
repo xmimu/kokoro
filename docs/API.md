@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.3.0 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
+本文档汇总 Kokoro 0.4.0 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -765,7 +765,7 @@ typedef struct KokoroEventDesc {
     const float* clip_weights;  // nullable
     float volume;
     float pitch;
-    uint32_t selection_mode;    // 0 single / 1 random / 2 weighted
+    uint32_t selection_mode;    // 0 single / 1 random / 2 weighted / 3 sequential / 4 shuffle
     uint32_t loop_mode;         // 0 once / 1 loop
     uint32_t priority;
     uint32_t max_instances;
@@ -790,14 +790,17 @@ typedef struct KokoroEventDesc {
 完整函数列表见头文件或 `crates/kokoro-ffi/src/lib.rs`：
 
 - 引擎：`kokoro_engine_config_default`、`kokoro_engine_create`、`kokoro_engine_create_with_effect_limits(config, per_bus, per_voice)`、`kokoro_engine_destroy`
-- 资源：`load_asset_file`、`load_asset_bytes`、`load_asset_file_streaming`、`load_asset_bytes_streaming`、`load_asset_file_async`、`load_asset_bytes_async`、`poll_asset_load`、`cancel_asset_load`、`unload_asset`、`set_memory_budget`、`memory_usage_bytes`
+- 资源：`load_asset_file`、`load_asset_bytes`、`load_asset_file_streaming`、`load_asset_bytes_streaming`、`load_asset_file_async`、`load_asset_bytes_async`、`poll_asset_load`、`cancel_asset_load`、`reload_asset_bytes`、`unload_asset`、`set_memory_budget`、`memory_usage_bytes`
 - Bus / 效果：`create_bus`、`set_bus_volume/mute/solo`、`set_bus_send`、`remove_bus_send`、`add_*_effect`、`set_bus_effect_param`、`set_bus_effect_param_at`、`add_voice_*_effect`、`save_snapshot/apply_snapshot/remove_snapshot`
 - Event：`register_event`、`replace_event`、`unregister_event`、`set_rtpc`、`set_switch`、`set_state`
+- 对象与实例：`create_audio_object`、`destroy_audio_object`、`set/clear_object_switch`、`set/clear_object_rtpc`、`set_object_importance`、`post_event`、`set/clear_instance_parameter`、`stop_instance`、`instance_status`
+- 混音与调度：`set_user_volume`、`push_mix_state`、`set_mix_weight`、`pop_mix_state`、`bus_meter`、`block_stats`、`schedule_event_with_policy`
+- Voice 管理：`voice_management_config_default`、`create_with_voice_management`、`voice_management_stats`、`voice_management_enabled`、`set_voice_virtual`、`register/replace_event_with_voice_group_and_policy`
 - 播放：`play_event`、`play_event_at`、`schedule_event`、`seek_voice`、`stop`、`stop_with_fade`、`stop_all`、`pause`、`resume`、`set_voice_volume/pitch/position`
 - 空间：`create_emitter`、`destroy_emitter`、`set_emitter_position`、`set_listener`（9 个 float 分量）
 - 渲染与统计：`render_interleaved`、`stats`、`diagnostics`、`poll_voice_event`、`maintain`、`audio_time_seconds`
 
-以上简写的函数均以 `kokoro_engine_` 开头。错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`，`BUSY=-6`，`QUEUE_FULL=-7`，`CAPACITY=-8`，`CLOSED=-9`，`BUDGET=-10`；异步加载轮询状态 `KOKORO_LOAD_PENDING=1`。
+除 `kokoro_voice_management_config_default` 和 `kokoro_event_voice_policy_default` 外，以上简写的函数均以 `kokoro_engine_` 开头。未知事件选择、循环、并发模式或 RTPC target 会返回 `KOKORO_ERR_INVALID`。错误码：`KOKORO_OK=0`，`KOKORO_ERR_NULL=-1`，`UTF8=-2`，`ENGINE=-3`，`PANIC=-4`，`INVALID=-5`，`BUSY=-6`，`QUEUE_FULL=-7`，`CAPACITY=-8`，`CLOSED=-9`，`BUDGET=-10`；异步加载轮询状态 `KOKORO_LOAD_PENDING=1`。
 
 `play_event`、`play_event_at`、`schedule_event` 和异步加载提交返回 0 时，用 **`kokoro_last_handle_error()`** 读取当前线程最近一次此类提交的状态。提交成功清零。渲染输出应是独占、对齐、容量足够的可写内存，允许尚未初始化。并发渲染返回 `BUSY`，不改写第二个缓冲区。
 

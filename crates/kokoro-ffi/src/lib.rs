@@ -69,6 +69,16 @@ unsafe fn required_str<'a>(value: *const c_char) -> Result<&'a str, i32> {
     }
     unsafe { cstr(value) }.ok_or(KOKORO_ERR_UTF8)
 }
+
+// `from_raw_parts` requires the complete slice layout to fit in `isize::MAX` bytes.
+fn valid_slice_len<T>(len: usize) -> bool {
+    let element_size = std::mem::size_of::<T>();
+    element_size == 0 || len <= isize::MAX as usize / element_size
+}
+
+fn valid_byte_len(len: usize) -> bool {
+    valid_slice_len::<u8>(len)
+}
 /// Asynchronous asset load is still pending.
 pub const KOKORO_LOAD_PENDING: i32 = 1;
 
@@ -181,7 +191,7 @@ pub struct KokoroEventDesc {
     pub volume: f32,
     /// Event pitch.
     pub pitch: f32,
-    /// 0 = single, 1 = random, 2 = weighted random.
+    /// 0 = single, 1 = random, 2 = weighted, 3 = sequential, 4 = shuffle.
     pub selection_mode: u32,
     /// 0 = once, 1 = loop.
     pub loop_mode: u32,
@@ -439,6 +449,9 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_bytes(
         if out_asset_id.is_null() || data.is_null() {
             return KOKORO_ERR_NULL;
         }
+        if !valid_byte_len(len) {
+            return KOKORO_ERR_INVALID;
+        }
         let Some(key) = (unsafe { cstr(key) }) else {
             return KOKORO_ERR_UTF8;
         };
@@ -552,6 +565,9 @@ pub(crate) unsafe fn register_event(
             return KOKORO_ERR_INVALID;
         }
         let count = desc.clip_count as usize;
+        if !valid_slice_len::<u64>(count) {
+            return KOKORO_ERR_INVALID;
+        }
         let asset_ids = unsafe { std::slice::from_raw_parts(desc.asset_ids, count) };
         let volumes = if desc.clip_volumes.is_null() {
             None
@@ -650,24 +666,26 @@ pub(crate) unsafe fn register_event(
         event.pitch = desc.pitch;
         event.selection = match desc.selection_mode {
             0 => SelectionMode::Single,
+            1 => SelectionMode::Random,
             2 => SelectionMode::WeightedRandom,
             3 => SelectionMode::Sequential,
             4 => SelectionMode::Shuffle,
-            _ => SelectionMode::Random,
+            _ => return KOKORO_ERR_INVALID,
         };
-        event.loop_mode = if desc.loop_mode == 1 {
-            LoopMode::Loop
-        } else {
-            LoopMode::Once
+        event.loop_mode = match desc.loop_mode {
+            0 => LoopMode::Once,
+            1 => LoopMode::Loop,
+            _ => return KOKORO_ERR_INVALID,
         };
         event.priority = desc.priority.min(u8::MAX as u32) as u8;
+        let concurrency_mode = match desc.concurrency_mode {
+            0 => ConcurrencyMode::Reject,
+            1 => ConcurrencyMode::StealOldest,
+            _ => return KOKORO_ERR_INVALID,
+        };
         event.concurrency = kokoro_engine::ConcurrencySettings {
             max_instances: desc.max_instances,
-            mode: if desc.concurrency_mode == 1 {
-                ConcurrencyMode::StealOldest
-            } else {
-                ConcurrencyMode::Reject
-            },
+            mode: concurrency_mode,
         };
         if desc.spatial_enabled != 0 {
             event.spatial = kokoro_engine::SpatialSettings {
@@ -698,6 +716,9 @@ pub(crate) unsafe fn register_event(
             if desc.rtpc_bindings.is_null() {
                 return KOKORO_ERR_NULL;
             }
+            if !valid_slice_len::<KokoroRtpcBinding>(desc.rtpc_binding_count as usize) {
+                return KOKORO_ERR_INVALID;
+            }
             let bindings = unsafe {
                 std::slice::from_raw_parts(desc.rtpc_bindings, desc.rtpc_binding_count as usize)
             };
@@ -706,9 +727,10 @@ pub(crate) unsafe fn register_event(
                     return KOKORO_ERR_UTF8;
                 };
                 let target = match binding.target {
+                    0 => RtpcTarget::Gain,
                     1 => RtpcTarget::Pitch,
                     2 => RtpcTarget::Pan,
-                    _ => RtpcTarget::Gain,
+                    _ => return KOKORO_ERR_INVALID,
                 };
                 event.add_rtpc_binding(RtpcBinding::new(
                     parameter,
@@ -1736,6 +1758,9 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_bytes_streaming(
         if out_asset_id.is_null() || data.is_null() {
             return KOKORO_ERR_NULL;
         }
+        if !valid_byte_len(len) {
+            return KOKORO_ERR_INVALID;
+        }
         let Some(key) = (unsafe { cstr(key) }) else {
             return KOKORO_ERR_UTF8;
         };
@@ -1791,6 +1816,9 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_bytes_async(
         let engine = unsafe { engine_ref(engine) }.ok_or(KOKORO_ERR_NULL)?;
         if data.is_null() {
             return Err(KOKORO_ERR_NULL);
+        }
+        if !valid_byte_len(len) {
+            return Err(KOKORO_ERR_INVALID);
         }
         let key = unsafe { required_str(key) }?;
         let extension = if extension.is_null() {

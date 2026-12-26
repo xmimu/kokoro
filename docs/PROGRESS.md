@@ -2,9 +2,9 @@
 
 > **快照时间**：2026-12-26  
 > **最新发布版本**：`0.3.0`（Audio Object、Event Instance、参数作用域与 Audio Logic；`0.2.1` 稳定性修订；`0.1.0` 基线保留）  
-> **当前工作树**：`0.4.0`（版本号已更新，尚未创建 release tag）；0.4 阶段 1–6 与完整设计协议已实现并验收；Godot 适配已同步
+> **当前工作树**：`0.4.0`（版本号已更新，尚未创建 release tag）；0.4 阶段 1–6 与完整设计协议已实现并验收；Godot 适配已迁移到独立仓库
 > **代码规模**：59 个 Rust 源文件（含测试与示例）  
-> **当前自动化测试**：`231 passed / 0 failed`（`cargo test --workspace --locked`）；Godot 4.7.2 Dummy/CoreAudio 冒烟通过
+> **本轮仓库自动化验证**：`268 passed / 0 failed`（`cargo test --workspace --all-features --locked`）；fmt、严格 Clippy、rustdoc、无默认特性检查和 C 头文件编译链接均通过。Godot 适配层已迁移到独立仓库，本轮未执行 Godot 验证。
 
 **2026-12-25 0.3.0 发布快照**：
 

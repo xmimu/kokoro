@@ -212,9 +212,10 @@ It also covers capacity exhaustion/recovery, atomic snapshots, stale emitters,
 event replacement, scheduled cancellation, async cancellation and concurrent Seek.
 
 CI runs workspace tests, strict Clippy, rustfmt, no-default-feature checks and
-Godot/FFI builds on Windows, Linux and macOS, plus a minimum-Rust core check.
+FFI builds on Windows, Linux and macOS, plus a minimum-Rust core check.
 `kokoro-ffi/tests/header.c` is compiled, linked and run against the real C library.
-Godot audio-device and exported-project checks remain host integration tests.
+Godot adapter, audio-device and exported-project checks live in the separate
+`kokoro-godot` repository and remain host integration tests.
 
 The stress tool records deadline misses and fails when over 1% of measured
 callbacks exceed their frame-time budget (allowing host scheduling outliers).

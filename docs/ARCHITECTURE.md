@@ -4,7 +4,7 @@
 
 稳定性修订后的并发、容量、生命周期与加载预算契约见 [STABILITY.md](STABILITY.md)。下文的 0.1 数据结构示意保留演进背景。
 
-对象与实例的生命周期、参数作用域、采样调度和设计依据见 [中间件设计](MIDDLEWARE.md)。本文描述当前实现，第 14 节标明 [0.4 虚拟化提案](VOICE_MANAGEMENT.md) 的迁移边界。术语定义见 [游戏音频术语表](GLOSSARY.md)。
+对象与实例的生命周期、参数作用域、采样调度和设计依据见 [中间件设计](MIDDLEWARE.md)。本文描述当前实现，第 14 节概述已实现的 0.4 Voice 管理与虚拟化。术语定义见 [游戏音频术语表](GLOSSARY.md)。
 
 ---
 
@@ -747,18 +747,11 @@ kokoro/
 
 ---
 
-## 14. 下一阶段：Voice 管理与虚拟通道（提案）
+## 14. Voice 管理与虚拟通道（0.4 实现）
 
-0.4 提案将低频候选评估放在设备回调之外。Renderer 独占实时槽位和采样时钟。默认入口保持第 5 节的兼容行为；启用新模式后按下面的职责分工实施。
+Voice 管理通过 `create_engine_with_voice_management` 显式启用；普通 `create_engine` 保持既有语义。启用后，Renderer 在创建阶段预分配真实、虚拟和预约暂存槽，并在回调中执行有界预算复核、槽位交接、虚拟时间推进和流式恢复。`EngineControl::tick_logic` 可在回调外发布带版本的优先级计划；Renderer 只采用仍完整、版本匹配且实例有效的计划。当前没有独立的 Audio Logic 线程。
 
-| 决策 | 所在位置 | 必须保持的条件 |
-| --- | --- | --- |
-| 是否接纳逻辑播放 | VoiceManager 的逻辑池 | 验证素材、事件并发、冷却与逻辑容量；同一实例只选片和随机化一次 |
-| 哪些实例实际发声 | Audio Logic 提交候选，Renderer 复核硬限额 | 先估计路由和距离，再分配真实槽。虚拟化保留 handle，永久抢占终止 handle |
-| 何时恢复、从哪里恢复 | 逻辑时间线与 SourceReader | 共享 Pitch、循环、EOF 规则；恢复不再次触发 Play。预约起点前只占逻辑槽 |
-| 谁准备或归还流 | 后台执行域与独立的有界请求/回复队列 | 按 handle 和请求代次核对就绪结果；音频线程不等待 I/O，过期资源在回调外释放 |
-
-完整状态表、策略、回收容量推导和测试清单以 [VOICE_MANAGEMENT.md](VOICE_MANAGEMENT.md) 为准。后续多层事件可组合多个逻辑 Voice，Bank 编译器和编辑器只需描述策略，其他宿主复用相同 Runtime。
+组真实 Voice 上限、`reserved_real`、Max Within Radius、每事件虚拟化策略、恢复位置、有限音超时和效果器驻留预算均已实现。流式恢复通过控制侧维护与后台 worker 完成交接，音频回调不等待 I/O。完整状态表、容量推导、策略边界及验收证据见 [VOICE_MANAGEMENT.md](VOICE_MANAGEMENT.md) 与 [STABILITY.md](STABILITY.md)。
 
 ---
 

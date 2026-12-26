@@ -359,7 +359,7 @@ pub unsafe extern "C" fn kokoro_engine_reload_asset_bytes(
         if data.is_null() {
             return Err(KOKORO_ERR_NULL);
         }
-        if len > isize::MAX as usize {
+        if !valid_byte_len(len) {
             return Err(KOKORO_ERR_INVALID);
         }
         let extension = if extension.is_null() {
@@ -466,6 +466,9 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
             || vm.size as usize != std::mem::size_of::<KokoroVoiceManagementConfig>()
             || (vm.group_count > 0 && vm.groups.is_null())
         {
+            return ptr::null_mut();
+        }
+        if !valid_slice_len::<KokoroVoiceGroupBudget>(vm.group_count as usize) {
             return ptr::null_mut();
         }
         let mut groups = Vec::with_capacity(vm.group_count as usize);

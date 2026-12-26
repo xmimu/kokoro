@@ -129,6 +129,157 @@ fn ffi_end_to_end_offline() {
 }
 
 #[test]
+fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
+    let cfg = kokoro_engine_config_default();
+    let engine = unsafe { kokoro_engine_create(&cfg) };
+    assert!(!engine.is_null());
+
+    let key = CString::new("invalid-input").unwrap();
+    let data = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let invalid_len = isize::MAX as usize + 1;
+    let mut asset_id = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes(
+                engine,
+                key.as_ptr(),
+                data,
+                invalid_len,
+                ptr::null(),
+                &mut asset_id,
+            )
+        },
+        KOKORO_ERR_INVALID
+    );
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes_streaming(
+                engine,
+                key.as_ptr(),
+                data,
+                invalid_len,
+                ptr::null(),
+                &mut asset_id,
+            )
+        },
+        KOKORO_ERR_INVALID
+    );
+    assert_eq!(
+        unsafe {
+            kokoro_engine_reload_asset_bytes(
+                engine,
+                key.as_ptr(),
+                data,
+                invalid_len,
+                ptr::null(),
+                false,
+            )
+        },
+        0
+    );
+    assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_INVALID);
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes_async(
+                engine,
+                key.as_ptr(),
+                data,
+                invalid_len,
+                ptr::null(),
+            )
+        },
+        0
+    );
+    assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_INVALID);
+
+    let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let ext = CString::new("wav").unwrap();
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes(
+                engine,
+                key.as_ptr(),
+                wav.as_ptr(),
+                wav.len(),
+                ext.as_ptr(),
+                &mut asset_id,
+            )
+        },
+        KOKORO_OK
+    );
+
+    let name = CString::new("invalid-event").unwrap();
+    let asset_ids = [asset_id];
+    let mut desc = KokoroEventDesc {
+        name: name.as_ptr(),
+        bus_id: KOKORO_MASTER_BUS,
+        clip_count: 1,
+        asset_ids: asset_ids.as_ptr(),
+        clip_volumes: ptr::null(),
+        clip_pitches: ptr::null(),
+        clip_weights: ptr::null(),
+        volume: 1.0,
+        pitch: 1.0,
+        selection_mode: 0,
+        loop_mode: 0,
+        priority: 128,
+        max_instances: 0,
+        concurrency_mode: 0,
+        spatial_enabled: 0,
+        fade_in_ms: 0.0,
+        fade_out_ms: 5.0,
+        volume_randomization: 0.0,
+        pitch_randomization: 0.0,
+        cooldown_ms: 0.0,
+        clip_loop_starts: ptr::null(),
+        clip_loop_ends: ptr::null(),
+        rtpc_binding_count: 0,
+        rtpc_bindings: ptr::null(),
+        clip_switch_groups: ptr::null(),
+        clip_switch_values: ptr::null(),
+        clip_state_groups: ptr::null(),
+        clip_state_values: ptr::null(),
+    };
+    let mut event_id = 0u64;
+
+    desc.selection_mode = 99;
+    assert_eq!(
+        unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) },
+        KOKORO_ERR_INVALID
+    );
+    desc.selection_mode = 0;
+    desc.loop_mode = 99;
+    assert_eq!(
+        unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) },
+        KOKORO_ERR_INVALID
+    );
+    desc.loop_mode = 0;
+    desc.concurrency_mode = 99;
+    assert_eq!(
+        unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) },
+        KOKORO_ERR_INVALID
+    );
+    desc.concurrency_mode = 0;
+    let parameter = CString::new("invalid-target").unwrap();
+    let binding = KokoroRtpcBinding {
+        parameter: parameter.as_ptr(),
+        target: 99,
+        input_min: 0.0,
+        input_max: 1.0,
+        output_min: 0.0,
+        output_max: 1.0,
+    };
+    desc.rtpc_binding_count = 1;
+    desc.rtpc_bindings = &binding;
+    assert_eq!(
+        unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) },
+        KOKORO_ERR_INVALID
+    );
+
+    unsafe { kokoro_engine_destroy(engine) };
+}
+
+#[test]
 fn ffi_extended_features() {
     let cfg = kokoro_engine_config_default();
     let engine = unsafe { kokoro_engine_create(&cfg) };
