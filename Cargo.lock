@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "kokoro-assets",
  "kokoro-backend",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-assets"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hound",
  "kokoro-decoder",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-backend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "hound",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-decoder"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hound",
  "kokoro-types",
@@ -305,14 +305,14 @@ dependencies = [
 
 [[package]]
 name = "kokoro-dsp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "kokoro-types",
 ]
 
 [[package]]
 name = "kokoro-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hound",
  "kokoro-assets",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hound",
  "kokoro-assets",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-mixer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "kokoro-dsp",
  "kokoro-types",
@@ -347,11 +347,11 @@ dependencies = [
 
 [[package]]
 name = "kokoro-spatial"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "kokoro-types"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "lazy_static"
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "offline-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hound",
  "kokoro",
@@ -682,14 +682,14 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "standalone-player"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "kokoro",
 ]
 
 [[package]]
 name = "stress-test"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "kokoro",
  "windows",

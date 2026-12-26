@@ -5,7 +5,7 @@
 > 它拥有**完全独立于游戏引擎的实时音频运行时**，提供事件驱动的音频播放、实时混音、DSP 效果处理与 3D 空间音频能力，可通过 Rust API 或 C ABI 集成到不同的游戏引擎与应用程序中。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 
 ---
@@ -21,7 +21,7 @@
 
 ---
 
-## 当前状态：v0.3.0
+## 当前状态：v0.4.0（准备中，尚未打 release tag）
 
 **第一阶段（0.1）目标：对标 FMOD Core 的播放、Mixer、DSP、3D、Event 能力，满足中小型游戏的基础音频需求。**
 
@@ -40,6 +40,7 @@
 | 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成 |
 | 0.2.1：调度、静音、背压、热重载、共享流线程与流式循环区域修复 | 已完成（178 项测试，见 `CHANGELOG.md`） |
 | 0.3.0：Audio Object、Event Instance、参数作用域与 Audio Logic | 已发布（191 项测试，见 `CHANGELOG.md`） |
+| 0.4.0：Voice 管理、虚拟化策略、半径限制、宿主接口与流式预算 | 代码完成并验收，未打 release tag（231 项测试） |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
