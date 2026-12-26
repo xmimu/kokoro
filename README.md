@@ -1,29 +1,29 @@
 # Kokoro（心）
 
-> **Kokoro**（日语「心」的罗马音）是一个用 Rust 编写的游戏音频中间件，设计理念参考 FMOD Core 与 Wwise。
-> 它拥有**完全独立于游戏引擎的实时运行时**，并将 Godot 4 作为第一个官方宿主（Host）。
+> **Kokoro** 是一个用 Rust 编写的游戏音频中间件，设计理念参考 FMOD Core 与 Wwise。
+>
+> 它拥有**完全独立于游戏引擎的实时音频运行时**，提供事件驱动的音频播放、实时混音、DSP 效果处理与 3D 空间音频能力，可通过 Rust API 或 C ABI 集成到不同的游戏引擎与应用程序中。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
-[![Godot](https://img.shields.io/badge/Godot-4.5%2B-478cbf)](https://github.com/xmimu/kokoro-godot)
 
 ---
 
 ## 为什么是 Kokoro
 
-- **独立 Runtime**：`kokoro-engine` 不依赖 Godot、Bevy 或其他引擎，也不依赖 CPAL。
+- **独立 Runtime**：`kokoro-engine` 不依赖任何游戏引擎或音频设备后端，核心运行时与宿主完全解耦。
 - **Audio Thread First**：控制线程与音频线程彻底分离，音频回调中不分配内存、不加锁、不做 I/O。
-- **Godot First**：提供 GDExtension 适配层，用一个全局 `AudioStreamPlayback::_mix()` 承载整个 Rust 混音器。
-- **数据驱动**：Event / Clip / Bus / DSP 全部可以在运行时数据化配置。
-- **可离线渲染**：不需要声卡即可渲染出 WAV，非常适合自动化测试、CI 和离线导出。
-- **Godot 只是 Adapter**：核心层没有 Godot 类型，未来可以接 Bevy、Fyrox、Unity 或直接通过 C ABI 使用。
+- **跨引擎集成**：提供原生 Rust API 与 C ABI，支持不同语言和游戏引擎通过适配层接入。
+- **数据驱动**：Event、Clip、Bus、DSP 及参数系统均可在运行时动态配置。
+- **灵活的音频输出**：支持 CPAL 独立实时输出、宿主音频回调与离线渲染。
+- **可离线渲染**：无需声卡即可渲染并导出 WAV，适用于自动化测试、CI 和离线导出。
 
 ---
 
 ## 当前状态：v0.3.0
 
-**第一阶段（0.1）目标：对标 FMOD Core 的播放、Mixer、DSP、3D、Event 能力，能在 Godot 中承载中小型游戏的基础音频。**
+**第一阶段（0.1）目标：对标 FMOD Core 的播放、Mixer、DSP、3D、Event 能力，满足中小型游戏的基础音频需求。**
 
 | 能力 | 状态 |
 | --- | --- |
@@ -46,13 +46,12 @@
 | 离线渲染 + WAV 导出 | 已完成 |
 | 压力测试与性能基线（36 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
 | C ABI（FFI） | 已完成 |
-| Godot 4 GDExtension 适配层 | 已拆分至 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 独立仓库 |
 | 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Switch/RTPC、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
 | Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | [0.4 设计提案](docs/VOICE_MANAGEMENT.md)，尚未实现 |
-| 高级空间 / 音乐容器 / Bank 编译 / Godot Editor | 分别规划在 0.6 / 0.7 / 0.8 / 0.9 |
+| 高级空间 / 音乐容器 / Bank 编译 | 分别规划在 0.6 / 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -61,7 +60,7 @@
 ## 架构总览
 
 ```text
-                 Game Logic (Godot / Rust / C ABI)
+                     Game Logic (Rust / C ABI)
                                │
                     ┌──────────▼──────────┐
                     │    EngineControl    │  Control Thread
@@ -77,8 +76,8 @@
                                │  planar f32 PCM
           ┌────────────────────┼────────────────────┐
           ▼                    ▼                    ▼
-   Godot AudioServer      CPAL 输出设备         Offline / WAV
-   (AudioStream::_mix)                       (测试、CI、导出)
+ Host Audio Callback      CPAL 输出设备         Offline / WAV
+   (宿主音频回调)                            (测试、CI、导出)
 ```
 
 完整设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -108,7 +107,7 @@ kokoro/
 └── docs/                  架构、路线图、进度、基准、测试、API 文档
 ```
 
-依赖方向严格单向，核心层不依赖 Godot 或 CPAL：
+依赖方向严格单向，核心层不依赖游戏引擎或音频设备后端：
 
 ```text
 kokoro-types
@@ -129,7 +128,6 @@ kokoro-types
 ### 环境要求
 
 - Rust 1.94+（当前环境 1.98 已验证）
-- Godot 4.5+ 适配层见独立仓库 [kokoro-godot](https://github.com/xmimu/kokoro-godot)
 - 可选：系统音频输出设备（用于 CPAL 实时示例）
 
 ### 1. 运行全部测试
@@ -182,13 +180,7 @@ cargo run --release -p stress-test -- --mode logic
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-### 5. Godot 4 适配层
-
-Godot 4 GDExtension 适配层与演示工程已拆分到独立仓库：[kokoro-godot](https://github.com/xmimu/kokoro-godot)。
-
-核心引擎仓库不再依赖 `godot` crate，C ABI 与引擎 Runtime 保持宿主无关。
-
-### 6. 最小 Rust 用法
+### 5. 最小 Rust 用法
 
 ```rust
 use kokoro::prelude::*;
@@ -238,10 +230,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 线程 | 拥有/执行 |
 | --- | --- |
 | **Control Thread**（游戏主线程） | 加载/解码资源、注册 Event、选 Clip、创建 Bus、分配 Handle、发送命令、读取 Stats、回收垃圾。 |
-| **Audio Thread**（Godot `_mix` 或 CPAL 回调） | 独占 `EngineRenderer`：消费命令、校验音源、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
+| **Audio Thread**（宿主或 CPAL 的音频回调） | 独占 `EngineRenderer`：消费命令、校验音源、Voice 生命周期、混音、DSP、空间化、输出 PCM。 |
 | **Background** | 每引擎最多两个共享流式解码线程，每路独立环形缓冲；异步整段加载另有工作线程池。 |
 
-**宿主迁移**：每帧在控制侧调用 `maintain()`（C：`kokoro_engine_maintain`，Godot 自动调用）。`stats()` 只读取已发布的统计。`active_voices` 包含尚未起播的 `scheduled_voices`；只有 `Started` 才计入 `total_plays`。玩家设置请用 `set_user_volume`，场景快照仍会恢复 `set_bus_volume` 设置的基础推子。
+**宿主迁移**：每帧在控制侧调用 `maintain()`（C：`kokoro_engine_maintain`）。`stats()` 只读取已发布的统计。`active_voices` 包含尚未起播的 `scheduled_voices`；只有 `Started` 才计入 `total_plays`。玩家设置请用 `set_user_volume`，场景快照仍会恢复 `set_bus_volume` 设置的基础推子。
 
 音频线程规则（已通过代码结构约束）：
 
@@ -283,10 +275,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
-- Godot 4 适配层限制见 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 仓库文档。
 - 等待池与渲染槽已分开；抢占（Steal）会立即终止播放，之后不会自动恢复。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
 - C ABI 尚未冻结；已同步 0.2 的效果器/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载与每 Voice 效果接口（见 `include/kokoro.h`）。
+
+---
+
+## 生态与集成
+
+Kokoro 的游戏引擎适配层由独立仓库维护。
+
+| 项目 | 说明 |
+| --- | --- |
+| [kokoro-godot](https://github.com/xmimu/kokoro-godot) | Godot 4 GDExtension 适配层与演示工程 |
 
 ---
 
