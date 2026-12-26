@@ -2,18 +2,19 @@ use kokoro_engine::*;
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 
 fn engine(limit: usize) -> (EngineControl, EngineRenderer) {
+    engine_with(limit, VoiceManagementConfig::new(limit))
+}
+
+fn engine_with(
+    _limit: usize,
+    management: VoiceManagementConfig,
+) -> (EngineControl, EngineRenderer) {
     let config = EngineConfig::new(AudioConfig {
         channels: 1,
         ..Default::default()
     })
     .with_max_voices(1);
-    let (c, r) = create_engine_with_voice_management(
-        config,
-        VoiceManagementConfig {
-            max_logical_voices: limit,
-        },
-    )
-    .unwrap();
+    let (c, r) = create_engine_with_voice_management(config, management).unwrap();
     for (name, samples, mode, priority) in [
         ("water", vec![0.1, 0.2, 0.3], LoopMode::Loop, 1),
         ("hit", vec![0.8; 3], LoopMode::Once, 200),
@@ -34,6 +35,107 @@ fn engine(limit: usize) -> (EngineControl, EngineRenderer) {
         .unwrap();
     }
     (c, r)
+}
+
+#[test]
+fn hysteresis_virtualizes_and_realizes_only_above_recovery_threshold() {
+    let mut management = VoiceManagementConfig::new(2);
+    management.virtualize_below_db = -20.0;
+    management.realize_above_db = -10.0;
+    let (c, mut r) = engine_with(2, management);
+    let quiet_asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 4, vec![0.5; 4]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("quiet", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(quiet_asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop)
+            .with_volume(0.05),
+    )
+    .unwrap();
+    let quiet = c.play_event("quiet").unwrap();
+    assert_eq!(render(&mut r, 1), [0.0]);
+    assert_eq!(c.stats().virtual_voices, 1);
+
+    c.set_voice_volume(quiet, 0.2).unwrap(); // -14 dB: hysteresis band, stays virtual.
+    assert_eq!(render(&mut r, 1), [0.0]);
+    assert_eq!(c.stats().virtual_voices, 1);
+    c.set_voice_volume(quiet, 0.5).unwrap(); // -6 dB: eligible to realize.
+    assert_eq!(render(&mut r, 1), [0.25]);
+    assert_eq!(c.stats().virtual_voices, 0);
+}
+
+#[test]
+fn group_real_budget_is_hard_for_loops_and_finite_events() {
+    let mut management = VoiceManagementConfig::new(3);
+    management.groups.push(VoiceGroupBudget {
+        id: 7,
+        max_real_voices: 1,
+    });
+    let (c, mut r) = engine_with(3, management);
+    for (name, samples, mode, volume) in [
+        ("g1", vec![0.1; 4], LoopMode::Loop, 1.0),
+        ("g2", vec![0.2; 4], LoopMode::Loop, 1.0),
+        ("g3", vec![0.3; 4], LoopMode::Once, 1.0),
+    ] {
+        let asset = c
+            .register_asset_buffer(
+                None,
+                AudioBuffer::from_planar(1, samples.len(), samples),
+                48000,
+            )
+            .unwrap();
+        c.register_event(
+            EventDefinition::new(name, BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+                .with_loop_mode(mode)
+                .with_priority(100)
+                .with_volume(volume)
+                .with_voice_group(7),
+        )
+        .unwrap();
+    }
+    let first = c.play_event("g1").unwrap();
+    let second = c.play_event("g2").unwrap();
+    assert_eq!(render(&mut r, 1), [0.2]);
+    assert_eq!(c.stats().virtual_voices, 1);
+    assert_eq!(c.stats().stolen_voices, 0);
+
+    let finite = c.play_event("g3").unwrap();
+    render(&mut r, 1);
+    let rejected = std::iter::from_fn(|| c.poll_voice_event())
+        .find(|event| event.handle == finite)
+        .unwrap();
+    assert_eq!(rejected.kind, VoiceEventKind::Rejected);
+    assert_eq!(c.stats().virtual_voices, 1);
+    assert_ne!(first, second);
+}
+
+#[test]
+fn equal_priority_realization_uses_estimated_gain_then_stable_handle() {
+    let (c, mut r) = engine(3);
+    c.play_event("hit").unwrap();
+    let low_asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 2, vec![0.1; 2]), 48000)
+        .unwrap();
+    let high_asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 2, vec![0.7; 2]), 48000)
+        .unwrap();
+    for (name, asset) in [("low", low_asset), ("high", high_asset)] {
+        c.register_event(
+            EventDefinition::new(name, BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+                .with_loop_mode(LoopMode::Loop)
+                .with_priority(50),
+        )
+        .unwrap();
+    }
+    c.play_event("low").unwrap();
+    c.play_event("high").unwrap();
+    render(&mut r, 3);
+    // The finite blocker released R; the louder virtual candidate wins the slot.
+    assert_eq!(render(&mut r, 1), [0.7]);
+    assert_eq!(c.stats().virtual_voices, 1);
 }
 
 fn render(r: &mut EngineRenderer, n: usize) -> Vec<f32> {
@@ -121,7 +223,8 @@ fn invalid_logical_capacity_fails_before_allocation() {
             create_engine_with_voice_management(
                 EngineConfig::default().with_max_voices(2),
                 VoiceManagementConfig {
-                    max_logical_voices: limit
+                    max_logical_voices: limit,
+                    ..VoiceManagementConfig::new(limit)
                 }
             ),
             Err(EngineError::InvalidConfig(_))

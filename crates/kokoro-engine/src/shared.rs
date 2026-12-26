@@ -1,3 +1,4 @@
+use crate::VoiceManagementConfig;
 use kokoro_types::{EventInstanceId, VoiceHandle};
 use rtrb::Producer;
 use std::sync::Arc;
@@ -47,7 +48,7 @@ pub enum VoiceEventKind {
 /// Only atomics live here. No locks, no heap allocations on the audio thread.
 #[derive(Debug)]
 pub(crate) struct EngineShared {
-    pub(crate) logical_limit: Option<usize>,
+    pub(crate) management: Option<VoiceManagementConfig>,
     pub(crate) meters: Vec<AtomicU64>,
     pub(crate) renderer_alive: AtomicBool,
     pub(crate) dropped_notifications: AtomicU64,
@@ -115,9 +116,9 @@ pub struct EngineStats {
 }
 
 impl EngineShared {
-    pub(crate) fn new(max_buses: usize, logical_limit: Option<usize>) -> Self {
+    pub(crate) fn new(max_buses: usize, management: Option<VoiceManagementConfig>) -> Self {
         Self {
-            logical_limit,
+            management,
             meters: (0..max_buses).map(|_| AtomicU64::new(0)).collect(),
             renderer_alive: AtomicBool::new(true),
             dropped_notifications: AtomicU64::new(0),

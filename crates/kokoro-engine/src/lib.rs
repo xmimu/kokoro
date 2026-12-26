@@ -64,9 +64,29 @@ pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRende
 }
 
 /// Opt-in PCM loop virtualization. Pending and admitted voices share this limit.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct VoiceManagementConfig {
     pub max_logical_voices: usize,
+    pub virtualize_below_db: f32,
+    pub realize_above_db: f32,
+    pub groups: Vec<VoiceGroupBudget>,
+}
+
+impl VoiceManagementConfig {
+    pub fn new(max_logical_voices: usize) -> Self {
+        Self {
+            max_logical_voices,
+            virtualize_below_db: -60.0,
+            realize_above_db: -54.0,
+            groups: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceGroupBudget {
+    pub id: u32,
+    pub max_real_voices: usize,
 }
 
 /// Restart displaced decoded loops when a render slot opens.
@@ -74,15 +94,34 @@ pub fn create_engine_with_voice_management(
     config: EngineConfig,
     management: VoiceManagementConfig,
 ) -> Result<(EngineControl, EngineRenderer), EngineError> {
-    build_engine(config, Some(management.max_logical_voices))
+    if !management.virtualize_below_db.is_finite()
+        || !management.realize_above_db.is_finite()
+        || management.virtualize_below_db >= management.realize_above_db
+        || management
+            .groups
+            .iter()
+            .any(|group| group.max_real_voices == 0)
+        || management
+            .groups
+            .iter()
+            .enumerate()
+            .any(|(i, group)| management.groups[..i].iter().any(|g| g.id == group.id))
+    {
+        return Err(EngineError::InvalidConfig(
+            "invalid voice management policy",
+        ));
+    }
+    build_engine(config, Some(management))
 }
 
 fn build_engine(
     config: EngineConfig,
-    logical: Option<usize>,
+    management: Option<VoiceManagementConfig>,
 ) -> Result<(EngineControl, EngineRenderer), EngineError> {
     config.validate()?;
-    let slots = logical.unwrap_or(config.max_voices);
+    let slots = management
+        .as_ref()
+        .map_or(config.max_voices, |m| m.max_logical_voices);
     if slots < config.max_voices || slots > u32::MAX as usize || slots > usize::MAX / 2 {
         return Err(EngineError::InvalidConfig("invalid logical voice capacity"));
     }
@@ -94,7 +133,7 @@ fn build_engine(
     // StopAll may retire a full pool, then rendering may finish the next pool.
     let (garbage, collect) = RingBuffer::new(pools.garbage_capacity());
     let (events, receive) = RingBuffer::new(capacity);
-    let shared = Arc::new(shared::EngineShared::new(config.max_buses, logical));
+    let shared = Arc::new(shared::EngineShared::new(config.max_buses, management));
     let logic_plan = Arc::new(plan::LogicPlanMailbox::new(slots * 2));
     let send = Arc::new(Mutex::new(send));
     let renderer = EngineRenderer::new(

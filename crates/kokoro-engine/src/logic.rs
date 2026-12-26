@@ -38,19 +38,6 @@ pub(crate) fn replacement(
     Ok(None)
 }
 
-pub(crate) fn render_slot(voices: &[Voice], priority: u8) -> Result<usize, VoiceRejectReason> {
-    if let Some(empty) = voices.iter().position(|v| !v.active) {
-        return Ok(empty);
-    }
-    voices
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, v)| (v.priority, v.start_sample, v.handle))
-        .filter(|(_, v)| v.priority <= priority)
-        .map(|(index, _)| index)
-        .ok_or(VoiceRejectReason::Priority)
-}
-
 /// One readiness snapshot per block. A pending slot can appear at most once;
 /// ties at the same sample follow submission order. Pop earliest from the end.
 pub(crate) fn collect_starts(

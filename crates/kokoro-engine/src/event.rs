@@ -280,6 +280,8 @@ pub struct EventDefinition {
     pub pitch_randomization: f32,
     /// Minimum time between accepted plays of this event in milliseconds (`0` = no cooldown).
     pub cooldown_ms: f32,
+    /// Optional Voice Management group used for a hard real-slot budget.
+    pub voice_group: Option<u32>,
 }
 
 impl EventDefinition {
@@ -303,6 +305,7 @@ impl EventDefinition {
             volume_randomization: 0.0,
             pitch_randomization: 0.0,
             cooldown_ms: 0.0,
+            voice_group: None,
         }
     }
 
@@ -366,6 +369,11 @@ impl EventDefinition {
     /// Sets the voice priority.
     pub fn with_priority(mut self, priority: u8) -> Self {
         self.priority = priority;
+        self
+    }
+
+    pub fn with_voice_group(mut self, group: u32) -> Self {
+        self.voice_group = Some(group);
         self
     }
 

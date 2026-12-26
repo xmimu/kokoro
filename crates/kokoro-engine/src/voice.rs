@@ -111,8 +111,9 @@ impl Voice {
             && self.effects.is_empty()
     }
 
-    pub(crate) fn restart(&mut self) {
+    pub(crate) fn restart(&mut self, transition_frames: u32) {
         self.source.reset();
+        self.fade_in_frames = self.fade_in_frames.max(transition_frames);
         self.fade_in_pos = 0;
         self.spatial_initialized = false;
         self.has_started = false;

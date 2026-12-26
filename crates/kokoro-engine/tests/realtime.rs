@@ -55,6 +55,7 @@ fn pcm_virtualization_and_recovery_do_not_touch_allocator() {
         EngineConfig::default().with_max_voices(1),
         VoiceManagementConfig {
             max_logical_voices: 2,
+            ..VoiceManagementConfig::new(2)
         },
     )
     .unwrap();

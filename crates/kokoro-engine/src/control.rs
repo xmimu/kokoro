@@ -332,8 +332,9 @@ impl EngineControl {
     fn pool_size(&self) -> usize {
         self.inner
             .shared
-            .logical_limit
-            .unwrap_or(self.config().max_voices)
+            .management
+            .as_ref()
+            .map_or(self.config().max_voices, |m| m.max_logical_voices)
     }
 
     fn instance_capacity(&self) -> usize {
@@ -836,7 +837,7 @@ impl EngineControl {
         if event.clips.is_empty() {
             return Err(EngineError::EmptyEvent(event.name));
         }
-        if self.inner.shared.logical_limit.is_some()
+        if self.inner.shared.management.is_some()
             && event.clips.iter().any(|c| c.asset.is_streaming())
         {
             return Err(EngineError::InvalidValue(
