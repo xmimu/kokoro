@@ -1,9 +1,10 @@
 # Kokoro 开发进度（Progress Snapshot）
 
-> **快照时间**：2026-12-25  
-> **当前版本**：`0.3.0`（Audio Object、Event Instance、参数作用域与 Audio Logic；`0.2.1` 稳定性修订；`0.1.0` 基线保留）  
-> **代码规模**：63 个 Rust 源文件（含测试与示例）  
-> **当前自动化测试**：`191 passed / 0 failed`（`cargo test --workspace --locked`）
+> **快照时间**：2026-12-26  
+> **最新发布版本**：`0.3.0`（Audio Object、Event Instance、参数作用域与 Audio Logic；`0.2.1` 稳定性修订；`0.1.0` 基线保留）  
+> **当前工作树**：0.4 阶段 1–6 主路径与验收已完成但未发布，核心提交 `b84259e`；Godot 适配提交 `e31f83a`（依赖核心 `b84259e`）  
+> **代码规模**：59 个 Rust 源文件（含测试与示例）  
+> **当前自动化测试**：`219 passed / 0 failed`（`cargo test --workspace --locked`）；Godot 4.7.2 Dummy/CoreAudio 冒烟通过
 
 **2026-12-25 0.3.0 发布快照**：
 
@@ -252,9 +253,18 @@
 
 ## 7. 下一步（建议顺序）
 
-1. 0.3 低频策略 `tick_logic`、带版本计划通道、跨宿主实例状态/拒绝原因查询与离线驱动已接入；密集对象更新与集中预约基准已记录（见 [BENCHMARKS.md](BENCHMARKS.md)），0.3 验收项已覆盖，后续按需要再评估是否引入独立逻辑线程。
-2. 0.4 已完成 PCM/流式循环虚拟化、异步续播、虚拟停止、单许可 Seek、组上限与 Max Within Radius、Rust/C/Godot 配置诊断和显式虚拟化控制；600 秒流式虚拟化长测与 `L=1024,R=128` 动态移动/批量恢复验收记录见 [TESTING.md](TESTING.md) 与 [BENCHMARKS.md](BENCHMARKS.md)。
-3. 0.5 深化混音与自动化，0.6 空间，0.7 音乐和多层容器，0.8 Bank 编译，0.9 Godot Editor。以 [路线图](ROADMAP.md) 为准。
+1. **收尾并发布 0.4（优先）**
+   - 推送顺序：先推送核心仓库 `b84259e`，再推送 `kokoro-godot` 的 `e31f83a`；后者 `Cargo.toml` 已锁定核心提交 `b84259e`。
+   - 在真实平台补跑：Windows Godot 4.8 Dummy/WASAPI 与三平台 CI（fmt、严格 clippy、全量测试、C 头文件程序、rustdoc）；macOS Godot 4.7.2 Dummy/CoreAudio 已通过。
+   - 决定按当前阶段 1–6 范围发布后，更新版本号、`CHANGELOG.md`、README 与测试/基准快照，提交并打 `v0.4.0` tag。
+2. **明确 0.4 剩余设计协议的处理**
+   - `VOICE_MANAGEMENT.md` 中仍标为完整设计目标、尚未实现的协议包括：每事件策略 `ContinueToPlay / Kill / Virtualize / KillIfFiniteElseVirtual`、`on_realize` 的 `PlayFromElapsedTime` 虚拟时钟、有限流式素材虚拟化、`reserved_real` 预留额度、效果器常驻内存预算。
+   - 二选一：补实现、测试与验收后并入 0.4，或明确记录为 0.4 之后 backlog 并同步路线图，避免“0.4 已完成”的口径与设计文档不一致。
+3. **按需评估独立 Audio Logic 线程**
+   - 0.3 的 `tick_logic` 已由宿主/离线驱动覆盖且基准满足要求；仅在真实宿主实测游戏线程超预算时再增加专用线程。
+4. **随后进入 0.5：动态混音与 DSP 自动化**
+   - 补齐 Send/效果参数分层规则、独立包络、优先级冲突、旁路与尾音策略；将路由图变更编译为块边界可替换计划，评估延迟补偿和带限重采样。
+5. **长期路线**：0.6 空间，0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。以 [路线图](ROADMAP.md) 为准。
 
 ## 8. 维护约定
 
