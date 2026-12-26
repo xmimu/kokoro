@@ -3,13 +3,12 @@ use crate::{ConcurrencyMode, VoiceRejectReason, event::RegisteredEvent, voice::V
 use kokoro_types::ms_to_frames;
 use std::sync::atomic::Ordering;
 
-pub(crate) fn admit(
+pub(crate) fn replacement(
     voices: &[Voice],
     event: &RegisteredEvent,
-    priority: u8,
     at: u64,
     rate: u32,
-) -> Result<usize, VoiceRejectReason> {
+) -> Result<Option<usize>, VoiceRejectReason> {
     let same = |v: &&Voice| v.active && v.event_id == event.id;
     let cooldown = ms_to_frames(rate, event.cooldown_ms) as u64;
     if cooldown > 0
@@ -33,9 +32,13 @@ pub(crate) fn admit(
             .enumerate()
             .filter(|(_, v)| same(v))
             .min_by_key(|(_, v)| (v.start_sample, v.handle))
-            .map(|(index, _)| index)
+            .map(|(index, _)| Some(index))
             .ok_or(VoiceRejectReason::Concurrency);
     }
+    Ok(None)
+}
+
+pub(crate) fn render_slot(voices: &[Voice], priority: u8) -> Result<usize, VoiceRejectReason> {
     if let Some(empty) = voices.iter().position(|v| !v.active) {
         return Ok(empty);
     }

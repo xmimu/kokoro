@@ -56,11 +56,12 @@ typedef struct KokoroEngine KokoroEngine;
 typedef struct KokoroVoiceEvent {
     uint64_t handle;
     /* 0 started, 1 rejected, 2 finished, 3 stolen, 4 effect added,
-       5 effect rejected, 6 stream failed, 7 scheduled, 8 cancelled before admission. */
+       5 effect rejected, 6 stream failed, 7 scheduled, 8 cancelled before admission,
+       9 virtualized, 10 realized. */
     uint32_t kind;
     /* 0 none, 1 conditions, 2 cooldown, 3 concurrency, 4 priority,
        5 source unavailable, 6 unknown voice, 7 effect capacity,
-       8 schedule capacity, 9 missed start. */
+       8 schedule capacity, 9 missed start, 10 logical capacity. */
     uint32_t reason;
 } KokoroVoiceEvent;
 typedef struct KokoroDiagnostics {

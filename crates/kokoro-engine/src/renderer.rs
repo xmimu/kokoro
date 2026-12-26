@@ -52,6 +52,9 @@ pub struct EngineRenderer {
     events: Notifications,
     mixer: Mixer,
     voices: Vec<Voice>,
+    // [0, R) renders, [R, L) holds virtual loops, [L, 2L) stages starts.
+    pending_start: usize,
+    virtual_count: usize,
     pending_count: usize,
     starts: Vec<(u64, VoiceHandle, usize)>,
     segment_scratch: AudioBuffer,
@@ -84,16 +87,22 @@ impl EngineRenderer {
             max_effects_per_bus: config.max_effects_per_bus,
             max_sends_per_bus: config.max_sends_per_bus,
         });
-        let voices = (0..config.max_voices * 2)
+        let pending_start = shared.logical_limit.unwrap_or(config.max_voices);
+        let voices = (0..pending_start * 2)
             .map(|_| Voice::inactive(audio.sample_rate, config.max_effects_per_voice))
             .collect();
         let emitters = (0..config.max_emitters.max(1))
             .map(|_| EmitterSlot::new())
             .collect();
         let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
-        let retirement_reserve = config.retirement_reserve();
+        let retirement_reserve = config
+            .clone()
+            .with_max_voices(pending_start)
+            .retirement_reserve();
         Self {
-            starts: Vec::with_capacity(config.max_voices),
+            starts: Vec::with_capacity(pending_start),
+            pending_start,
+            virtual_count: 0,
             block_meters: vec![(0., 0.); config.max_buses],
             config,
             audio,
@@ -200,7 +209,7 @@ impl EngineRenderer {
         self.process_commands::<OFFLINE>();
         let block_start = self.shared.sample_position.load(Ordering::Relaxed);
         self.adopt_logic_plan(block_start);
-        let first = self.config.max_voices;
+        let first = self.pending_start;
         if self.pending_count > 0 {
             if OFFLINE {
                 for voice in &self.voices[first..] {
@@ -235,6 +244,14 @@ impl EngineRenderer {
                     continue;
                 }
                 count = (at - now) as usize;
+            }
+            if self.virtual_count > 0 {
+                self.restore_loops();
+                if self.virtual_count > 0 {
+                    for voice in &self.voices[..self.config.max_voices] {
+                        count = voice.render_span(count);
+                    }
+                }
             }
             self.mixer.begin_block(count);
             self.render_voices::<OFFLINE>(count, now);
@@ -333,7 +350,7 @@ impl EngineRenderer {
         if version == self.adopted_plan_version {
             return;
         }
-        let budget = self.config.max_voices.saturating_mul(2);
+        let budget = self.voices.len();
         if !plan.complete()
             || plan.len() > budget
             || plan.object_version() != self.object_version
@@ -690,8 +707,17 @@ impl EngineRenderer {
             );
             return;
         }
-        let real = self.config.max_voices;
+        let real = self.pending_start;
         let slot = if pending {
+            if self.shared.logical_limit.is_some() && self.logical_full() {
+                return self.reject_play(
+                    handle,
+                    event,
+                    stream,
+                    instance,
+                    VoiceRejectReason::LogicalCapacity,
+                );
+            }
             let Some(i) = self.voices[real..].iter().position(|v| !v.active) else {
                 return self.reject_play(
                     handle,
@@ -703,14 +729,8 @@ impl EngineRenderer {
             };
             real + i
         } else {
-            match logic::admit(
-                &self.voices[..real],
-                &event,
-                priority,
-                now,
-                self.audio.sample_rate,
-            ) {
-                Ok(index) => index,
+            match self.admission(&event, clip_index, priority, now, false) {
+                Ok(plan) => self.commit_slot(plan),
                 Err(reason) => return self.reject_play(handle, event, stream, instance, reason),
             }
         };
@@ -802,9 +822,6 @@ impl EngineRenderer {
             stream,
             event,
         };
-        if self.voices[slot].active {
-            self.deactivate_voice(slot, true);
-        }
         self.voices[slot].activate(init);
         if pending {
             if let Some(ctx) = &self.voices[slot].instance {
@@ -816,6 +833,114 @@ impl EngineRenderer {
                 .notify(&self.voices[slot], VoiceEventKind::Scheduled);
         } else {
             self.start_admitted(slot, now);
+        }
+    }
+
+    fn logical_full(&self) -> bool {
+        self.pending_count
+            + self.virtual_count
+            + self.voices[..self.config.max_voices]
+                .iter()
+                .filter(|v| v.active)
+                .count()
+            >= self.pending_start
+    }
+
+    fn admission(
+        &self,
+        event: &RegisteredEvent,
+        clip: usize,
+        priority: u8,
+        now: u64,
+        scheduled: bool,
+    ) -> Result<Admission, VoiceRejectReason> {
+        let real = self.config.max_voices;
+        let admitted = &self.voices[..self.pending_start];
+        let replace = logic::replacement(admitted, event, now, self.audio.sample_rate)?;
+        if let Some(slot) = replace.filter(|&i| i < real) {
+            return Ok(Admission {
+                slot,
+                replace,
+                park: None,
+            });
+        }
+        let managed = self.shared.logical_limit.is_some();
+        if managed && !scheduled && replace.is_none() && self.logical_full() {
+            return Err(VoiceRejectReason::LogicalCapacity);
+        }
+        let virtual_slot = || {
+            replace
+                .or_else(|| {
+                    admitted[real..]
+                        .iter()
+                        .position(|v| !v.active)
+                        .map(|i| real + i)
+                })
+                .ok_or(VoiceRejectReason::LogicalCapacity)
+        };
+        match logic::render_slot(&admitted[..real], priority) {
+            Ok(slot) => {
+                let victim = &admitted[slot];
+                let park = if managed && victim.active && victim.can_virtualize() {
+                    Some(virtual_slot()?)
+                } else {
+                    None
+                };
+                Ok(Admission {
+                    slot,
+                    replace,
+                    park,
+                })
+            }
+            Err(_)
+                if managed
+                    && event.loop_mode == LoopMode::Loop
+                    && !event.clips[clip].asset.is_streaming() =>
+            {
+                Ok(Admission {
+                    slot: virtual_slot()?,
+                    replace,
+                    park: None,
+                })
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
+    fn commit_slot(&mut self, plan: Admission) -> usize {
+        if let Some(index) = plan.replace {
+            self.deactivate_voice(index, true);
+        }
+        if let Some(dest) = plan.park {
+            self.voices.swap(plan.slot, dest);
+            self.virtual_count += 1;
+            self.events
+                .notify(&self.voices[dest], VoiceEventKind::Virtualized);
+        } else if self.voices[plan.slot].active {
+            self.deactivate_voice(plan.slot, true);
+        }
+        plan.slot
+    }
+
+    fn restore_loops(&mut self) {
+        let real = self.config.max_voices;
+        while self.virtual_count > 0 {
+            let Some(slot) = self.voices[..real].iter().position(|v| !v.active) else {
+                break;
+            };
+            let Some((offset, _)) = self.voices[real..self.pending_start]
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.active && !v.paused)
+                .max_by_key(|(_, v)| (v.priority, v.start_sample, v.handle))
+            else {
+                break;
+            };
+            self.voices.swap(slot, real + offset);
+            self.virtual_count -= 1;
+            self.voices[slot].restart();
+            self.events
+                .notify(&self.voices[slot], VoiceEventKind::Realized);
         }
     }
 
@@ -831,6 +956,10 @@ impl EngineRenderer {
             ctx.ticket.transition(InstanceState::Playing);
         }
         self.events.notify(voice, VoiceEventKind::Started);
+        if index >= self.config.max_voices && index < self.pending_start {
+            self.virtual_count += 1;
+            self.events.notify(voice, VoiceEventKind::Virtualized);
+        }
         self.shared.total_plays.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -872,21 +1001,13 @@ impl EngineRenderer {
         {
             Err(VoiceRejectReason::MissedStart)
         } else {
-            logic::admit(
-                &self.voices[..self.config.max_voices],
-                event,
-                voice.priority,
-                now,
-                self.audio.sample_rate,
-            )
+            self.admission(event, voice.clip_index, voice.priority, now, true)
         };
         match admission {
-            Ok(target) => {
+            Ok(plan) => {
+                let target = self.commit_slot(plan);
                 if let Some(cursor) = cursor {
                     self.voices[index].catch_up(cursor, elapsed);
-                }
-                if self.voices[target].active {
-                    self.deactivate_voice(target, true);
                 }
                 self.voices.swap(index, target);
                 self.pending_count -= 1;
@@ -940,7 +1061,7 @@ impl EngineRenderer {
         if !voice.active {
             return;
         }
-        if index >= self.config.max_voices {
+        if index >= self.pending_start {
             if let Some(ctx) = &voice.instance {
                 ctx.ticket.transition(InstanceState::Cancelled);
             }
@@ -971,8 +1092,10 @@ impl EngineRenderer {
     }
 
     fn retire(&mut self, index: usize) {
-        if index >= self.config.max_voices {
+        if index >= self.pending_start {
             self.pending_count -= 1;
+        } else if index >= self.config.max_voices {
+            self.virtual_count -= 1;
         }
         let voice = &mut self.voices[index];
         voice.active = false;
@@ -1005,7 +1128,11 @@ impl EngineRenderer {
             Some(ms) => ms_to_frames(sample_rate, ms).min(u32::MAX as usize) as u32,
             None => self.voices[index].default_fade_out_frames,
         };
-        if fade_frames == 0 || self.voices[index].paused || !self.voices[index].has_started {
+        if index >= self.config.max_voices
+            || fade_frames == 0
+            || self.voices[index].paused
+            || !self.voices[index].has_started
+        {
             self.deactivate_voice(index, false);
             return;
         }
@@ -1041,7 +1168,10 @@ impl EngineRenderer {
     }
 
     fn render_voices<const OFFLINE: bool>(&mut self, frames: usize, block_start: u64) {
-        let mut active_count = self.pending_count as u32;
+        let mut active_count = (self.pending_count + self.virtual_count) as u32;
+        self.shared
+            .virtual_voices
+            .store(self.virtual_count as u32, Ordering::Relaxed);
         let mut finished_count = 0;
         for index in 0..self.config.max_voices {
             let voice = &mut self.voices[index];
@@ -1087,6 +1217,12 @@ impl EngineRenderer {
             "retirement reserve exhausted"
         );
     }
+}
+
+struct Admission {
+    slot: usize,
+    replace: Option<usize>,
+    park: Option<usize>,
 }
 
 impl Drop for EngineRenderer {

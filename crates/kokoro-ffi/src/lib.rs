@@ -1252,6 +1252,8 @@ pub unsafe extern "C" fn kokoro_engine_poll_voice_event(
             StreamFailed => 6,
             Scheduled => 7,
             Cancelled => 8,
+            Virtualized => 9,
+            Realized => 10,
         };
         unsafe {
             *out = KokoroVoiceEvent {

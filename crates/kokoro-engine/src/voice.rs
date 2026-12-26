@@ -103,6 +103,49 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
+    pub(crate) fn can_virtualize(&self) -> bool {
+        self.looping
+            && self.stream.is_none()
+            && !self.stopping
+            && !self.source_finished
+            && self.effects.is_empty()
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.source.reset();
+        self.fade_in_pos = 0;
+        self.spatial_initialized = false;
+        self.has_started = false;
+    }
+
+    /// Conservative distance to a possible slot release while a loop waits.
+    pub(crate) fn render_span(&self, frames: usize) -> usize {
+        if !self.active || self.paused {
+            return frames;
+        }
+        if self.source_finished {
+            return frames.min(self.tail_remaining.max(1));
+        }
+        let frames = if self.stopping {
+            frames.min((self.fade_out_remaining as usize).max(1))
+        } else {
+            frames
+        };
+        if self.stream.is_some() {
+            return 1;
+        }
+        if self.looping {
+            return frames;
+        }
+        let event = self.event.as_ref().expect("active voice");
+        if !event.rtpc_bindings.is_empty() {
+            return 1;
+        }
+        let rate = (self.base_pitch * self.pitch_factor).clamp(0.01, 16.0) as f64;
+        let end = event.clips[self.clip_index].asset.frames() as f64;
+        frames.min(self.source.decoded_span(end, rate))
+    }
+
     pub(crate) fn catch_up(&mut self, cursor: f64, frames: u64) {
         self.source.set_decoded_cursor(cursor);
         self.fade_in_pos = frames.min(self.fade_in_frames as u64) as u32;

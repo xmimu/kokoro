@@ -106,6 +106,7 @@ impl EventInstance {
             7 => Some(EffectCapacity),
             8 => Some(ScheduleCapacity),
             9 => Some(MissedStart),
+            10 => Some(LogicalCapacity),
             _ => None,
         }
     }

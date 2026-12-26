@@ -50,6 +50,33 @@ fn realtime(call: impl FnOnce()) {
 }
 
 #[test]
+fn pcm_virtualization_and_recovery_do_not_touch_allocator() {
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::default().with_max_voices(1),
+        VoiceManagementConfig {
+            max_logical_voices: 2,
+        },
+    )
+    .unwrap();
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 3, vec![0.25; 3]), 48000)
+        .unwrap();
+    for (name, mode) in [("loop", LoopMode::Loop), ("hit", LoopMode::Once)] {
+        c.register_event(
+            EventDefinition::new(name, BusId::MASTER)
+                .with_loop_mode(mode)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+        )
+        .unwrap();
+    }
+    c.play_event("loop").unwrap();
+    c.schedule_event("hit", 2).unwrap();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().total_plays, 2);
+    assert_eq!(c.stats().stolen_voices, 0);
+}
+
+#[test]
 fn bus_creation_snapshots_and_garbage_backpressure_never_touch_allocator() {
     let config = EngineConfig {
         max_commands: 8,

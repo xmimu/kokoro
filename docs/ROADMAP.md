@@ -8,7 +8,7 @@
 | 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 已发布（2026-12-25，`0.2.0`）；10 分钟实时流式验收见 `TESTING.md` |
 | 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已发布（2026-12-25） |
 | 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 已发布（2026-12-25，`0.3.0`）：对象、实例、参数作用域、带版本低频策略 `tick_logic`、跨宿主实例状态/拒绝原因查询、离线驱动与密集更新/集中预约基准（见 `BENCHMARKS.md`）；验收项覆盖见 `TESTING.md` |
-| 0.4 | Voice 管理、虚拟化、流式预算 | 共享流管理器已接入；[虚拟化为提案](VOICE_MANAGEMENT.md) |
+| 0.4 | Voice 管理、虚拟化、流式预算 | Rust opt-in 已有解码 PCM 循环的 Restart 虚拟化基础；Streaming、时钟、淡化和组策略待做，见 [分阶段方案](VOICE_MANAGEMENT.md) |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 用户音量、混音层、拓扑排序、电平与部分平滑已接入 |
 | 0.6 | 高级空间音频 | 距离参考点已独立；多监听和遮挡待做 |
 | 0.7 | 音乐与容器 | 固定网格可用；多轨、节拍映射待做 |

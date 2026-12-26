@@ -24,6 +24,7 @@ pub enum VoiceRejectReason {
     EffectCapacity = 7,
     ScheduleCapacity = 8,
     MissedStart = 9,
+    LogicalCapacity = 10,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub enum VoiceEventKind {
     StreamFailed,
     Scheduled,
     Cancelled,
+    Virtualized,
+    Realized,
 }
 
 /// Shared statistics and clock between control thread and audio thread.
@@ -44,12 +47,14 @@ pub enum VoiceEventKind {
 /// Only atomics live here. No locks, no heap allocations on the audio thread.
 #[derive(Debug)]
 pub(crate) struct EngineShared {
+    pub(crate) logical_limit: Option<usize>,
     pub(crate) meters: Vec<AtomicU64>,
     pub(crate) renderer_alive: AtomicBool,
     pub(crate) dropped_notifications: AtomicU64,
     pub(crate) stream_underruns: AtomicU64,
     pub(crate) active_voices: AtomicU32,
     pub(crate) scheduled_voices: AtomicU32,
+    pub(crate) virtual_voices: AtomicU32,
     pub(crate) late_plays: AtomicU64,
     revision: AtomicU64,
     published: [Published; 2],
@@ -79,6 +84,8 @@ pub struct EngineStats {
     pub active_voices: u32,
     /// Subset of active handles waiting for admission.
     pub scheduled_voices: u32,
+    /// Admitted loops waiting for a real render slot.
+    pub virtual_voices: u32,
     /// Schedules received after their requested sample time.
     pub late_plays: u64,
     /// Highest number of simultaneously active voices observed.
@@ -108,14 +115,16 @@ pub struct EngineStats {
 }
 
 impl EngineShared {
-    pub(crate) fn new(max_buses: usize) -> Self {
+    pub(crate) fn new(max_buses: usize, logical_limit: Option<usize>) -> Self {
         Self {
+            logical_limit,
             meters: (0..max_buses).map(|_| AtomicU64::new(0)).collect(),
             renderer_alive: AtomicBool::new(true),
             dropped_notifications: AtomicU64::new(0),
             stream_underruns: AtomicU64::new(0),
             active_voices: AtomicU32::new(0),
             scheduled_voices: AtomicU32::new(0),
+            virtual_voices: AtomicU32::new(0),
             late_plays: AtomicU64::new(0),
             revision: AtomicU64::new(0),
             published: Default::default(),
@@ -181,6 +190,7 @@ struct Published {
     late_plays: AtomicU64,
     active_voices: AtomicU32,
     scheduled_voices: AtomicU32,
+    virtual_voices: AtomicU32,
     peak_voices: AtomicU32,
     total_plays: AtomicU64,
     completed_voices: AtomicU64,
@@ -205,6 +215,7 @@ impl EngineShared {
             stream_underruns,
             active_voices,
             scheduled_voices,
+            virtual_voices,
             late_plays,
             peak_voices,
             total_plays,
@@ -251,6 +262,7 @@ impl Published {
             stream_underruns: self.stream_underruns.load(Ordering::Relaxed),
             active_voices: self.active_voices.load(Ordering::Relaxed),
             scheduled_voices: self.scheduled_voices.load(Ordering::Relaxed),
+            virtual_voices: self.virtual_voices.load(Ordering::Relaxed),
             late_plays: self.late_plays.load(Ordering::Relaxed),
             peak_voices: self.peak_voices.load(Ordering::Relaxed),
             total_plays: self.total_plays.load(Ordering::Relaxed),

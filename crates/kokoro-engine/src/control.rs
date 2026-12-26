@@ -329,6 +329,20 @@ impl EngineControl {
         &self.inner.config
     }
 
+    fn pool_size(&self) -> usize {
+        self.inner
+            .shared
+            .logical_limit
+            .unwrap_or(self.config().max_voices)
+    }
+
+    fn instance_capacity(&self) -> usize {
+        self.config()
+            .clone()
+            .with_max_voices(self.pool_size())
+            .instance_capacity()
+    }
+
     /// Audio format used by the engine and renderer.
     pub fn audio_config(&self) -> AudioConfig {
         self.inner.config.audio
@@ -458,7 +472,7 @@ impl EngineControl {
     /// object/route versions are stale.
     pub fn tick_logic(&self) -> u64 {
         let sample = self.inner.shared.sample_position.load(Ordering::Relaxed);
-        let budget = self.config().max_voices.saturating_mul(2);
+        let budget = self.pool_size() * 2;
         let state = self.lock_state();
         let mut plan = self.inner.logic_plan.lock_control();
         let version = plan.version.wrapping_add(1).max(1);
@@ -821,6 +835,13 @@ impl EngineControl {
         }
         if event.clips.is_empty() {
             return Err(EngineError::EmptyEvent(event.name));
+        }
+        if self.inner.shared.logical_limit.is_some()
+            && event.clips.iter().any(|c| c.asset.is_streaming())
+        {
+            return Err(EngineError::InvalidValue(
+                "voice management currently supports decoded clips only",
+            ));
         }
         if !event.volume.is_finite() || event.volume < 0.0 {
             return Err(EngineError::InvalidValue(
@@ -2018,7 +2039,7 @@ impl EngineControl {
             let ticket = instance.as_ref().map(|ctx| ctx.ticket.clone());
             let base_priority = options.priority.unwrap_or(event.priority);
             if ticket.is_some() {
-                state.ensure_instance_capacity(self.inner.config.instance_capacity())?;
+                state.ensure_instance_capacity(self.instance_capacity())?;
                 state.next_instance += 1;
                 state.next_generation += 1;
             }
@@ -2064,11 +2085,7 @@ impl EngineControl {
                 return Err(err);
             }
             if let Some(ref ticket) = ticket {
-                state.register_instance(
-                    self.inner.config.instance_capacity(),
-                    ticket.clone(),
-                    base_priority,
-                )?;
+                state.register_instance(self.instance_capacity(), ticket.clone(), base_priority)?;
             }
             state.rng = rng;
             if sequential {

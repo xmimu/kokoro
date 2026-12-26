@@ -19,6 +19,11 @@ pub(crate) struct SourceReader {
 }
 
 impl SourceReader {
+    pub(crate) fn decoded_span(&self, end: f64, rate: f64) -> usize {
+        // Leave the last fractional step to the reader's exact EOF check.
+        (((end - self.cursor) / rate) as usize).max(1)
+    }
+
     /// Keep lookahead through the next source position, so even a fast pitch
     /// that skips the last frame sees EOF before this output sample completes.
     pub(crate) fn wait_for_stream_input(&self, stream: &StreamHandle, rate: f64) {
