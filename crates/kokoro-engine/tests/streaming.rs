@@ -43,6 +43,10 @@ fn wav_bytes(channels: u16, frames: usize, frequency: f32, amplitude: f32) -> Ve
 #[test]
 fn stream_configuration_has_only_one_winner() {
     let (control, _r) = create_engine(EngineConfig::default()).unwrap();
+    assert!(matches!(
+        control.configure_streams_with_bandwidth(2, 0),
+        Err(EngineError::InvalidValue(_))
+    ));
     let winners = std::thread::scope(|s| {
         let calls: Vec<_> = (0..8)
             .map(|_| s.spawn(|| control.configure_streams(2)))

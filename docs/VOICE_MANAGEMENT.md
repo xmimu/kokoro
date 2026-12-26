@@ -1,6 +1,6 @@
 # Voice 管理与虚拟通道设计
 
-**状态：0.4 分阶段实现中。** 当前可通过 `create_engine_with_voice_management` 显式启用已解码 PCM 循环的逻辑容量、抢占后重播恢复和虚拟停止；默认 `create_engine` 保持原行为。Streaming、游标时钟、淡化、组预算和高级候选排序仍是后续工作。本文的完整双池策略不是当前 API 契约；既有 API 见 [中间件设计](MIDDLEWARE.md)、[架构](ARCHITECTURE.md) 和 [API](API.md)。术语定义见 [游戏音频术语表](GLOSSARY.md)。
+**状态：0.4 分阶段实现中。** 当前可通过 `create_engine_with_voice_management` 显式启用 PCM 循环虚拟化、抢占后恢复、虚拟停止、增益阈值迟滞、优先级与增益排序及组真实槽上限；恢复时带 5 ms 淡入。默认 `create_engine` 保持原行为。流式 Voice 目前不参与虚拟化，流会话释放与按同一逻辑句柄重开尚未实现；流 worker 已有预读与聚合解码帧率预算。本文中未标为已实现的双池协议仍是设计目标，既有 API 见 [中间件设计](MIDDLEWARE.md)、[架构](ARCHITECTURE.md) 和 [API](API.md)。术语定义见 [游戏音频术语表](GLOSSARY.md)。
 
 ## 1. 要解决的场景
 

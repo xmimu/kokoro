@@ -300,7 +300,7 @@ control.destroy_audio_object(actor)?;
 | `push_mix_state(&[(bus, db)], fade_ms)` | 新增权重 1 的层，返回 `MixStateId`。每 Bus 一项，偏移 -144..24 dB |
 | `set_mix_weight(id, weight, fade_ms)` / `pop_mix_state(id, fade_ms)` | 权重 0..1，按 dB 加权求和，合成目标按线性增益淡化，0ms 立即生效 |
 | `bus_meter(bus) -> Option<BusMeter>` | 最近内部块的门控后 `peak` / `rms`，含全部起播子段 |
-| `configure_streams(limit)` / `stream_usage()` | 首次开流前配置会话上限，默认 `max_voices+1`；查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。Seek 需额外许可 |
+| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限和聚合解码帧率上限；默认帧率为采样率乘会话上限。查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。Seek 需额外许可 |
 | `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
 | `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 

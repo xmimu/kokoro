@@ -819,13 +819,7 @@ impl EngineRenderer {
             spatial_enabled,
             spatial_config: event.spatial.config,
             spatial_position,
-            fade_in_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_in_ms)).max(
-                if self.shared.management.is_some() {
-                    clamp_u32(ms_to_frames(sample_rate, 5.0))
-                } else {
-                    0
-                },
-            ),
+            fade_in_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_in_ms)),
             default_fade_out_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_out_ms)),
             sample_rate,
             loop_start,

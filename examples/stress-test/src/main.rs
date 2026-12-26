@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::hint::black_box;
 #[cfg(not(windows))]
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kokoro::prelude::*;
 
@@ -18,6 +18,7 @@ enum Mode {
     Long,
     Matrix,
     Logic,
+    Streaming,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,7 @@ struct Options {
     churn_lifetime_blocks: usize,
     objects: usize,
     schedule_burst: usize,
+    stream_bandwidth: Option<u64>,
     warmup_seconds: f64,
     spatial: bool,
     effects: bool,
@@ -54,6 +56,7 @@ impl Default for Options {
             churn_lifetime_blocks: 16,
             objects: 64,
             schedule_burst: 64,
+            stream_bandwidth: None,
             warmup_seconds: 0.25,
             spatial: false,
             effects: false,
@@ -73,6 +76,7 @@ impl Options {
             Mode::Long => self.minutes * 60.0,
             Mode::Matrix => 2.0,
             Mode::Logic => 5.0,
+            Mode::Streaming => 5.0,
         })
     }
 
@@ -119,7 +123,7 @@ Usage:
   cargo run --release -p stress-test -- [options]
 
 Options:
-  --mode <steady|churn|long|matrix|logic>  Workload mode (default: steady)
+  --mode <steady|churn|long|matrix|logic|stream>  Workload mode (default: steady)
   --voices <n>                       Active voices / voice pool size (default: 256)
   --block-size <n>                   Internal block size in frames (default: 256)
   --sample-rate <hz>                 Sample rate (default: 48000)
@@ -130,6 +134,7 @@ Options:
   --churn-lifetime-blocks <n>        Blocks before a churn voice is stopped (default: 16)
   --objects <n>                      Audio objects updated every block in logic mode (default: 64)
   --schedule-burst <n>               Scheduled instances per reservation burst in logic mode (default: 64)
+  --stream-bandwidth <frames/s>      Aggregate decode cap for stream mode (default: sample-rate x voices)
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
@@ -163,9 +168,10 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                     "long" => Mode::Long,
                     "matrix" => Mode::Matrix,
                     "logic" => Mode::Logic,
+                    "stream" => Mode::Streaming,
                     other => {
                         return Err(format!(
-                            "unknown mode '{other}' (expected steady|churn|long|matrix|logic)"
+                            "unknown mode '{other}' (expected steady|churn|long|matrix|logic|stream)"
                         ));
                     }
                 };
@@ -228,6 +234,16 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                     &next_value(&mut iter, "--schedule-burst")?,
                     "--schedule-burst",
                 )?;
+            }
+            "--stream-bandwidth" => {
+                let raw = next_value(&mut iter, "--stream-bandwidth")?;
+                let value = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --stream-bandwidth '{raw}'"))?;
+                if value == 0 {
+                    return Err("--stream-bandwidth must be > 0".to_string());
+                }
+                options.stream_bandwidth = Some(value);
             }
             "--warmup-seconds" => {
                 let raw = next_value(&mut iter, "--warmup-seconds")?;
@@ -303,6 +319,7 @@ fn run(options: &Options) -> Result<bool, String> {
             print_logic_summary(options, &mut summary);
             Ok(summary.summary.checks.passed() || options.no_assert)
         }
+        Mode::Streaming => run_streaming(options, options.resolved_seconds()),
     }
 }
 
@@ -829,6 +846,110 @@ impl RunSummary {
             self.timing.avg_us() / budget * 100.0
         }
     }
+}
+
+fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
+    let audio = AudioConfig {
+        sample_rate: options.sample_rate,
+        channels: CHANNELS,
+        max_block_size: options.block_size,
+    };
+    audio.validate().map_err(|err| err.to_string())?;
+    let config = EngineConfig::new(audio)
+        .with_max_voices(options.voices)
+        .with_max_commands(options.voices.saturating_mul(4).max(1024));
+    let (control, mut renderer) = create_engine(config).map_err(|err| err.to_string())?;
+    let bandwidth = options
+        .stream_bandwidth
+        .unwrap_or_else(|| u64::from(options.sample_rate).saturating_mul(options.voices as u64));
+    control
+        .configure_streams_with_bandwidth(options.voices, bandwidth)
+        .map_err(|err| format!("configure stream sessions: {err}"))?;
+    let asset = control
+        .load_asset_bytes_streaming(
+            "stress_stream.wav",
+            include_bytes!("../../../testdata/tone_440_1s.wav"),
+            Some("wav"),
+        )
+        .map_err(|err| format!("load streaming fixture: {err}"))?;
+    let event = EventDefinition::new("Bench.Stream", BusId::MASTER)
+        .with_clip(ClipDefinition::new(
+            control
+                .asset(asset)
+                .ok_or_else(|| "streaming asset missing".to_string())?,
+        ))
+        .with_selection(SelectionMode::Single)
+        .with_loop_mode(LoopMode::Loop)
+        .with_fades(0.0, 0.0);
+    control
+        .register_event(event)
+        .map_err(|err| format!("register streaming event: {err}"))?;
+
+    let mut handles = Vec::with_capacity(options.voices);
+    for _ in 0..options.voices {
+        handles.push(
+            control
+                .play_event("Bench.Stream")
+                .map_err(|err| format!("start streaming voice: {err}"))?,
+        );
+    }
+    let initial_usage = control.stream_usage();
+    let frames = options.block_size * CHANNELS as usize;
+    let mut scratch = vec![0.0_f32; frames];
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let interval = Duration::from_secs_f64(options.block_size as f64 / options.sample_rate as f64);
+    let started = Instant::now();
+    let mut peak = 0.0_f32;
+    for _ in 0..blocks {
+        renderer.render_interleaved(&mut scratch);
+        peak = peak.max(scratch.iter().fold(0.0_f32, |p, value| p.max(value.abs())));
+        control.maintain();
+        std::thread::sleep(interval);
+    }
+    let before_stop = control.stats();
+    for handle in handles {
+        control
+            .stop_immediately(handle)
+            .map_err(|err| format!("stop streaming voice: {err}"))?;
+    }
+    renderer.render_block(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control.stream_usage().0 != 0 {
+        control.maintain();
+        if Instant::now() >= deadline {
+            return Err("stream sessions did not retire within five seconds".into());
+        }
+        std::thread::yield_now();
+    }
+    let after_stop = control.stats();
+    let usage_after = control.stream_usage();
+    println!(
+        "=== stream ===\n  sample_rate={} Hz, block={}, voices={}, decode_cap={} frames/s\n  wall={:.3}s, peak={:.4}\n  sessions={} ring_payload={} bytes, underruns={}\n  after stop: active={}, sessions={}, ring_payload={} bytes",
+        options.sample_rate,
+        options.block_size,
+        options.voices,
+        bandwidth,
+        started.elapsed().as_secs_f64(),
+        peak,
+        initial_usage.0,
+        initial_usage.1,
+        before_stop.stream_underruns,
+        after_stop.active_voices,
+        usage_after.0,
+        usage_after.1,
+    );
+    let passed = initial_usage.0 == options.voices
+        && initial_usage.1 > 0
+        && peak > 0.01
+        && before_stop.active_voices == options.voices as u32
+        && after_stop.active_voices == 0
+        && usage_after == (0, 0);
+    if !passed {
+        eprintln!("  FAIL: streaming budget, output, or retirement invariant failed");
+    } else {
+        println!("Assertions: PASS");
+    }
+    Ok(passed || options.no_assert)
 }
 
 fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {

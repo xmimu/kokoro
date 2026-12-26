@@ -83,11 +83,15 @@ cargo doc --workspace --no-deps --open
 
 ---
 
-### 0.4 虚拟通道验收（待实施，不计入当前测试数）
+### 0.4 虚拟通道与流预算验收
 
 首个用例使用内存 PCM、两个逻辑槽、一个真实槽、零流式额度及零过渡时长。先播放低优先级循环 A（恒定 0.25），再播放 64 帧的高优先级短音 B（恒定 0.75）。每次渲染 64 帧，断言三段输出依次全为 0.25、0.75、0.25，原 handle 有效，A 没有收到 `Stolen`。另一轮把 B 延长到 128 帧，在 B 的两个 Block 之间停止 A，B 结束后应静音。随后按 [设计第 8 节](VOICE_MANAGEMENT.md) 补充分块对照、流式乱序回复、分组与宿主回归。
 
-新增性能用例须记录真实读帧数、DSP 调用次数、逻辑与真实槽峰值及流式会话峰值。只验证输出静音无法证明节省了渲染资源。实时时长按设备时钟测量，离线渲染 600 秒 PCM 不能代替 10 分钟实时 Streaming 验收。
+PCM 虚拟化基础与增益/迟滞/组预算由 `crates/kokoro-engine/tests/virtualization.rs` 覆盖。流 worker 的带宽预算、并发 Seek 与取消生命周期由 `streaming.rs`、内部 stream 测试和 `stress-test --mode stream` 覆盖。该模式的实时时长按 wall clock 计算；离线渲染 600 秒 PCM 不能代替 10 分钟实时 Streaming 验收。
+
+2026-12-26 macOS arm64 / Apple M5 Pro：`cargo run --release -p stress-test -- --mode stream --voices 32 --block-size 256 --sample-rate 48000 --seconds 600` 通过。目标音频 600 秒，wall 823.283 秒，32 会话，PCM 环负载峰值 3,072,000 bytes，欠载 0，峰值输出 15.9985；停止后 active voices、stream sessions 和 PCM 环负载均为 0。
+
+仍未验收：流式 Voice 在虚拟期间释放会话后按同一逻辑句柄恢复，以及模拟后台 Ready 乱序与过期回复回收。当前流式 Voice 不可虚拟化；不能把暂停预读计作归还会话额度。
 
 ---
 

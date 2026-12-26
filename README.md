@@ -176,6 +176,9 @@ cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64
 
 # Audio Logic：密集对象更新 + 集中预约
 cargo run --release -p stress-test -- --mode logic
+
+# 多路流式播放：检查解码预算、欠载和会话回收
+cargo run --release -p stress-test -- --mode stream --voices 32 --seconds 10
 ```
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。

@@ -49,11 +49,12 @@ fn hysteresis_virtualizes_and_realizes_only_above_recovery_threshold() {
     c.register_event(
         EventDefinition::new("quiet", BusId::MASTER)
             .with_clip(ClipDefinition::new(c.asset(quiet_asset).unwrap()))
-            .with_loop_mode(LoopMode::Loop)
-            .with_volume(0.05),
+            .with_loop_mode(LoopMode::Loop),
     )
     .unwrap();
-    let quiet = c.play_event("quiet").unwrap();
+    let quiet = c
+        .play_event_with("quiet", PlayOptions::new().with_volume(0.05))
+        .unwrap();
     assert_eq!(render(&mut r, 1), [0.0]);
     assert_eq!(c.stats().virtual_voices, 1);
 
@@ -61,7 +62,8 @@ fn hysteresis_virtualizes_and_realizes_only_above_recovery_threshold() {
     assert_eq!(render(&mut r, 1), [0.0]);
     assert_eq!(c.stats().virtual_voices, 1);
     c.set_voice_volume(quiet, 0.5).unwrap(); // -6 dB: eligible to realize.
-    assert_eq!(render(&mut r, 1), [0.25]);
+    let recovered = render(&mut r, 240);
+    assert_eq!(recovered.last().copied(), Some(0.25));
     assert_eq!(c.stats().virtual_voices, 0);
 }
 
@@ -121,12 +123,13 @@ fn equal_priority_realization_uses_estimated_gain_then_stable_handle() {
     let high_asset = c
         .register_asset_buffer(None, AudioBuffer::from_planar(1, 2, vec![0.7; 2]), 48000)
         .unwrap();
-    for (name, asset) in [("low", low_asset), ("high", high_asset)] {
+    for (name, asset, volume) in [("low", low_asset, 0.2), ("high", high_asset, 1.0)] {
         c.register_event(
             EventDefinition::new(name, BusId::MASTER)
                 .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
                 .with_loop_mode(LoopMode::Loop)
-                .with_priority(50),
+                .with_priority(50)
+                .with_volume(volume),
         )
         .unwrap();
     }
@@ -134,7 +137,8 @@ fn equal_priority_realization_uses_estimated_gain_then_stable_handle() {
     c.play_event("high").unwrap();
     render(&mut r, 3);
     // The finite blocker released R; the louder virtual candidate wins the slot.
-    assert_eq!(render(&mut r, 1), [0.7]);
+    let recovered = render(&mut r, 240);
+    assert_eq!(recovered.last().copied(), Some(0.7));
     assert_eq!(c.stats().virtual_voices, 1);
 }
 
@@ -151,11 +155,13 @@ fn scheduled_handoff_restarts_at_exact_eof_without_retriggering() {
         let (c, mut r) = engine(2);
         let water = c.play_event("water").unwrap();
         let hit = c.schedule_event("hit", 2).unwrap();
-        let mut samples = [0.; 9];
+        let mut samples = [0.; 246];
         for chunk in samples.chunks_mut(block) {
             r.render_interleaved(chunk);
         }
-        assert_eq!(samples, [0.1, 0.2, 0.8, 0.8, 0.8, 0.1, 0.2, 0.3, 0.1]);
+        assert_eq!(&samples[..5], &[0.1, 0.2, 0.8, 0.8, 0.8]);
+        assert!(samples[5] > 0.0 && samples[5] < 0.01);
+        assert_eq!(samples[245], 0.1);
         let events: Vec<_> = std::iter::from_fn(|| c.poll_voice_event())
             .map(|e| (e.handle, e.kind))
             .collect();
@@ -213,7 +219,10 @@ fn reservations_share_capacity_and_cancellation_frees_it() {
     assert_eq!(event.reason, Some(VoiceRejectReason::LogicalCapacity));
     c.stop(later).unwrap();
     c.play_event("hit").unwrap();
-    assert_eq!(render(&mut r, 4), [0.8, 0.8, 0.8, 0.1]);
+    let recovered = render(&mut r, 244);
+    assert_eq!(&recovered[..3], &[0.8, 0.8, 0.8]);
+    assert!(recovered[3] > 0.0 && recovered[3] < 0.01);
+    assert_eq!(recovered[243], 0.1);
 }
 
 #[test]

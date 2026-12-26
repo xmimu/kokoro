@@ -11,6 +11,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use std::time::Instant;
 
 const CHUNK: usize = 1024;
 const PREFILL: usize = 2048;
@@ -142,7 +143,7 @@ impl Job {
         self.pass_emitted = 0;
     }
     /// Return true to put this session back in the scheduler.
-    fn step(&mut self, capacity: usize) -> Result<bool, String> {
+    fn step(&mut self, capacity: usize, allowance: usize) -> Result<bool, String> {
         if self.decoder.is_none() {
             self.decoder = Some(
                 StreamDecoder::open(&self.source.source, self.source.target_sample_rate)
@@ -153,7 +154,7 @@ impl Job {
         if free == 0 {
             return Ok(true);
         }
-        let mut want = free.min(CHUNK);
+        let mut want = free.min(CHUNK).min(allowance);
         if self.looping
             && let Some(end) = self.loop_end
         {
@@ -217,6 +218,13 @@ struct Scheduler {
     capacity: usize,
     limit: usize,
     used: Arc<AtomicUsize>,
+    bandwidth_frames_per_second: u64,
+    bandwidth: Mutex<BandwidthBudget>,
+}
+
+struct BandwidthBudget {
+    tokens: f64,
+    updated: Instant,
 }
 
 impl Scheduler {
@@ -237,7 +245,7 @@ impl Scheduler {
         Err(EngineError::CapacityExceeded("stream sessions"))
     }
 
-    fn take(&self) -> Option<Job> {
+    fn take(&self) -> Option<(Job, usize)> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.stopping.load(Ordering::Acquire) {
@@ -251,7 +259,7 @@ impl Scheduler {
                 .enumerate()
                 .filter_map(|(index, job)| {
                     if job.flags.stopped.load(Ordering::Acquire) {
-                        return Some((index, usize::MAX));
+                        return Some((index, usize::MAX, true));
                     }
                     let free = job.producer.slots();
                     // Round-robin within urgency bands. A long seek can stay
@@ -264,11 +272,26 @@ impl Scheduler {
                     } else {
                         0
                     };
-                    (free > 0 && !job.flags.parked()).then_some((index, urgency))
+                    (free > 0 && !job.flags.parked()).then_some((index, urgency, false))
                 })
-                .min_by_key(|(_, priority)| usize::MAX - priority);
-            if let Some((index, _)) = candidate {
-                return Some(jobs.remove(index));
+                .min_by_key(|(_, priority, _)| usize::MAX - priority);
+            if let Some((index, _, stopped)) = candidate {
+                if stopped {
+                    return Some((jobs.remove(index), 0));
+                }
+                let mut budget = self.bandwidth.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let elapsed = now.duration_since(budget.updated).as_secs_f64();
+                budget.tokens = (budget.tokens + elapsed * self.bandwidth_frames_per_second as f64)
+                    .min(CHUNK as f64);
+                budget.updated = now;
+                let allowance = (budget.tokens.floor() as usize)
+                    .min(jobs[index].producer.slots())
+                    .min(CHUNK);
+                if allowance > 0 {
+                    budget.tokens -= allowance as f64;
+                    return Some((jobs.remove(index), allowance));
+                }
             }
             jobs = if jobs.is_empty() {
                 self.wake.wait(jobs).unwrap_or_else(|e| e.into_inner())
@@ -281,13 +304,14 @@ impl Scheduler {
         }
     }
     fn run(&self) {
-        while let Some(mut job) = self.take() {
+        while let Some((mut job, allowance)) = self.take() {
             if job.flags.stopped.load(Ordering::Acquire) {
                 continue;
             }
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.step(self.capacity)))
-                    .unwrap_or_else(|_| Err("stream decoder panicked".into()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job.step(self.capacity, allowance)
+            }))
+            .unwrap_or_else(|_| Err("stream decoder panicked".into()));
             match result {
                 Ok(true) => {
                     let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,7 +342,10 @@ pub(crate) struct StreamManager {
     workers: Vec<JoinHandle<()>>,
 }
 impl StreamManager {
-    pub fn new(rate: u32, limit: usize) -> Result<Self, String> {
+    pub fn new(rate: u32, limit: usize, bandwidth_frames_per_second: u64) -> Result<Self, String> {
+        if bandwidth_frames_per_second == 0 {
+            return Err("stream bandwidth must be greater than zero".into());
+        }
         let scheduler = Arc::new(Scheduler {
             jobs: Mutex::new(Vec::new()),
             wake: Condvar::new(),
@@ -326,6 +353,11 @@ impl StreamManager {
             capacity: (rate as usize / 4).clamp(PREFILL, 65536),
             limit,
             used: Arc::new(AtomicUsize::new(0)),
+            bandwidth_frames_per_second,
+            bandwidth: Mutex::new(BandwidthBudget {
+                tokens: CHUNK as f64,
+                updated: Instant::now(),
+            }),
         });
         let mut manager = Self {
             scheduler,

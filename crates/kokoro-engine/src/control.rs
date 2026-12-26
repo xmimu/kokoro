@@ -412,12 +412,30 @@ impl EngineControl {
     /// Configure the session limit before the first stream is prepared.
     /// Worker startup failures leave the engine available for another attempt.
     pub fn configure_streams(&self, limit: usize) -> EngineResult<()> {
+        let bandwidth = u64::from(self.audio_config().sample_rate).saturating_mul(limit as u64);
+        self.configure_streams_with_bandwidth(limit, bandwidth)
+    }
+
+    /// Configure stream sessions and the aggregate decoded-frame bandwidth.
+    /// The bandwidth is shared by the stream workers and defaults to one
+    /// source-rate worth of frames per configured session.
+    pub fn configure_streams_with_bandwidth(
+        &self,
+        limit: usize,
+        bandwidth_frames_per_second: u64,
+    ) -> EngineResult<()> {
+        if limit == 0 || bandwidth_frames_per_second == 0 {
+            return Err(EngineError::InvalidValue(
+                "stream session and bandwidth limits must be greater than zero",
+            ));
+        }
         if limit > self.config().max_voices * 2 + self.config().max_commands {
             return Err(EngineError::InvalidValue(
                 "stream budget exceeds handle capacity",
             ));
         }
-        self.init_stream_manager(Some(limit)).map(|_| ())
+        self.init_stream_manager(Some((limit, bandwidth_frames_per_second)))
+            .map(|_| ())
     }
 
     /// Number of reserved sessions and their PCM ring payload bytes.
@@ -435,7 +453,10 @@ impl EngineControl {
             .map_or_else(|| self.init_stream_manager(None), Ok)
     }
 
-    fn init_stream_manager(&self, configured_limit: Option<usize>) -> EngineResult<&StreamManager> {
+    fn init_stream_manager(
+        &self,
+        configured: Option<(usize, u64)>,
+    ) -> EngineResult<&StreamManager> {
         // Serialize construction and cleanup of partially started pools without
         // holding the registry lock. Only a successful pool is published.
         let _init = self
@@ -444,15 +465,21 @@ impl EngineControl {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(manager) = self.inner.stream_manager.get() {
-            return match configured_limit {
+            return match configured {
                 Some(_) => Err(EngineError::InvalidValue(
                     "stream manager already initialized",
                 )),
                 None => Ok(manager),
             };
         }
-        let limit = configured_limit.unwrap_or(self.config().max_voices + 1);
-        let manager = StreamManager::new(self.audio_config().sample_rate, limit)
+        let (limit, bandwidth) = configured.unwrap_or_else(|| {
+            let limit = self.config().max_voices + 1;
+            (
+                limit,
+                u64::from(self.audio_config().sample_rate).saturating_mul(limit as u64),
+            )
+        });
+        let manager = StreamManager::new(self.audio_config().sample_rate, limit, bandwidth)
             .map_err(EngineError::Stream)?;
         Ok(self.inner.stream_manager.get_or_init(|| manager))
     }
