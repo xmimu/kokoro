@@ -2014,13 +2014,10 @@ impl EngineRenderer {
             return false;
         }
         let gain = voice.score_gain;
-        if voice.action(PolicyTrigger::BelowThreshold) != VoicePolicy::ContinueToPlay
-            && !voice.realize_requested
-            && (gain <= 0.0 || 20.0 * gain.log10() < management.realize_above_db)
-        {
-            return false;
-        }
-        true
+        let policy_leaves_play =
+            voice.action(PolicyTrigger::BelowThreshold) != VoicePolicy::ContinueToPlay;
+        let quiet = gain <= 0.0 || 20.0 * gain.log10() < management.realize_above_db;
+        !(policy_leaves_play && !voice.realize_requested && quiet)
     }
 
     fn compare_voices(&self, a: &Voice, b: &Voice) -> std::cmp::Ordering {
