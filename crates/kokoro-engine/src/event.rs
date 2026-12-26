@@ -31,6 +31,42 @@ pub enum LoopMode {
     Loop,
 }
 
+/// Action when a voice is below the audibility threshold or exceeds real capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoicePolicy {
+    /// Keep playing below the silence threshold; invalid for over-limit pressure.
+    ContinueToPlay,
+    /// Reject new requests and permanently finish admitted instances.
+    Kill,
+    /// Allow direct virtual start and retain the handle for later realization.
+    Virtualize,
+    /// Resolve to `Kill` for one-shot clips and `Virtualize` for loops.
+    #[default]
+    KillIfFiniteElseVirtual,
+}
+
+impl VoicePolicy {
+    pub(crate) fn resolve(self, looping: bool) -> Self {
+        match self {
+            Self::KillIfFiniteElseVirtual if looping => Self::Virtualize,
+            Self::KillIfFiniteElseVirtual => Self::Kill,
+            other => other,
+        }
+    }
+}
+
+/// Source timeline position when a virtual voice returns to a real slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RealizePolicy {
+    /// Restart the source from the beginning when realized.
+    #[default]
+    Restart,
+    /// Resume from the frozen fractional cursor.
+    Resume,
+    /// Advance the source timeline using the engine clock while virtual.
+    PlayFromElapsedTime,
+}
+
 /// What to do when an event reaches its concurrency limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ConcurrencyMode {
@@ -282,6 +318,15 @@ pub struct EventDefinition {
     pub cooldown_ms: f32,
     /// Optional Voice Management group used for a hard real-slot budget.
     pub voice_group: Option<u32>,
+    /// Action when estimated audibility is at or below the virtualize threshold.
+    pub below_threshold: VoicePolicy,
+    /// Action when no real slot or group/radius budget is available.
+    pub over_limit: VoicePolicy,
+    /// Source position rule when a virtual voice is realized.
+    pub on_realize: RealizePolicy,
+    /// Maximum time a finite virtual voice may wait before termination.
+    pub max_virtual_ms: Option<f32>,
+    pub(crate) on_realize_explicit: bool,
 }
 
 impl EventDefinition {
@@ -306,6 +351,11 @@ impl EventDefinition {
             pitch_randomization: 0.0,
             cooldown_ms: 0.0,
             voice_group: None,
+            below_threshold: VoicePolicy::default(),
+            over_limit: VoicePolicy::default(),
+            on_realize: RealizePolicy::PlayFromElapsedTime,
+            max_virtual_ms: None,
+            on_realize_explicit: false,
         }
     }
 
@@ -348,6 +398,13 @@ impl EventDefinition {
     /// Sets the loop mode.
     pub fn with_loop_mode(mut self, loop_mode: LoopMode) -> Self {
         self.loop_mode = loop_mode;
+        if !self.on_realize_explicit && !self.clips.iter().any(|clip| clip.asset.is_streaming()) {
+            self.on_realize = if loop_mode == LoopMode::Loop {
+                RealizePolicy::Restart
+            } else {
+                RealizePolicy::PlayFromElapsedTime
+            };
+        }
         self
     }
 
@@ -374,6 +431,36 @@ impl EventDefinition {
 
     pub fn with_voice_group(mut self, group: u32) -> Self {
         self.voice_group = Some(group);
+        self
+    }
+
+    /// Sets the below-threshold voice policy.
+    pub fn with_below_threshold(mut self, policy: VoicePolicy) -> Self {
+        self.below_threshold = policy;
+        self
+    }
+
+    /// Sets the over-limit voice policy.
+    pub fn with_over_limit(mut self, policy: VoicePolicy) -> Self {
+        self.over_limit = policy;
+        self
+    }
+
+    /// Sets the source timeline rule used when a virtual voice is realized.
+    pub fn with_on_realize(mut self, policy: RealizePolicy) -> Self {
+        self.set_on_realize(policy);
+        self
+    }
+
+    /// Marks the current on-realize rule as explicitly configured.
+    pub fn set_on_realize(&mut self, policy: RealizePolicy) {
+        self.on_realize = policy;
+        self.on_realize_explicit = true;
+    }
+
+    /// Sets the finite virtual timeout in milliseconds.
+    pub fn with_max_virtual_ms(mut self, max_virtual_ms: f32) -> Self {
+        self.max_virtual_ms = Some(max_virtual_ms);
         self
     }
 

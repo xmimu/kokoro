@@ -257,6 +257,9 @@ impl AudioEffect for Chorus {
         PARAMS
     }
 
+    fn resident_bytes(&self) -> usize {
+        self.buffer.capacity() * std::mem::size_of::<f32>()
+    }
     fn tail_frames(&self) -> usize {
         if self.mix.target() == 0.0 {
             0

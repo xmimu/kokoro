@@ -9,13 +9,18 @@ use rtrb::{Consumer, Producer};
 
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
-use crate::event::{LoopMode, RegisteredEvent};
+use crate::event::{LoopMode, RealizePolicy, RegisteredEvent, VoicePolicy};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
 use crate::plan::LogicPlanMailbox;
 use crate::rng::XorShift64;
-use crate::shared::{EngineShared, Notification, Notifications, VoiceEventKind, VoiceRejectReason};
+use crate::shared::{
+    EngineShared, Notification, Notifications, VoiceEventKind, VoiceRejectReason,
+    VoiceTransitionCause,
+};
 use crate::stream::StreamHandle;
-use crate::voice::{EmitterSlot, SpatialPosition, Voice, VoiceInit, render_voice};
+use crate::voice::{
+    EmitterSlot, PolicyTrigger, SpatialPosition, VirtualAdvance, Voice, VoiceInit, render_voice,
+};
 use crate::{InstanceState, MaxWithinRadius, instance::InstanceData};
 use crate::{LatePolicy, logic};
 
@@ -27,6 +32,10 @@ pub(crate) enum Garbage {
     Event(VoiceHandle, Arc<RegisteredEvent>),
     Instance(Box<InstanceData>),
     Effect(Box<dyn AudioEffect>),
+    VoiceEffect {
+        effect: Box<dyn AudioEffect>,
+        bytes: usize,
+    },
     Name(Arc<str>),
     Stream(StreamHandle),
     RestoreStream {
@@ -232,6 +241,7 @@ pub struct EngineRenderer {
     radius_neighbors: Vec<[f32; 3]>,
     radius_candidates: Vec<usize>,
     radius_demotions: Vec<usize>,
+    radius_kills: Vec<usize>,
     has_radius_limits: bool,
 }
 
@@ -337,6 +347,7 @@ impl EngineRenderer {
             radius_neighbors: Vec::with_capacity(max_real_voices),
             radius_candidates: Vec::with_capacity(logical_limit),
             radius_demotions: Vec::with_capacity(max_real_voices),
+            radius_kills: Vec::with_capacity(max_real_voices),
             has_radius_limits,
         }
     }
@@ -477,10 +488,12 @@ impl EngineRenderer {
                 count = (at - now) as usize;
             }
             if self.shared.management.is_some() {
+                self.recover_virtualizing_voices();
                 self.virtualize_quiet_loops();
             }
             if self.virtual_count > 0 {
                 self.restore_loops();
+                self.advance_virtual_voices(count);
                 if self.virtual_count > 0 {
                     for voice in &self.voices[..self.config.max_voices] {
                         count = voice.render_span(count);
@@ -489,6 +502,7 @@ impl EngineRenderer {
             }
             self.mixer.begin_block(count);
             self.render_voices::<OFFLINE>(count, now);
+            self.finish_virtualizing_voices();
             if count == frames {
                 self.mixer.process(count, &mut self.output_scratch);
             } else {
@@ -532,6 +546,24 @@ impl EngineRenderer {
         self.shared
             .scheduled_voices
             .store(self.pending_count as u32, Ordering::Relaxed);
+        let mut paused = 0u32;
+        let mut draining = 0u32;
+        let mut preparing = 0u32;
+        for voice in &self.voices {
+            if !voice.active {
+                continue;
+            }
+            paused += u32::from(voice.paused);
+            draining += u32::from(voice.is_draining());
+            preparing += u32::from(voice.stream_restore_pending);
+        }
+        self.shared.paused_voices.store(paused, Ordering::Relaxed);
+        self.shared
+            .draining_voices
+            .store(draining, Ordering::Relaxed);
+        self.shared
+            .preparing_streams
+            .store(preparing, Ordering::Relaxed);
         self.shared.publish();
     }
 
@@ -813,10 +845,21 @@ impl EngineRenderer {
                     if virtualized {
                         self.voices[index].forced_virtual = true;
                         self.voices[index].realize_requested = false;
-                        self.virtualize_voice_index(index);
+                        self.virtualize_voice_index(index, VoiceTransitionCause::HostControl);
                     } else {
                         self.voices[index].forced_virtual = false;
                         self.voices[index].realize_requested = true;
+                        if self.voices[index].virtualizing {
+                            let fade_in = self
+                                .shared
+                                .management
+                                .as_ref()
+                                .map_or(5.0, |management| management.realize_fade_ms);
+                            let frames = ms_to_frames(self.audio.sample_rate, fade_in)
+                                .min(u32::MAX as usize)
+                                as u32;
+                            self.voices[index].cancel_virtualizing(frames);
+                        }
                     }
                 }
             }
@@ -857,9 +900,10 @@ impl EngineRenderer {
                 let _ = self.mixer.set_bus_send(bus, target, gain);
             }
             AudioCommand::AddVoiceEffect { handle, effect } => {
+                let bytes = effect.resident_bytes();
                 if let Some(index) = self.find_voice(handle) {
                     if let Err(effect) = self.voices[index].add_effect(effect) {
-                        self.push_garbage(Garbage::Effect(effect));
+                        self.push_garbage(Garbage::VoiceEffect { effect, bytes });
                         self.events.notify_reason(
                             handle,
                             self.voices[index].instance.as_deref(),
@@ -871,7 +915,7 @@ impl EngineRenderer {
                             .notify(&self.voices[index], VoiceEventKind::EffectAdded);
                     }
                 } else {
-                    self.push_garbage(Garbage::Effect(effect));
+                    self.push_garbage(Garbage::VoiceEffect { effect, bytes });
                     self.events.notify_reason(
                         handle,
                         None,
@@ -909,15 +953,24 @@ impl EngineRenderer {
                 target_frame,
                 stream,
             } => {
-                if let Some(index) = self.find_voice(handle)
-                    && self.voices[index].stream.is_none()
+                let index = self.find_voice(handle);
+                let basic = index.filter(|&index| {
+                    self.voices[index].stream.is_none()
+                        && self.voices[index].stream_generation == generation
+                        && self.voices[index].stream_restore_pending
+                });
+                if let Some(index) = basic
                     && self.voices[index].source_cursor_frames() == target_frame
-                    && self.voices[index].stream_generation == generation
-                    && self.voices[index].stream_restore_pending
                 {
                     // Stage only. Later commands in this batch can still invalidate it.
                     self.voices[index].stream = Some(stream);
                 } else {
+                    if let Some(index) = basic
+                        && self.voices[index].realize_policy() == RealizePolicy::PlayFromElapsedTime
+                    {
+                        // The virtual clock advanced while prefill was in flight.
+                        self.voices[index].stream_restore_pending = false;
+                    }
                     self.push_garbage(Garbage::Stream(stream));
                 }
             }
@@ -1273,6 +1326,48 @@ impl EngineRenderer {
             .count()
     }
 
+    fn group_reserved_real(&self, id: u32) -> usize {
+        self.shared
+            .management
+            .as_ref()
+            .and_then(|management| management.groups.iter().find(|group| group.id == id))
+            .map_or(0, |group| group.reserved_real_voices)
+    }
+
+    fn unused_reserved_real(&self) -> usize {
+        let Some(management) = self.shared.management.as_ref() else {
+            return 0;
+        };
+        management
+            .groups
+            .iter()
+            .map(|group| {
+                if group.reserved_real_voices == 0 {
+                    0
+                } else {
+                    group
+                        .reserved_real_voices
+                        .saturating_sub(self.same_group_real_count(group.id, None))
+                }
+            })
+            .sum()
+    }
+
+    fn free_real_slots(&self) -> usize {
+        self.voices[..self.config.max_voices]
+            .iter()
+            .filter(|voice| !voice.active)
+            .count()
+    }
+
+    fn voice_group_needs_reserved(&self, voice: &Voice) -> bool {
+        let Some(group) = voice.event.as_ref().and_then(|event| event.voice_group) else {
+            return false;
+        };
+        let reserved = self.group_reserved_real(group);
+        reserved > 0 && self.same_group_real_count(group, None) < reserved
+    }
+
     fn admission(
         &mut self,
         event: &RegisteredEvent,
@@ -1311,7 +1406,8 @@ impl EngineRenderer {
             .voice_group
             .zip(group_limit)
             .is_some_and(|(id, limit)| self.same_group_real_count(id, replace) >= limit);
-        if group_full && event.loop_mode != LoopMode::Loop {
+        let over_limit_action = event.over_limit.resolve(event.loop_mode == LoopMode::Loop);
+        if group_full && over_limit_action != VoicePolicy::Virtualize {
             return Err(VoiceRejectReason::Priority);
         }
 
@@ -1336,7 +1432,7 @@ impl EngineRenderer {
             self.record_radius_work();
         }
         if radius_full || radius_deferred {
-            if managed && event.loop_mode == LoopMode::Loop && replace.is_none() {
+            if managed && over_limit_action == VoicePolicy::Virtualize && replace.is_none() {
                 let slot = self
                     .free_virtual_slot(replace)
                     .ok_or(VoiceRejectReason::LogicalCapacity)?;
@@ -1346,19 +1442,31 @@ impl EngineRenderer {
                     park: None,
                 });
             }
-            if event.loop_mode != LoopMode::Loop {
+            if over_limit_action != VoicePolicy::Virtualize {
                 return Err(VoiceRejectReason::Priority);
             }
         }
+        let reserved_need = managed
+            && event.voice_group.is_some_and(|group| {
+                self.same_group_real_count(group, replace) < self.group_reserved_real(group)
+            });
+        let may_borrow_reserved = over_limit_action == VoicePolicy::Virtualize;
+        let free_slots = self.free_real_slots();
+        let reserved_guard =
+            !reserved_need && !may_borrow_reserved && free_slots <= self.unused_reserved_real();
 
         let mut best: Option<usize> = None;
         for index in 0..real {
             let voice = &self.voices[index];
+            let displace_for_reserved = reserved_need
+                && voice.active
+                && !self.voice_group_needs_reserved(voice)
+                && voice.can_virtualize_for(PolicyTrigger::OverLimit);
             let eligible = if Some(index) == replace {
                 true
             } else if !voice.active {
-                !group_full
-            } else if voice.priority > priority {
+                !group_full && !reserved_guard
+            } else if voice.priority > priority && !displace_for_reserved {
                 false
             } else if !managed {
                 true
@@ -1396,12 +1504,14 @@ impl EngineRenderer {
         }
         if let Some(slot) = best {
             let victim_active = self.voices[slot].active;
-            let victim_can_virtualize = self.voices[slot].can_virtualize();
+            let victim_can_virtualize =
+                self.voices[slot].can_virtualize_for(PolicyTrigger::OverLimit);
             let victim_streaming = self.voices[slot].streaming();
             let park = managed && victim_active && victim_can_virtualize;
             // Only displace a stream to release its permit. An unprepared
             // candidate cannot permanently steal or silence a decoded voice.
-            if let Some(volume) = deferred_volume
+            if over_limit_action == VoicePolicy::Virtualize
+                && let Some(volume) = deferred_volume
                 && (volume == 0.0 || (victim_active && (!park || !victim_streaming)))
                 && let Some(slot) = self.free_virtual_slot(replace)
             {
@@ -1427,7 +1537,7 @@ impl EngineRenderer {
                 park: None,
             });
         }
-        if managed && event.loop_mode == LoopMode::Loop {
+        if managed && over_limit_action == VoicePolicy::Virtualize {
             let slot = self
                 .free_virtual_slot(replace)
                 .ok_or(VoiceRejectReason::LogicalCapacity)?;
@@ -1440,17 +1550,79 @@ impl EngineRenderer {
         Err(VoiceRejectReason::Priority)
     }
 
-    fn virtualize_voice_index(&mut self, index: usize) -> bool {
+    fn virtualize_fade_frames(&self) -> u32 {
+        self.shared.management.as_ref().map_or(0, |management| {
+            ms_to_frames(self.audio.sample_rate, management.virtualize_fade_ms)
+                .min(u32::MAX as usize) as u32
+        })
+    }
+
+    fn virtualize_voice_index(&mut self, index: usize, cause: VoiceTransitionCause) -> bool {
         let real = self.config.max_voices;
         if index >= real || !self.voices[index].active || !self.voices[index].can_virtualize() {
             return false;
+        }
+        let fade = self.virtualize_fade_frames();
+        if fade > 0 {
+            if !self.voices[index].virtualizing {
+                self.voices[index].start_virtualizing(fade, cause);
+            }
+            return true;
         }
         let Some(destination) = (real..self.staging_start).find(|&i| !self.voices[i].active) else {
             return false;
         };
         self.voices.swap(index, destination);
-        self.park(destination);
+        self.park(destination, cause);
         true
+    }
+
+    fn finish_virtualizing_voices(&mut self) {
+        if !self.voices[..self.config.max_voices]
+            .iter()
+            .any(|voice| voice.active && voice.virtualizing && voice.virtualize_remaining == 0)
+        {
+            return;
+        }
+        let real = self.config.max_voices;
+        for index in 0..real {
+            if !self.voices[index].active
+                || !self.voices[index].virtualizing
+                || self.voices[index].virtualize_remaining != 0
+            {
+                continue;
+            }
+            let Some(destination) = (real..self.staging_start).find(|&i| !self.voices[i].active)
+            else {
+                break;
+            };
+            let cause = self.voices[index].virtualize_cause;
+            self.voices[index].virtualizing = false;
+            self.voices.swap(index, destination);
+            self.park(destination, cause);
+        }
+    }
+
+    fn recover_virtualizing_voices(&mut self) {
+        let Some(management) = self.shared.management.as_ref() else {
+            return;
+        };
+        let realize_db = management.realize_above_db;
+        let fade_in = ms_to_frames(self.audio.sample_rate, management.realize_fade_ms)
+            .min(u32::MAX as usize) as u32;
+        for index in 0..self.config.max_voices {
+            if !self.voices[index].active
+                || !self.voices[index].virtualizing
+                || !self.voices[index].virtualize_from_threshold
+                || self.voices[index].forced_virtual
+            {
+                continue;
+            }
+            let gain = self.estimated_gain(&self.voices[index]);
+            if gain > 0.0 && 20.0 * gain.log10() >= realize_db {
+                self.voices[index].cancel_virtualizing(fade_in);
+            }
+        }
     }
 
     fn enforce_radius_limits(&mut self) {
@@ -1477,6 +1649,7 @@ impl EngineRenderer {
             candidates
                 .sort_unstable_by(|&a, &b| self.compare_voices(&self.voices[a], &self.voices[b]));
             self.radius_demotions.clear();
+            self.radius_kills.clear();
             for &index in &candidates {
                 let Some((group, position)) = self.voice_radius_info(index) else {
                     continue;
@@ -1491,7 +1664,16 @@ impl EngineRenderer {
                             break;
                         }
                     }
-                    Ok(false) => self.radius_demotions.push(index),
+                    Ok(false) => match self.voices[index].action(PolicyTrigger::OverLimit) {
+                        VoicePolicy::Virtualize => self.radius_demotions.push(index),
+                        VoicePolicy::Kill => self.radius_kills.push(index),
+                        _ => {
+                            if !self.radius_index.insert(index as u32, group, position) {
+                                broken = true;
+                                break;
+                            }
+                        }
+                    },
                     Err(()) => {
                         broken = true;
                         break;
@@ -1503,9 +1685,16 @@ impl EngineRenderer {
             self.radius_index.deferred += 1;
             self.radius_index.overflowed = true;
         } else {
+            let kills = std::mem::take(&mut self.radius_kills);
+            for &index in &kills {
+                if self.voices[index].active {
+                    self.deactivate_voice(index, false);
+                }
+            }
+            self.radius_kills = kills;
             let demotions = std::mem::take(&mut self.radius_demotions);
             for &index in &demotions {
-                let _ = self.virtualize_voice_index(index);
+                let _ = self.virtualize_voice_index(index, VoiceTransitionCause::Radius);
             }
             self.radius_demotions = demotions;
         }
@@ -1519,7 +1708,7 @@ impl EngineRenderer {
         }
         if let Some(dest) = plan.park {
             self.voices.swap(plan.slot, dest);
-            self.park(dest);
+            self.park(dest, VoiceTransitionCause::OverLimit);
         } else if self.voices[plan.slot].active {
             self.deactivate_voice(plan.slot, true);
         }
@@ -1542,7 +1731,7 @@ impl EngineRenderer {
         }
     }
 
-    fn park(&mut self, index: usize) {
+    fn park(&mut self, index: usize, cause: VoiceTransitionCause) {
         self.detach_stream(index);
         self.virtual_count += 1;
         self.shared.virtualizations.fetch_add(1, Ordering::Relaxed);
@@ -1550,10 +1739,14 @@ impl EngineRenderer {
             .peak_virtual_voices
             .fetch_max(self.virtual_count as u32, Ordering::Relaxed);
         self.events
-            .notify(&self.voices[index], VoiceEventKind::Virtualized);
+            .notify_transition(&self.voices[index], VoiceEventKind::Virtualized, cause);
     }
 
     fn request_restore(&mut self, index: usize) {
+        let restart = self.voices[index].realize_policy() == RealizePolicy::Restart;
+        if restart {
+            self.voices[index].seek_stream(0);
+        }
         let v = &mut self.voices[index];
         // Keep room for a cancellation and all outstanding retirements.
         if v.stream_restore_pending
@@ -1587,6 +1780,22 @@ impl EngineRenderer {
         true
     }
 
+    fn advance_virtual_voices(&mut self, frames: usize) {
+        let real = self.config.max_voices;
+        for index in real..self.staging_start {
+            if !self.voices[index].active
+                || self.voices[index].paused
+                || self.voices[index].stream_restore_pending
+            {
+                continue;
+            }
+            let outcome = self.voices[index].advance_virtual_time(frames, &self.rtpcs);
+            if outcome == VirtualAdvance::Finished {
+                self.deactivate_voice(index, false);
+            }
+        }
+    }
+
     fn restore_loops(&mut self) {
         let real = self.config.max_voices;
         for v in &mut self.voices[real..self.staging_start] {
@@ -1606,7 +1815,13 @@ impl EngineRenderer {
             }
             candidates.push(index);
         }
-        candidates.sort_unstable_by(|&a, &b| self.compare_voices(&self.voices[a], &self.voices[b]));
+        candidates.sort_unstable_by(|&a, &b| {
+            let a_reserved = self.voice_group_needs_reserved(&self.voices[a]);
+            let b_reserved = self.voice_group_needs_reserved(&self.voices[b]);
+            b_reserved
+                .cmp(&a_reserved)
+                .then_with(|| self.compare_voices(&self.voices[a], &self.voices[b]))
+        });
 
         let mut radius_broken = false;
         if self.has_radius_limits {
@@ -1681,10 +1896,18 @@ impl EngineRenderer {
                 let _ = self.radius_index.insert(slot as u32, group, position);
             }
             self.virtual_count -= 1;
-            self.voices[slot].restart(ms_to_frames(self.audio.sample_rate, 5.0) as u32);
+            let realize_fade = self
+                .shared
+                .management
+                .as_ref()
+                .map_or(5.0, |management| management.realize_fade_ms);
+            self.voices[slot].restart(ms_to_frames(self.audio.sample_rate, realize_fade) as u32);
             self.shared.realizations.fetch_add(1, Ordering::Relaxed);
-            self.events
-                .notify(&self.voices[slot], VoiceEventKind::Realized);
+            self.events.notify_transition(
+                &self.voices[slot],
+                VoiceEventKind::Realized,
+                VoiceTransitionCause::Recovered,
+            );
         }
         for i in real..self.staging_start {
             let v = &self.voices[i];
@@ -1731,6 +1954,7 @@ impl EngineRenderer {
             )
             .gain;
         }
+        gain *= self.mixer.estimated_route_gain(voice.bus);
         gain.max(0.0)
     }
 
@@ -1778,28 +2002,39 @@ impl EngineRenderer {
             return;
         };
         let threshold = management.virtualize_below_db;
-        let Some(index) = (0..self.config.max_voices)
-            .filter(|&index| {
-                self.voices[index].active
-                    && !self.voices[index].paused
-                    && !self.voices[index].realize_requested
-                    && self.voices[index].can_virtualize()
-            })
-            .filter(|&index| {
-                let gain = self.estimated_gain(&self.voices[index]);
-                gain <= 0.0 || 20.0 * gain.log10() <= threshold
-            })
-            .min_by(|&a, &b| self.compare_voices(&self.voices[a], &self.voices[b]))
-        else {
-            return;
-        };
-        let Some(destination) =
-            (self.config.max_voices..self.staging_start).find(|&i| !self.voices[i].active)
-        else {
-            return;
-        };
-        self.voices.swap(index, destination);
-        self.park(destination);
+        for _ in 0..self.config.max_voices {
+            let Some(index) = (0..self.config.max_voices)
+                .filter(|&index| {
+                    let voice = &self.voices[index];
+                    voice.active
+                        && !voice.paused
+                        && !voice.realize_requested
+                        && !voice.virtualizing
+                        && match voice.action(PolicyTrigger::BelowThreshold) {
+                            VoicePolicy::ContinueToPlay => false,
+                            VoicePolicy::Kill => true,
+                            VoicePolicy::Virtualize => voice.can_virtualize(),
+                            VoicePolicy::KillIfFiniteElseVirtual => false,
+                        }
+                })
+                .filter(|&index| {
+                    let gain = self.estimated_gain(&self.voices[index]);
+                    gain <= 0.0 || 20.0 * gain.log10() <= threshold
+                })
+                .min_by(|&a, &b| self.compare_voices(&self.voices[a], &self.voices[b]))
+            else {
+                break;
+            };
+            match self.voices[index].action(PolicyTrigger::BelowThreshold) {
+                VoicePolicy::Kill => self.deactivate_voice(index, false),
+                VoicePolicy::Virtualize => {
+                    if !self.virtualize_voice_index(index, VoiceTransitionCause::BelowThreshold) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
     }
 
     fn start_admitted(&mut self, index: usize, now: u64) {
@@ -1815,13 +2050,13 @@ impl EngineRenderer {
         }
         self.events.notify(voice, VoiceEventKind::Started);
         if index >= self.config.max_voices && index < self.staging_start {
-            self.park(index);
+            self.park(index, VoiceTransitionCause::OverLimit);
         } else if voice.streaming() && voice.stream.is_none() {
             if let Some(dest) =
                 (self.config.max_voices..self.staging_start).find(|&i| !self.voices[i].active)
             {
                 self.voices.swap(index, dest);
-                self.park(dest);
+                self.park(dest, VoiceTransitionCause::OverLimit);
             } else {
                 self.request_restore(index);
             }
@@ -1990,7 +2225,10 @@ impl EngineRenderer {
         loop {
             let effect = self.voices[index].effects.pop();
             match effect {
-                Some(effect) => self.push_garbage(Garbage::Effect(effect)),
+                Some(effect) => {
+                    let bytes = effect.resident_bytes();
+                    self.push_garbage(Garbage::VoiceEffect { effect, bytes });
+                }
                 None => break,
             }
         }

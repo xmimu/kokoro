@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
@@ -155,6 +156,8 @@ pub struct Mixer {
     buses: Vec<BusSlot>,
     order: Vec<usize>,
     marked: Vec<bool>,
+    route_audible: RefCell<Vec<bool>>,
+    route_gains: RefCell<Vec<f32>>,
 }
 
 /// Levels at the bus output after effects, user gain and mute.
@@ -191,6 +194,8 @@ impl Mixer {
             buses,
             order,
             marked: vec![false; max_buses],
+            route_audible: RefCell::new(vec![false; max_buses]),
+            route_gains: RefCell::new(vec![f32::NAN; max_buses]),
         }
     }
 
@@ -500,6 +505,94 @@ impl Mixer {
                 .set_param_at(index, param, value),
             None => false,
         }
+    }
+
+    /// Estimated linear gain from this bus through parents/sends to output.
+    /// Uses the larger of current and target smoothed values without advancing.
+    pub fn estimated_route_gain(&self, bus: BusId) -> f32 {
+        let Some(root) = self.find_index(bus) else {
+            return 0.0;
+        };
+        let any_solo = self.buses.iter().any(|slot| slot.active && slot.solo);
+        {
+            let mut audible = self.route_audible.borrow_mut();
+            audible.fill(false);
+            for (index, slot) in self.buses.iter().enumerate() {
+                audible[index] = slot.active && if any_solo { slot.solo } else { true };
+            }
+            if any_solo {
+                for index in 1..self.buses.len() {
+                    if let Some(parent) = self.buses[index].parent
+                        && let Some(parent_index) = self.find_index(parent)
+                        && audible[parent_index]
+                    {
+                        audible[index] = true;
+                    }
+                }
+                for &index in self.order.iter().rev() {
+                    if !self.buses[index].active || !audible[index] {
+                        continue;
+                    }
+                    if let Some(parent_id) = self.buses[index].parent
+                        && let Some(parent_index) = self.find_index(parent_id)
+                    {
+                        audible[parent_index] = true;
+                    }
+                    for send in &self.buses[index].sends {
+                        if send.active
+                            && let Some(target_index) = self.find_index(send.target)
+                        {
+                            audible[target_index] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut gains = self.route_gains.borrow_mut();
+        gains.fill(f32::NAN);
+        fn gain_of(mixer: &Mixer, index: usize, gains: &mut [f32], audible: &[bool]) -> f32 {
+            if !gains[index].is_nan() {
+                return gains[index];
+            }
+            let slot = &mixer.buses[index];
+            let effective = audible[index] && !slot.muted;
+            let self_gain = if effective {
+                let volume = slot.volume.current().max(slot.volume.target());
+                let user = slot.user_gain.current().max(slot.user_gain.target());
+                let mix = slot.mix_gain.current().max(slot.mix_gain.target());
+                volume * user * mix
+            } else {
+                0.0
+            };
+            let result = if slot.id == BusId::MASTER {
+                self_gain
+            } else {
+                let mut downstream = 0.0_f32;
+                if let Some(parent_id) = slot.parent
+                    && let Some(parent_index) = mixer.find_index(parent_id)
+                {
+                    downstream += gain_of(mixer, parent_index, gains, audible);
+                }
+                for send in &slot.sends {
+                    if send.active
+                        && let Some(target_index) = mixer.find_index(send.target)
+                    {
+                        let send_gain = send.gain.current().max(send.gain.target());
+                        downstream += send_gain * gain_of(mixer, target_index, gains, audible);
+                    }
+                }
+                self_gain * downstream
+            };
+            let result = if result.is_finite() {
+                result.max(0.0)
+            } else {
+                0.0
+            };
+            gains[index] = result;
+            result
+        }
+        let audible = self.route_audible.borrow();
+        gain_of(self, root, &mut gains, &audible)
     }
 
     fn slot_mut(&mut self, bus: BusId) -> Result<&mut BusSlot, MixerError> {

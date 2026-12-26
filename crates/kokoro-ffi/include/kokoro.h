@@ -329,6 +329,7 @@ typedef struct KokoroVoiceGroupBudget {
     uint32_t max_real_voices;
     float radius;             /* Used when max_within_radius > 0. */
     uint32_t max_within_radius; /* 0 disables the spatial neighborhood rule. */
+    uint32_t reserved_real_voices; /* Reserved subset of max_real_voices. */
 } KokoroVoiceGroupBudget;
 
 typedef struct KokoroVoiceManagementConfig {
@@ -342,6 +343,10 @@ typedef struct KokoroVoiceManagementConfig {
     uint32_t radius_buckets;          /* 0 uses the default. */
     uint32_t radius_bucket_capacity;  /* 0 uses the default. */
     uint32_t max_radius_checks;       /* 0 uses the default. */
+    float virtualize_fade_ms;
+    float realize_fade_ms;
+    float evaluation_interval_ms;
+    uint32_t max_effect_memory_bytes; /* 0 uses the default 16 MiB. */
 } KokoroVoiceManagementConfig;
 
 typedef struct KokoroVoiceManagementStats {
@@ -360,6 +365,10 @@ typedef struct KokoroVoiceManagementStats {
     uint64_t source_frames_read;
     uint64_t rendered_voice_blocks;
     uint64_t dsp_calls;
+    uint64_t resident_effect_bytes;
+    uint32_t paused_voices;
+    uint32_t draining_voices;
+    uint32_t preparing_streams;
 } KokoroVoiceManagementStats;
 
 KokoroVoiceManagementConfig kokoro_voice_management_config_default(uint32_t max_logical_voices);
@@ -372,6 +381,26 @@ bool kokoro_engine_voice_management_enabled(KokoroEngine* engine);
 int kokoro_engine_set_voice_virtual(KokoroEngine* engine, uint64_t voice, bool virtualized);
 int kokoro_engine_virtualize_voice(KokoroEngine* engine, uint64_t voice);
 int kokoro_engine_realize_voice(KokoroEngine* engine, uint64_t voice);
+
+#define KOKORO_EVENT_VOICE_POLICY_VERSION 1u
+typedef struct KokoroEventVoicePolicy {
+    uint32_t version;
+    uint32_t size;
+    uint32_t below_threshold; /* 0 Continue, 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual. */
+    uint32_t over_limit;      /* 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual. */
+    uint32_t on_realize;      /* 0 Restart, 1 Resume, 2 PlayFromElapsedTime, 3 Auto. */
+    uint32_t has_max_virtual_ms;
+    float max_virtual_ms;
+} KokoroEventVoicePolicy;
+KokoroEventVoicePolicy kokoro_event_voice_policy_default(void);
+int kokoro_engine_register_event_with_voice_group_and_policy(
+    KokoroEngine* engine, const KokoroEventDesc* desc,
+    uint32_t voice_group, bool has_voice_group,
+    const KokoroEventVoicePolicy* policy, uint64_t* out_event_id);
+int kokoro_engine_replace_event_with_voice_group_and_policy(
+    KokoroEngine* engine, const KokoroEventDesc* desc,
+    uint32_t voice_group, bool has_voice_group,
+    const KokoroEventVoicePolicy* policy, uint64_t* out_event_id);
 
 #ifdef __cplusplus
 }

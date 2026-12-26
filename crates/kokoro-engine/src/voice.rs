@@ -1,7 +1,23 @@
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
 use crate::source::{ReadResult, SourceReader};
 use crate::stream::StreamHandle;
-use crate::{event::RegisteredEvent, instance::InstanceData};
+use crate::{
+    event::{RealizePolicy, RegisteredEvent, VoicePolicy},
+    instance::InstanceData,
+    shared::VoiceTransitionCause,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyTrigger {
+    BelowThreshold,
+    OverLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualAdvance {
+    Continue,
+    Finished,
+}
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
 use kokoro_spatial::{Listener, SpatialConfig, spatialize_from};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
@@ -107,11 +123,43 @@ pub(crate) struct Voice {
     pub(crate) realize_requested: bool,
     pub(crate) rendered_frames: u32,
     pub(crate) dsp_calls: u32,
+    sample_rate: u32,
+    pub(crate) virtual_elapsed_frames: u64,
+    pub(crate) virtualizing: bool,
+    pub(crate) virtualize_remaining: u32,
+    virtualize_total: u32,
+    pub(crate) virtualize_from_threshold: bool,
+    pub(crate) virtualize_cause: VoiceTransitionCause,
 }
 
 impl Voice {
     pub(crate) fn can_virtualize(&self) -> bool {
-        self.looping && !self.stopping && !self.source_finished && self.effects.is_empty()
+        !self.stopping && !self.source_finished
+    }
+
+    pub(crate) fn action(&self, trigger: PolicyTrigger) -> VoicePolicy {
+        let Some(event) = self.event.as_ref() else {
+            return VoicePolicy::Kill;
+        };
+        let action = match trigger {
+            PolicyTrigger::BelowThreshold => event.below_threshold,
+            PolicyTrigger::OverLimit => event.over_limit,
+        };
+        action.resolve(self.looping)
+    }
+
+    pub(crate) fn can_virtualize_for(&self, trigger: PolicyTrigger) -> bool {
+        self.can_virtualize() && self.action(trigger) == VoicePolicy::Virtualize
+    }
+
+    pub(crate) fn realize_policy(&self) -> RealizePolicy {
+        self.event
+            .as_ref()
+            .map_or(RealizePolicy::Restart, |event| event.on_realize)
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.source_finished
     }
 
     pub(crate) fn streaming(&self) -> bool {
@@ -134,13 +182,102 @@ impl Voice {
     }
 
     pub(crate) fn restart(&mut self, transition_frames: u32) {
-        if self.stream.is_none() {
+        if self.realize_policy() == RealizePolicy::Restart {
             self.source.reset();
         }
+        self.effects.reset_handoff();
         self.fade_in_frames = self.fade_in_frames.max(transition_frames);
         self.fade_in_pos = 0;
         self.spatial_initialized = false;
         self.has_started = false;
+        self.virtual_elapsed_frames = 0;
+    }
+
+    pub(crate) fn start_virtualizing(&mut self, frames: u32, cause: VoiceTransitionCause) {
+        if frames == 0 {
+            return;
+        }
+        self.virtualizing = true;
+        self.virtualize_remaining = frames;
+        self.virtualize_total = frames;
+        self.virtualize_from_threshold = cause == VoiceTransitionCause::BelowThreshold;
+        self.virtualize_cause = cause;
+    }
+
+    pub(crate) fn cancel_virtualizing(&mut self, fade_in_frames: u32) {
+        if !self.virtualizing {
+            return;
+        }
+        self.virtualizing = false;
+        self.virtualize_remaining = 0;
+        self.virtualize_total = 0;
+        self.virtualize_from_threshold = false;
+        self.virtualize_cause = VoiceTransitionCause::OverLimit;
+        self.fade_in_frames = self.fade_in_frames.max(fade_in_frames);
+        self.fade_in_pos = 0;
+    }
+
+    pub(crate) fn advance_virtual_time(
+        &mut self,
+        frames: usize,
+        rtpcs: &[RtpcSlot],
+    ) -> VirtualAdvance {
+        let Some(event) = self.event.clone() else {
+            return VirtualAdvance::Continue;
+        };
+        if let Some(max_ms) = event.max_virtual_ms {
+            let timeout = ((max_ms as f64 / 1000.0 * self.sample_rate as f64).ceil() as u64).max(1);
+            self.virtual_elapsed_frames = self.virtual_elapsed_frames.saturating_add(frames as u64);
+            if self.virtual_elapsed_frames >= timeout {
+                return VirtualAdvance::Finished;
+            }
+        }
+        if event.on_realize != RealizePolicy::PlayFromElapsedTime {
+            return VirtualAdvance::Continue;
+        }
+        if self.source_finished {
+            return VirtualAdvance::Finished;
+        }
+        let total = event.clips[self.clip_index].asset.frames() as f64;
+        let (_, rtpc_pitch, _) =
+            eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
+        self.rtpc_pitch.set_target(rtpc_pitch);
+        let base = (self.base_pitch * self.pitch_factor).clamp(0.01, 16.0) as f64;
+        let mut cursor = self.source.cursor();
+        if self.rtpc_pitch.is_smoothing() {
+            for _ in 0..frames {
+                let rate = (base * f64::from(self.rtpc_pitch.current())).clamp(0.01, 16.0);
+                cursor += rate;
+                self.rtpc_pitch.next();
+                if !self.wrap_or_finish_cursor(cursor, total) {
+                    self.source.set_decoded_cursor(cursor);
+                    return VirtualAdvance::Finished;
+                }
+                if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64
+                {
+                    cursor = self.loop_start as f64
+                        + (cursor - self.loop_start as f64)
+                            .rem_euclid((self.loop_end - self.loop_start) as f64);
+                }
+            }
+        } else {
+            let rate = (base * f64::from(self.rtpc_pitch.current())).clamp(0.01, 16.0);
+            cursor += rate * frames as f64;
+            if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64 {
+                cursor = self.loop_start as f64
+                    + (cursor - self.loop_start as f64)
+                        .rem_euclid((self.loop_end - self.loop_start) as f64);
+            } else if !self.wrap_or_finish_cursor(cursor, total) {
+                self.source.set_decoded_cursor(cursor);
+                return VirtualAdvance::Finished;
+            }
+        }
+        self.source.set_decoded_cursor(cursor);
+        VirtualAdvance::Continue
+    }
+
+    fn wrap_or_finish_cursor(&self, cursor: f64, total: f64) -> bool {
+        self.looping || cursor < total
     }
 
     /// Conservative distance to a possible slot release while a loop waits.
@@ -231,6 +368,13 @@ impl Voice {
             realize_requested: false,
             rendered_frames: 0,
             dsp_calls: 0,
+            sample_rate,
+            virtual_elapsed_frames: 0,
+            virtualizing: false,
+            virtualize_remaining: 0,
+            virtualize_total: 0,
+            virtualize_from_threshold: false,
+            virtualize_cause: VoiceTransitionCause::OverLimit,
         }
     }
 
@@ -271,6 +415,13 @@ impl Voice {
         self.loop_end = init.loop_end;
         self.start_sample = init.start_sample;
         self.stream = init.stream;
+        self.sample_rate = init.sample_rate;
+        self.virtual_elapsed_frames = 0;
+        self.virtualizing = false;
+        self.virtualize_remaining = 0;
+        self.virtualize_total = 0;
+        self.virtualize_from_threshold = false;
+        self.virtualize_cause = VoiceTransitionCause::OverLimit;
         self.stream_generation = 1;
         self.stream_restore_pending = false;
         self.selected = false;
@@ -350,6 +501,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         && !voice.spatial_enabled
         && event.rtpc_bindings.is_empty()
         && voice.effects.is_empty()
+        && !voice.virtualizing
         && !voice.volume.is_smoothing()
         && voice.base_pitch * voice.pitch_factor == 1.0
         && voice.source.copy_contiguous(
@@ -472,8 +624,19 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         } else {
             1.0
         };
-        let gain =
-            voice.base_gain * voice.volume.next() * voice.rtpc_gain.next() * fade_in * fade_out;
+        let virtual_fade = if voice.virtualizing {
+            let value = voice.virtualize_remaining as f32 / voice.virtualize_total.max(1) as f32;
+            voice.virtualize_remaining = voice.virtualize_remaining.saturating_sub(1);
+            value
+        } else {
+            1.0
+        };
+        let gain = voice.base_gain
+            * voice.volume.next()
+            * voice.rtpc_gain.next()
+            * fade_in
+            * fade_out
+            * virtual_fade;
         voice.rtpc_pitch.next();
         let pan = voice.rtpc_pan.next();
         let left = voice.spatial_left.next();

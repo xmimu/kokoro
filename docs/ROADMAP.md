@@ -8,7 +8,7 @@
 | 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 已发布（2026-12-25，`0.2.0`）；10 分钟实时流式验收见 `TESTING.md` |
 | 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已发布（2026-12-25） |
 | 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 已发布（2026-12-25，`0.3.0`）：对象、实例、参数作用域、带版本低频策略 `tick_logic`、跨宿主实例状态/拒绝原因查询、离线驱动与密集更新/集中预约基准（见 `BENCHMARKS.md`）；验收项覆盖见 `TESTING.md` |
-| 0.4 | Voice 管理、虚拟化、流式预算 | Rust opt-in 已支持 PCM/流式循环虚拟化、异步续播、迟滞、组上限与 Max Within Radius，C/Godot 配置与诊断已接入；600 秒流式虚拟化长测与 `L=1024,R=128` 性能验收见 `TESTING.md` / `BENCHMARKS.md` |
+| 0.4 | Voice 管理、虚拟化、流式预算 | 已实现阶段 1–6 及完整 0.4 协议：PCM/流式/有限音虚拟化、每事件策略与恢复时钟、路由预估、保留额度、Max Within Radius、效果驻留预算、Rust/C/Godot 接口；600 秒长测与性能验收见 `TESTING.md` / `BENCHMARKS.md` |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 用户音量、混音层、拓扑排序、电平与部分平滑已接入 |
 | 0.6 | 高级空间音频 | 距离参考点已独立；多监听和遮挡待做 |
 | 0.7 | 音乐与容器 | 固定网格可用；多轨、节拍映射待做 |
@@ -49,9 +49,9 @@
 详见 [分阶段方案](VOICE_MANAGEMENT.md)。逻辑实例数、真实渲染槽、流会话和常驻效果内存分别计费。保持默认抢占行为，新模式显式启用。
 
 1. `L=2,R=1` 的内存 PCM 短音替代、自动恢复与虚拟期间 Stop 已由 `virtualization.rs` 覆盖；Renderer 按 `R` 真实槽 + 完整 `L` 虚拟槽分区，满载时也能让出真实槽。
-2. 已完成估算增益、迟滞、5 ms 恢复淡入、优先级/增益稳定排序、组真实槽上限与逻辑容量上限；Max Within Radius 使用预分配空间分桶、有界邻居检查和工作预算，移动重评与密集桶溢出均有回归测试及全对参考对比。
-3. 共享 worker 已增加聚合解码帧率预算和 2048 帧预读；`stress-test --mode stream` 会话预算验收通过，`--mode virtual` 在 2026-12-26 macOS arm64 / Apple M5 Pro 上完成 600 秒实时长测（100 周期降级/恢复/Seek/Stop，欠载 0、峰值会话 8、恢复平均 155.86 ms / 最大 218.73 ms、回调分配 0）；`L=1024,R=128` 抽检消除恢复候选排序分配并达到 128 会话峰值。
-4. 宿主接口已补齐：Rust 配置/诊断/显式虚拟化控制、C 版本化结构与函数、独立仓库 Godot Manager 导出属性/统计/演示键位与冒烟覆盖；`managed` 基准覆盖 L=1024,R=128 动态移动与批量恢复（p99 634.2 µs、超时率 0%、RSS +0.8 MB）。
+2. 已完成估算增益（含 Bus/用户音量/混音层/Mute/Solo/Send 路径）、迟滞与交接淡化、优先级/可听性/持槽稳定排序、每事件 `ContinueToPlay/Kill/Virtualize/KillIfFiniteElseVirtual`、`Restart/Resume/PlayFromElapsedTime` 虚拟时钟与 `max_virtual_ms`、组上限/`reserved_real` 和 Max Within Radius 空间分桶与工作预算；`tests/voice_policy.rs` 与 `tests/virtualization.rs` 覆盖。
+3. 共享 worker 已增加聚合解码帧率预算和 2048 帧预读；`stress-test --mode stream` 会话预算验收通过，`--mode virtual` 在 2026-12-26 macOS arm64 / Apple M5 Pro 上完成 600 秒实时长测（100 周期降级/恢复/Seek/Stop，欠载 0、峰值会话 8、恢复平均 159.48 ms / 最大 213.96 ms、回调分配 0）；`L=1024,R=128` 抽检消除恢复候选排序分配并达到 128 会话峰值。
+4. 宿主接口已补齐：Rust 配置/诊断/显式虚拟化控制、C 版本化结构/函数/事件策略、独立仓库 Godot Manager 导出属性/统计/演示键位与冒烟覆盖；`managed` 基准覆盖 L=1024,R=128 动态移动与批量恢复（p99 810.3 µs、超时率 0.533%、RSS +0.8 MB）。效果器支持 `resident_bytes` 预算与交接重置声明；事件策略/虚拟时间/路由预估在 `voice_policy.rs` 与 `streaming.rs` 回归。
 
 **验收**：任意帧不超额，恢复沿用身份且不重复触发冷却，过期回复只回收。欠载、恢复延迟、峰值会话、PCM 环负载、实际读帧、DSP 调用量、RSS 及回调分配均已记录在 [TESTING.md](TESTING.md) 与 [BENCHMARKS.md](BENCHMARKS.md)。
 

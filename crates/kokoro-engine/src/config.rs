@@ -17,6 +17,8 @@ pub struct EngineConfig {
     pub max_sends_per_bus: usize,
     /// Maximum number of effects per voice.
     pub max_effects_per_voice: usize,
+    /// Maximum total resident bytes for per-voice effects.
+    pub max_effect_memory_bytes: usize,
     /// Ordinary command capacity, excluding additional reserved lifecycle slots.
     pub max_commands: usize,
     /// Maximum number of spatial emitters tracked by the renderer.
@@ -68,6 +70,7 @@ impl EngineConfig {
             max_effects_per_bus: 8,
             max_sends_per_bus: 4,
             max_effects_per_voice: 4,
+            max_effect_memory_bytes: 16 * 1024 * 1024,
             max_commands: 1024,
             max_emitters: 256,
             max_rtpcs: 64,
@@ -124,6 +127,12 @@ impl EngineConfig {
     /// Returns a builder-style copy with a different command queue capacity.
     pub fn with_max_commands(mut self, max_commands: usize) -> Self {
         self.max_commands = max_commands;
+        self
+    }
+
+    /// Returns a builder-style copy with a different per-voice effect memory budget.
+    pub fn with_max_effect_memory_bytes(mut self, bytes: usize) -> Self {
+        self.max_effect_memory_bytes = bytes;
         self
     }
 }

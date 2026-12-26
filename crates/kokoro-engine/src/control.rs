@@ -14,7 +14,7 @@ use rtrb::{Consumer, Producer};
 use crate::command::{AudioCommand, LatePolicy, PlayOptions};
 use crate::config::EngineConfig;
 use crate::error::{EngineError, EngineResult};
-use crate::event::{EventDefinition, RegisteredEvent, SelectionMode};
+use crate::event::{EventDefinition, RealizePolicy, RegisteredEvent, SelectionMode, VoicePolicy};
 use crate::plan::{LogicPlanEntry, LogicPlanMailbox};
 use crate::{
     AudioObjectId, EventInstance, EventInstanceId, EventParameters, VoiceManagementConfig,
@@ -119,6 +119,7 @@ struct ControlState {
     selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
     restores: VecDeque<Restore>,
+    resident_effect_bytes: usize,
     voice_streams: HashMap<VoiceHandle, VoiceStream>,
     async_loads: HashMap<u64, AsyncLoadEntry>,
     loader: Option<AssetLoader>,
@@ -255,6 +256,7 @@ impl EngineControl {
             selection_states: HashMap::new(),
             streams: HashMap::new(),
             restores: VecDeque::new(),
+            resident_effect_bytes: 0,
             voice_streams: HashMap::new(),
             async_loads: HashMap::new(),
             loader: None,
@@ -492,6 +494,10 @@ impl EngineControl {
                     state.voice_streams.remove(handle);
                     state.restores.retain(|r| r.handle != *handle);
                 }
+                Garbage::VoiceEffect { bytes, .. } => {
+                    state.resident_effect_bytes =
+                        state.resident_effect_bytes.saturating_sub(*bytes);
+                }
                 Garbage::RestoreStream {
                     handle,
                     generation,
@@ -605,9 +611,12 @@ impl EngineControl {
 
     /// Returns real/virtual occupancy and radius work diagnostics.
     pub fn voice_management_diagnostics(&self) -> VoiceManagementDiagnostics {
-        self.inner
+        let mut diagnostics = self
+            .inner
             .shared
-            .diagnostics(self.inner.config.audio.sample_rate)
+            .diagnostics(self.inner.config.audio.sample_rate);
+        diagnostics.resident_effect_bytes = self.lock_state().resident_effect_bytes as u64;
+        diagnostics
     }
 
     /// Forces a voice to virtualize (`virtualized = true`) or return to normal
@@ -1039,6 +1048,41 @@ impl EngineControl {
         if !event.cooldown_ms.is_finite() || event.cooldown_ms < 0.0 {
             return Err(EngineError::InvalidValue(
                 "cooldown_ms must be finite and >= 0",
+            ));
+        }
+        if !event.on_realize_explicit {
+            let streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
+            event.on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
+                if streaming {
+                    RealizePolicy::Resume
+                } else {
+                    RealizePolicy::Restart
+                }
+            } else {
+                RealizePolicy::PlayFromElapsedTime
+            };
+        }
+        if event.over_limit == VoicePolicy::ContinueToPlay {
+            return Err(EngineError::InvalidValue(
+                "over_limit policy cannot be ContinueToPlay",
+            ));
+        }
+        if let Some(ms) = event.max_virtual_ms
+            && (!ms.is_finite() || ms <= 0.0)
+        {
+            return Err(EngineError::InvalidValue(
+                "max_virtual_ms must be finite and > 0",
+            ));
+        }
+        let finite_virtualizes = event.loop_mode != crate::event::LoopMode::Loop
+            && (event.below_threshold.resolve(false) == VoicePolicy::Virtualize
+                || event.over_limit.resolve(false) == VoicePolicy::Virtualize);
+        if finite_virtualizes
+            && event.on_realize != RealizePolicy::PlayFromElapsedTime
+            && event.max_virtual_ms.is_none()
+        {
+            return Err(EngineError::InvalidValue(
+                "finite Restart/Resume virtualization requires max_virtual_ms",
             ));
         }
         for clip in &event.clips {
@@ -1592,7 +1636,16 @@ impl EngineControl {
         mut effect: Box<dyn AudioEffect>,
     ) -> EngineResult<()> {
         effect.prepare(&self.inner.config.audio);
-        self.send(AudioCommand::AddVoiceEffect { handle, effect })
+        let bytes = effect.resident_bytes();
+        let mut state = self.lock_state();
+        if state.resident_effect_bytes.saturating_add(bytes)
+            > self.inner.config.max_effect_memory_bytes
+        {
+            return Err(EngineError::CapacityExceeded("voice effect memory"));
+        }
+        self.send(AudioCommand::AddVoiceEffect { handle, effect })?;
+        state.resident_effect_bytes = state.resident_effect_bytes.saturating_add(bytes);
+        Ok(())
     }
 
     /// Convenience helper to update a master bus effect parameter.

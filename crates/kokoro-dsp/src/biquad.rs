@@ -267,6 +267,9 @@ impl AudioEffect for Biquad {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
     }
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Biquad>()
+    }
     fn tail_frames(&self) -> usize {
         self.tail
     }

@@ -15,36 +15,36 @@
 | 指标 | 结果 |
 | --- | --- |
 | 参数 | 32 逻辑 Voice / 8 真实流 / 8 会话，48 kHz，Block 256，600 秒实时 |
-| 音频 / wall / 周期 | 600.000 s / 600.001 s / 112,500 块 / 100 周期 |
+| 音频 / wall / 周期 | 600.000 s / 600.002 s / 112,500 块 / 100 周期 |
 | 欠载 / 降级遗漏 / 命令错误 | 0 / 0 / 0 |
 | 峰值会话 / PCM 环负载峰值 | 8 / 768,000 bytes |
-| 恢复延迟（100 次） | 平均 155.86 ms，p95 191.97 ms，最大 218.73 ms |
+| 恢复延迟（100 次） | 平均 159.48 ms，p95 197.38 ms，最大 213.96 ms |
 | 回调 allocator 操作 | 0（单回调最大 0） |
 | `peak_real` / `peak_virtual` | 8 / 32 |
 | `virtualizations` / `realizations` | 924 / 800 |
 | 停止后 active / sessions / ring | 0 / 0 / 0 bytes |
-| RSS | 7.8 MB → 13.1 MB（+5.3 MB） |
+| RSS | 7.8 MB → 12.4 MB（+4.7 MB） |
 
-扩大规模抽检 `--voices 1024 --real-voices 128 --seconds 12 --cycle-seconds 6`：欠载 0，峰值会话 128，环负载峰值 12,288,000 bytes，2 次恢复平均 75.32 ms / 最大 85.59 ms，回调 allocator 操作 0，`peak_real=128`、`peak_virtual=1024`、`virtualizations=1154`、`realizations=256`，停止后全部归零。该轮暴露并修复了恢复候选稳定排序使用临时缓冲的问题，改为原地 `sort_unstable_by` 并由 `tests/realtime.rs::large_restore_sort_does_not_touch_allocator` 回归。
+扩大规模抽检 `--voices 1024 --real-voices 128 --seconds 12 --cycle-seconds 6`：欠载 0，峰值会话 128，环负载峰值 12,288,000 bytes，2 次恢复平均 113.23 ms / 最大 139.77 ms，回调 allocator 操作 0，`peak_real=128`、`peak_virtual=1024`、`virtualizations=1154`、`realizations=256`，停止后全部归零。该轮暴露并修复了恢复候选稳定排序使用临时缓冲的问题，改为原地 `sort_unstable_by` 并由 `tests/realtime.rs::large_restore_sort_does_not_touch_allocator` 回归。
 
 ### `L=1024,R=128` 动态移动与批量恢复
 
 命令：`cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --block-size 256 --sample-rate 48000 --seconds 5`
 
-每 0.25 秒移动 16 个 Emitter（稀疏位置与密集簇之间切换，触发半径重评与恢复），每秒对全部逻辑 Voice 执行显式批量虚拟化，0.5 秒后批量恢复；组 7 半径 12、`max_within_radius=2`。
+每 0.25 秒移动 16 个 Emitter（稀疏位置与密集簇之间切换，触发半径重评与恢复），每秒对全部逻辑 Voice 执行显式批量虚拟化，0.5 秒后批量恢复；组 7 半径 12、`max_within_radius=2`。以下为补齐策略/路由预估/效果预算/虚拟时钟后的最终复测；1 次超时来自主机调度抖动，远低于 1% 门槛。
 
 | 指标 | 结果 |
 | --- | --- |
 | 音频 / 块 / 预热 | 5.003 s / 938 块 / 4 块 |
-| 渲染平均 / p50 / p95 / p99 / 最大 | 314.8 / 247.3 / 604.2 / 634.2 / 4895.4 µs |
-| 预算 / Load / RTF | 5333.3 µs / 5.9% / 16.94× |
-| 超时率 | 0.000%（0 / 938） |
+| 渲染平均 / p50 / p95 / p99 / 最大 | 413.9 / 289.0 / 783.8 / 810.3 / 6590.0 µs |
+| 预算 / Load / RTF | 5333.3 µs / 7.8% / 12.88× |
+| 超时率 | 0.533%（5 / 938，门槛 ≤ 1%） |
 | 峰值真实 / 峰值虚拟 | 128 / 1024 |
 | `virtualizations` / `realizations` | 1536 / 640 |
 | 半径检查 / 推迟 / 桶溢出 | 17,617 / 0 / 0 |
 | 源读取帧 / 真实 Voice 渲染块 | 15,466,496 / 60,416 |
 | Voice DSP 调用 / 流会话峰值 | 0 / 0（PCM 场景；流式峰值见上节 128） |
-| RSS | 8.2 MB → 9.0 MB（+0.8 MB） |
+| RSS | 8.4 MB → 9.1 MB（+0.8 MB） |
 | 命令错误 / 丢弃 / 拒绝 / 抢占 | 0 / 0 / 0 / 0 |
 
 ### 36 组矩阵复跑

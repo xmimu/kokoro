@@ -325,6 +325,19 @@ impl AudioEffect for Reverb {
         PARAMS
     }
 
+    fn resident_bytes(&self) -> usize {
+        let combs: usize = self
+            .combs
+            .iter()
+            .map(|comb| comb.buffer.capacity() * std::mem::size_of::<f32>())
+            .sum();
+        let allpasses: usize = self
+            .allpasses
+            .iter()
+            .map(|allpass| allpass.buffer.capacity() * std::mem::size_of::<f32>())
+            .sum();
+        combs.saturating_add(allpasses)
+    }
     fn tail_frames(&self) -> usize {
         if self.wet.target() == 0.0 {
             return 0;

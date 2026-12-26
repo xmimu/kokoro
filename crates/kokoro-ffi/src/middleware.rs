@@ -394,6 +394,7 @@ pub struct KokoroVoiceGroupBudget {
     pub max_real_voices: u32,
     pub radius: f32,
     pub max_within_radius: u32,
+    pub reserved_real_voices: u32,
 }
 
 /// Versioned voice-management configuration (C ABI).
@@ -410,6 +411,10 @@ pub struct KokoroVoiceManagementConfig {
     pub radius_buckets: u32,
     pub radius_bucket_capacity: u32,
     pub max_radius_checks: u32,
+    pub virtualize_fade_ms: f32,
+    pub realize_fade_ms: f32,
+    pub evaluation_interval_ms: f32,
+    pub max_effect_memory_bytes: u32,
 }
 
 /// Returns default voice-management fields for `max_logical_voices`.
@@ -429,6 +434,10 @@ pub extern "C" fn kokoro_voice_management_config_default(
         radius_buckets: defaults.radius_buckets.min(u32::MAX as usize) as u32,
         radius_bucket_capacity: defaults.radius_bucket_capacity.min(u32::MAX as usize) as u32,
         max_radius_checks: defaults.max_radius_checks.min(u32::MAX as usize) as u32,
+        virtualize_fade_ms: defaults.virtualize_fade_ms,
+        realize_fade_ms: defaults.realize_fade_ms,
+        evaluation_interval_ms: defaults.evaluation_interval_ms,
+        max_effect_memory_bytes: 16 * 1024 * 1024,
     }
 }
 
@@ -477,6 +486,23 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
             max_logical_voices: vm.max_logical_voices as usize,
             virtualize_below_db: vm.virtualize_below_db,
             realize_above_db: vm.realize_above_db,
+            virtualize_fade_ms: if vm.virtualize_fade_ms.is_nan() {
+                defaults.virtualize_fade_ms
+            } else {
+                vm.virtualize_fade_ms
+            },
+            realize_fade_ms: if vm.realize_fade_ms.is_nan() {
+                defaults.realize_fade_ms
+            } else {
+                vm.realize_fade_ms
+            },
+            evaluation_interval_ms: if !vm.evaluation_interval_ms.is_finite()
+                || vm.evaluation_interval_ms <= 0.0
+            {
+                defaults.evaluation_interval_ms
+            } else {
+                vm.evaluation_interval_ms
+            },
             groups,
             radius_buckets: if vm.radius_buckets == 0 {
                 defaults.radius_buckets
@@ -509,6 +535,9 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
         engine_config.max_switches = cfg.max_switches as usize;
         engine_config.max_states = cfg.max_states as usize;
         engine_config.max_event_states = cfg.max_event_states as usize;
+        if vm.max_effect_memory_bytes > 0 {
+            engine_config.max_effect_memory_bytes = vm.max_effect_memory_bytes as usize;
+        }
         match kokoro_engine::create_engine_with_voice_management(engine_config, management) {
             Ok((control, renderer)) => Box::into_raw(Box::new(KokoroEngine {
                 control,
@@ -541,6 +570,10 @@ pub struct KokoroVoiceManagementStats {
     pub source_frames_read: u64,
     pub rendered_voice_blocks: u64,
     pub dsp_calls: u64,
+    pub resident_effect_bytes: u64,
+    pub paused_voices: u32,
+    pub draining_voices: u32,
+    pub preparing_streams: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -573,6 +606,10 @@ pub unsafe extern "C" fn kokoro_engine_voice_management_stats(
                 source_frames_read: d.source_frames_read,
                 rendered_voice_blocks: d.rendered_voice_blocks,
                 dsp_calls: d.dsp_calls,
+                resident_effect_bytes: d.resident_effect_bytes,
+                paused_voices: d.paused_voices,
+                draining_voices: d.draining_voices,
+                preparing_streams: d.preparing_streams,
             };
         }
         KOKORO_OK
@@ -630,6 +667,160 @@ pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group(
             out_event_id,
             false,
             has_voice_group.then_some(voice_group),
+            None,
         )
     }
+}
+
+pub const KOKORO_EVENT_VOICE_POLICY_VERSION: u32 = 1;
+
+/// Versioned per-event Voice policy (C ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KokoroEventVoicePolicy {
+    pub version: u32,
+    pub size: u32,
+    /// 0 ContinueToPlay, 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual.
+    pub below_threshold: u32,
+    /// 0 ContinueToPlay (invalid), 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual.
+    pub over_limit: u32,
+    /// 0 Restart, 1 Resume, 2 PlayFromElapsedTime, 3 Auto.
+    pub on_realize: u32,
+    pub has_max_virtual_ms: u32,
+    pub max_virtual_ms: f32,
+}
+
+impl Default for KokoroEventVoicePolicy {
+    fn default() -> Self {
+        Self {
+            version: KOKORO_EVENT_VOICE_POLICY_VERSION,
+            size: std::mem::size_of::<KokoroEventVoicePolicy>() as u32,
+            below_threshold: 3,
+            over_limit: 3,
+            on_realize: 3,
+            has_max_virtual_ms: 0,
+            max_virtual_ms: 0.0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokoro_event_voice_policy_default() -> KokoroEventVoicePolicy {
+    KokoroEventVoicePolicy::default()
+}
+
+fn parse_event_voice_policy(
+    policy: &KokoroEventVoicePolicy,
+) -> Result<
+    (
+        kokoro_engine::VoicePolicy,
+        kokoro_engine::VoicePolicy,
+        Option<kokoro_engine::RealizePolicy>,
+        Option<f32>,
+    ),
+    i32,
+> {
+    use kokoro_engine::{RealizePolicy, VoicePolicy};
+    if policy.version != KOKORO_EVENT_VOICE_POLICY_VERSION
+        || policy.size as usize != std::mem::size_of::<KokoroEventVoicePolicy>()
+    {
+        return Err(KOKORO_ERR_INVALID);
+    }
+    let action = |code| match code {
+        0 => Some(VoicePolicy::ContinueToPlay),
+        1 => Some(VoicePolicy::Kill),
+        2 => Some(VoicePolicy::Virtualize),
+        3 => Some(VoicePolicy::KillIfFiniteElseVirtual),
+        _ => None,
+    };
+    let below = action(policy.below_threshold).ok_or(KOKORO_ERR_INVALID)?;
+    let over = action(policy.over_limit).ok_or(KOKORO_ERR_INVALID)?;
+    let on_realize = match policy.on_realize {
+        0 => Some(Some(RealizePolicy::Restart)),
+        1 => Some(Some(RealizePolicy::Resume)),
+        2 => Some(Some(RealizePolicy::PlayFromElapsedTime)),
+        3 => Some(None),
+        _ => None,
+    }
+    .ok_or(KOKORO_ERR_INVALID)?;
+    let max_virtual_ms = if policy.has_max_virtual_ms != 0 {
+        Some(policy.max_virtual_ms)
+    } else {
+        None
+    };
+    Ok((below, over, on_realize, max_virtual_ms))
+}
+
+/// Registers an event with group and per-event virtualization policy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group_and_policy(
+    engine: *mut KokoroEngine,
+    desc: *const KokoroEventDesc,
+    voice_group: u32,
+    has_voice_group: bool,
+    policy: *const KokoroEventVoicePolicy,
+    out_event_id: *mut u64,
+) -> i32 {
+    if policy.is_null() {
+        return KOKORO_ERR_NULL;
+    }
+    let parsed = match parse_event_voice_policy(unsafe { &*policy }) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    unsafe {
+        register_event_with_policy(
+            engine,
+            desc,
+            out_event_id,
+            false,
+            has_voice_group.then_some(voice_group),
+            Some(parsed),
+        )
+    }
+}
+
+/// Replaces an event with group and per-event virtualization policy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_replace_event_with_voice_group_and_policy(
+    engine: *mut KokoroEngine,
+    desc: *const KokoroEventDesc,
+    voice_group: u32,
+    has_voice_group: bool,
+    policy: *const KokoroEventVoicePolicy,
+    out_event_id: *mut u64,
+) -> i32 {
+    if policy.is_null() {
+        return KOKORO_ERR_NULL;
+    }
+    let parsed = match parse_event_voice_policy(unsafe { &*policy }) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    unsafe {
+        register_event_with_policy(
+            engine,
+            desc,
+            out_event_id,
+            true,
+            has_voice_group.then_some(voice_group),
+            Some(parsed),
+        )
+    }
+}
+
+pub(crate) unsafe fn register_event_with_policy(
+    engine: *mut KokoroEngine,
+    desc: *const KokoroEventDesc,
+    out_event_id: *mut u64,
+    replace: bool,
+    voice_group: Option<u32>,
+    policy: Option<(
+        kokoro_engine::VoicePolicy,
+        kokoro_engine::VoicePolicy,
+        Option<kokoro_engine::RealizePolicy>,
+        Option<f32>,
+    )>,
+) -> i32 {
+    unsafe { register_event(engine, desc, out_event_id, replace, voice_group, policy) }
 }

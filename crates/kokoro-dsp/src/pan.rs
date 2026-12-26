@@ -99,6 +99,10 @@ impl AudioEffect for Pan {
         }
     }
 
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Pan>()
+    }
+
     fn params(&self) -> &'static [ParamDesc] {
         PARAMS
     }

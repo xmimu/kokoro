@@ -40,8 +40,9 @@ pub use config::{EngineConfig, default_engine_config};
 pub use control::{AssetLoadHandle, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{
-    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RtpcBinding,
-    RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
+    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RealizePolicy,
+    RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
+    VoicePolicy,
 };
 pub use instance::{EventInstance, EventParameters, InstanceState};
 pub use kokoro_assets::LoadMode;
@@ -49,6 +50,7 @@ pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};
 pub use renderer::EngineRenderer;
 pub use shared::{
     EngineStats, VoiceEvent, VoiceEventKind, VoiceManagementDiagnostics, VoiceRejectReason,
+    VoiceTransitionCause,
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 
@@ -71,6 +73,9 @@ pub struct VoiceManagementConfig {
     pub max_logical_voices: usize,
     pub virtualize_below_db: f32,
     pub realize_above_db: f32,
+    pub virtualize_fade_ms: f32,
+    pub realize_fade_ms: f32,
+    pub evaluation_interval_ms: f32,
     pub groups: Vec<VoiceGroupBudget>,
     /// Fixed spatial hash bucket count for max-within-radius queries.
     pub radius_buckets: usize,
@@ -86,6 +91,9 @@ impl VoiceManagementConfig {
             max_logical_voices,
             virtualize_below_db: -60.0,
             realize_above_db: -54.0,
+            virtualize_fade_ms: 0.0,
+            realize_fade_ms: 5.0,
+            evaluation_interval_ms: 20.0,
             groups: Vec::new(),
             radius_buckets: {
                 let requested = max_logical_voices.saturating_mul(2);
@@ -106,6 +114,7 @@ impl VoiceManagementConfig {
 pub struct VoiceGroupBudget {
     pub id: u32,
     pub max_real_voices: usize,
+    pub reserved_real_voices: usize,
     pub max_within_radius: Option<MaxWithinRadius>,
 }
 
@@ -114,8 +123,14 @@ impl VoiceGroupBudget {
         Self {
             id,
             max_real_voices,
+            reserved_real_voices: 0,
             max_within_radius: None,
         }
+    }
+
+    pub fn with_reserved_real_voices(mut self, reserved: usize) -> Self {
+        self.reserved_real_voices = reserved;
+        self
     }
 
     pub fn with_max_within_radius(mut self, radius: f32, max_count: usize) -> Self {
@@ -139,16 +154,30 @@ pub fn create_engine_with_voice_management(
 ) -> Result<(EngineControl, EngineRenderer), EngineError> {
     if !management.virtualize_below_db.is_finite()
         || !management.realize_above_db.is_finite()
+        || !management.virtualize_fade_ms.is_finite()
+        || management.virtualize_fade_ms < 0.0
+        || !management.realize_fade_ms.is_finite()
+        || management.realize_fade_ms < 0.0
+        || !management.evaluation_interval_ms.is_finite()
+        || management.evaluation_interval_ms <= 0.0
         || management.virtualize_below_db >= management.realize_above_db
         || management.radius_buckets == 0
         || management.radius_bucket_capacity == 0
         || management.max_radius_checks == 0
         || management.groups.iter().any(|group| {
             group.max_real_voices == 0
+                || group.reserved_real_voices > group.max_real_voices
                 || group.max_within_radius.is_some_and(|limit| {
                     !limit.radius.is_finite() || limit.radius <= 0.0 || limit.max_count == 0
                 })
         })
+        || management
+            .groups
+            .iter()
+            .try_fold(0usize, |sum, group| {
+                sum.checked_add(group.reserved_real_voices)
+            })
+            .is_none_or(|reserved| reserved > config.max_voices)
         || management
             .groups
             .iter()

@@ -127,6 +127,9 @@ impl AudioEffect for Limiter {
         PARAMS
     }
 
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Limiter>()
+    }
     fn latency_frames(&self) -> usize {
         0
     }

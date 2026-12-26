@@ -123,6 +123,7 @@ pub struct EngineConfig {
     pub max_effects_per_bus: usize,  // 默认 8
     pub max_sends_per_bus: usize,    // 默认 4
     pub max_effects_per_voice: usize,// 默认 4
+    pub max_effect_memory_bytes: usize, // per-Voice 效果常驻预算，默认 16 MiB
     pub max_commands: usize,         // 默认 1024
     pub max_emitters: usize,         // 默认 256
     pub max_rtpcs: usize,            // 默认 64
@@ -137,6 +138,7 @@ impl EngineConfig {
     pub fn with_max_voices(self, n: usize) -> Self;
     pub fn with_max_buses(self, n: usize) -> Self;
     pub fn with_max_commands(self, n: usize) -> Self;
+    pub fn with_max_effect_memory_bytes(self, bytes: usize) -> Self;
 }
 
 pub fn create_engine(config: EngineConfig) -> Result<(EngineControl, EngineRenderer), EngineError>;
@@ -214,7 +216,14 @@ pub struct EventDefinition {
     pub volume_randomization: f32,       // [0,1]
     pub pitch_randomization: f32,        // 半音
     pub cooldown_ms: f32,                // 0 = 无冷却
+    pub voice_group: Option<u32>,
+    pub below_threshold: VoicePolicy,    // 默认 KillIfFiniteElseVirtual
+    pub over_limit: VoicePolicy,         // 默认 KillIfFiniteElseVirtual
+    pub on_realize: RealizePolicy,       // 循环 Restart/流式 Resume/有限 PlayFromElapsedTime
+    pub max_virtual_ms: Option<f32>,     // 有限 Restart/Resume 虚拟化必填正值
 }
+pub enum VoicePolicy { ContinueToPlay, Kill, Virtualize, KillIfFiniteElseVirtual }
+pub enum RealizePolicy { Restart, Resume, PlayFromElapsedTime }
 
 pub struct ConcurrencySettings {
     pub max_instances: u32,              // 0 = 不限制
@@ -241,6 +250,11 @@ impl EventDefinition {
     pub fn with_fades(self, fade_in_ms: f32, fade_out_ms: f32) -> Self;
     pub fn with_randomization(self, volume_randomization: f32, pitch_randomization_semitones: f32) -> Self;
     pub fn with_cooldown_ms(self, cooldown_ms: f32) -> Self;
+    pub fn with_voice_group(self, group: u32) -> Self;
+    pub fn with_below_threshold(self, policy: VoicePolicy) -> Self;
+    pub fn with_over_limit(self, policy: VoicePolicy) -> Self;
+    pub fn with_on_realize(self, policy: RealizePolicy) -> Self;
+    pub fn with_max_virtual_ms(self, max_virtual_ms: f32) -> Self;
     pub fn with_bus(self, bus: BusId) -> Self;
     pub fn with_rtpc_binding(self, binding: RtpcBinding) -> Self;
     pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self;
@@ -419,13 +433,15 @@ let (control, renderer) = create_engine_with_voice_management(config, management
 
 | 方法 / 字段 | 说明 |
 | --- | --- |
-| `VoiceManagementConfig { max_logical_voices, virtualize_below_db, realize_above_db, groups, radius_buckets, radius_bucket_capacity, max_radius_checks }` | 显式启用虚拟化；阈值需满足进入低于恢复，半径/桶/检查预算需为正。默认 `virtualize_below_db = -60.0`、`realize_above_db = -54.0` |
-| `VoiceGroupBudget::{new(id, max_real_voices), with_max_within_radius(radius, max_count)}` | 组真实槽硬上限；可选同组半径邻域上限（边界计入），无位置声源只受组上限 |
+| `VoiceManagementConfig { max_logical_voices, virtualize_below_db, realize_above_db, virtualize_fade_ms, realize_fade_ms, evaluation_interval_ms, groups, radius_buckets, radius_bucket_capacity, max_radius_checks }` | 显式启用虚拟化；阈值进入低于恢复，淡化/评估周期非负/正，半径/桶/检查预算为正。默认阈值 -60/-54 dB、virtualize fade 0 ms、realize fade 5 ms、evaluation 20 ms |
+| `VoiceGroupBudget::{new(id, max_real_voices), with_reserved_real_voices(n), with_max_within_radius(radius, max_count)}` | 组真实槽硬上限、保留真实槽（总和不超过 R）和可选同组半径上限（边界计入） |
+| `EventDefinition::{with_below_threshold, with_over_limit, with_on_realize, with_max_virtual_ms}` | 每事件策略 `VoicePolicy::{ContinueToPlay, Kill, Virtualize, KillIfFiniteElseVirtual}` 与 `RealizePolicy::{Restart, Resume, PlayFromElapsedTime}`；有限音 Restart/Resume 虚拟化须提供正的 `max_virtual_ms`；`over_limit` 禁止 ContinueToPlay |
+| `EngineConfig::max_effect_memory_bytes / with_max_effect_memory_bytes` | per-Voice 效果器常驻字节预算（默认 16 MiB）；`AudioEffect::resident_bytes` 计费，交接时按 `supports_handoff_reset` 调用 `reset` |
 | `control.voice_management_config() -> Option<VoiceManagementConfig>` | 查询创建策略 |
-| `control.voice_management_diagnostics() -> VoiceManagementDiagnostics` | `real_voices / virtual_voices / scheduled_voices`、真实与虚拟峰值、`virtualizations / realizations`、`radius_checks / radius_deferred / radius_bucket_overflows`、`source_frames_read / rendered_voice_blocks / dsp_calls` |
-| `control.set_voice_virtual(handle, bool)` / `virtualize_voice(handle)` / `realize_voice(handle)` | 显式强制虚拟或恢复正常恢复策略；Renderer 仍强制执行真实/组/半径上限 |
+| `control.voice_management_diagnostics() -> VoiceManagementDiagnostics` | `real_voices / virtual_voices / scheduled_voices`、峰值、`virtualizations / realizations`、`radius_checks / radius_deferred / radius_bucket_overflows`、`source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams` |
+| `control.set_voice_virtual(handle, bool)` / `virtualize_voice(handle)` / `realize_voice(handle)` | 显式强制虚拟或恢复正常恢复策略；Renderer 仍强制执行真实/组/半径/效果内存上限 |
 
-C 侧对应版本化接口见 `kokoro.h`：`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_{set_voice_virtual,virtualize_voice,realize_voice}`。Godot 侧见 `KokoroAudioManager.voice_management_config()`、`stats()` 新字段与 `AudioEvent.voice_group`。
+C 侧对应版本化接口见 `kokoro.h`：`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_{register,replace}_event_with_voice_group_and_policy`（`KokoroEventVoicePolicy`）、`kokoro_engine_{set_voice_virtual,virtualize_voice,realize_voice}`。Godot 侧见 `KokoroAudioManager.voice_management_config()`、`stats()` 新字段，`AudioEvent.voice_group` 与策略/超时属性。
 
 ### `EngineRenderer`（Audio Thread）
 
@@ -468,6 +484,8 @@ pub trait AudioEffect: Send {
     fn params(&self) -> &'static [ParamDesc] { &[] }
     fn tail_frames(&self) -> usize { 0 }
     fn latency_frames(&self) -> usize { 0 }
+    fn resident_bytes(&self) -> usize { 0 }
+    fn supports_handoff_reset(&self) -> bool { true }
 }
 ```
 

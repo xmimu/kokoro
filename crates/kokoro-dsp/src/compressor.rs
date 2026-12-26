@@ -280,6 +280,10 @@ impl AudioEffect for Compressor {
         }
     }
 
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Compressor>()
+    }
+
     fn params(&self) -> &'static [ParamDesc] {
         PARAMS
     }

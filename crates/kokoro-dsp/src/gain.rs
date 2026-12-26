@@ -102,6 +102,10 @@ impl AudioEffect for Gain {
         }
     }
 
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Gain>()
+    }
+
     fn params(&self) -> &'static [ParamDesc] {
         PARAMS
     }

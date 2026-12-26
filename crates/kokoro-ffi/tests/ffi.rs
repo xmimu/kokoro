@@ -467,6 +467,7 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         max_real_voices: 1,
         radius: 10.0,
         max_within_radius: 1,
+        reserved_real_voices: 0,
     }];
     vm.group_count = 1;
     vm.groups = groups.as_ptr();
@@ -537,6 +538,43 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         KOKORO_OK
     );
     assert!(event > 0);
+    let mut policy = kokoro_event_voice_policy_default();
+    assert_eq!(policy.version, KOKORO_EVENT_VOICE_POLICY_VERSION);
+    policy.below_threshold = 2;
+    policy.over_limit = 3;
+    policy.on_realize = 1;
+    policy.has_max_virtual_ms = 1;
+    policy.max_virtual_ms = 50.0;
+    let mut replaced = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_replace_event_with_voice_group_and_policy(
+                engine,
+                &desc,
+                5,
+                true,
+                &policy,
+                &mut replaced,
+            )
+        },
+        KOKORO_OK
+    );
+    assert_eq!(replaced, event);
+    let mut invalid_policy = policy;
+    invalid_policy.over_limit = 0;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_replace_event_with_voice_group_and_policy(
+                engine,
+                &desc,
+                5,
+                true,
+                &invalid_policy,
+                &mut replaced,
+            )
+        },
+        KOKORO_ERR_INVALID
+    );
     let first = unsafe { kokoro_engine_play_event_at(engine, name.as_ptr(), 0.0, 0.0, 0.0) };
     let second = unsafe { kokoro_engine_play_event_at(engine, name.as_ptr(), 1.0, 0.0, 0.0) };
     assert!(first > 0 && second > 0);

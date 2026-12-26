@@ -5,11 +5,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// An audio-thread execution result. Queue acceptance alone does not imply playback.
+/// Cause attached to Virtualized/Realized transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceTransitionCause {
+    BelowThreshold,
+    OverLimit,
+    Radius,
+    HostControl,
+    Recovered,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceEvent {
     pub handle: VoiceHandle,
     pub kind: VoiceEventKind,
     pub reason: Option<VoiceRejectReason>,
+    pub sample_position: u64,
+    pub transition: Option<VoiceTransitionCause>,
 }
 
 /// Reason why a submitted voice operation could not be applied.
@@ -80,6 +92,9 @@ pub(crate) struct EngineShared {
     pub(crate) source_frames_read: AtomicU64,
     pub(crate) rendered_voice_blocks: AtomicU64,
     pub(crate) dsp_calls: AtomicU64,
+    pub(crate) paused_voices: AtomicU32,
+    pub(crate) draining_voices: AtomicU32,
+    pub(crate) preparing_streams: AtomicU32,
 }
 
 /// Snapshot of engine statistics.
@@ -154,6 +169,14 @@ pub struct VoiceManagementDiagnostics {
     pub rendered_voice_blocks: u64,
     /// Voice-effect process invocations.
     pub dsp_calls: u64,
+    /// Resident bytes reported by active per-voice effects.
+    pub resident_effect_bytes: u64,
+    /// Active voices currently paused (cross-category).
+    pub paused_voices: u32,
+    /// Active voices consuming effect tail after source end (cross-category).
+    pub draining_voices: u32,
+    /// Active streaming voices waiting for asynchronous restore prefill.
+    pub preparing_streams: u32,
 }
 
 impl EngineShared {
@@ -191,6 +214,9 @@ impl EngineShared {
             source_frames_read: AtomicU64::new(0),
             rendered_voice_blocks: AtomicU64::new(0),
             dsp_calls: AtomicU64::new(0),
+            paused_voices: AtomicU32::new(0),
+            draining_voices: AtomicU32::new(0),
+            preparing_streams: AtomicU32::new(0),
         }
     }
 
@@ -213,6 +239,10 @@ impl EngineShared {
             source_frames_read: self.source_frames_read.load(Ordering::Relaxed),
             rendered_voice_blocks: self.rendered_voice_blocks.load(Ordering::Relaxed),
             dsp_calls: self.dsp_calls.load(Ordering::Relaxed),
+            resident_effect_bytes: 0,
+            paused_voices: self.paused_voices.load(Ordering::Relaxed),
+            draining_voices: self.draining_voices.load(Ordering::Relaxed),
+            preparing_streams: self.preparing_streams.load(Ordering::Relaxed),
         }
     }
 }
@@ -231,6 +261,33 @@ impl Notifications {
         self.notify_reason(voice.handle, voice.instance.as_deref(), kind, None);
     }
 
+    pub(crate) fn notify_transition(
+        &mut self,
+        voice: &crate::voice::Voice,
+        kind: VoiceEventKind,
+        cause: VoiceTransitionCause,
+    ) {
+        let sample_position = self.shared.sample_position.load(Ordering::Relaxed);
+        if self
+            .notifications
+            .push((
+                VoiceEvent {
+                    handle: voice.handle,
+                    kind,
+                    reason: None,
+                    sample_position,
+                    transition: Some(cause),
+                },
+                voice.instance.as_ref().map(|ctx| ctx.ticket.id),
+            ))
+            .is_err()
+        {
+            self.shared
+                .dropped_notifications
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn notify_reason(
         &mut self,
         handle: VoiceHandle,
@@ -238,6 +295,7 @@ impl Notifications {
         kind: VoiceEventKind,
         reason: Option<VoiceRejectReason>,
     ) {
+        let sample_position = self.shared.sample_position.load(Ordering::Relaxed);
         if self
             .notifications
             .push((
@@ -245,6 +303,8 @@ impl Notifications {
                     handle,
                     kind,
                     reason,
+                    sample_position,
+                    transition: None,
                 },
                 instance.map(|ctx| ctx.ticket.id),
             ))

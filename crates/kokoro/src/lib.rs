@@ -66,11 +66,11 @@ pub mod prelude {
         AssetLoadHandle, AudioObjectId, BankUpdate, ClipDefinition, ConcurrencyMode,
         ConcurrencySettings, EngineConfig, EngineControl, EngineError, EngineRenderer, EngineStats,
         EventDefinition, EventInstance, EventInstanceId, EventParameters, InstanceState,
-        LatePolicy, LoopMode, MaxWithinRadius, MixStateId, PlayOptions, RtpcBinding, RtpcTarget,
-        SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement, VoiceEvent,
-        VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig, VoiceManagementDiagnostics,
-        VoiceRejectReason, create_engine, create_engine_with_voice_management,
-        default_engine_config,
+        LatePolicy, LoopMode, MaxWithinRadius, MixStateId, PlayOptions, RealizePolicy, RtpcBinding,
+        RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
+        VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
+        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTransitionCause,
+        create_engine, create_engine_with_voice_management, default_engine_config,
     };
     pub use crate::mixer::BusMeter;
     pub use crate::spatial::{

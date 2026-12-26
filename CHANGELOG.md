@@ -23,6 +23,11 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   virtualization/realization controls, additive versioned C configuration,
   stats and control entry points, and Godot Manager properties, diagnostics and
   demo keys.
+- Add per-event Voice policies (`ContinueToPlay`, `Kill`, `Virtualize`,
+  `KillIfFiniteElseVirtual`), `Restart`/`Resume`/`PlayFromElapsedTime` virtual
+  clock realization, finite virtual timeouts, `reserved_real` group guarantees,
+  mixer route-gain aware audibility, and per-voice effect resident memory
+  budgets with handoff reset declarations.
 - Add `stress-test --mode virtual` real-time streaming virtualization soak and
   `--mode managed` dynamic movement/batch-recovery benchmark modes, including
   callback allocation detection.

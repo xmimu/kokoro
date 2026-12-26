@@ -565,6 +565,66 @@ mod managed {
     }
 
     #[test]
+    fn streaming_restart_and_play_from_elapsed_follow_policy() {
+        use kokoro_engine::RealizePolicy;
+        fn restored_sample(policy: RealizePolicy) -> f32 {
+            let (c, mut r) = create_engine_with_voice_management(
+                EngineConfig::new(audio_config()).with_max_voices(1),
+                VoiceManagementConfig::new(3),
+            )
+            .unwrap();
+            c.configure_streams_with_bandwidth(1, 4_800_000).unwrap();
+            let id = c
+                .load_asset_bytes_streaming(
+                    "policy",
+                    &wav_constant_segments(&[(2_400, 0.25), (2_400, 0.75), (2_400, 0.5)]),
+                    Some("wav"),
+                )
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("policy", BusId::MASTER)
+                    .with_clip(
+                        ClipDefinition::new(c.asset(id).unwrap()).with_loop_region(0, Some(4_800)),
+                    )
+                    .with_loop_mode(LoopMode::Loop)
+                    .with_on_realize(policy)
+                    .with_priority(10),
+            )
+            .unwrap();
+            let blocker_asset = c
+                .register_asset_buffer(
+                    None,
+                    AudioBuffer::from_planar(1, 256, vec![0.5; 256]),
+                    48000,
+                )
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("blocker", BusId::MASTER)
+                    .with_clip(ClipDefinition::new(c.asset(blocker_asset).unwrap()))
+                    .with_loop_mode(LoopMode::Loop)
+                    .with_priority(200),
+            )
+            .unwrap();
+            c.play_event("policy").unwrap();
+            render(&mut r);
+            let blocker = c.play_event("blocker").unwrap();
+            render(&mut r);
+            for _ in 0..9 {
+                render(&mut r);
+            }
+            assert_eq!(c.stats().virtual_voices, 1);
+            c.stop_immediately(blocker).unwrap();
+            render(&mut r);
+            ready(&c);
+            render(&mut r)
+        }
+        let restarted = restored_sample(RealizePolicy::Restart);
+        assert!((restarted - 0.25).abs() < 0.02, "restarted {restarted}");
+        let elapsed = restored_sample(RealizePolicy::PlayFromElapsedTime);
+        assert!((elapsed - 0.75).abs() < 0.02, "elapsed {elapsed}");
+    }
+
+    #[test]
     fn queued_ready_loses_to_stop_seek_and_new_blocker() {
         for action in ["stop", "seek", "blocker", "pause"] {
             let (c, mut r) = setup();

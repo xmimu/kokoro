@@ -71,6 +71,17 @@ pub trait AudioEffect: Send {
     fn latency_frames(&self) -> usize {
         0
     }
+
+    /// Approximate resident heap bytes owned by this prepared effect.
+    fn resident_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether [`AudioEffect::reset`] safely clears state on virtualization
+    /// handoff. Effects that need continuous history may return `false`.
+    fn supports_handoff_reset(&self) -> bool {
+        true
+    }
 }
 
 /// A fixed-capacity chain of effects processed in insertion order.
@@ -137,6 +148,22 @@ impl EffectChain {
         for effect in &mut self.effects {
             effect.reset();
         }
+    }
+
+    /// Resets only effects that opt into bounded handoff reset.
+    pub fn reset_handoff(&mut self) {
+        for effect in &mut self.effects {
+            if effect.supports_handoff_reset() {
+                effect.reset();
+            }
+        }
+    }
+
+    /// Total resident bytes reported by effects in this chain.
+    pub fn resident_bytes(&self) -> usize {
+        self.effects.iter().fold(0usize, |sum, effect| {
+            sum.saturating_add(effect.resident_bytes())
+        })
     }
 
     /// Processes the first `frames` frames through every effect in order.

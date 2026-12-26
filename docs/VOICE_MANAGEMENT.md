@@ -1,6 +1,6 @@
 # Voice 管理与虚拟通道设计
 
-**状态：0.4 分阶段实现中。** `create_engine_with_voice_management` 支持 PCM 和流式循环虚拟化、虚拟停止、增益迟滞、优先级与增益排序、组真实槽上限及同组 Max Within Radius 空间邻域限制。PCM 循环从头恢复，流式循环冻结位置、归还会话并在原句柄上异步续播，恢复时至少淡入 5 ms。默认 `create_engine` 保持原行为。流式交接需要宿主定期调用 `maintain()`，详见第 6.2 节。Rust 控制接口、C 版本化结构/函数与 Godot Manager 已暴露配置、诊断和显式虚拟化/恢复控制；其余未标为已实现的协议仍是设计目标。参见 [API](API.md) 和 [游戏音频术语表](GLOSSARY.md)。
+**状态：0.4 阶段 1–6 已实现。** `create_engine_with_voice_management` 支持 PCM/流式循环及显式有限音虚拟化、虚拟停止、增益迟滞与交接淡化、优先级/可听性/持槽稳定排序、组真实槽上限与 `reserved_real` 预留额度、同组 Max Within Radius 空间邻域限制；每事件策略 `ContinueToPlay / Kill / Virtualize / KillIfFiniteElseVirtual`、`on_realize` 的 `Restart / Resume / PlayFromElapsedTime`、`max_virtual_ms` 虚拟超时、完整混音路径增益预估和效果器常驻内存预算均已接入。默认 `create_engine` 保持原行为；流式交接需宿主定期调用 `maintain()`。Rust/C/Godot 已暴露配置、诊断、显式虚拟化/恢复与事件策略；估值排序仍在 Renderer 内按块有界评估，独立逻辑线程与昂贵效果后台重建留作后续优化。参见 [API](API.md) 和 [游戏音频术语表](GLOSSARY.md)。
 
 ## 1. 要解决的场景
 
@@ -25,9 +25,13 @@ let (control, renderer) = create_engine_with_voice_management(config, VoiceManag
     radius_buckets: 2048,
     radius_bucket_capacity: 16,
     max_radius_checks: 32768,
+    virtualize_fade_ms: 5.0,
+    realize_fade_ms: 5.0,
+    evaluation_interval_ms: 20.0,
     ..VoiceManagementConfig::new(1024)
 })?;
 ```
+`EngineConfig::max_effect_memory_bytes`（默认 16 MiB）限制所有 per-Voice 效果器报告并预分配的常驻字节；`AudioEffect::resident_bytes` 与 `supports_handoff_reset` 为效果器提供驻留计费及交接重置声明。
 
 这些数值供首轮压测使用。配置校验：`1 ≤ R ≤ L`，`0 ≤ S ≤ R`；所有浮点值有限，进入阈值低于恢复阈值，淡化时长非负，评估周期转换后至少一帧。容量乘加和毫秒转帧在控制侧检查溢出。`S=0` 禁用流式播放，注册含流式 Clip 的事件时明确报错。
 
@@ -71,7 +75,9 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ## 4. 声音策略与状态转换
 
-### 4.1 事件策略
+### 4.1 事件策略（已实现）
+
+`EventDefinition` 暴露 `below_threshold`、`over_limit`（`VoicePolicy`）、`on_realize`（`RealizePolicy`）与 `max_virtual_ms`。默认 `KillIfFiniteElseVirtual`：有限音终止、循环音可虚拟化；循环音默认 `Restart`，流式循环默认 `Resume`，有限音默认 `PlayFromElapsedTime`。有限音显式选择 `Restart/Resume` 必须提供有限正的 `max_virtual_ms`，否则注册报错；`ContinueToPlay` 只允许用于 `below_threshold`。
 
 分开配置 `below_threshold`（可听性不足）、`over_limit`（真实预算或组额度不足）和 `on_realize`（恢复位置）。`PlayOptions` 第一版只沿用现有优先级、位置等覆盖项。事件未指定策略时，建议短音效终止、循环音虚拟化；有序长音效由设计师显式配置。
 
@@ -132,6 +138,8 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 - 按顺序检查组、局部、全局和流式额度；候选必须满足全部硬限制。保留额度从 R 内划分，总和不得超过 R。组保留不足时可借给可虚拟化的实例；要求采样同步的专用名额不可外借。落选者按 `over_limit` 处理，**真实预算降级不能触发 `StealOldest` 这样的逻辑终止规则**。
 - 交接期间旧 Voice 仍计入 R。普通候选等待淡出完成再绑定；不可延迟的短音效按策略拒绝或使用预留槽，禁止迟到补播。需要精确起播的流必须在截止时间前预读并取得保留额度，否则报告 `MissedStart`。首版零淡化允许同一采样点直接交接。
 
+**已实现：** 可听性使用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × Mixer 路径增益`；`Mixer::estimated_route_gain` 从目标 Bus 沿父链和 post-fader Send 递归求和，包含 Bus 推子、用户音量、混音层、Mute/Solo、Send 旁路静音父 Bus，且只读当前/目标较大值、不推进平滑。`VoiceGroupBudget::reserved_real_voices` 保证组的保留真实槽（总和不超过 R）：保护候选可替换未保留且可虚拟化的真实槽，虚拟化候选可临时借用未使用保留额，`Kill/严格` 候选不能借用；恢复排序先处理需要保留额度的候选。
+
 ### 5.3 分组与 Max Within Radius
 
 **已实现：** `VoiceGroupBudget` 仍以 `max_real_voices` 限制组真实槽；可选 `max_within_radius`（`MaxWithinRadius { radius, max_count }`）按同组声源的世界坐标与半径计算局部上限，距离等于半径计入边界。无位置的声音只走组上限；不同组互不影响。
@@ -144,15 +152,15 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ## 6. 时间、Streaming 与实时安全
 
-### 6.1 时间线只有一个推进者
+### 6.1 时间线只有一个推进者（已实现）
 
-内存音源统一使用引擎采样率下的 `f64` 分数游标。对每个有效输出帧，按现有顺序取当前 Pitch、推进源位置、再推进平滑；`rate = clamp(base_pitch × pitch_factor × rtpc_pitch, 0.01, 16)`。虚拟 `PlayFromElapsedTime` 也要积分这一速率。平滑结束后的恒速区间可批量推进 `frames × rate`，变化区间先用逐帧参考实现。`Restart/Resume` 只冻结源位置，仍接受参数和位置更新。
+`advance_virtual_time` 对虚拟中的 `PlayFromElapsedTime` 声源按当前 Pitch 与 RTPC Pitch 平滑推进（恒速批量、平滑期间逐帧），处理循环区间回绕、非循环 EOF 终止和 `max_virtual_ms` 超时；暂停冻结虚拟时间与超时。内存音源统一使用引擎采样率下的 `f64` 分数游标。对每个有效输出帧，按现有顺序取当前 Pitch、推进源位置、再推进平滑；`rate = clamp(base_pitch × pitch_factor × rtpc_pitch, 0.01, 16)`。虚拟 `PlayFromElapsedTime` 也要积分这一速率。平滑结束后的恒速区间可批量推进 `frames × rate`，变化区间先用逐帧参考实现。`Restart/Resume` 只冻结源位置，仍接受参数和位置更新。
 
 首次从素材起点播放，越过半开循环区间 `[start, end)` 时按 `start + (cursor - start) mod (end - start)` 回绕，保留小数部分；非循环源到达总帧数立即结束。虚拟期间不生成新的 DSP 尾音。逻辑起播（含直接进入 Virtual）只记录一次冷却；恢复时按当前参数重建空间增益，独立淡入，禁止重复执行事件起播逻辑。
 
 ### 6.2 流式资源交接
 
-**已实现：** 启用 Voice 管理后，无独立效果链且未停止的流式循环使用 `Resume`。Renderer 只在成功取得样本后按实际 Pitch 更新分数游标；虚拟期间冻结，恢复时从整数帧重开并恢复插值相位。显式循环区间按 `[start, end)` 回绕；没有指定终点时使用素材估算长度，未知长度或估算不准确的源跨 EOF 恢复可能有偏差。尚未开放按事件配置恢复策略、虚拟时间推进或有限流虚拟化。
+**已实现：** 启用 Voice 管理后，流式循环可按事件配置 `Restart / Resume / PlayFromElapsedTime`（默认 `Resume`），有限流式音显式 `Virtualize` 时同样支持 `PlayFromElapsedTime` 与 `Restart/Resume` 超时。Renderer 只在成功取得样本后按实际 Pitch 更新分数游标；`Restart` 重开定位 0，`Resume` 冻结分数游标，`PlayFromElapsedTime` 在虚拟期间推进并定位到整数目标帧；恢复时传入目标代次与目标帧，预读完成后恢复插值相位。显式循环区间按 `[start, end)` 回绕；没有指定终点时使用素材估算长度，未知长度或估算不准确的源跨 EOF 恢复可能有偏差。流式恢复预读等待期间冻结虚拟推进，避免旧目标帧迟到覆盖新位置。
 
 `configure_streams(1)` 可将会话上限设为 1。普通首次播放仍预填充，实例提交异步预填充；即时循环在初始音量为零或额度用尽时可延迟开流。预约仍在提交时申请许可。降级时 Renderer 将消费者送回回收队列，保留选片、循环区域及逻辑句柄。`maintain()` 关闭旧会话并提交非等待式开流任务；控制端与 worker 都释放许可后，额度才可重用。worker 从头解码并跳帧，远距离定位受带宽限制。等待期间可能有静音，离线驱动也需分块调用 `maintain()`。
 
@@ -168,7 +176,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 6.3 容量推导和失败路径
 
-当前 `garbage_capacity()` 覆盖等待池和真实池。改为 L 个逻辑槽时，以 `E=max_effects_per_voice` 计，全部终止至少考虑 `L × (2 + E)` 个定义、实例上下文与效果对象，另计 S 个流消费者、在途请求、计划和快照。按每种命令或回复的最大移交量，为一次批量停止和后续自然结束分别预留空间。不能只按 R 估算。
+**已实现：** Renderer 预分配 `[0,R)` 真实槽、`[R,R+L)` 虚拟槽和 `[R+L,R+2L)` 预约暂存区，共 `R + 2L` 个 Voice；垃圾容量按 `L × (2 + E)` 估算并保留批量停止与自然结束双份余量，命令与垃圾队列满时延迟接纳/回收。
 
 每次接纳或消费携带所有权的命令/回复前检查剩余回收额度。额度不足时延迟接纳，继续已有音频和必要的终止处理。状态转换、预读请求、关闭确认都要有每 Block 上限。禁止在回调里分配、释放最后引用、开流、锁等待、打印日志或调用 Godot。容量公式必须有溢出校验、极小容量测试和停止维护时的分配检测，参见 [实时安全清单](TESTING.md)。
 
@@ -183,9 +191,9 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
   ```
 
 - `Started` 表示通过接纳，等待时只发 `Scheduled`，撤销发 `Cancelled`，检查失败发 `Rejected`。直接虚拟起播还会发 `Virtualized`。真实槽交接只发 `Virtualized / Realized`，附原因和采样位置；撤销尚未完成的淡出不发转换对。永久抢占发 `Stolen`，其他正常终止发 `Finished`。溢出时通过计数与实例状态恢复观察，不能依赖通知完成内部回收。
-- **已实现（Rust）**：`EngineControl::voice_management_config()`、`voice_management_diagnostics()` 返回互斥占用、峰值及 `virtualizations / realizations / radius_checks / radius_deferred / radius_bucket_overflows / source_frames_read / rendered_voice_blocks / dsp_calls`。`set_voice_virtual(handle, bool)`、`virtualize_voice(handle)`、`realize_voice(handle)` 提供显式控制；Renderer 仍强制真实槽、组和半径硬上限。
-- **已实现（C）**：新增与旧布局隔离的 `KokoroVoiceGroupBudget`、`KokoroVoiceManagementConfig`（含 `version`/`size`）、`KokoroVoiceManagementStats`，以及 `kokoro_voice_management_config_default`、`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_voice_management_enabled`、`kokoro_engine_set_voice_virtual` / `virtualize_voice` / `realize_voice`、`kokoro_engine_register_event_with_voice_group`。旧 `KokoroEngineConfig`、`KokoroStats`、`KokoroEventDesc`、`KokoroVoiceEvent` 布局不变。
-- **已实现（Godot）**：`KokoroAudioManager` 增加 `voice_management_enabled`、`max_logical_voices`、迟滞阈值和组/半径并行数组导出属性，提供 `voice_management_config()`、`virtualize_voice()` / `realize_voice()` / `set_voice_virtual()`，`stats()` 增加全部诊断字段；`AudioEvent` 增加 `voice_group`。Demo 用 `V` 切换音乐循环虚拟化、`G` 在半径边界内播放 3 条 `SFX.Garden`，HUD 显示真实/虚拟与半径计数；Smoke 测试覆盖创建策略、诊断字段、虚拟化/恢复和半径组。CPAL 和离线输出仍调用相同 Renderer。
+- **已实现（Rust）**：`EngineControl::voice_management_config()`、`voice_management_diagnostics()` 返回互斥占用、峰值及 `virtualizations / realizations / radius_checks / radius_deferred / radius_bucket_overflows / source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams`。`set_voice_virtual(handle, bool)`、`virtualize_voice(handle)`、`realize_voice(handle)` 提供显式控制；Renderer 仍强制真实槽、组、半径和效果内存预算。`VoiceEvent` 增加 `sample_position` 与 `transition`（`Virtualized/Realized` 原因：阈值、预算、半径、宿主或恢复）。
+- **已实现（C）**：新增与旧布局隔离的 `KokoroVoiceGroupBudget`（含 `reserved_real_voices`）、`KokoroVoiceManagementConfig`（含 `version`/`size`、淡化/评估周期、效果内存预算）、`KokoroVoiceManagementStats`（含效果驻留与交叉诊断），以及 `kokoro_voice_management_config_default`、`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_voice_management_enabled`、`kokoro_engine_set_voice_virtual` / `virtualize_voice` / `realize_voice`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_register/replace_event_with_voice_group_and_policy` 与版本化 `KokoroEventVoicePolicy`。旧 `KokoroEngineConfig`、`KokoroStats`、`KokoroEventDesc`、`KokoroVoiceEvent` 布局不变。
+- **已实现（Godot）**：`KokoroAudioManager` 增加 `voice_management_enabled`、`max_logical_voices`、迟滞/淡化/评估参数、效果内存预算和组/保留/半径并行数组导出属性，提供 `voice_management_config()`、`virtualize_voice()` / `realize_voice()` / `set_voice_virtual()`，`stats()` 增加全部诊断字段；`AudioEvent` 增加 `voice_group`、`below_threshold_policy`、`over_limit_policy`、`on_realize_policy` 与 `max_virtual_ms`。Demo 用 `V` 切换音乐循环虚拟化、`G` 在半径边界内播放 3 条 `SFX.Garden`，HUD 显示真实/虚拟与半径计数；Godot 4.7.2 Dummy/CoreAudio Smoke 覆盖创建策略、诊断字段、虚拟化/恢复、半径组与阈值/事件策略配置。CPAL 和离线输出仍调用相同 Renderer。
 
 ## 8. 实施与验收清单
 
@@ -199,6 +207,8 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 | 4. Streaming | 模拟后台先测乱序回复，再接真实文件和内存源 | 初始虚拟时没有 Decoder；`S=1` 下反复 Seek、Stop、降级、旧 Ready 迟到，最终许可全部返还。填满请求/回复/回收队列及停止轮询通知，音频仍推进、分配计数为零。另跑 10 分钟实时流式往返，记录欠载和恢复延迟 |
 | 5. 半径限制 | 同组邻域计算、空间分桶、工作量上限 | **已完成**：A–B–C、重叠簇、半径边界、组隔离、移动重评、密集桶溢出、预算上限以及与全对参考算法一致性见 `tests/virtualization.rs::radius` |
 | 6. 宿主与性能 | Rust/C/Godot 配置、诊断、Demo、文档、CI | Rust/C/Godot 接口已实现；长测、36 组矩阵与 `L=1024,R=128` 动态移动/批量恢复结果见 `TESTING.md` 与 `BENCHMARKS.md` |
+
+2026-12-26 补齐记录：阶段 2 的虚拟时钟/PCM 推进、路由预估、淡出反转，阶段 3 的 `reserved_real`，阶段 4 的流式 `Restart/Resume/PlayFromElapsedTime` 与乱序/取消回收，以及阶段 5–6 的半径、宿主接口和性能验收均已由 `tests/virtualization.rs`、`tests/voice_policy.rs`、`tests/streaming.rs`、`tests/mixer`、C 头文件程序与 Godot 4.7.2 Dummy/CoreAudio smoke 覆盖。
 
 每阶段保留关闭新模式的回退路径。最终门槛：无资源超额、重复终止、过期回复绑定或回调分配；沿用 [基准](BENCHMARKS.md) 的超时率门槛（≤ 1%）。比较性能时用相同素材和处理链，区分连续 PCM 快速路径、空间化、Streaming 和每 Voice DSP。
 
