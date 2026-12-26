@@ -206,6 +206,11 @@ int kokoro_engine_register_event(KokoroEngine* engine,
 int kokoro_engine_unregister_event(KokoroEngine* engine, const char* name);
 int kokoro_engine_replace_event(KokoroEngine* engine, const KokoroEventDesc* desc,
                                 uint64_t* out_event_id);
+int kokoro_engine_register_event_with_voice_group(KokoroEngine* engine,
+                                                  const KokoroEventDesc* desc,
+                                                  uint32_t voice_group,
+                                                  bool has_voice_group,
+                                                  uint64_t* out_event_id);
 
 uint64_t kokoro_engine_play_event(KokoroEngine* engine, const char* name);
 uint64_t kokoro_engine_play_event_at(KokoroEngine* engine, const char* name,
@@ -315,6 +320,58 @@ int kokoro_engine_poll_voice_event(KokoroEngine* engine, KokoroVoiceEvent* out_e
 int kokoro_engine_diagnostics(KokoroEngine* engine, KokoroDiagnostics* out_diagnostics);
 void kokoro_engine_maintain(KokoroEngine* engine);
 double kokoro_engine_audio_time_seconds(KokoroEngine* engine);
+
+/* Additive Voice management API (0.4). Version 1 structures are layout-stable. */
+#define KOKORO_VOICE_MANAGEMENT_VERSION 1u
+
+typedef struct KokoroVoiceGroupBudget {
+    uint32_t id;
+    uint32_t max_real_voices;
+    float radius;             /* Used when max_within_radius > 0. */
+    uint32_t max_within_radius; /* 0 disables the spatial neighborhood rule. */
+} KokoroVoiceGroupBudget;
+
+typedef struct KokoroVoiceManagementConfig {
+    uint32_t version;         /* Must be KOKORO_VOICE_MANAGEMENT_VERSION. */
+    uint32_t size;            /* Must equal sizeof(KokoroVoiceManagementConfig). */
+    uint32_t max_logical_voices;
+    float virtualize_below_db;
+    float realize_above_db;
+    uint32_t group_count;
+    const KokoroVoiceGroupBudget* groups;
+    uint32_t radius_buckets;          /* 0 uses the default. */
+    uint32_t radius_bucket_capacity;  /* 0 uses the default. */
+    uint32_t max_radius_checks;       /* 0 uses the default. */
+} KokoroVoiceManagementConfig;
+
+typedef struct KokoroVoiceManagementStats {
+    uint32_t version;
+    uint32_t size;
+    uint32_t real_voices;
+    uint32_t virtual_voices;
+    uint32_t scheduled_voices;
+    uint32_t peak_real_voices;
+    uint32_t peak_virtual_voices;
+    uint64_t virtualizations;
+    uint64_t realizations;
+    uint64_t radius_checks;
+    uint64_t radius_deferred;
+    uint64_t radius_bucket_overflows;
+    uint64_t source_frames_read;
+    uint64_t rendered_voice_blocks;
+    uint64_t dsp_calls;
+} KokoroVoiceManagementStats;
+
+KokoroVoiceManagementConfig kokoro_voice_management_config_default(uint32_t max_logical_voices);
+/* Uses default effect limits and legacy KokoroEngineConfig defaults when pointers are null.
+   The management pointer is required. */
+KokoroEngine* kokoro_engine_create_with_voice_management(const KokoroEngineConfig* config,
+                                                          const KokoroVoiceManagementConfig* management);
+int kokoro_engine_voice_management_stats(KokoroEngine* engine, KokoroVoiceManagementStats* out_stats);
+bool kokoro_engine_voice_management_enabled(KokoroEngine* engine);
+int kokoro_engine_set_voice_virtual(KokoroEngine* engine, uint64_t voice, bool virtualized);
+int kokoro_engine_virtualize_voice(KokoroEngine* engine, uint64_t voice);
+int kokoro_engine_realize_voice(KokoroEngine* engine, uint64_t voice);
 
 #ifdef __cplusplus
 }

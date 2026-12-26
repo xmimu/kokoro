@@ -52,7 +52,8 @@ pub(crate) fn collect_starts(
         if !v.active || v.paused || v.start_sample >= end {
             continue;
         }
-        if v.stream.as_ref().is_some_and(|s| s.preparing())
+        if (v.stream.as_ref().is_some_and(|s| s.preparing())
+            || (v.stream.is_none() && v.streaming()))
             && v.late != Some(crate::LatePolicy::Skip)
         {
             continue;

@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-25 Windows x86_64 / Rust 1.96 本地验证：**191 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 本地验证：**219 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc 和 `kokoro` 无默认特性检查通过。C 头文件程序及独立仓库 Godot 4.8 Dummy/WASAPI 冒烟测试单独运行，不计入 Rust 测试数。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -52,13 +52,13 @@ cargo doc --workspace --no-deps --open
 | 引擎内部 | `crates/kokoro-engine/src` | 13 | 控制锁隔离、开流期间替换、部分线程启动失败后重试、恢复时提前预读、命令消费上限、欠载与 EOF、Seek 时旧流的失败通知、计划通道三缓冲交接、Renderer 优先级采用与版本重试、未来生效帧 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、重载、快照、Biquad 与追加效果尾音、连续复制和逐帧渲染一致性 |
 | 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 32 | 对象与实例通知、迟到与取消、同块抢占和冷却、静音、反向建 Bus、整块电平、短音效峰值、混音和效果器快照、批量重载与容量、版本冲突、流上限和并发关停、通知溢出、统计一致性、实例状态与拒绝原因查询、RTPC 分层清除回落、通知溢出下实例状态一致、暂停实例跨 `tick_logic` 恢复、命令积压统计、注册表淘汰、计划版本与过期计划不复活已停止实例 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 4 | 回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态、混音层与 `tick_logic` 计划采用 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 13 | 并发配置、循环、循环区域回绕、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 8 | PCM 与流式虚拟化、128 路虚拟恢复排序、半径移动重评与显式虚拟化控制、回收积压、Streaming/Seek/Emitter、拒绝加载前不复制、100 条预约、对象销毁、批量姿态、混音层与 `tick_logic` 计划采用 |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 21 | 单许可虚拟化与恢复、迟到回复、并发配置、循环区域回绕、暂停唤醒、开流失败回滚、并发 Seek、倍速 EOF 与尾音 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、满预算时命中缓存、原始采样率、同步与异步重采样帧数和 PCM 对齐 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 4 | 离线流式与整段 PCM 对齐、预约与即时起播顺序、暂停和 Seek、16-bit WAV 往返、离线 `tick_logic` 驱动 |
-| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 5 | C ABI 端到端调用、并发渲染 BUSY、输出初始化、错误码与线程隔离 |
+| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 5 | C ABI 端到端调用、并发渲染 BUSY、输出初始化、错误码与线程隔离、版本化 Voice 管理配置/诊断/显式虚拟化与恢复 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
-| 压力测试工具 | `examples/stress-test/src/main.rs` | 6 | TimingStats 分位数/均值、CLI 解析与默认值、logic 模式参数与默认秒数、RSS 中间采样失败 |
+| 压力测试工具 | `examples/stress-test/src/main.rs` | 7 | TimingStats 分位数/均值、CLI 解析与默认值、logic 模式参数与默认秒数、virtual/managed 模式参数与默认值、RSS 中间采样失败 |
 
 ### `kokoro-engine/tests/engine.rs` 28 个集成测试覆盖
 
@@ -91,7 +91,19 @@ PCM 虚拟化基础与增益/迟滞/组预算由 `crates/kokoro-engine/tests/vir
 
 2026-12-26 macOS arm64 / Apple M5 Pro：`cargo run --release -p stress-test -- --mode stream --voices 32 --block-size 256 --sample-rate 48000 --seconds 600` 通过。目标音频 600 秒，wall 823.283 秒，32 会话，PCM 环负载峰值 3,072,000 bytes，欠载 0，峰值输出 15.9985；停止后 active voices、stream sessions 和 PCM 环负载均为 0。
 
-仍未验收：流式 Voice 在虚拟期间释放会话后按同一逻辑句柄恢复，以及模拟后台 Ready 乱序与过期回复回收。当前流式 Voice 不可虚拟化；不能把暂停预读计作归还会话额度。
+`cargo test -p kokoro-engine --locked --test streaming managed::` 覆盖单许可下的会话归还、双流交接、原句柄续播、虚拟与真实 Seek、取消、文件重开失败，以及在 Ready 前后排入控制命令。`tests/realtime.rs` 检查渲染线程在交接、Seek、半径移动重评和显式虚拟化控制期间的分配与释放。上面的十分钟数据来自常规流式压力测试；虚拟化反复往返由如下 `stress-test --mode virtual` 实时长测单独验收。
+
+`crates/kokoro-engine/tests/virtualization.rs` 的 `radius` 模块（8 项）覆盖 A–B–C 链式邻域、重叠簇独立、半径边界包含与刚超出、组隔离与无位置声源、移动重评与恢复、密集桶溢出诊断及硬上限、稀疏布局下与全对参考贪心算法完全一致，以及非法半径配置拒绝。`crates/kokoro-ffi/tests/ffi.rs::ffi_voice_management_config_diagnostics_and_control` 覆盖 C 版本化配置校验、组/半径事件、统计读取与显式虚拟化/恢复调用。
+
+2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 实时虚拟化长测通过：
+
+```bash
+cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8   --block-size 256 --sample-rate 48000 --seconds 600 --cycle-seconds 6
+```
+
+结果：wall 600.001 秒（112,500 块，100 个周期，每周期降级、虚拟中 Stop、替换、批量恢复与 Seek），欠载 0，峰值会话 8，PCM 环负载峰值 768,000 bytes；100 次恢复延迟平均 155.86 ms、p95 191.97 ms、最大 218.73 ms；回调 allocator 操作 0（单回调最大 0），降级遗漏 0，命令错误 0；`peak_real=8`、`peak_virtual=32`、`virtualizations=924`、`realizations=800`；停止后 active/sessions/ring 均为 0，RSS 从 7.8 MB 到 13.1 MB（+5.3 MB）。`Assertions: PASS`。
+
+同一模式扩大规模抽检（`--voices 1024 --real-voices 128 --seconds 12 --cycle-seconds 6`）通过：wall 12.001 秒（2,250 块，2 周期），欠载 0，峰值会话 128，PCM 环负载峰值 12,288,000 bytes，两次恢复延迟平均 75.32 ms、最大 85.59 ms，回调 allocator 操作 0（修复了恢复候选稳定排序的临时缓冲分配，并加入 `tests/realtime.rs::large_restore_sort_does_not_touch_allocator` 回归），`peak_real=128`、`peak_virtual=1024`、`virtualizations=1154`、`realizations=256`，停止后 active/sessions/ring 均为 0，`Assertions: PASS`。
 
 ---
 
@@ -118,7 +130,7 @@ PCM 虚拟化基础与增益/迟滞/组预算由 `crates/kokoro-engine/tests/vir
 
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
-| Rust 自动化 | 通过 | 191 项测试、Clippy、fmt、rustdoc、无默认特性、C 头文件程序 |
+| Rust 自动化 | 通过 | 219 项测试、Clippy、fmt、rustdoc、无默认特性、C 头文件程序 |
 | Godot 自动冒烟（Windows） | 通过 | Godot 4.8，Dummy 与 WASAPI 驱动，导入退出码 0 |
 | CPAL 实时播放（Windows） | 通过 | 默认设备 44.1 kHz / 2ch；10 分钟 Streaming 实时验收 `[SOAK] RESULT: PASS`（`underruns=0`、`dropped=0`、后端错误 0、`audio_time_seconds=600.3`，见 4.2） |
 | 人工听感确认 | **待人工执行** | 当前环境仅 Windows 且无法替代人耳确认；按 4.1–4.3 逐项试听并记录 |
@@ -188,6 +200,12 @@ cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 12
 
 # Audio Logic：密集对象更新 + 集中预约
 cargo run --release -p stress-test -- --mode logic --objects 64 --schedule-burst 64
+
+# 实时流式虚拟化往返长测（降级、恢复、Seek、Stop）
+cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8 --block-size 256 --sample-rate 48000 --seconds 600 --cycle-seconds 6
+
+# Voice 管理性能：L=1024,R=128 动态移动 + 半径限制 + 批量恢复
+cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --block-size 256 --sample-rate 48000 --seconds 5
 ```
 
 已完成的测试维度与结果摘要：
@@ -203,6 +221,8 @@ cargo run --release -p stress-test -- --mode logic --objects 64 --schedule-burst
 | 实时 Streaming | `standalone-player --soak-seconds 600`，44.1 kHz / 2ch，循环区域 | 600.1 s 音频，`underruns=0`，`dropped_commands=0`，后端错误 0，PASS |
 | 空间化 / 效果器 | 256 Voice 稳态抽检 | 仍远低于实时预算，全部 PASS |
 | Audio Logic | 48 kHz / Block 256，256 Voice + 64 对象 + 64 预约/块（5 秒） | 渲染 p99 233.4 µs，`tick_logic` p99 6.9 µs，峰值待处理命令 192，`dropped_commands=0` |
+| 实时流式虚拟化 | `virtual`，32 逻辑 / 8 真实流，600 秒实时 | 欠载 0，峰值会话 8，环负载峰值 768,000 B，恢复延迟 avg 155.86 / max 218.73 ms，回调分配 0，PASS |
+| Voice 管理性能 | `managed`，L=1024 / R=128，48 kHz / Block 256，5 秒 | 渲染 p99 634.2 µs，超时率 0%，峰值真实 128 / 虚拟 1024，实际读帧 15,466,496，voice DSP 调用 0，RSS +0.8 MB，PASS |
 | 不变量 | `active_voices` 回落、`completed + stolen == total_plays`、时钟一致 | 全部 PASS |
 
 说明：压测工具使用 `--release` 构建；结果依赖机器性能，跨机器对比时请以相同环境复测。未单独计时的场景（单 Block 突发 512+ 命令、真实设备中断抖动、解码/重采样）见 `docs/BENCHMARKS.md` 第 6 节。

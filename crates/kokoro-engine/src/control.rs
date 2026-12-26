@@ -17,7 +17,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::event::{EventDefinition, RegisteredEvent, SelectionMode};
 use crate::plan::{LogicPlanEntry, LogicPlanMailbox};
 use crate::{
-    AudioObjectId, EventInstance, EventInstanceId, EventParameters,
+    AudioObjectId, EventInstance, EventInstanceId, EventParameters, VoiceManagementConfig,
     instance::{AudioObject, InstanceData},
 };
 mod bank;
@@ -27,9 +27,9 @@ use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
 use crate::rng::XorShift64;
-use crate::shared::{EngineShared, EngineStats};
+use crate::shared::{EngineShared, EngineStats, VoiceManagementDiagnostics};
 use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
-use crate::stream::{StreamControl, StreamManager};
+use crate::stream::{StreamControl, StreamHandle, StreamManager};
 pub use bank::BankUpdate;
 
 #[allow(dead_code)]
@@ -84,6 +84,13 @@ struct VoiceStream {
     loop_end: Option<u64>,
 }
 
+struct Restore {
+    handle: VoiceHandle,
+    generation: u64,
+    target_frame: u64,
+    preparing: Option<(StreamHandle, StreamControl)>,
+}
+
 struct InstanceRecord {
     ticket: EventInstance,
     base_priority: u8,
@@ -111,6 +118,7 @@ struct ControlState {
     rtpcs: HashSet<String>,
     selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
+    restores: VecDeque<Restore>,
     voice_streams: HashMap<VoiceHandle, VoiceStream>,
     async_loads: HashMap<u64, AsyncLoadEntry>,
     loader: Option<AssetLoader>,
@@ -246,6 +254,7 @@ impl EngineControl {
             rtpcs: HashSet::new(),
             selection_states: HashMap::new(),
             streams: HashMap::new(),
+            restores: VecDeque::new(),
             voice_streams: HashMap::new(),
             async_loads: HashMap::new(),
             loader: None,
@@ -349,7 +358,7 @@ impl EngineControl {
         self.inner.config.audio
     }
 
-    /// Drains garbage returned by the audio thread. Call from the control
+    /// Drains garbage and services managed stream requests. Call from the control
     /// thread periodically (for example once per frame).
     ///
     /// Statistics reads never perform maintenance.
@@ -360,6 +369,76 @@ impl EngineControl {
             let mut state = self.lock_state();
             state.voice_streams.clear();
             state.streams.clear();
+            state.restores.clear();
+        } else if self.inner.shared.management.is_some()
+            && let Some(manager) = self.inner.stream_manager.get()
+        {
+            self.service_restores(manager);
+        }
+    }
+
+    fn service_restores(&self, manager: &StreamManager) {
+        let mut state = self.lock_state();
+        for _ in 0..state.restores.len() {
+            let mut request = state.restores.pop_front().unwrap();
+            let Some(info) = state.voice_streams.get(&request.handle) else {
+                continue;
+            };
+            if request.preparing.is_none() {
+                // Non-waiting open only enqueues a job. Workers do all I/O and prefill.
+                let id = state.next_stream_id;
+                let Ok(pair) = manager.open(
+                    id,
+                    info.source.clone(),
+                    info.looping,
+                    (info.loop_start, info.loop_end),
+                    request.target_frame,
+                    false,
+                ) else {
+                    state.restores.push_back(request);
+                    continue;
+                };
+                state.next_stream_id += 1;
+                request.preparing = Some(pair);
+            }
+            if request.preparing.as_ref().unwrap().0.preparing() {
+                state.restores.push_back(request);
+                continue;
+            }
+            // Preserve both ends across backpressure, including lifecycle reserve.
+            let mut sender = self
+                .inner
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+                return;
+            }
+            if sender.slots() <= self.config().lifecycle_reserve() {
+                state.restores.push_front(request);
+                break;
+            }
+            let (stream, owner) = request.preparing.take().unwrap();
+            state
+                .voice_streams
+                .get_mut(&request.handle)
+                .unwrap()
+                .stream_id = stream.id;
+            state.streams.insert(stream.id, owner);
+            self.inner
+                .shared
+                .pending_commands
+                .fetch_add(1, Ordering::Relaxed);
+            assert!(
+                sender
+                    .push(AudioCommand::RestoreStream {
+                        handle: request.handle,
+                        generation: request.generation,
+                        target_frame: request.target_frame,
+                        stream
+                    })
+                    .is_ok()
+            );
         }
     }
 
@@ -384,9 +463,9 @@ impl EngineControl {
     }
 
     fn drain_garbage(&self) {
-        let mut streams = Vec::new();
-        // Release the consumer lock before destructors or registry operations.
+        // Serialize dequeue and registry mutation, even with concurrent maintainers.
         loop {
+            let mut state = self.lock_state();
             let item = self
                 .inner
                 .garbage
@@ -396,17 +475,45 @@ impl EngineControl {
             let Ok(item) = item else {
                 break;
             };
-            if let Garbage::Stream(handle) = item {
-                let id = handle.id;
-                drop(handle);
-                let mut state = self.lock_state();
-                state.voice_streams.retain(|_, info| info.stream_id != id);
-                if let Some(control) = state.streams.remove(&id) {
-                    streams.push(control);
+            match &item {
+                Garbage::Stream(stream) => {
+                    if self.inner.shared.management.is_none() {
+                        state
+                            .voice_streams
+                            .retain(|_, info| info.stream_id != stream.id);
+                    }
+                    let owner = state.streams.remove(&stream.id);
+                    drop(state);
+                    drop(item);
+                    drop(owner);
+                    continue;
                 }
+                Garbage::Event(handle, _) if self.inner.shared.management.is_some() => {
+                    state.voice_streams.remove(handle);
+                    state.restores.retain(|r| r.handle != *handle);
+                }
+                Garbage::RestoreStream {
+                    handle,
+                    generation,
+                    target_frame,
+                } => {
+                    state
+                        .restores
+                        .retain(|r| r.handle != *handle || r.generation != *generation);
+                    if let Some(target_frame) = target_frame {
+                        state.restores.push_back(Restore {
+                            handle: *handle,
+                            generation: *generation,
+                            target_frame: *target_frame,
+                            preparing: None,
+                        });
+                    }
+                }
+                _ => {}
             }
+            drop(state);
+            drop(item);
         }
-        drop(streams);
     }
 
     /// Configure the session limit before the first stream is prepared.
@@ -489,6 +596,38 @@ impl EngineControl {
         self.inner
             .shared
             .snapshot(self.inner.config.audio.sample_rate)
+    }
+
+    /// Returns the opt-in voice-management configuration, if enabled.
+    pub fn voice_management_config(&self) -> Option<VoiceManagementConfig> {
+        self.inner.shared.management.clone()
+    }
+
+    /// Returns real/virtual occupancy and radius work diagnostics.
+    pub fn voice_management_diagnostics(&self) -> VoiceManagementDiagnostics {
+        self.inner
+            .shared
+            .diagnostics(self.inner.config.audio.sample_rate)
+    }
+
+    /// Forces a voice to virtualize (`virtualized = true`) or return to normal
+    /// realization policy (`false`). This is a best-effort control command; the
+    /// renderer still enforces hard real-slot, group and radius budgets.
+    pub fn set_voice_virtual(&self, handle: VoiceHandle, virtualized: bool) -> EngineResult<()> {
+        self.send(AudioCommand::SetVoiceVirtual {
+            handle,
+            virtualized,
+        })
+    }
+
+    /// Requests virtualization of a looping voice.
+    pub fn virtualize_voice(&self, handle: VoiceHandle) -> EngineResult<()> {
+        self.set_voice_virtual(handle, true)
+    }
+
+    /// Clears forced virtualization and requests prompt realization when eligible.
+    pub fn realize_voice(&self, handle: VoiceHandle) -> EngineResult<()> {
+        self.set_voice_virtual(handle, false)
     }
 
     /// Rebuilds and publishes a complete low-frequency logic plan for all
@@ -863,13 +1002,6 @@ impl EngineControl {
         }
         if event.clips.is_empty() {
             return Err(EngineError::EmptyEvent(event.name));
-        }
-        if self.inner.shared.management.is_some()
-            && event.clips.iter().any(|c| c.asset.is_streaming())
-        {
-            return Err(EngineError::InvalidValue(
-                "voice management currently supports decoded clips only",
-            ));
         }
         if !event.volume.is_finite() || event.volume < 0.0 {
             return Err(EngineError::InvalidValue(
@@ -1834,7 +1966,8 @@ impl EngineControl {
     /// Restarts a streaming voice at `position_seconds` from the start of its source.
     ///
     /// Returns `InvalidValue` for non-streaming/unknown voices or invalid
-    /// positions. The new stream is pre-filled before the seek command is sent;
+    /// positions. Managed voices reopen asynchronously via `maintain()`; the
+    /// default engine pre-fills before sending the seek command. In both modes
     /// looping streams wrap at the clip's loop end (or source EOF) and return
     /// to its loop start.
     pub fn seek_voice(&self, handle: VoiceHandle, position_seconds: f32) -> EngineResult<()> {
@@ -1848,6 +1981,11 @@ impl EngineControl {
             let Some(info) = state.voice_streams.get(&handle) else {
                 return Err(EngineError::InvalidValue("voice is not a streaming voice"));
             };
+            if self.inner.shared.management.is_some() {
+                let frame = (position_seconds as f64 * info.source.target_sample_rate as f64)
+                    .round() as u64;
+                return self.send(AudioCommand::SeekManaged(handle, frame));
+            }
             (
                 Arc::clone(&info.source),
                 info.looping,
@@ -1964,6 +2102,7 @@ impl EngineControl {
         // Preview selection on private copies. Never roll back another caller's
         // progress, and never hold the registry lock across I/O, prefill or join.
         let mut prepared = None;
+        let mut deferred = None;
         let looping = event.loop_mode == crate::event::LoopMode::Loop;
         let mut attempts = 0;
         loop {
@@ -2021,7 +2160,11 @@ impl EngineControl {
                 drop(prepared.take());
                 continue;
             }
-            if let (Some(i), Some(source), None) = (index, source.as_ref(), prepared.as_ref()) {
+            let managed_loop =
+                looping && scheduled_at.is_none() && self.inner.shared.management.is_some();
+            if let (Some(i), Some(source), None) = (index, source.as_ref(), prepared.as_ref())
+                && deferred != Some(i)
+            {
                 // Continuous switch changes or other concurrent submissions must
                 // not keep the caller opening streams forever.
                 if attempts == 3 {
@@ -2034,15 +2177,25 @@ impl EngineControl {
                 state.next_stream_id += 1;
                 drop(state);
                 let clip = &event.clips[i];
-                let (stream, owner) = open(
+                if managed_loop && options.volume == 0.0 {
+                    self.streams()?;
+                    deferred = Some(i);
+                    continue;
+                }
+                match open(
                     stream_id,
                     source.clone(),
                     looping,
                     clip.loop_start_frames,
                     clip.loop_end_frames,
                     0,
-                )?;
-                prepared = Some((i, stream, owner));
+                ) {
+                    Ok((stream, owner)) => prepared = Some((i, stream, owner)),
+                    Err(EngineError::CapacityExceeded("stream sessions")) if managed_loop => {
+                        deferred = Some(i)
+                    }
+                    Err(err) => return Err(err),
+                }
                 continue;
             }
             let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
@@ -2072,23 +2225,25 @@ impl EngineControl {
                 state.next_generation += 1;
             }
             let stream = prepared.take().map(|(_, stream, owner)| {
+                state.streams.insert(stream.id, owner);
+                stream
+            });
+            if let Some(source) = source {
                 let (loop_start, loop_end) = index.map_or((0, None), |i| {
                     let clip = &event.clips[i];
                     (clip.loop_start_frames, clip.loop_end_frames)
                 });
-                state.streams.insert(stream.id, owner);
                 state.voice_streams.insert(
                     handle,
                     VoiceStream {
-                        stream_id: stream.id,
-                        source: source.expect("prepared source"),
+                        stream_id: stream.as_ref().map_or(0, |s| s.id),
+                        source,
                         looping,
                         loop_start,
                         loop_end,
                     },
                 );
-                stream
-            });
+            }
             let id = event.id;
             let sequential = matches!(
                 event.selection,

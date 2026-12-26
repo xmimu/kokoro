@@ -2,6 +2,7 @@
 use super::*;
 use kokoro_engine::{
     AudioObjectId, EventInstanceId, EventParameters, LatePolicy, LoadMode, MixStateId,
+    VoiceManagementConfig,
 };
 
 #[repr(C)]
@@ -380,4 +381,255 @@ pub unsafe extern "C" fn kokoro_engine_reload_asset_bytes(
         .map(|id| id.0)
         .map_err(map_audio_error)
     })
+}
+
+pub const KOKORO_VOICE_MANAGEMENT_VERSION: u32 = 1;
+
+/// Per-group voice-management budget (C ABI). `max_within_radius == 0`
+/// disables the spatial neighborhood rule for this group.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KokoroVoiceGroupBudget {
+    pub id: u32,
+    pub max_real_voices: u32,
+    pub radius: f32,
+    pub max_within_radius: u32,
+}
+
+/// Versioned voice-management configuration (C ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KokoroVoiceManagementConfig {
+    pub version: u32,
+    pub size: u32,
+    pub max_logical_voices: u32,
+    pub virtualize_below_db: f32,
+    pub realize_above_db: f32,
+    pub group_count: u32,
+    pub groups: *const KokoroVoiceGroupBudget,
+    pub radius_buckets: u32,
+    pub radius_bucket_capacity: u32,
+    pub max_radius_checks: u32,
+}
+
+/// Returns default voice-management fields for `max_logical_voices`.
+#[unsafe(no_mangle)]
+pub extern "C" fn kokoro_voice_management_config_default(
+    max_logical_voices: u32,
+) -> KokoroVoiceManagementConfig {
+    let defaults = VoiceManagementConfig::new(max_logical_voices as usize);
+    KokoroVoiceManagementConfig {
+        version: KOKORO_VOICE_MANAGEMENT_VERSION,
+        size: std::mem::size_of::<KokoroVoiceManagementConfig>() as u32,
+        max_logical_voices,
+        virtualize_below_db: defaults.virtualize_below_db,
+        realize_above_db: defaults.realize_above_db,
+        group_count: 0,
+        groups: ptr::null(),
+        radius_buckets: defaults.radius_buckets.min(u32::MAX as usize) as u32,
+        radius_bucket_capacity: defaults.radius_bucket_capacity.min(u32::MAX as usize) as u32,
+        max_radius_checks: defaults.max_radius_checks.min(u32::MAX as usize) as u32,
+    }
+}
+
+/// Creates an engine with opt-in Voice management configured through a
+/// separate versioned structure so legacy config layouts stay compatible.
+///
+/// # Safety
+///
+/// Lazy-initialized C pointers must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
+    config: *const KokoroEngineConfig,
+    management: *const KokoroVoiceManagementConfig,
+) -> *mut KokoroEngine {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if management.is_null() {
+            return ptr::null_mut();
+        }
+        let cfg = if config.is_null() {
+            KokoroEngineConfig::default()
+        } else {
+            unsafe { *config }
+        };
+        let vm = unsafe { *management };
+        if vm.version != KOKORO_VOICE_MANAGEMENT_VERSION
+            || vm.size as usize != std::mem::size_of::<KokoroVoiceManagementConfig>()
+            || (vm.group_count > 0 && vm.groups.is_null())
+        {
+            return ptr::null_mut();
+        }
+        let mut groups = Vec::with_capacity(vm.group_count as usize);
+        if vm.group_count > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(vm.groups, vm.group_count as usize) };
+            for group in raw {
+                let mut budget =
+                    kokoro_engine::VoiceGroupBudget::new(group.id, group.max_real_voices as usize);
+                if group.max_within_radius > 0 {
+                    budget = budget
+                        .with_max_within_radius(group.radius, group.max_within_radius as usize);
+                }
+                groups.push(budget);
+            }
+        }
+        let defaults = VoiceManagementConfig::new(vm.max_logical_voices as usize);
+        let management = VoiceManagementConfig {
+            max_logical_voices: vm.max_logical_voices as usize,
+            virtualize_below_db: vm.virtualize_below_db,
+            realize_above_db: vm.realize_above_db,
+            groups,
+            radius_buckets: if vm.radius_buckets == 0 {
+                defaults.radius_buckets
+            } else {
+                vm.radius_buckets as usize
+            },
+            radius_bucket_capacity: if vm.radius_bucket_capacity == 0 {
+                defaults.radius_bucket_capacity
+            } else {
+                vm.radius_bucket_capacity as usize
+            },
+            max_radius_checks: if vm.max_radius_checks == 0 {
+                defaults.max_radius_checks
+            } else {
+                vm.max_radius_checks as usize
+            },
+        };
+        let audio = AudioConfig {
+            sample_rate: cfg.sample_rate,
+            channels: cfg.channels,
+            max_block_size: cfg.max_block_size as usize,
+        };
+        let mut engine_config = EngineConfig::new(audio);
+        engine_config.max_voices = cfg.max_voices as usize;
+        engine_config.max_buses = cfg.max_buses as usize;
+        engine_config.max_emitters = cfg.max_emitters as usize;
+        engine_config.max_commands = cfg.max_commands as usize;
+        engine_config.max_sends_per_bus = cfg.max_sends_per_bus as usize;
+        engine_config.max_rtpcs = cfg.max_rtpcs as usize;
+        engine_config.max_switches = cfg.max_switches as usize;
+        engine_config.max_states = cfg.max_states as usize;
+        engine_config.max_event_states = cfg.max_event_states as usize;
+        match kokoro_engine::create_engine_with_voice_management(engine_config, management) {
+            Ok((control, renderer)) => Box::into_raw(Box::new(KokoroEngine {
+                control,
+                renderer: UnsafeCell::new(renderer),
+                rendering: AtomicBool::new(false),
+                audio,
+            })),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Voice-management diagnostics (C ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KokoroVoiceManagementStats {
+    pub version: u32,
+    pub size: u32,
+    pub real_voices: u32,
+    pub virtual_voices: u32,
+    pub scheduled_voices: u32,
+    pub peak_real_voices: u32,
+    pub peak_virtual_voices: u32,
+    pub virtualizations: u64,
+    pub realizations: u64,
+    pub radius_checks: u64,
+    pub radius_deferred: u64,
+    pub radius_bucket_overflows: u64,
+    pub source_frames_read: u64,
+    pub rendered_voice_blocks: u64,
+    pub dsp_calls: u64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_voice_management_stats(
+    engine: *mut KokoroEngine,
+    out_stats: *mut KokoroVoiceManagementStats,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_stats.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let d = engine.control.voice_management_diagnostics();
+        unsafe {
+            *out_stats = KokoroVoiceManagementStats {
+                version: KOKORO_VOICE_MANAGEMENT_VERSION,
+                size: std::mem::size_of::<KokoroVoiceManagementStats>() as u32,
+                real_voices: d.real_voices,
+                virtual_voices: d.virtual_voices,
+                scheduled_voices: d.scheduled_voices,
+                peak_real_voices: d.peak_real_voices,
+                peak_virtual_voices: d.peak_virtual_voices,
+                virtualizations: d.virtualizations,
+                realizations: d.realizations,
+                radius_checks: d.radius_checks,
+                radius_deferred: d.radius_deferred,
+                radius_bucket_overflows: d.radius_bucket_overflows,
+                source_frames_read: d.source_frames_read,
+                rendered_voice_blocks: d.rendered_voice_blocks,
+                dsp_calls: d.dsp_calls,
+            };
+        }
+        KOKORO_OK
+    })
+}
+
+/// Forces a voice virtual or clears forced virtualization.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_voice_virtual(
+    engine: *mut KokoroEngine,
+    voice: u64,
+    virtualized: bool,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_voice_virtual(kokoro_types::VoiceHandle(voice), virtualized)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_virtualize_voice(
+    engine: *mut KokoroEngine,
+    voice: u64,
+) -> i32 {
+    unsafe { kokoro_engine_set_voice_virtual(engine, voice, true) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_realize_voice(engine: *mut KokoroEngine, voice: u64) -> i32 {
+    unsafe { kokoro_engine_set_voice_virtual(engine, voice, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_voice_management_enabled(engine: *mut KokoroEngine) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { engine_ref(engine) }
+            .is_some_and(|engine| engine.control.voice_management_config().is_some())
+    }))
+    .unwrap_or(false)
+}
+
+/// Registers an event and assigns an optional Voice management group id.
+/// Passing `has_voice_group == false` clears the group.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group(
+    engine: *mut KokoroEngine,
+    desc: *const KokoroEventDesc,
+    voice_group: u32,
+    has_voice_group: bool,
+    out_event_id: *mut u64,
+) -> i32 {
+    unsafe {
+        register_event(
+            engine,
+            desc,
+            out_event_id,
+            false,
+            has_voice_group.then_some(voice_group),
+        )
+    }
 }

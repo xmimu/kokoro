@@ -1,3 +1,5 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::hint::black_box;
 #[cfg(not(windows))]
@@ -5,6 +7,50 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use kokoro::prelude::*;
+
+thread_local! {
+    static TRACK_RENDER_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static RENDER_ALLOC_OPS: Cell<u64> = const { Cell::new(0) };
+}
+
+struct TrackingAllocator;
+
+fn count_render_alloc() {
+    if TRACK_RENDER_ALLOCS.try_with(Cell::get).unwrap_or(false) {
+        let _ = RENDER_ALLOC_OPS.try_with(|ops| ops.set(ops.get() + 1));
+    }
+}
+
+unsafe impl GlobalAlloc for TrackingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_render_alloc();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_render_alloc();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        count_render_alloc();
+        unsafe { System.dealloc(pointer, layout) }
+    }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count_render_alloc();
+        unsafe { System.realloc(pointer, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: TrackingAllocator = TrackingAllocator;
+
+fn render_tracked(renderer: &mut EngineRenderer, scratch: &mut [f32]) -> u64 {
+    RENDER_ALLOC_OPS.set(0);
+    TRACK_RENDER_ALLOCS.set(true);
+    renderer.render_interleaved(scratch);
+    TRACK_RENDER_ALLOCS.set(false);
+    black_box(&scratch[..]);
+    RENDER_ALLOC_OPS.get()
+}
 
 const CHANNELS: u16 = 2;
 const EVENT_NAME: &str = "Bench.Tone";
@@ -19,6 +65,8 @@ enum Mode {
     Matrix,
     Logic,
     Streaming,
+    Virtual,
+    Managed,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +82,10 @@ struct Options {
     objects: usize,
     schedule_burst: usize,
     stream_bandwidth: Option<u64>,
+    real_voices: Option<usize>,
+    cycle_seconds: f64,
+    radius: f32,
+    max_within_radius: usize,
     warmup_seconds: f64,
     spatial: bool,
     effects: bool,
@@ -57,6 +109,10 @@ impl Default for Options {
             objects: 64,
             schedule_burst: 64,
             stream_bandwidth: None,
+            real_voices: None,
+            cycle_seconds: 6.0,
+            radius: 12.0,
+            max_within_radius: 2,
             warmup_seconds: 0.25,
             spatial: false,
             effects: false,
@@ -77,6 +133,8 @@ impl Options {
             Mode::Matrix => 2.0,
             Mode::Logic => 5.0,
             Mode::Streaming => 5.0,
+            Mode::Virtual => 30.0,
+            Mode::Managed => 5.0,
         })
     }
 
@@ -123,8 +181,10 @@ Usage:
   cargo run --release -p stress-test -- [options]
 
 Options:
-  --mode <steady|churn|long|matrix|logic|stream>  Workload mode (default: steady)
-  --voices <n>                       Active voices / voice pool size (default: 256)
+  --mode <steady|churn|long|matrix|logic|stream|virtual|managed>
+                                     Workload mode (default: steady)
+  --voices <n>                       Active voices / logical voice capacity (default: 256)
+  --real-voices <n>                  Real render slots for virtual/managed modes
   --block-size <n>                   Internal block size in frames (default: 256)
   --sample-rate <hz>                 Sample rate (default: 48000)
   --seconds <s>                      Audio seconds for steady/churn/matrix/logic
@@ -135,6 +195,9 @@ Options:
   --objects <n>                      Audio objects updated every block in logic mode (default: 64)
   --schedule-burst <n>               Scheduled instances per reservation burst in logic mode (default: 64)
   --stream-bandwidth <frames/s>      Aggregate decode cap for stream mode (default: sample-rate x voices)
+  --cycle-seconds <s>                Virtualization cycle duration for virtual mode (default: 6)
+  --radius <n>                       Max-within-radius distance for managed mode (default: 12; 0 disables)
+  --max-within-radius <n>            Same-group neighbors allowed within radius (default: 2; 0 disables)
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
@@ -150,6 +213,8 @@ Examples:
   cargo run --release -p stress-test -- --mode churn --seconds 60
   cargo run --release -p stress-test -- --mode long --minutes 10
   cargo run --release -p stress-test -- --mode logic --objects 64 --schedule-burst 64
+  cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8 --seconds 600
+  cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5
   cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 64 --sample-rate 192000
 "
     );
@@ -169,9 +234,11 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                     "matrix" => Mode::Matrix,
                     "logic" => Mode::Logic,
                     "stream" => Mode::Streaming,
+                    "virtual" | "stream-virtual" => Mode::Virtual,
+                    "managed" | "voice" | "virtualization" => Mode::Managed,
                     other => {
                         return Err(format!(
-                            "unknown mode '{other}' (expected steady|churn|long|matrix|logic|stream)"
+                            "unknown mode '{other}' (expected steady|churn|long|matrix|logic|stream|virtual|managed)"
                         ));
                     }
                 };
@@ -244,6 +311,38 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                     return Err("--stream-bandwidth must be > 0".to_string());
                 }
                 options.stream_bandwidth = Some(value);
+            }
+            "--real-voices" => {
+                options.real_voices = Some(parse_positive_usize(
+                    &next_value(&mut iter, "--real-voices")?,
+                    "--real-voices",
+                )?);
+            }
+            "--cycle-seconds" => {
+                let raw = next_value(&mut iter, "--cycle-seconds")?;
+                let value = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --cycle-seconds '{raw}'"))?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err("--cycle-seconds must be finite and > 0".to_string());
+                }
+                options.cycle_seconds = value;
+            }
+            "--radius" => {
+                let raw = next_value(&mut iter, "--radius")?;
+                let value = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --radius '{raw}'"))?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--radius must be finite and >= 0".to_string());
+                }
+                options.radius = value;
+            }
+            "--max-within-radius" => {
+                let raw = next_value(&mut iter, "--max-within-radius")?;
+                options.max_within_radius = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-within-radius '{raw}'"))?;
             }
             "--warmup-seconds" => {
                 let raw = next_value(&mut iter, "--warmup-seconds")?;
@@ -320,6 +419,13 @@ fn run(options: &Options) -> Result<bool, String> {
             Ok(summary.summary.checks.passed() || options.no_assert)
         }
         Mode::Streaming => run_streaming(options, options.resolved_seconds()),
+        Mode::Virtual => run_virtual(options, options.resolved_seconds()),
+        Mode::Managed => {
+            let seconds = options.resolved_seconds();
+            let mut summary = run_managed(options, seconds)?;
+            print_managed_summary(options, &mut summary);
+            Ok(summary.summary.checks.passed() || options.no_assert)
+        }
     }
 }
 
@@ -950,6 +1056,690 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
         println!("Assertions: PASS");
     }
     Ok(passed || options.no_assert)
+}
+
+fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
+    let logical = options.voices;
+    let real = options
+        .real_voices
+        .unwrap_or_else(|| (logical / 4).max(1))
+        .min(logical);
+    if real == 0 || real > logical {
+        return Err("virtual mode requires 1 <= real voices <= logical voices".into());
+    }
+    let audio = AudioConfig {
+        sample_rate: options.sample_rate,
+        channels: CHANNELS,
+        max_block_size: options.block_size,
+    };
+    audio.validate().map_err(|err| err.to_string())?;
+    let mut management = VoiceManagementConfig::new(logical);
+    management.groups.push(VoiceGroupBudget::new(7, real));
+    let config = EngineConfig::new(audio)
+        .with_max_voices(real)
+        .with_max_commands(logical.saturating_mul(4).max(2048));
+    let (control, mut renderer) =
+        create_engine_with_voice_management(config, management).map_err(|err| err.to_string())?;
+    let bandwidth = options
+        .stream_bandwidth
+        .unwrap_or_else(|| u64::from(options.sample_rate).saturating_mul(logical as u64));
+    control
+        .configure_streams_with_bandwidth(real, bandwidth)
+        .map_err(|err| format!("configure stream sessions: {err}"))?;
+    let asset = control
+        .load_asset_bytes_streaming(
+            "stress_virtual.wav",
+            include_bytes!("../../../testdata/tone_440_1s.wav"),
+            Some("wav"),
+        )
+        .map_err(|err| format!("load streaming fixture: {err}"))?;
+    control
+        .register_event(
+            EventDefinition::new("Bench.Virtual", BusId::MASTER)
+                .with_clip(ClipDefinition::new(
+                    control
+                        .asset(asset)
+                        .ok_or_else(|| "virtual streaming asset missing".to_string())?,
+                ))
+                .with_selection(SelectionMode::Single)
+                .with_loop_mode(LoopMode::Loop)
+                .with_fades(0.0, 0.0)
+                .with_priority(128)
+                .with_voice_group(7),
+        )
+        .map_err(|err| format!("register virtual event: {err}"))?;
+
+    let mut handles = Vec::with_capacity(logical);
+    for index in 0..logical {
+        let volume = if index < real { 1.0 } else { 0.0 };
+        let handle = control
+            .play_event_with("Bench.Virtual", PlayOptions::new().with_volume(volume))
+            .map_err(|err| format!("start virtual voice {index}: {err}"))?;
+        handles.push(handle);
+    }
+    let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
+    // Warm up initial prefilled sessions and let the deferred virtual voices settle.
+    for _ in 0..4 {
+        let _ = render_tracked(&mut renderer, &mut scratch);
+        control.maintain();
+        while control.poll_voice_event().is_some() {}
+    }
+    let mut command_errors = 0usize;
+    for &handle in &handles {
+        if control.set_voice_volume(handle, 1.0).is_err() {
+            command_errors += 1;
+        }
+    }
+    let _ = render_tracked(&mut renderer, &mut scratch);
+    control.maintain();
+    while control.poll_voice_event().is_some() {}
+
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let cycle_blocks = blocks_for_seconds(
+        options.cycle_seconds,
+        options.sample_rate,
+        options.block_size,
+    )
+    .max(16);
+    let quarter = (cycle_blocks / 4).max(4);
+    let interval = options.block_size as f64 / options.sample_rate as f64;
+    let mut memory = MemoryTracker::new();
+    memory.start();
+    let mut peak_sessions = 0usize;
+    let mut peak_ring_bytes = 0usize;
+    let mut callback_allocs = 0u64;
+    let mut max_callback_allocs = 0u64;
+    let mut recoveries = Vec::new();
+    let mut demote_misses = 0usize;
+    let mut cycle = 0usize;
+    let mut last_phase = 0usize;
+    let mut restore_start: Option<Instant> = None;
+    let mut restore_recorded = false;
+    let mut seek_done = false;
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+    let started = Instant::now();
+
+    for block in 0..blocks {
+        let pos = block % cycle_blocks;
+        if pos == 0 && block > 0 {
+            cycle += 1;
+        }
+        let phase = (pos / quarter).min(3);
+        if phase != last_phase {
+            match phase {
+                1 => {
+                    for &handle in &handles {
+                        if control.set_voice_volume(handle, 0.0).is_err() {
+                            command_errors += 1;
+                        }
+                    }
+                }
+                2 => {
+                    let d = control.voice_management_diagnostics();
+                    let usage = control.stream_usage();
+                    if d.virtual_voices != logical as u32 || usage.0 != 0 {
+                        demote_misses += 1;
+                    }
+                    let stop_index = cycle % handles.len();
+                    let old = handles[stop_index];
+                    if control.stop_immediately(old).is_err() {
+                        command_errors += 1;
+                    }
+                    match control
+                        .play_event_with("Bench.Virtual", PlayOptions::new().with_volume(0.0))
+                    {
+                        Ok(handle) => handles[stop_index] = handle,
+                        Err(_) => command_errors += 1,
+                    }
+                    for &handle in &handles {
+                        if control.set_voice_volume(handle, 1.0).is_err() {
+                            command_errors += 1;
+                        }
+                    }
+                    restore_start = Some(Instant::now());
+                    restore_recorded = false;
+                    seek_done = false;
+                }
+                _ => {}
+            }
+            last_phase = phase;
+        }
+
+        let allocs = render_tracked(&mut renderer, &mut scratch);
+        callback_allocs = callback_allocs.saturating_add(allocs);
+        max_callback_allocs = max_callback_allocs.max(allocs);
+        control.maintain();
+        while control.poll_voice_event().is_some() {}
+
+        let usage = control.stream_usage();
+        peak_sessions = peak_sessions.max(usage.0);
+        peak_ring_bytes = peak_ring_bytes.max(usage.1);
+
+        if phase == 2
+            && !restore_recorded
+            && let Some(start) = restore_start
+        {
+            let d = control.voice_management_diagnostics();
+            let stats = control.stats();
+            if d.real_voices == real as u32
+                && d.virtual_voices == (logical - real) as u32
+                && stats.active_voices == logical as u32
+                && usage.0 == real
+            {
+                recoveries.push(start.elapsed().as_secs_f64() * 1000.0);
+                restore_recorded = true;
+            }
+        }
+        if phase == 2 && restore_recorded && !seek_done {
+            let first_index = cycle % handles.len();
+            let second_index = (cycle + real) % handles.len();
+            let position = 0.05 + ((cycle % 11) as f32) * 0.07;
+            for index in [first_index, second_index] {
+                if control.seek_voice(handles[index], position).is_err() {
+                    command_errors += 1;
+                }
+            }
+            seek_done = true;
+        }
+        if block > 0 && block % sample_interval == 0 {
+            memory.sample();
+        }
+        let target = Duration::from_secs_f64(interval * (block + 1) as f64);
+        let elapsed = started.elapsed();
+        if target > elapsed {
+            std::thread::sleep(target - elapsed);
+        }
+    }
+    let wall_seconds = started.elapsed().as_secs_f64();
+    let stats_before_stop = control.stats();
+    let diagnostics = control.voice_management_diagnostics();
+    for &handle in &handles {
+        if control.stop_immediately(handle).is_err() {
+            command_errors += 1;
+        }
+    }
+    for _ in 0..4 {
+        let _ = render_tracked(&mut renderer, &mut scratch);
+        control.maintain();
+        while control.poll_voice_event().is_some() {}
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control.stream_usage().0 != 0 {
+        control.maintain();
+        if Instant::now() >= deadline {
+            return Err("virtual stream sessions did not retire within five seconds".into());
+        }
+        std::thread::yield_now();
+    }
+    let stats_after_stop = control.stats();
+    let usage_after_stop = control.stream_usage();
+    memory.finish();
+    let memory_growth_ok = memory
+        .growth_kb()
+        .is_some_and(|growth| growth <= (options.max_rss_growth_mb * 1024.0) as i64);
+
+    let mut checks = Checks::new();
+    checks.check(
+        wall_seconds >= seconds * 0.95,
+        format!("wall={wall_seconds:.3}s"),
+    );
+    checks.check(
+        command_errors == 0,
+        format!("virtual command errors = {command_errors}"),
+    );
+    checks.check(
+        stats_before_stop.dropped_commands == 0,
+        format!("dropped_commands = {}", stats_before_stop.dropped_commands),
+    );
+    checks.check(
+        stats_before_stop.dropped_notifications == 0,
+        format!(
+            "dropped_notifications = {}",
+            stats_before_stop.dropped_notifications
+        ),
+    );
+    checks.check(
+        stats_before_stop.stream_underruns == 0,
+        format!("stream_underruns = {}", stats_before_stop.stream_underruns),
+    );
+    checks.check(
+        stats_before_stop.rejected_plays == 0,
+        format!("rejected_plays = {}", stats_before_stop.rejected_plays),
+    );
+    checks.check(
+        stats_before_stop.stolen_voices == 0,
+        format!("stolen_voices = {}", stats_before_stop.stolen_voices),
+    );
+    checks.check(
+        stats_before_stop.active_voices == logical as u32,
+        format!(
+            "active_voices before stop = {}, expected {logical}",
+            stats_before_stop.active_voices
+        ),
+    );
+    checks.check(
+        callback_allocs == 0,
+        format!("render callback allocator operations = {callback_allocs}"),
+    );
+    checks.check(
+        peak_sessions <= real,
+        format!("peak sessions = {peak_sessions}, real limit = {real}"),
+    );
+    checks.check(
+        diagnostics.peak_real_voices <= real as u32,
+        format!(
+            "peak real voices = {}, real limit = {real}",
+            diagnostics.peak_real_voices
+        ),
+    );
+    checks.check(
+        !recoveries.is_empty(),
+        "no virtual recovery latency samples recorded",
+    );
+    checks.check(
+        demote_misses == 0,
+        format!("virtual demote phases incomplete = {demote_misses}"),
+    );
+    checks.check(
+        stats_after_stop.active_voices == 0,
+        format!(
+            "active_voices after stop = {}",
+            stats_after_stop.active_voices
+        ),
+    );
+    checks.check(
+        usage_after_stop == (0, 0),
+        format!("stream usage after stop = {usage_after_stop:?}"),
+    );
+    checks.check(memory_growth_ok, memory.report());
+
+    let mut latencies = recoveries.clone();
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let avg_latency = if latencies.is_empty() {
+        0.0
+    } else {
+        latencies.iter().sum::<f64>() / latencies.len() as f64
+    };
+    let p95_latency = latencies
+        .get(((latencies.len() as f64 - 1.0) * 0.95).round() as usize)
+        .copied()
+        .unwrap_or(0.0);
+    let max_latency = latencies.last().copied().unwrap_or(0.0);
+    println!();
+    println!(
+        "=== virtual ===\n  sample_rate={} Hz, block={}, logical={}, real={}, decode_cap={} frames/s\n  audio={:.3}s ({} blocks), wall={:.3}s, cycles={}\n  underruns={}, peak_sessions={}, peak_ring_payload={} bytes\n  recovery latency ms: samples={}, avg={:.2}, p95={:.2}, max={:.2}\n  callback allocator ops={} (max/callback={}), demote_misses={}, command_errors={}\n  diagnostics: peak_real={}, peak_virtual={}, virtualizations={}, realizations={}\n  after stop: active={}, sessions={}, ring_payload={} bytes",
+        options.sample_rate,
+        options.block_size,
+        logical,
+        real,
+        bandwidth,
+        audio_seconds(blocks, options.block_size, options.sample_rate),
+        blocks,
+        wall_seconds,
+        cycle + 1,
+        stats_before_stop.stream_underruns,
+        peak_sessions,
+        peak_ring_bytes,
+        recoveries.len(),
+        avg_latency,
+        p95_latency,
+        max_latency,
+        callback_allocs,
+        max_callback_allocs,
+        demote_misses,
+        command_errors,
+        diagnostics.peak_real_voices,
+        diagnostics.peak_virtual_voices,
+        diagnostics.virtualizations,
+        diagnostics.realizations,
+        stats_after_stop.active_voices,
+        usage_after_stop.0,
+        usage_after_stop.1,
+    );
+    println!("{}", memory.report());
+    checks.print(options.no_assert);
+    Ok(checks.passed() || options.no_assert)
+}
+
+struct ManagedSummary {
+    summary: RunSummary,
+    diagnostics: VoiceManagementDiagnostics,
+    timeout_rate: f64,
+    peak_sessions: usize,
+    peak_ring_bytes: usize,
+    move_batches: u64,
+    restore_batches: u64,
+    command_errors: usize,
+}
+
+fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String> {
+    let logical = options.voices;
+    let real = options
+        .real_voices
+        .unwrap_or_else(|| logical.min(128))
+        .max(1);
+    if real > logical {
+        return Err(format!(
+            "managed mode requires real voices ({real}) <= logical voices ({logical})"
+        ));
+    }
+    let audio = AudioConfig {
+        sample_rate: options.sample_rate,
+        channels: CHANNELS,
+        max_block_size: options.block_size,
+    };
+    audio.validate().map_err(|err| err.to_string())?;
+    let use_radius = options.radius > 0.0 && options.max_within_radius > 0;
+    let mut management = VoiceManagementConfig::new(logical);
+    let mut group = VoiceGroupBudget::new(7, real);
+    if use_radius {
+        group = group.with_max_within_radius(options.radius, options.max_within_radius);
+    }
+    management.groups.push(group);
+    let mut config = EngineConfig::new(audio)
+        .with_max_voices(real)
+        .with_max_commands(logical.saturating_mul(4).max(4096))
+        .with_max_buses(8);
+    config.max_emitters = config.max_emitters.max(logical);
+    let (control, mut renderer) =
+        create_engine_with_voice_management(config, management).map_err(|err| err.to_string())?;
+
+    let clip_frames = (options.block_size * 2).max(1);
+    let asset = control
+        .register_asset_buffer(
+            Some("managed_tone".into()),
+            AudioBuffer::from_planar(
+                CHANNELS,
+                clip_frames,
+                vec![0.01_f32; clip_frames * CHANNELS as usize],
+            ),
+            options.sample_rate,
+        )
+        .map_err(|err| format!("register managed asset: {err}"))?;
+    control
+        .register_event(
+            EventDefinition::new("Bench.Managed", BusId::MASTER)
+                .with_clip(ClipDefinition::new(
+                    control
+                        .asset(asset)
+                        .ok_or_else(|| "managed asset missing".to_string())?,
+                ))
+                .with_selection(SelectionMode::Single)
+                .with_loop_mode(LoopMode::Loop)
+                .with_fades(0.0, 0.0)
+                .with_priority(128)
+                .with_voice_group(7)
+                .with_spatial(SpatialConfig {
+                    min_distance: 1.0,
+                    max_distance: 100_000.0,
+                    attenuation: AttenuationModel::None,
+                    gain: 1.0,
+                }),
+        )
+        .map_err(|err| format!("register managed event: {err}"))?;
+
+    let mut emitters = Vec::with_capacity(logical);
+    for index in 0..logical {
+        emitters.push(
+            control
+                .create_emitter()
+                .map_err(|err| format!("create emitter {index}: {err}"))?,
+        );
+    }
+    let original: Vec<[f32; 3]> = (0..logical)
+        .map(|index| [index as f32 * 30.0, 0.0, 0.0])
+        .collect();
+    control
+        .set_emitter_positions(emitters.iter().copied().zip(original.iter().copied()))
+        .map_err(|err| format!("set initial emitter positions: {err}"))?;
+    let mut handles = Vec::with_capacity(logical);
+    for emitter in &emitters {
+        handles.push(
+            control
+                .play_event_with("Bench.Managed", PlayOptions::new().on_emitter(*emitter))
+                .map_err(|err| format!("start managed voice: {err}"))?,
+        );
+    }
+    let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
+    let warmup_blocks = 4usize;
+    for _ in 0..warmup_blocks {
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        control.maintain();
+        while control.poll_voice_event().is_some() {}
+    }
+
+    let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
+    let move_interval = blocks_for_seconds(0.25, options.sample_rate, options.block_size).max(1);
+    let restore_interval = blocks_for_seconds(1.0, options.sample_rate, options.block_size).max(8);
+    let restore_half = restore_interval / 2;
+    let move_batch = (logical / 64).max(4).min(logical);
+    let mut updates: Vec<(EmitterId, [f32; 3])> = Vec::with_capacity(move_batch);
+    let mut memory = MemoryTracker::new();
+    memory.start();
+    let mut timing = TimingStats::new(true, blocks);
+    timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+    let mut command_errors = 0usize;
+    let mut move_batches = 0u64;
+    let mut restore_batches = 0u64;
+    let mut peak_sessions = 0usize;
+    let mut peak_ring_bytes = 0usize;
+    let mut move_step = 0usize;
+
+    for block in 0..blocks {
+        if block % move_interval == 0 {
+            updates.clear();
+            let offset = (move_step * move_batch) % logical;
+            let clustered = move_step.is_multiple_of(2);
+            for j in 0..move_batch {
+                let index = (offset + j) % logical;
+                let position = if clustered {
+                    [j as f32 * 0.1, 0.0, -5.0]
+                } else {
+                    original[index]
+                };
+                updates.push((emitters[index], position));
+            }
+            match control.set_emitter_positions(updates.iter().copied()) {
+                Ok(()) => move_batches += 1,
+                Err(_) => command_errors += 1,
+            }
+            move_step += 1;
+        }
+        if block % restore_interval == 0 {
+            for &handle in &handles {
+                if control.virtualize_voice(handle).is_err() {
+                    command_errors += 1;
+                }
+            }
+            restore_batches += 1;
+        } else if block % restore_interval == restore_half {
+            for &handle in &handles {
+                if control.realize_voice(handle).is_err() {
+                    command_errors += 1;
+                }
+            }
+        }
+        let start = Instant::now();
+        renderer.render_interleaved(&mut scratch);
+        black_box(&scratch[..]);
+        timing.record(start.elapsed().as_nanos() as u64);
+        control.maintain();
+        while control.poll_voice_event().is_some() {}
+        let usage = control.stream_usage();
+        peak_sessions = peak_sessions.max(usage.0);
+        peak_ring_bytes = peak_ring_bytes.max(usage.1);
+        if block > 0 && block % sample_interval == 0 {
+            memory.sample();
+        }
+    }
+
+    let stats_before_stop = control.stats();
+    let diagnostics = control.voice_management_diagnostics();
+    drain_voices(&control, &mut renderer, &mut scratch)?;
+    let stats_after_stop = control.stats();
+    memory.finish();
+
+    let audio = audio_seconds(blocks, options.block_size, options.sample_rate);
+    let timeout_rate = if timing.count == 0 {
+        0.0
+    } else {
+        timing.deadline_misses as f64 / timing.count as f64 * 100.0
+    };
+    let mut checks = Checks::new();
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
+    checks.check(
+        command_errors == 0,
+        format!("managed command errors = {command_errors}"),
+    );
+    checks.check(
+        stats_before_stop.dropped_commands == 0,
+        format!("dropped_commands = {}", stats_before_stop.dropped_commands),
+    );
+    checks.check(
+        stats_before_stop.rejected_plays == 0,
+        format!("rejected_plays = {}", stats_before_stop.rejected_plays),
+    );
+    checks.check(
+        stats_before_stop.stolen_voices == 0,
+        format!("stolen_voices = {}", stats_before_stop.stolen_voices),
+    );
+    checks.check(
+        stats_before_stop.active_voices == logical as u32,
+        format!(
+            "active_voices before stop = {}, expected {logical}",
+            stats_before_stop.active_voices
+        ),
+    );
+    checks.check(
+        diagnostics.peak_real_voices <= real as u32,
+        format!(
+            "peak_real_voices = {}, real limit = {real}",
+            diagnostics.peak_real_voices
+        ),
+    );
+    checks.check(
+        diagnostics.virtualizations > 0 && diagnostics.realizations > 0,
+        format!(
+            "virtualizations={}, realizations={}",
+            diagnostics.virtualizations, diagnostics.realizations
+        ),
+    );
+    checks.check(
+        diagnostics.source_frames_read > 0 && diagnostics.rendered_voice_blocks > 0,
+        format!(
+            "source_frames_read={}, rendered_voice_blocks={}",
+            diagnostics.source_frames_read, diagnostics.rendered_voice_blocks
+        ),
+    );
+    if use_radius {
+        checks.check(
+            diagnostics.radius_checks > 0,
+            "managed radius checks were not exercised",
+        );
+    }
+    check_drain(
+        &mut checks,
+        &stats_before_stop,
+        &stats_after_stop,
+        warmup_blocks + blocks,
+        options.block_size,
+    );
+
+    Ok(ManagedSummary {
+        summary: RunSummary {
+            timing,
+            stats_before_stop,
+            stats_after_stop,
+            memory,
+            audio_seconds: audio,
+            warmup_blocks,
+            blocks,
+            block_size: options.block_size,
+            sample_rate: options.sample_rate,
+            checks,
+        },
+        diagnostics,
+        timeout_rate,
+        peak_sessions,
+        peak_ring_bytes,
+        move_batches,
+        restore_batches,
+        command_errors,
+    })
+}
+
+fn print_managed_summary(options: &Options, managed: &mut ManagedSummary) {
+    let summary = &mut managed.summary;
+    println!();
+    println!(
+        "=== managed ===\n  sample_rate={} Hz, block={} (budget {:.1} us), logical={}, real={}, radius={:.2}, max_within_radius={}\n  audio={:.3}s ({} blocks, warmup {} blocks), move_batches={}, restore_batches={}\n  radius_checks={}, radius_deferred={}, radius_bucket_overflows={}, command_errors={}",
+        options.sample_rate,
+        options.block_size,
+        options.budget_us(),
+        options.voices,
+        options
+            .real_voices
+            .unwrap_or_else(|| options.voices.min(128))
+            .max(1),
+        options.radius,
+        options.max_within_radius,
+        summary.audio_seconds,
+        summary.blocks,
+        summary.warmup_blocks,
+        managed.move_batches,
+        managed.restore_batches,
+        managed.diagnostics.radius_checks,
+        managed.diagnostics.radius_deferred,
+        managed.diagnostics.radius_bucket_overflows,
+        managed.command_errors,
+    );
+    print_timing(
+        "Timing",
+        &mut summary.timing,
+        summary.audio_seconds,
+        options.budget_us(),
+    );
+    println!(
+        "  timeout_rate={:.3}% ({}/{}), peak_real={}, peak_virtual={}, virtualizations={}, realizations={}",
+        managed.timeout_rate,
+        summary.timing.deadline_misses,
+        summary.timing.count,
+        managed.diagnostics.peak_real_voices,
+        managed.diagnostics.peak_virtual_voices,
+        managed.diagnostics.virtualizations,
+        managed.diagnostics.realizations,
+    );
+    println!(
+        "  source_frames_read={}, rendered_voice_blocks={}, dsp_calls={}, peak_sessions={}, peak_ring_payload={} bytes",
+        managed.diagnostics.source_frames_read,
+        managed.diagnostics.rendered_voice_blocks,
+        managed.diagnostics.dsp_calls,
+        managed.peak_sessions,
+        managed.peak_ring_bytes,
+    );
+    println!("{}", summary.memory.report());
+    println!(
+        "Stats before stop: active={}, peak={}, plays={}, completed={}, stolen={}, rejected={}, dropped={}, clock={} frames",
+        summary.stats_before_stop.active_voices,
+        summary.stats_before_stop.peak_voices,
+        summary.stats_before_stop.total_plays,
+        summary.stats_before_stop.completed_voices,
+        summary.stats_before_stop.stolen_voices,
+        summary.stats_before_stop.rejected_plays,
+        summary.stats_before_stop.dropped_commands,
+        summary.stats_before_stop.sample_position
+    );
+    println!(
+        "Stats after drain: active={}, completed={}, stolen={}, plays={}, clock={} frames",
+        summary.stats_after_stop.active_voices,
+        summary.stats_after_stop.completed_voices,
+        summary.stats_after_stop.stolen_voices,
+        summary.stats_after_stop.total_plays,
+        summary.stats_after_stop.sample_position
+    );
+    print_common_checks(summary, options);
 }
 
 fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {
@@ -2196,6 +2986,40 @@ mod tests {
         assert_eq!(parsed.mode, Mode::Logic);
         assert_eq!(parsed.objects, 32);
         assert_eq!(parsed.schedule_burst, 16);
+    }
+
+    #[test]
+    fn virtual_and_managed_cli_options() {
+        let parsed = parse_args_from(vec![
+            "--mode".into(),
+            "virtual".into(),
+            "--voices".into(),
+            "32".into(),
+            "--real-voices".into(),
+            "8".into(),
+            "--cycle-seconds".into(),
+            "4".into(),
+            "--seconds".into(),
+            "120".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Virtual);
+        assert_eq!(parsed.real_voices, Some(8));
+        assert_eq!(parsed.cycle_seconds, 4.0);
+        let parsed = parse_args_from(vec![
+            "--mode".into(),
+            "managed".into(),
+            "--radius".into(),
+            "10".into(),
+            "--max-within-radius".into(),
+            "3".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Managed);
+        assert_eq!(parsed.radius, 10.0);
+        assert_eq!(parsed.max_within_radius, 3);
+        assert!(parse_args_from(vec!["--cycle-seconds".into(), "0".into()]).is_err());
+        assert!(parse_args_from(vec!["--radius".into(), "-1".into()]).is_err());
     }
 
     #[test]

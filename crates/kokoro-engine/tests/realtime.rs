@@ -50,6 +50,60 @@ fn realtime(call: impl FnOnce()) {
 }
 
 #[test]
+fn managed_stream_restore_seek_and_cancellation_do_not_touch_allocator() {
+    use std::time::{Duration, Instant};
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::default().with_max_voices(1),
+        VoiceManagementConfig::new(2),
+    )
+    .unwrap();
+    c.configure_streams_with_bandwidth(1, 4_800_000).unwrap();
+    let id = c
+        .load_asset_bytes_streaming(
+            "tone",
+            include_bytes!("../../../testdata/tone_440_1s.wav"),
+            Some("wav"),
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let h = c.play_event("tone").unwrap();
+    realtime(|| r.render_block(64));
+    c.set_voice_volume(h, 0.).unwrap();
+    realtime(|| {
+        for _ in 0..10 {
+            r.render_block(64);
+        }
+    });
+    assert_eq!(c.stats().virtual_voices, 1);
+    c.set_voice_volume(h, 1.).unwrap();
+    realtime(|| r.render_block(64));
+    for cancel in [false, true] {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while c.stats().pending_commands == 0 {
+            c.maintain();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        if cancel {
+            c.stop(h).unwrap();
+        }
+        realtime(|| r.render_block(64));
+        if !cancel {
+            assert_eq!(c.stats().virtual_voices, 0);
+            c.seek_voice(h, 0.).unwrap();
+            realtime(|| r.render_block(64));
+        }
+    }
+    assert_eq!(c.stats().active_voices, 0);
+    c.maintain();
+}
+
+#[test]
 fn pcm_virtualization_and_recovery_do_not_touch_allocator() {
     let (c, mut r) = create_engine_with_voice_management(
         EngineConfig::default().with_max_voices(1),
@@ -75,6 +129,97 @@ fn pcm_virtualization_and_recovery_do_not_touch_allocator() {
     realtime(|| r.render_block(64));
     assert_eq!(c.stats().total_plays, 2);
     assert_eq!(c.stats().stolen_voices, 0);
+}
+
+#[test]
+fn radius_movement_and_virtual_control_do_not_touch_allocator() {
+    let mut management = VoiceManagementConfig::new(3);
+    management
+        .groups
+        .push(VoiceGroupBudget::new(7, 3).with_max_within_radius(10.0, 1));
+    let audio = AudioConfig {
+        channels: 1,
+        max_block_size: 64,
+        ..Default::default()
+    };
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::new(audio).with_max_voices(2),
+        management,
+    )
+    .unwrap();
+    let emitter = c.create_emitter().unwrap();
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 32, vec![0.25; 32]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("spatial", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop)
+            .with_voice_group(7)
+            .with_spatial(kokoro_spatial::SpatialConfig {
+                min_distance: 1.0,
+                max_distance: 1000.0,
+                attenuation: kokoro_spatial::AttenuationModel::None,
+                gain: 1.0,
+            }),
+    )
+    .unwrap();
+    let other = c
+        .play_event_with(
+            "spatial",
+            PlayOptions::new()
+                .at_position([0.0, 0.0, 0.0])
+                .with_priority(100),
+        )
+        .unwrap();
+    let moved = c
+        .play_event_with(
+            "spatial",
+            PlayOptions::new().on_emitter(emitter).with_priority(50),
+        )
+        .unwrap();
+    c.set_emitter_position(emitter, [0.0, 0.0, -100.0]).unwrap();
+    realtime(|| r.render_block(64));
+    c.set_emitter_position(emitter, [0.0, 0.0, -5.0]).unwrap();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.voice_management_diagnostics().virtual_voices, 1);
+    realtime(|| r.render_block(64));
+    c.set_voice_virtual(moved, true).unwrap();
+    realtime(|| r.render_block(64));
+    c.virtualize_voice(other).unwrap();
+    realtime(|| r.render_block(64));
+    c.realize_voice(moved).unwrap();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().stolen_voices, 0);
+    c.stop_all_with_fade(0.0).unwrap();
+    realtime(|| r.render_block(64));
+}
+
+#[test]
+fn large_restore_sort_does_not_touch_allocator() {
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::default().with_max_voices(4),
+        VoiceManagementConfig::new(128),
+    )
+    .unwrap();
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 16, vec![0.25; 16]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("loop", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    for _ in 0..128 {
+        c.play_event("loop").unwrap();
+    }
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().active_voices, 128);
+    assert_eq!(c.stats().virtual_voices, 124);
+    realtime(|| r.render_block(64));
+    c.stop_all_with_fade(0.0).unwrap();
+    realtime(|| r.render_block(64));
 }
 
 #[test]

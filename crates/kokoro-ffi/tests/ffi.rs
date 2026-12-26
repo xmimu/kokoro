@@ -441,3 +441,139 @@ fn submission_errors_distinguish_capacity_budget_and_backpressure() {
         kokoro_engine_destroy(engine);
     }
 }
+
+#[test]
+fn ffi_voice_management_config_diagnostics_and_control() {
+    let mut wav = Vec::new();
+    {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(&mut wav);
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for _ in 0..64 {
+            writer.write_sample(8_000i16).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let mut cfg = kokoro_engine_config_default();
+    cfg.max_voices = 1;
+    let mut vm = kokoro_voice_management_config_default(2);
+    let groups = [KokoroVoiceGroupBudget {
+        id: 5,
+        max_real_voices: 1,
+        radius: 10.0,
+        max_within_radius: 1,
+    }];
+    vm.group_count = 1;
+    vm.groups = groups.as_ptr();
+    let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+    assert!(!engine.is_null());
+    assert!(unsafe { kokoro_engine_voice_management_enabled(engine) });
+
+    // Invalid version/size is rejected without creating an engine.
+    let mut invalid = vm;
+    invalid.version = 99;
+    assert!(unsafe { kokoro_engine_create_with_voice_management(&cfg, &invalid) }.is_null());
+    invalid = vm;
+    invalid.size = 1;
+    assert!(unsafe { kokoro_engine_create_with_voice_management(&cfg, &invalid) }.is_null());
+
+    let key = CString::new("loop").unwrap();
+    let ext = CString::new("wav").unwrap();
+    let mut asset = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes(
+                engine,
+                key.as_ptr(),
+                wav.as_ptr(),
+                wav.len(),
+                ext.as_ptr(),
+                &mut asset,
+            )
+        },
+        KOKORO_OK
+    );
+    let name = CString::new("VM.Loop").unwrap();
+    let desc = KokoroEventDesc {
+        name: name.as_ptr(),
+        bus_id: 0,
+        clip_count: 1,
+        asset_ids: &asset,
+        clip_volumes: ptr::null(),
+        clip_pitches: ptr::null(),
+        clip_weights: ptr::null(),
+        volume: 1.0,
+        pitch: 1.0,
+        selection_mode: 0,
+        loop_mode: 1,
+        priority: 100,
+        max_instances: 0,
+        concurrency_mode: 0,
+        spatial_enabled: 1,
+        fade_in_ms: 0.0,
+        fade_out_ms: 0.0,
+        volume_randomization: 0.0,
+        pitch_randomization: 0.0,
+        cooldown_ms: 0.0,
+        clip_loop_starts: ptr::null(),
+        clip_loop_ends: ptr::null(),
+        rtpc_binding_count: 0,
+        rtpc_bindings: ptr::null(),
+        clip_switch_groups: ptr::null(),
+        clip_switch_values: ptr::null(),
+        clip_state_groups: ptr::null(),
+        clip_state_values: ptr::null(),
+    };
+    let mut event = 0u64;
+    assert_eq!(
+        unsafe {
+            kokoro_engine_register_event_with_voice_group(engine, &desc, 5, true, &mut event)
+        },
+        KOKORO_OK
+    );
+    assert!(event > 0);
+    let first = unsafe { kokoro_engine_play_event_at(engine, name.as_ptr(), 0.0, 0.0, 0.0) };
+    let second = unsafe { kokoro_engine_play_event_at(engine, name.as_ptr(), 1.0, 0.0, 0.0) };
+    assert!(first > 0 && second > 0);
+    let mut pcm = vec![0.0f32; 64 * 2];
+    assert_eq!(
+        unsafe { kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 64) },
+        64
+    );
+    let mut stats = KokoroVoiceManagementStats::default();
+    assert_eq!(
+        unsafe { kokoro_engine_voice_management_stats(engine, &mut stats) },
+        KOKORO_OK
+    );
+    assert_eq!(stats.version, KOKORO_VOICE_MANAGEMENT_VERSION);
+    assert_eq!((stats.real_voices, stats.virtual_voices), (1, 1));
+    assert!(stats.virtualizations >= 1);
+    assert!(stats.peak_real_voices >= 1);
+    assert_eq!(
+        unsafe { kokoro_engine_virtualize_voice(engine, first) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 64) },
+        64
+    );
+    let _ = unsafe { kokoro_engine_realize_voice(engine, second) };
+    assert_eq!(
+        unsafe { kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 64) },
+        64
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_set_voice_virtual(engine, first, false) },
+        KOKORO_OK
+    );
+    assert_eq!(
+        unsafe { kokoro_engine_set_voice_virtual(engine, 999_999, true) },
+        KOKORO_OK
+    );
+    unsafe { kokoro_engine_destroy(engine) };
+}

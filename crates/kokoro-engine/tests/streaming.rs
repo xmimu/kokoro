@@ -321,6 +321,286 @@ fn wav_constant_segments(segments: &[(usize, f32)]) -> Vec<u8> {
     cursor.into_inner()
 }
 
+mod managed {
+    use super::*;
+    use VoiceEventKind::*;
+    use kokoro_engine::{
+        EngineControl, EngineRenderer, PlayOptions, VoiceEventKind, VoiceManagementConfig,
+        create_engine_with_voice_management,
+    };
+
+    fn setup() -> (EngineControl, EngineRenderer) {
+        let (c, r) = create_engine_with_voice_management(
+            EngineConfig::new(audio_config()).with_max_voices(1),
+            VoiceManagementConfig::new(3),
+        )
+        .unwrap();
+        c.configure_streams_with_bandwidth(1, 4_800_000).unwrap();
+        let id = c
+            .load_asset_bytes_streaming(
+                "music",
+                &wav_constant_segments(&[(512, 0.25), (2048, 0.75), (4096, 0.5)]),
+                Some("wav"),
+            )
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("music", BusId::MASTER)
+                .with_clip(
+                    ClipDefinition::new(c.asset(id).unwrap()).with_loop_region(512, Some(6144)),
+                )
+                .with_priority(10)
+                .with_loop_mode(LoopMode::Loop),
+        )
+        .unwrap();
+        let id = c
+            .register_asset_buffer(None, AudioBuffer::new(1, 4096), 48000)
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("blocker", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_priority(200),
+        )
+        .unwrap();
+        (c, r)
+    }
+
+    fn until(c: &EngineControl, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            c.maintain();
+            assert!(c.stream_usage().0 <= 1);
+            if done() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{:?}", c.stats());
+            std::thread::yield_now();
+        }
+    }
+    fn closed(c: &EngineControl) {
+        until(c, || c.stream_usage() == (0, 0));
+    }
+    fn ready(c: &EngineControl) {
+        until(c, || c.stats().pending_commands == 1);
+    }
+    fn render(r: &mut EngineRenderer) -> f32 {
+        let mut pcm = [0.; 512];
+        r.render_interleaved(&mut pcm);
+        pcm[510]
+    }
+    fn events(c: &EngineControl, h: VoiceHandle) -> Vec<VoiceEventKind> {
+        std::iter::from_fn(|| c.poll_voice_event())
+            .filter(|e| e.handle == h)
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    #[test]
+    fn displaced_stream_releases_session_and_resumes_at_fractional_pitch() {
+        let (c, mut r) = setup();
+        let h = c
+            .play_event_with("music", PlayOptions::new().with_pitch(1.5))
+            .unwrap();
+        r.render_block(256);
+        r.render_block(129);
+        let blocker = c.play_event("blocker").unwrap();
+        assert_eq!(render(&mut r), 0.);
+        closed(&c);
+        assert_eq!((c.stats().active_voices, c.stats().virtual_voices), (2, 1));
+        let other = c.play_event("music").unwrap();
+        c.stop_immediately(other).unwrap();
+        r.render_block(1);
+        closed(&c);
+        c.stop_immediately(blocker).unwrap();
+        assert_eq!(render(&mut r), 0.);
+        assert_eq!(c.stats().virtual_voices, 1);
+        ready(&c);
+        assert!((render(&mut r) - 0.75).abs() < 0.001);
+        assert_eq!(events(&c, h), [Started, Virtualized, Realized]);
+        assert_eq!((c.stats().total_plays, c.stats().stolen_voices), (3, 0));
+        c.stop_immediately(h).unwrap();
+        r.render_block(1);
+        closed(&c);
+    }
+
+    #[test]
+    fn resume_preserves_interpolation_phase_across_loop_wrap() {
+        let (c, mut r) = setup();
+        let h = c
+            .play_event_with("music", PlayOptions::new().with_pitch(1.5))
+            .unwrap();
+        // 6144 wraps to 512. After another 1365 frames the next sample
+        // interpolates between frame 2559 (0.75) and frame 2560 (0.5).
+        let mut out = AudioBuffer::new(2, 4096 + 1365);
+        r.render_planar_offline(&mut out);
+        let blocker = c.play_event("blocker").unwrap();
+        r.render_block(1);
+        closed(&c);
+        c.stop_immediately(blocker).unwrap();
+        r.render_block(1);
+        ready(&c);
+        let mut first = [0.; 2];
+        r.render_interleaved(&mut first);
+        assert!((first[0] * 240.0 - 0.625).abs() < 0.001);
+        c.stop_immediately(h).unwrap();
+        r.render_block(1);
+        closed(&c);
+    }
+
+    #[test]
+    fn one_permit_hands_off_between_two_live_streams() {
+        let (c, mut r) = setup();
+        let first = c.play_event("music").unwrap();
+        render(&mut r);
+        let second = c
+            .play_event_with("music", PlayOptions::new().with_priority(100))
+            .unwrap();
+        render(&mut r);
+        ready(&c);
+        assert!((render(&mut r) - 0.25).abs() < 0.001);
+        assert_eq!(c.stats().virtual_voices, 1);
+        c.stop_immediately(second).unwrap();
+        render(&mut r);
+        ready(&c);
+        assert!((render(&mut r) - 0.25).abs() < 0.001);
+        c.stop_immediately(first).unwrap();
+        render(&mut r);
+        closed(&c);
+        assert_eq!(c.stats().completed_voices, 2);
+        assert_eq!(c.stats().stolen_voices, 0);
+    }
+
+    #[test]
+    fn virtual_seek_and_active_seek_share_one_permit() {
+        let (c, mut r) = setup();
+        let h = c
+            .play_event_with("music", PlayOptions::new().with_volume(0.))
+            .unwrap();
+        assert_eq!(render(&mut r), 0.);
+        assert_eq!(c.stream_usage(), (0, 0));
+        c.seek_voice(h, 0.08).unwrap();
+        render(&mut r);
+        closed(&c);
+        c.set_voice_volume(h, 1.).unwrap();
+        render(&mut r);
+        ready(&c);
+        assert!((render(&mut r) - 0.5).abs() < 0.001);
+        c.seek_voice(h, 0.08).unwrap();
+        c.seek_voice(h, 0.).unwrap();
+        assert_eq!(render(&mut r), 0.);
+        ready(&c);
+        assert!((render(&mut r) - 0.25).abs() < 0.001);
+        assert_eq!(events(&c, h), [Started, Virtualized, Realized]);
+        c.stop_all_with_fade(0.).unwrap();
+        r.render_block(1);
+        closed(&c);
+    }
+
+    #[test]
+    fn seek_before_old_ready_rejects_the_old_generation() {
+        let (c, mut r) = setup();
+        let h = c.play_event("music").unwrap();
+        render(&mut r);
+        c.seek_voice(h, 0.08).unwrap();
+        render(&mut r);
+        c.seek_voice(h, 0.02).unwrap();
+        // The second Seek is ahead of the old reply in the same FIFO.
+        until(&c, || c.stats().pending_commands == 2);
+        assert_eq!(render(&mut r), 0.);
+        ready(&c);
+        assert!((render(&mut r) - 0.75).abs() < 0.001);
+        c.stop_immediately(h).unwrap();
+        render(&mut r);
+        closed(&c);
+        assert_eq!(events(&c, h), [Started, Finished]);
+    }
+
+    #[test]
+    fn cancel_before_maintenance_never_opens_a_session() {
+        let (c, mut r) = setup();
+        let h = c
+            .play_event_with("music", PlayOptions::new().with_volume(0.))
+            .unwrap();
+        render(&mut r);
+        c.set_voice_volume(h, 1.).unwrap();
+        render(&mut r);
+        c.set_voice_volume(h, 0.).unwrap();
+        render(&mut r);
+        c.maintain();
+        assert_eq!(c.stream_usage(), (0, 0));
+        c.stop(h).unwrap();
+        render(&mut r);
+        c.maintain();
+        assert_eq!(events(&c, h), [Started, Virtualized, Finished]);
+        assert!(c.seek_voice(h, 0.).is_err());
+    }
+
+    #[test]
+    fn missing_file_on_restore_fails_once_and_releases_the_permit() {
+        let (c, mut r) = setup();
+        let path = std::env::temp_dir().join(format!("kokoro-virtual-{}.wav", std::process::id()));
+        std::fs::write(&path, wav_constant_segments(&[(8192, 0.5)])).unwrap();
+        let id = c.load_asset_file_streaming(&path).unwrap();
+        c.register_event(
+            EventDefinition::new("file", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_loop_mode(LoopMode::Loop),
+        )
+        .unwrap();
+        let h = c.play_event("file").unwrap();
+        render(&mut r);
+        let blocker = c.play_event("blocker").unwrap();
+        render(&mut r);
+        closed(&c);
+        std::fs::remove_file(path).unwrap();
+        c.stop_immediately(blocker).unwrap();
+        render(&mut r);
+        ready(&c);
+        assert_eq!(render(&mut r), 0.);
+        closed(&c);
+        assert_eq!(
+            events(&c, h),
+            [Started, Virtualized, StreamFailed, Finished]
+        );
+        assert_eq!(c.stats().active_voices, 0);
+    }
+
+    #[test]
+    fn queued_ready_loses_to_stop_seek_and_new_blocker() {
+        for action in ["stop", "seek", "blocker", "pause"] {
+            let (c, mut r) = setup();
+            let blocker = c.play_event("blocker").unwrap();
+            let h = c.play_event("music").unwrap();
+            render(&mut r);
+            closed(&c);
+            c.stop_immediately(blocker).unwrap();
+            render(&mut r);
+            ready(&c);
+            match action {
+                "stop" => c.stop_with_fade(h, 100.).unwrap(),
+                "seek" => c.seek_voice(h, 0.08).unwrap(),
+                "pause" => c.pause(h).unwrap(),
+                _ => {
+                    c.play_event("blocker").unwrap();
+                }
+            }
+            assert_eq!(render(&mut r), 0.);
+            assert!(!events(&c, h).contains(&Realized));
+            if action == "seek" {
+                ready(&c);
+                assert!((render(&mut r) - 0.5).abs() < 0.001);
+                assert_eq!(events(&c, h), [Realized]);
+            } else {
+                closed(&c);
+            }
+            c.stop_all_with_fade(0.).unwrap();
+            assert_eq!(render(&mut r), 0.);
+            closed(&c);
+            assert!(c.seek_voice(h, 0.).is_err());
+            assert_eq!(c.stats().active_voices, 0);
+        }
+    }
+}
+
 #[test]
 fn streaming_voice_seek_restarts_at_position() {
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();

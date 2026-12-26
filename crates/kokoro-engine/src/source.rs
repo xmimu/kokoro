@@ -19,6 +19,9 @@ pub(crate) struct SourceReader {
 }
 
 impl SourceReader {
+    pub(crate) fn cursor(&self) -> f64 {
+        self.cursor
+    }
     pub(crate) fn decoded_span(&self, end: f64, rate: f64) -> usize {
         // Leave the last fractional step to the reader's exact EOF check.
         (((end - self.cursor) / rate) as usize).max(1)
@@ -35,6 +38,13 @@ impl SourceReader {
 
     pub(crate) fn set_decoded_cursor(&mut self, cursor: f64) {
         self.cursor = cursor;
+    }
+    pub(crate) fn set_stream_cursor(&mut self, cursor: f64) {
+        self.cursor = cursor;
+        self.fraction = cursor.fract();
+        self.current = None;
+        self.next = None;
+        self.last = false;
     }
     /// Copy a contiguous, unit-rate span without per-sample interpolation.
     /// The scalar reader handles wraps, fractional positions and the final block.
@@ -126,7 +136,17 @@ impl SourceReader {
                 }
             }
             AssetSource::Streaming(_) => match stream {
-                Some(stream) => self.read_stream(stream, rate),
+                Some(stream) => {
+                    let result = self.read_stream(stream, rate);
+                    if let Some((start, end)) = region
+                        && end > start
+                        && self.cursor >= end as f64
+                    {
+                        self.cursor = start as f64
+                            + (self.cursor - start as f64).rem_euclid((end - start) as f64);
+                    }
+                    result
+                }
                 None => ReadResult::End,
             },
         }
@@ -169,6 +189,7 @@ impl SourceReader {
             current.right + (next.right - current.right) * fraction,
         ];
         self.fraction += rate;
+        self.cursor += rate;
         // All frames up to EOF have been published before `finished`. Count
         // the interpolation pair as well as unread frames, so a pitch > 1
         // that skips the last sample retires the voice in this very block.

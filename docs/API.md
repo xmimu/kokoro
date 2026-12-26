@@ -388,7 +388,7 @@ control.destroy_audio_object(actor)?;
 | `schedule_event_with(name, at_sample, PlayOptions)` / `schedule_event_id(id, at_sample, PlayOptions)` | 带选项/按 ID 调度 |
 | `schedule_event_after(name, delay_seconds)` / `schedule_event_after_with(...)` | 相对当前音频时钟延迟调度 |
 | `schedule_event_quantized(name, quantum_frames) -> Result<VoiceHandle, EngineError>` | 调度到当前时钟之后的下一个 Grid/Beat/Bar 边界 |
-| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 重启 Streaming Voice 到源起点后指定秒数（创建预填充的新 StreamSession，重置插值状态；循环时在循环终点回绕到循环起点；非 Streaming/Unknown Voice 返回 `InvalidValue`） |
+| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 定位到源起点后指定秒数。默认引擎同步预填充替换流；`create_engine_with_voice_management` 下异步先关后开，支持单会话，虚拟期间只更新目标位置。非流式或未知句柄返回 `InvalidValue`。控制线程须定期调用 `maintain()` 推进关闭、重试和预读交接，详见 [流式资源交接](VOICE_MANAGEMENT.md#62-流式资源交接) |
 | `stop(handle) -> Result<(), EngineError>` | 使用事件默认淡出 |
 | `stop_with_fade(handle, fade_ms) -> Result<(), EngineError>` | 自定义淡出；0 立即 |
 | `stop_immediately(handle) -> Result<(), EngineError>` | 立即停止 |
@@ -404,6 +404,28 @@ control.destroy_audio_object(actor)?;
 快照类型：`Snapshot { pub name: String, pub buses: Vec<BusState>, pub sends: Vec<BusSendState>, pub effect_params: Vec<EffectParamState> }`，其中 `BusState { bus, volume, muted, solo }`、`BusSendState { source, target, gain }`、`EffectParamState { bus, index, effect, param, value }`（位于 `kokoro_engine` 根导出）。参数按实例索引记录，内置效果器的构造初值也参与捕获。
 
 生命周期接口：`destroy_emitter(id)` 释放 Emitter 槽位，已有 Voice 脱离到最后位置；`replace_event(definition)` 原子替换定义，存量 Voice 保留旧定义。C/Godot 并发、通知、预算及背压契约详见 [STABILITY.md](STABILITY.md)。
+
+### Voice 管理（Rust）
+
+```rust
+let config = EngineConfig::new(audio).with_max_voices(128);
+let management = VoiceManagementConfig {
+    max_logical_voices: 1024,
+    groups: vec![VoiceGroupBudget::new(7, 128).with_max_within_radius(12.0, 2)],
+    ..VoiceManagementConfig::new(1024)
+};
+let (control, renderer) = create_engine_with_voice_management(config, management)?;
+```
+
+| 方法 / 字段 | 说明 |
+| --- | --- |
+| `VoiceManagementConfig { max_logical_voices, virtualize_below_db, realize_above_db, groups, radius_buckets, radius_bucket_capacity, max_radius_checks }` | 显式启用虚拟化；阈值需满足进入低于恢复，半径/桶/检查预算需为正。默认 `virtualize_below_db = -60.0`、`realize_above_db = -54.0` |
+| `VoiceGroupBudget::{new(id, max_real_voices), with_max_within_radius(radius, max_count)}` | 组真实槽硬上限；可选同组半径邻域上限（边界计入），无位置声源只受组上限 |
+| `control.voice_management_config() -> Option<VoiceManagementConfig>` | 查询创建策略 |
+| `control.voice_management_diagnostics() -> VoiceManagementDiagnostics` | `real_voices / virtual_voices / scheduled_voices`、真实与虚拟峰值、`virtualizations / realizations`、`radius_checks / radius_deferred / radius_bucket_overflows`、`source_frames_read / rendered_voice_blocks / dsp_calls` |
+| `control.set_voice_virtual(handle, bool)` / `virtualize_voice(handle)` / `realize_voice(handle)` | 显式强制虚拟或恢复正常恢复策略；Renderer 仍强制执行真实/组/半径上限 |
+
+C 侧对应版本化接口见 `kokoro.h`：`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_{set_voice_virtual,virtualize_voice,realize_voice}`。Godot 侧见 `KokoroAudioManager.voice_management_config()`、`stats()` 新字段与 `AudioEvent.voice_group`。
 
 ### `EngineRenderer`（Audio Thread）
 

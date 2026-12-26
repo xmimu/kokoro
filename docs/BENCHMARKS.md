@@ -4,6 +4,53 @@
 > 工具：`examples/stress-test`（离线渲染，无音频设备参与）  
 > 记录：`docs/BENCHMARKS.md`
 
+## 0.4 Voice 管理与虚拟化基准（2026-12-26，macOS arm64 / Apple M5 Pro / Rust 1.98）
+
+### 实时流式虚拟化长测
+
+命令：`cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8 --block-size 256 --sample-rate 48000 --seconds 600 --cycle-seconds 6`
+
+每 6 秒周期执行全部真实流降级（音量 0）、虚拟中 Stop 并替换、批量恢复（音量 1）及真实/虚拟 Seek；每个回调由线程局部 GlobalAllocator 统计分配/释放/扩容。
+
+| 指标 | 结果 |
+| --- | --- |
+| 参数 | 32 逻辑 Voice / 8 真实流 / 8 会话，48 kHz，Block 256，600 秒实时 |
+| 音频 / wall / 周期 | 600.000 s / 600.001 s / 112,500 块 / 100 周期 |
+| 欠载 / 降级遗漏 / 命令错误 | 0 / 0 / 0 |
+| 峰值会话 / PCM 环负载峰值 | 8 / 768,000 bytes |
+| 恢复延迟（100 次） | 平均 155.86 ms，p95 191.97 ms，最大 218.73 ms |
+| 回调 allocator 操作 | 0（单回调最大 0） |
+| `peak_real` / `peak_virtual` | 8 / 32 |
+| `virtualizations` / `realizations` | 924 / 800 |
+| 停止后 active / sessions / ring | 0 / 0 / 0 bytes |
+| RSS | 7.8 MB → 13.1 MB（+5.3 MB） |
+
+扩大规模抽检 `--voices 1024 --real-voices 128 --seconds 12 --cycle-seconds 6`：欠载 0，峰值会话 128，环负载峰值 12,288,000 bytes，2 次恢复平均 75.32 ms / 最大 85.59 ms，回调 allocator 操作 0，`peak_real=128`、`peak_virtual=1024`、`virtualizations=1154`、`realizations=256`，停止后全部归零。该轮暴露并修复了恢复候选稳定排序使用临时缓冲的问题，改为原地 `sort_unstable_by` 并由 `tests/realtime.rs::large_restore_sort_does_not_touch_allocator` 回归。
+
+### `L=1024,R=128` 动态移动与批量恢复
+
+命令：`cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --block-size 256 --sample-rate 48000 --seconds 5`
+
+每 0.25 秒移动 16 个 Emitter（稀疏位置与密集簇之间切换，触发半径重评与恢复），每秒对全部逻辑 Voice 执行显式批量虚拟化，0.5 秒后批量恢复；组 7 半径 12、`max_within_radius=2`。
+
+| 指标 | 结果 |
+| --- | --- |
+| 音频 / 块 / 预热 | 5.003 s / 938 块 / 4 块 |
+| 渲染平均 / p50 / p95 / p99 / 最大 | 314.8 / 247.3 / 604.2 / 634.2 / 4895.4 µs |
+| 预算 / Load / RTF | 5333.3 µs / 5.9% / 16.94× |
+| 超时率 | 0.000%（0 / 938） |
+| 峰值真实 / 峰值虚拟 | 128 / 1024 |
+| `virtualizations` / `realizations` | 1536 / 640 |
+| 半径检查 / 推迟 / 桶溢出 | 17,617 / 0 / 0 |
+| 源读取帧 / 真实 Voice 渲染块 | 15,466,496 / 60,416 |
+| Voice DSP 调用 / 流会话峰值 | 0 / 0（PCM 场景；流式峰值见上节 128） |
+| RSS | 8.2 MB → 9.0 MB（+0.8 MB） |
+| 命令错误 / 丢弃 / 拒绝 / 抢占 | 0 / 0 / 0 / 0 |
+
+### 36 组矩阵复跑
+
+`cargo run --release -p stress-test -- --mode matrix --markdown`：**36/36 PASS**，所有组 `dropped_commands=0`、`stolen=0`、`rejected=0`。最重负载组合为 192 kHz / Block 128 / 512 Voice：平均 62.6 µs、p99 73.7 µs、预算 666.7 µs、Load 9.4%、RTF 10.65×；最紧绝对预算组合 192 kHz / Block 64 / 512 Voice：平均 30.8 µs、p99 37.4 µs、预算 333.3 µs、Load 9.2%。本机比 0.3 基线更快，差异来自 CPU/运行环境，不与旧 Windows 数据直接对比。
+
 ## 中间件重构复测（2026-12-24，Windows x86_64 / Rust 1.96）
 
 Release 默认矩阵 **36/36 通过**，所有配置 `Dropped=0`。下表前两行来自矩阵，其他三行来自独立模式。churn 和 long 同时运行，不能直接将耗时差归因于代码变更。超时率门槛为 1%。

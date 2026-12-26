@@ -9,6 +9,24 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Voice management and virtualization
+
+- Complete opt-in 0.4 Voice management: PCM and streaming loop
+  virtualization, asynchronous streaming session handoff, virtual-stop
+  semantics, gain hysteresis, priority/gain ordering and per-group real-slot
+  budgets.
+- Add Max Within Radius group limits with preallocated spatial hash buckets,
+  bounded neighbor checks, deterministic movement re-evaluation and overflow
+  diagnostics; unsafe work budgets defer candidates instead of exceeding hard
+  limits.
+- Expose Rust `VoiceManagementConfig` diagnostics and explicit
+  virtualization/realization controls, additive versioned C configuration,
+  stats and control entry points, and Godot Manager properties, diagnostics and
+  demo keys.
+- Add `stress-test --mode virtual` real-time streaming virtualization soak and
+  `--mode managed` dynamic movement/batch-recovery benchmark modes, including
+  callback allocation detection.
+
 ### Repository split
 
 - Move the Godot 4 GDExtension adapter, demo project, and Godot documentation

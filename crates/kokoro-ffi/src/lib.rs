@@ -511,7 +511,7 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, false) }
+    unsafe { register_event(engine, desc, out_event_id, false, None) }
 }
 
 /// Registers or replaces a definition, retaining its logical ID and cooldown.
@@ -521,14 +521,15 @@ pub unsafe extern "C" fn kokoro_engine_replace_event(
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, true) }
+    unsafe { register_event(engine, desc, out_event_id, true, None) }
 }
 
-unsafe fn register_event(
+pub(crate) unsafe fn register_event(
     engine: *mut KokoroEngine,
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
     replace: bool,
+    voice_group: Option<u32>,
 ) -> i32 {
     guard(|| {
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
@@ -678,6 +679,7 @@ unsafe fn register_event(
         event.volume_randomization = desc.volume_randomization;
         event.pitch_randomization = desc.pitch_randomization;
         event.cooldown_ms = desc.cooldown_ms;
+        event.voice_group = voice_group;
         if desc.rtpc_binding_count > 0 {
             if desc.rtpc_bindings.is_null() {
                 return KOKORO_ERR_NULL;

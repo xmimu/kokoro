@@ -162,6 +162,10 @@ pub(crate) enum AudioCommand {
         handle: VoiceHandle,
         position: [f32; 3],
     },
+    SetVoiceVirtual {
+        handle: VoiceHandle,
+        virtualized: bool,
+    },
     StopAll {
         fade_ms: Option<f32>,
     },
@@ -197,6 +201,13 @@ pub(crate) enum AudioCommand {
     },
     SeekStream {
         handle: VoiceHandle,
+        stream: StreamHandle,
+    },
+    SeekManaged(VoiceHandle, u64),
+    RestoreStream {
+        handle: VoiceHandle,
+        generation: u64,
+        target_frame: u64,
         stream: StreamHandle,
     },
     SetRtpc {

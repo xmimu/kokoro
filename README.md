@@ -50,7 +50,7 @@
 | Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
-| 虚拟化与自动恢复 | [0.4 设计提案](docs/VOICE_MANAGEMENT.md)，尚未实现 |
+| 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
 | 高级空间 / 音乐容器 / Bank 编译 | 分别规划在 0.6 / 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
@@ -179,6 +179,12 @@ cargo run --release -p stress-test -- --mode logic
 
 # 多路流式播放：检查解码预算、欠载和会话回收
 cargo run --release -p stress-test -- --mode stream --voices 32 --seconds 10
+
+# 流式虚拟化往返长测：降级、恢复、Seek、Stop（实时 wall clock）
+cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8 --seconds 600
+
+# Voice 管理性能：L=1024,R=128 动态移动、半径限制与批量恢复
+cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5
 ```
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。

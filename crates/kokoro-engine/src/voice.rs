@@ -100,19 +100,43 @@ pub(crate) struct Voice {
     source: SourceReader,
     pub(crate) effects: EffectChain,
     pub(crate) stream: Option<StreamHandle>,
+    pub(crate) stream_generation: u64,
+    pub(crate) stream_restore_pending: bool,
+    pub(crate) selected: bool,
+    pub(crate) forced_virtual: bool,
+    pub(crate) realize_requested: bool,
+    pub(crate) rendered_frames: u32,
+    pub(crate) dsp_calls: u32,
 }
 
 impl Voice {
     pub(crate) fn can_virtualize(&self) -> bool {
-        self.looping
-            && self.stream.is_none()
-            && !self.stopping
-            && !self.source_finished
-            && self.effects.is_empty()
+        self.looping && !self.stopping && !self.source_finished && self.effects.is_empty()
+    }
+
+    pub(crate) fn streaming(&self) -> bool {
+        self.event
+            .as_ref()
+            .is_some_and(|e| e.clips[self.clip_index].asset.is_streaming())
+    }
+
+    pub(crate) fn seek_stream(&mut self, frame: u64) {
+        self.reset_stream_state();
+        self.source.set_stream_cursor(frame as f64);
+    }
+
+    pub(crate) fn resume_stream(&mut self) {
+        self.source.set_stream_cursor(self.source.cursor());
+    }
+
+    pub(crate) fn source_cursor_frames(&self) -> u64 {
+        self.source.cursor().max(0.0).floor() as u64
     }
 
     pub(crate) fn restart(&mut self, transition_frames: u32) {
-        self.source.reset();
+        if self.stream.is_none() {
+            self.source.reset();
+        }
         self.fade_in_frames = self.fade_in_frames.max(transition_frames);
         self.fade_in_pos = 0;
         self.spatial_initialized = false;
@@ -132,11 +156,16 @@ impl Voice {
         } else {
             frames
         };
+        if self.looping
+            && self
+                .stream
+                .as_ref()
+                .is_none_or(|s| !s.finished.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return frames;
+        }
         if self.stream.is_some() {
             return 1;
-        }
-        if self.looping {
-            return frames;
         }
         let event = self.event.as_ref().expect("active voice");
         if !event.rtpc_bindings.is_empty() {
@@ -195,6 +224,13 @@ impl Voice {
             source: SourceReader::default(),
             effects: EffectChain::new(max_effects),
             stream: None,
+            stream_generation: 0,
+            stream_restore_pending: false,
+            selected: false,
+            forced_virtual: false,
+            realize_requested: false,
+            rendered_frames: 0,
+            dsp_calls: 0,
         }
     }
 
@@ -235,6 +271,11 @@ impl Voice {
         self.loop_end = init.loop_end;
         self.start_sample = init.start_sample;
         self.stream = init.stream;
+        self.stream_generation = 1;
+        self.stream_restore_pending = false;
+        self.selected = false;
+        self.forced_virtual = false;
+        self.realize_requested = false;
         self.reset_stream_state();
     }
 
@@ -282,7 +323,9 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     let frames = frames.min(audio.max_block_size).min(out.frames());
     out.clear_prefix(frames);
     voice.underrun = false;
-    if voice.paused {
+    voice.rendered_frames = 0;
+    voice.dsp_calls = 0;
+    if voice.paused || (voice.stream.is_none() && voice.streaming()) {
         return false;
     }
     let start = voice
@@ -318,6 +361,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             voice.base_gain * voice.volume.current(),
         )
     {
+        voice.rendered_frames = available as u32;
         voice.spatial_initialized = true;
         return false;
     }
@@ -444,6 +488,10 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         if ended || (voice.stopping && voice.fade_out_remaining == 0) {
             voice.finish_source();
         }
+    }
+    voice.rendered_frames = processed as u32;
+    if processed > 0 && !voice.effects.is_empty() {
+        voice.dsp_calls = voice.effects.len() as u32;
     }
     voice.effects.process(out, processed);
     if start > 0 {

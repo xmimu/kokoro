@@ -70,6 +70,16 @@ pub(crate) struct EngineShared {
     pub(crate) sample_position: AtomicU64,
     pub(crate) last_block_frames: AtomicU32,
     pub(crate) master_peak_bits: AtomicU32,
+    pub(crate) peak_real_voices: AtomicU32,
+    pub(crate) peak_virtual_voices: AtomicU32,
+    pub(crate) virtualizations: AtomicU64,
+    pub(crate) realizations: AtomicU64,
+    pub(crate) radius_checks: AtomicU64,
+    pub(crate) radius_deferred: AtomicU64,
+    pub(crate) radius_bucket_overflows: AtomicU64,
+    pub(crate) source_frames_read: AtomicU64,
+    pub(crate) rendered_voice_blocks: AtomicU64,
+    pub(crate) dsp_calls: AtomicU64,
 }
 
 /// Snapshot of engine statistics.
@@ -115,6 +125,37 @@ pub struct EngineStats {
     pub last_block_frames: u32,
 }
 
+/// Voice-management diagnostics exposed to host adapters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceManagementDiagnostics {
+    /// Active voices currently holding a real render slot.
+    pub real_voices: u32,
+    /// Active logical voices waiting for a real slot or stream handoff.
+    pub virtual_voices: u32,
+    /// Voices waiting for their scheduled start time.
+    pub scheduled_voices: u32,
+    /// Highest simultaneous real slot occupancy.
+    pub peak_real_voices: u32,
+    /// Highest simultaneous virtual voice count.
+    pub peak_virtual_voices: u32,
+    /// Successful real-to-virtual transitions, including direct virtual starts.
+    pub virtualizations: u64,
+    /// Successful virtual-to-real transitions.
+    pub realizations: u64,
+    /// Spatial bucket entries examined by radius checks.
+    pub radius_checks: u64,
+    /// Candidates left unchanged because the radius work budget was exhausted.
+    pub radius_deferred: u64,
+    /// Evaluation passes that exceeded a bucket or neighbor work budget.
+    pub radius_bucket_overflows: u64,
+    /// Source/output frames rendered by real voices.
+    pub source_frames_read: u64,
+    /// Render calls of real voices; virtual voices are skipped.
+    pub rendered_voice_blocks: u64,
+    /// Voice-effect process invocations.
+    pub dsp_calls: u64,
+}
+
 impl EngineShared {
     pub(crate) fn new(max_buses: usize, management: Option<VoiceManagementConfig>) -> Self {
         Self {
@@ -140,6 +181,38 @@ impl EngineShared {
             sample_position: AtomicU64::new(0),
             last_block_frames: AtomicU32::new(0),
             master_peak_bits: AtomicU32::new(0),
+            peak_real_voices: AtomicU32::new(0),
+            peak_virtual_voices: AtomicU32::new(0),
+            virtualizations: AtomicU64::new(0),
+            realizations: AtomicU64::new(0),
+            radius_checks: AtomicU64::new(0),
+            radius_deferred: AtomicU64::new(0),
+            radius_bucket_overflows: AtomicU64::new(0),
+            source_frames_read: AtomicU64::new(0),
+            rendered_voice_blocks: AtomicU64::new(0),
+            dsp_calls: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn diagnostics(&self, sample_rate: u32) -> VoiceManagementDiagnostics {
+        let stats = self.snapshot(sample_rate);
+        VoiceManagementDiagnostics {
+            real_voices: stats
+                .active_voices
+                .saturating_sub(stats.scheduled_voices)
+                .saturating_sub(stats.virtual_voices),
+            virtual_voices: stats.virtual_voices,
+            scheduled_voices: stats.scheduled_voices,
+            peak_real_voices: self.peak_real_voices.load(Ordering::Relaxed),
+            peak_virtual_voices: self.peak_virtual_voices.load(Ordering::Relaxed),
+            virtualizations: self.virtualizations.load(Ordering::Relaxed),
+            realizations: self.realizations.load(Ordering::Relaxed),
+            radius_checks: self.radius_checks.load(Ordering::Relaxed),
+            radius_deferred: self.radius_deferred.load(Ordering::Relaxed),
+            radius_bucket_overflows: self.radius_bucket_overflows.load(Ordering::Relaxed),
+            source_frames_read: self.source_frames_read.load(Ordering::Relaxed),
+            rendered_voice_blocks: self.rendered_voice_blocks.load(Ordering::Relaxed),
+            dsp_calls: self.dsp_calls.load(Ordering::Relaxed),
         }
     }
 }
