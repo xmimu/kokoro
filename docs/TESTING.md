@@ -237,7 +237,7 @@ jobs:
 
 注意：
 
-- Godot 适配层的构建与冒烟测试在独立仓库 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 的 CI 中运行。
+- 本仓库的 CI 不验证 Godot 适配层。三平台构建和 Linux 无头冒烟测试的配置见独立仓库 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 的 README。
 - CPAL 测试在无音频设备的 CI 上只做编译检查；声卡播放放在手动/专用 runner。
 
 ---

@@ -5,3 +5,8 @@
 .idea/
 .kokoro_offline.wav
 kokoro_offline.wav
+# Generated files left by pre-split Godot builds
+examples/godot-demo/.godot/
+examples/godot-demo/bin/*.dylib
+examples/godot-demo/bin/*.so
+examples/godot-demo/bin/*.dll
