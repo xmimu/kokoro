@@ -69,8 +69,9 @@ pub mod prelude {
         LatePolicy, LoopMode, MaxWithinRadius, MixStateId, PlayOptions, RealizePolicy, RtpcBinding,
         RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
         VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
-        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTransitionCause,
-        create_engine, create_engine_with_voice_management, default_engine_config,
+        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTrace,
+        VoiceTransitionCause, create_engine, create_engine_with_voice_management,
+        default_engine_config,
     };
     pub use crate::mixer::BusMeter;
     pub use crate::spatial::{

@@ -55,6 +55,15 @@ extern "C" {
 
 typedef struct KokoroEngine KokoroEngine;
 
+#define KOKORO_TRANSITION_NONE 0u
+#define KOKORO_TRANSITION_BELOW_THRESHOLD 1u
+#define KOKORO_TRANSITION_OVER_LIMIT 2u
+#define KOKORO_TRANSITION_RADIUS 3u
+#define KOKORO_TRANSITION_HOST_CONTROL 4u
+#define KOKORO_TRANSITION_RECOVERED 5u
+#define KOKORO_TRANSITION_RADIUS_BUDGET 6u
+
+/* Enlarged in 0.4. Rebuild all callers with this header before polling. */
 typedef struct KokoroVoiceEvent {
     uint64_t handle;
     /* 0 started, 1 rejected, 2 finished, 3 stolen, 4 effect added,
@@ -64,9 +73,20 @@ typedef struct KokoroVoiceEvent {
     /* 0 none, 1 conditions, 2 cooldown, 3 concurrency, 4 priority,
        5 source unavailable, 6 unknown voice, 7 effect capacity,
        8 schedule capacity, 9 missed start, 10 logical capacity,
-       11 below threshold. */
+       11 below threshold, 12 radius work budget exhausted. */
     uint32_t reason;
+    uint64_t instance_id; /* 0 when not submitted as an instance. */
+    uint64_t object_id;
+    uint64_t event_id;
+    uint64_t asset_id; /* 0 if no clip was selected. */
+    uint64_t asset_revision;
+    uint64_t requested_sample; /* Original target before applying the late policy. */
+    uint64_t sample_position; /* Actual frame of this notification. */
+    uint32_t bus_id; /* UINT32_MAX if unknown. */
+    uint32_t transition; /* KOKORO_TRANSITION_* */
+    uint32_t has_requested_sample; /* 1 for scheduled starts, including frame 0. */
 } KokoroVoiceEvent;
+
 typedef struct KokoroDiagnostics {
     uint64_t dropped_notifications;
     uint64_t stream_underruns;
@@ -171,6 +191,9 @@ int kokoro_engine_clear_object_switch(KokoroEngine* engine, uint64_t object, con
 int kokoro_engine_clear_object_rtpc(KokoroEngine* engine, uint64_t object, const char* name);
 /* Returns an instance ID. emitter=0 for non-spatial, out_voice may be NULL. */
 uint64_t kokoro_engine_post_event(KokoroEngine* engine, const char* name, uint64_t object, uint32_t emitter, uint64_t* out_voice);
+/* Returns a queryable instance ID, 0 on error. Uses the same policy numbers as schedule_event_with_policy. */
+uint64_t kokoro_engine_schedule_instance(KokoroEngine* engine, const char* name, uint64_t object,
+    uint32_t emitter, uint64_t at, uint32_t policy, uint64_t grid, uint64_t* out_voice);
 int kokoro_engine_set_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name, float value);
 int kokoro_engine_clear_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name);
 int kokoro_engine_stop_instance(KokoroEngine* engine, uint64_t instance);
@@ -321,7 +344,8 @@ int kokoro_engine_render_interleaved(KokoroEngine* engine, float* out,
                                      uint32_t frames);
 
 int kokoro_engine_stats(KokoroEngine* engine, KokoroStats* out_stats);
-/* Poll: 1 = event, 0 = empty, negative = error. */
+/* Poll: 1 = event, 0 = empty, negative = error. Only writes on success.
+   out_event must point to writable storage for the full KokoroVoiceEvent. */
 int kokoro_engine_poll_voice_event(KokoroEngine* engine, KokoroVoiceEvent* out_event);
 int kokoro_engine_diagnostics(KokoroEngine* engine, KokoroDiagnostics* out_diagnostics);
 void kokoro_engine_maintain(KokoroEngine* engine);
@@ -350,7 +374,7 @@ typedef struct KokoroVoiceManagementConfig {
     const KokoroVoiceGroupBudget* groups;
     uint32_t radius_buckets;          /* 0 uses the default. */
     uint32_t radius_bucket_capacity;  /* 0 uses the default. */
-    uint32_t max_radius_checks;       /* 0 uses the default. */
+    uint32_t max_radius_checks;       /* Per group per internal block. 0 uses the default. */
     float virtualize_fade_ms;
     float realize_fade_ms;
     float evaluation_interval_ms;

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod resample;
 mod stream;
 
 use std::fs::File;
@@ -25,6 +26,7 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+pub use resample::design_lowpass;
 pub use stream::{StreamChunk, StreamDecoder, StreamSource};
 
 /// Error returned while decoding or resampling audio.
@@ -82,7 +84,7 @@ impl DecodedAudio {
             return Ok(self.clone());
         }
         Ok(DecodedAudio {
-            buffer: resample_linear(&self.buffer, self.sample_rate, target_rate),
+            buffer: resample(&self.buffer, self.sample_rate, target_rate),
             sample_rate: target_rate,
         })
     }
@@ -257,12 +259,27 @@ fn target_frames(frames: u64, from_rate: u32, to_rate: u32) -> u64 {
     ((scaled + u128::from(from_rate / 2)) / u128::from(from_rate)).min(u128::from(u64::MAX)) as u64
 }
 
-/// Resamples a planar buffer using linear interpolation.
-///
-/// Linear interpolation is intentionally simple for 0.1. A band-limited
-/// resampler is planned for a later release. If `from_rate == to_rate` the
-/// buffer is cloned unchanged.
+/// Default conversion. Apply a zero-phase low-pass filter before downsampling.
+pub fn resample(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> AudioBuffer {
+    convert(
+        buffer,
+        from_rate,
+        to_rate,
+        resample::LowPass::new(from_rate, to_rate),
+    )
+}
+
+/// Explicit unfiltered linear interpolation, retained for compatibility.
 pub fn resample_linear(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> AudioBuffer {
+    convert(buffer, from_rate, to_rate, resample::LowPass::default())
+}
+
+fn convert(
+    buffer: &AudioBuffer,
+    from_rate: u32,
+    to_rate: u32,
+    filter: resample::LowPass,
+) -> AudioBuffer {
     if from_rate == to_rate || from_rate == 0 || to_rate == 0 || buffer.frames() == 0 {
         return buffer.clone();
     }
@@ -278,11 +295,8 @@ pub fn resample_linear(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> Au
         if i0 >= in_frames {
             break;
         }
-        let i1 = (i0 + 1).min(in_frames - 1);
         for channel in 0..channels {
-            let x0 = buffer.channel(channel)[i0];
-            let x1 = buffer.channel(channel)[i1];
-            data[channel * out_frames + frame] = x0 + (x1 - x0) * frac;
+            data[channel * out_frames + frame] = filter.sample(buffer.channel(channel), i0, frac);
         }
     }
     AudioBuffer::from_planar(buffer.channels(), out_frames, data)

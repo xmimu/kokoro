@@ -8,9 +8,11 @@ use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::well_known::{FORMAT_ID_FLAC, FORMAT_ID_OGG, FORMAT_ID_WAVE};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::{TimeBase, Timestamp};
 
 use crate::DecodeError;
 
@@ -71,6 +73,7 @@ pub struct StreamDecoder {
     output_frames: u64,
     eof: bool,
     total_frames: Option<u64>,
+    filter: crate::resample::LowPass,
 }
 
 impl StreamDecoder {
@@ -151,6 +154,7 @@ impl StreamDecoder {
             output_frames: 0,
             eof: false,
             total_frames,
+            filter: crate::resample::LowPass::new(source_rate, target_sample_rate),
         })
     }
 
@@ -180,6 +184,68 @@ impl StreamDecoder {
             .map(|frames| crate::target_frames(frames, self.source_rate, self.target_rate))
     }
 
+    /// Reposition a single-track reader in output frames. The demuxer can land
+    /// on an earlier packet. Keep that packet and evaluate the absolute phase
+    /// of the requested output frame, including both wings of the low-pass.
+    /// On failure the caller must reopen before using a sequential fallback.
+    pub fn seek_to_frame(&mut self, frame: u64) -> Result<(), DecodeError> {
+        let format = self.format.format_info().format;
+        let native = matches!(format, FORMAT_ID_WAVE | FORMAT_ID_FLAC | FORMAT_ID_OGG)
+            && self.format.tracks().len() == 1
+            && self.format.tracks().iter().any(|track| {
+                track.id == self.track_id
+                    && track.start_ts.get() == -i64::from(track.delay.unwrap_or_default())
+                    && track.time_base == TimeBase::try_from_recip(self.source_rate)
+            });
+        if !native
+            || self
+                .estimated_target_frames()
+                .is_some_and(|end| frame >= end)
+        {
+            return Err(DecodeError::Decode(
+                "no exact frame seek for this source or position".into(),
+            ));
+        }
+        let source =
+            u128::from(frame) * u128::from(self.source_rate) / u128::from(self.target_rate);
+        // Ogg timestamps may begin before the first playable frame. Include
+        // encoder delay so that seeks near EOF stay within the track interval.
+        let delay = self.format.tracks()[0].delay.unwrap_or_default();
+        let pre_roll = self.filter.radius() as u128 + 1 + u128::from(delay);
+        let ts = i64::try_from(source.saturating_sub(pre_roll))
+            .map_err(|_| DecodeError::Decode("seek timestamp overflow".into()))?;
+        let pos = self
+            .format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Timestamp {
+                    ts: Timestamp::new(ts),
+                    track_id: self.track_id,
+                },
+            )
+            .map_err(|e| DecodeError::Decode(e.to_string()))?;
+        if pos.actual_ts.get() > ts || pos.track_id != self.track_id {
+            return Err(DecodeError::Decode("inexact decoder seek".into()));
+        }
+        self.decoder.reset();
+        self.pending.iter_mut().for_each(Vec::clear);
+        // Vorbis may consume the first packet to rebuild overlap history.
+        // Anchor to the first packet that actually yielded playable PCM.
+        let first = if format == FORMAT_ID_OGG {
+            self.decode_more()?
+                .ok_or_else(|| DecodeError::Decode("no PCM at seek position".into()))?
+        } else {
+            pos.actual_ts
+        };
+        if first.is_negative() || first.get() > ts {
+            return Err(DecodeError::Decode("insufficient seek preroll".into()));
+        }
+        self.source_offset = first.get() as u64;
+        self.output_frames = frame;
+        self.eof = false;
+        Ok(())
+    }
+
     /// Reads up to `max_frames` frames at the target sample rate.
     ///
     /// Returns `Ok(None)` once the stream has ended and no frames remain.
@@ -202,13 +268,12 @@ impl StreamDecoder {
             while out_frames < max_frames && self.output_frames < available {
                 let pos = self.output_frames as f64 * step - self.source_offset as f64;
                 let i0 = pos.floor() as usize;
-                if i0 >= len || (!self.eof && i0 + 1 == len) {
+                if i0 >= len || (!self.eof && i0 + 1 + self.filter.radius() >= len) {
                     break;
                 }
-                let i1 = (i0 + 1).min(len - 1);
                 let frac = (pos - i0 as f64) as f32;
                 for (plane, out_plane) in self.pending.iter().zip(&mut out) {
-                    out_plane[out_frames] = plane[i0] + (plane[i1] - plane[i0]) * frac;
+                    out_plane[out_frames] = self.filter.sample(plane, i0, frac);
                 }
                 out_frames += 1;
                 self.output_frames += 1;
@@ -225,7 +290,7 @@ impl StreamDecoder {
                 self.pending.iter_mut().for_each(|plane| plane.clear());
                 return Ok(Some(self.finish_chunk(channels, out_frames, out)));
             }
-            if !self.decode_more()? {
+            if self.decode_more()?.is_none() {
                 self.eof = true;
             }
         }
@@ -253,7 +318,10 @@ impl StreamDecoder {
         let len = self.pending[0].len();
         let step = self.source_rate as f64 / self.target_rate as f64;
         let next = (self.output_frames as f64 * step).floor() as u64;
-        let drop = next.saturating_sub(self.source_offset).min(len as u64) as usize;
+        let drop = next
+            .saturating_sub(self.filter.radius() as u64)
+            .saturating_sub(self.source_offset)
+            .min(len as u64) as usize;
         if drop > 0 {
             for plane in &mut self.pending {
                 plane.drain(..drop);
@@ -262,12 +330,12 @@ impl StreamDecoder {
         }
     }
 
-    fn decode_more(&mut self) -> Result<bool, DecodeError> {
+    fn decode_more(&mut self) -> Result<Option<Timestamp>, DecodeError> {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(false),
-                Err(SymphoniaError::ResetRequired) => return Ok(false),
+                Ok(None) => return Ok(None),
+                Err(SymphoniaError::ResetRequired) => return Ok(None),
                 Err(err) => return Err(DecodeError::Decode(err.to_string())),
             };
             if packet.track_id != self.track_id {
@@ -283,7 +351,7 @@ impl StreamDecoder {
                         self.source_rate,
                     )?;
                     if !self.pending[0].is_empty() {
-                        return Ok(true);
+                        return Ok(Some(packet.pts.saturating_add(packet.trim_start)));
                     }
                 }
                 Err(SymphoniaError::IoError(_)) | Err(SymphoniaError::DecodeError(_)) => {

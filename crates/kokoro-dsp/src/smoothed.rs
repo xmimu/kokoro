@@ -113,6 +113,18 @@ impl SmoothedValue {
     pub fn frames_remaining(&self) -> u32 {
         self.frames_remaining
     }
+
+    /// Upper bound on the linear gain from `frames` onward, assuming no
+    /// further changes. Match the renderer's f32 accumulation at crossings.
+    pub fn upper_bound_after(mut self, frames: usize) -> f32 {
+        if self.current <= self.target || frames >= self.frames_remaining as usize {
+            return self.target;
+        }
+        for _ in 0..frames {
+            self.next();
+        }
+        self.current.max(self.target)
+    }
 }
 
 fn config_ms_to_frames(sample_rate: u32, ms: f32) -> u32 {

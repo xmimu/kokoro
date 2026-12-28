@@ -3,6 +3,52 @@ use crate::stream::{StreamFrame, StreamHandle};
 use kokoro_assets::AssetSource;
 use std::sync::atomic::Ordering;
 
+const WING: usize = 16;
+const STEPS: usize = 16;
+
+/// Rate-indexed FIRs shared by all voices. The unpitched path remains a copy
+/// or a linear interpolation; faster readers interpolate adjacent kernels.
+pub(crate) struct PitchFilters(Vec<[f32; WING]>);
+
+impl PitchFilters {
+    pub(crate) fn new() -> Self {
+        let mut table = vec![[0.; WING]; 15 * STEPS + 1];
+        for (i, taps) in table.iter_mut().enumerate().skip(1) {
+            kokoro_decoder::design_lowpass(taps, 0.9 / (1. + i as f64 / STEPS as f64));
+        }
+        Self(table)
+    }
+
+    #[inline]
+    fn sample(&self, rate: f64, fraction: f32, at: impl Fn(isize) -> [f32; 2]) -> [f32; 2] {
+        let band = ((rate - 1.) * STEPS as f64).clamp(0., (self.0.len() - 1) as f64);
+        let index = band as usize;
+        let lo = &self.0[index];
+        let hi = &self.0[(index + 1).min(self.0.len() - 1)];
+        let blend = band.fract() as f32;
+        let filtered = |offset| {
+            let c = at(offset);
+            let mut sum = c;
+            for i in 0..WING {
+                let n = i as isize + 1;
+                let l = at(offset - n);
+                let r = at(offset + n);
+                let w = lo[i] + (hi[i] - lo[i]) * blend;
+                for ch in 0..2 {
+                    sum[ch] += w * ((l[ch] - c[ch]) + (r[ch] - c[ch]));
+                }
+            }
+            sum
+        };
+        let a = filtered(0);
+        if fraction == 0. {
+            return a;
+        }
+        let b = filtered(1);
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * fraction)
+    }
+}
+
 pub(crate) enum ReadResult {
     Sample { stereo: [f32; 2], ended: bool },
     Underrun,
@@ -16,6 +62,9 @@ pub(crate) struct SourceReader {
     next: Option<StreamFrame>,
     fraction: f64,
     last: bool,
+    history: [[f32; 2]; WING],
+    history_pos: usize,
+    wrapped: bool,
 }
 
 impl SourceReader {
@@ -39,7 +88,7 @@ impl SourceReader {
     /// Keep lookahead through the next source position, so even a fast pitch
     /// that skips the last frame sees EOF before this output sample completes.
     pub(crate) fn wait_for_stream_input(&self, stream: &StreamHandle, rate: f64) {
-        let needed = (self.fraction + rate).ceil() as usize + 2;
+        let needed = (self.fraction + rate).ceil() as usize + 2 + if rate > 1. { WING } else { 0 };
         if stream.consumer.slots() < needed {
             stream.wait_for_prefill();
         }
@@ -48,12 +97,17 @@ impl SourceReader {
     pub(crate) fn set_decoded_cursor(&mut self, cursor: f64) {
         self.cursor = cursor;
     }
+    pub(crate) fn wrap(&mut self, cursor: f64, start: u64, end: u64) -> f64 {
+        self.wrapped = true;
+        start as f64 + (cursor - start as f64).rem_euclid((end - start) as f64)
+    }
     pub(crate) fn set_stream_cursor(&mut self, cursor: f64) {
         self.cursor = cursor;
         self.fraction = cursor.fract();
         self.current = None;
         self.next = None;
         self.last = false;
+        self.history_pos = 0;
     }
     /// Copy a contiguous, unit-rate span without per-sample interpolation.
     /// The scalar reader handles wraps, fractional positions and the final block.
@@ -106,6 +160,7 @@ impl SourceReader {
         stream: Option<&mut StreamHandle>,
         rate: f64,
         region: Option<(u64, u64)>,
+        filters: &PitchFilters,
     ) -> ReadResult {
         match source {
             AssetSource::Decoded(buffer) => {
@@ -123,8 +178,7 @@ impl SourceReader {
                     if !looping {
                         return ReadResult::End;
                     }
-                    self.cursor = start as f64
-                        + (self.cursor - start as f64).rem_euclid((end - start) as f64);
+                    self.cursor = self.wrap(self.cursor, start as u64, end as u64);
                 }
                 let i0 = self.cursor.floor() as usize;
                 let i1 = if i0 + 1 >= end {
@@ -137,7 +191,25 @@ impl SourceReader {
                     let plane = buffer.channel(channel.min(buffer.channels() as usize - 1));
                     plane[i0] + (plane[i1] - plane[i0]) * fraction
                 };
-                let stereo = [sample(0), sample(1)];
+                // After a wrap, taps to the left of the loop belong to the
+                // previous iteration. The intro is only part of the first pass.
+                let stereo = if rate > 1.
+                    && (i0 >= WING || self.wrapped)
+                    && (looping || end - i0 > WING + 1)
+                {
+                    let left = buffer.channel(0);
+                    let right = buffer.channel(usize::from(buffer.channels() > 1));
+                    filters.sample(rate, fraction, |offset| {
+                        let mut i = i0 as isize + offset;
+                        if i >= end as isize || (self.wrapped && i < start as isize) {
+                            i = start as isize
+                                + (i - start as isize).rem_euclid((end - start) as isize);
+                        }
+                        [left[i as usize], right[i as usize]]
+                    })
+                } else {
+                    [sample(0), sample(1)]
+                };
                 self.cursor += rate;
                 ReadResult::Sample {
                     stereo,
@@ -146,7 +218,7 @@ impl SourceReader {
             }
             AssetSource::Streaming(_) => match stream {
                 Some(stream) => {
-                    let result = self.read_stream(stream, rate);
+                    let result = self.read_stream(stream, rate, filters);
                     if let Some((start, end)) = region
                         && end > start
                         && self.cursor >= end as f64
@@ -161,7 +233,12 @@ impl SourceReader {
         }
     }
 
-    fn read_stream(&mut self, stream: &mut StreamHandle, rate: f64) -> ReadResult {
+    fn read_stream(
+        &mut self,
+        stream: &mut StreamHandle,
+        rate: f64,
+        filters: &PitchFilters,
+    ) -> ReadResult {
         if self.current.is_none() {
             self.current = pop(stream);
             if self.current.is_none() {
@@ -184,6 +261,9 @@ impl SourceReader {
             if self.last {
                 return ReadResult::End;
             }
+            let prev = self.current.unwrap();
+            self.history[self.history_pos % WING] = [prev.left, prev.right];
+            self.history_pos = self.history_pos.wrapping_add(1);
             self.current = self.next.take();
             self.fraction -= 1.0;
         }
@@ -193,10 +273,35 @@ impl SourceReader {
         let current = self.current.expect("current sample initialized");
         let next = self.next.unwrap_or(current);
         let fraction = self.fraction as f32;
-        let stereo = [
+        let mut stereo = [
             current.left + (next.left - current.left) * fraction,
             current.right + (next.right - current.right) * fraction,
         ];
+        if rate > 1.
+            && self.history_pos >= WING
+            && let Ok(peek) = stream.consumer.read_chunk(WING)
+        {
+            // No commit: lookahead belongs to subsequent source reads.
+            let (first, second) = peek.as_slices();
+            stereo = filters.sample(rate, fraction, |offset| {
+                if offset < 0 {
+                    return self.history[self.history_pos.wrapping_add_signed(offset) % WING];
+                }
+                let s = match offset {
+                    0 => current,
+                    1 => next,
+                    _ => {
+                        let i = offset as usize - 2;
+                        if i < first.len() {
+                            first[i]
+                        } else {
+                            second[i - first.len()]
+                        }
+                    }
+                };
+                [s.left, s.right]
+            });
+        }
         self.fraction += rate;
         self.cursor += rate;
         // All frames up to EOF have been published before `finished`. Count
@@ -251,6 +356,7 @@ mod tests {
 
     #[test]
     fn streamed_and_decoded_rates_match_through_eof() {
+        let filters = PitchFilters::new();
         for rate in [0.5, 1.0, 2.0, 3.0] {
             let decoded = AssetSource::Decoded(Arc::new(kokoro_types::AudioBuffer::from_planar(
                 1,
@@ -278,8 +384,8 @@ mod tests {
             let mut b = SourceReader::default();
             for _ in 0..10 {
                 match (
-                    a.read(&decoded, None, rate, None),
-                    b.read(&streamed, Some(&mut handle), rate, None),
+                    a.read(&decoded, None, rate, None, &filters),
+                    b.read(&streamed, Some(&mut handle), rate, None, &filters),
                 ) {
                     (
                         ReadResult::Sample {
@@ -300,6 +406,7 @@ mod tests {
 
     #[test]
     fn underrun_preserves_pending_source_advance() {
+        let filters = PitchFilters::new();
         let (mut producer, consumer) = rtrb::RingBuffer::new(16);
         let mut handle = StreamHandle {
             id: 1,
@@ -319,14 +426,14 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            reader.read(&source, Some(&mut handle), 3.0, None),
+            reader.read(&source, Some(&mut handle), 3.0, None, &filters),
             ReadResult::Sample {
                 stereo: [0.0, 0.0],
                 ..
             }
         ));
         assert!(matches!(
-            reader.read(&source, Some(&mut handle), 3.0, None),
+            reader.read(&source, Some(&mut handle), 3.0, None, &filters),
             ReadResult::Underrun
         ));
         for value in [2.0, 3.0, 4.0, 5.0] {
@@ -338,7 +445,7 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            reader.read(&source, Some(&mut handle), 3.0, None),
+            reader.read(&source, Some(&mut handle), 3.0, None, &filters),
             ReadResult::Sample {
                 stereo: [3.0, 3.0],
                 ..

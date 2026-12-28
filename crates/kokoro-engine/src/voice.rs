@@ -30,17 +30,35 @@ pub(crate) enum SpatialPosition {
     Emitter(EmitterId),
 }
 
-pub(crate) struct EmitterSlot {
-    pub(crate) active: bool,
-    pub(crate) id: EmitterId,
-    pub(crate) position: [f32; 3],
-}
-impl EmitterSlot {
-    pub(crate) fn new() -> Self {
-        Self {
-            active: false,
-            id: EmitterId(0),
-            position: [0.0; 3],
+/// Dense, sorted by monotonic ID. IDs can outgrow max_emitters after churn;
+/// ordinary position updates and all render lookups stay logarithmic.
+pub(crate) struct EmitterPositions(Vec<(EmitterId, [f32; 3])>);
+
+impl EmitterPositions {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    fn index(&self, id: EmitterId) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |entry| entry.0)
+    }
+
+    pub(crate) fn get(&self, id: EmitterId) -> Option<[f32; 3]> {
+        self.index(id).ok().map(|i| self.0[i].1)
+    }
+
+    pub(crate) fn remove(&mut self, id: EmitterId) -> Option<[f32; 3]> {
+        self.index(id).ok().map(|i| self.0.remove(i).1)
+    }
+
+    pub(crate) fn set(&mut self, id: EmitterId, position: [f32; 3]) {
+        match self.index(id) {
+            Ok(i) => self.0[i].1 = position,
+            Err(i) => {
+                // Control has validated capacity; removals precede re-use in the FIFO.
+                assert!(self.0.len() < self.0.capacity());
+                self.0.insert(i, (id, position));
+            }
         }
     }
 }
@@ -76,6 +94,7 @@ pub(crate) struct VoiceInit {
 /// Source playback and effect draining are separate lifecycle states.
 pub(crate) struct Voice {
     pub(crate) late: Option<crate::LatePolicy>,
+    pub(crate) requested_sample: Option<u64>,
     pub(crate) has_started: bool,
     pub(crate) underrun: bool,
     pub(crate) active: bool,
@@ -121,6 +140,7 @@ pub(crate) struct Voice {
     pub(crate) stream_generation: u64,
     pub(crate) explicit_seek: bool,
     pub(crate) stream_restore_pending: bool,
+    pub(crate) restore_buffer_start: u64,
     pub(crate) selected: bool,
     pub(crate) score_gain: f32,
     pub(crate) forced_virtual: bool,
@@ -139,6 +159,17 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
+    /// Mirror the target the next render call will use, without advancing it.
+    pub(crate) fn gain_ramp(&self, target: f32) -> SmoothedValue {
+        let mut ramp = self.rtpc_gain;
+        if self.has_started {
+            ramp.set_target(target);
+        } else {
+            ramp.set_immediate(target);
+        }
+        ramp
+    }
+
     pub(crate) fn can_virtualize(&self) -> bool {
         !self.stopping && !self.source_finished
     }
@@ -199,6 +230,36 @@ impl Voice {
 
     pub(crate) fn source_cursor_frames(&self) -> u64 {
         self.source.cursor().max(0.0).floor() as u64
+    }
+
+    /// Align a prefilled reader with the live elapsed-time cursor, including
+    /// the time spent waiting for a permit or for a previous owner's fade.
+    /// A complete loop is interchangeable with any later iteration.
+    pub(crate) fn align_restore(&mut self) -> bool {
+        let now = self.source_cursor_frames();
+        let start = self.restore_buffer_start;
+        if start == now {
+            return true;
+        }
+        let skip = if now >= start {
+            now - start
+        } else if self.looping && self.loop_end > start && now >= self.loop_start {
+            self.loop_end - start + (now - self.loop_start)
+        } else {
+            return false;
+        };
+        let stream = self.stream.as_mut().expect("staged reader");
+        if skip >= stream.consumer.slots() as u64 {
+            return false;
+        }
+        // StreamFrame is Copy: consuming a chunk advances the ring in one step.
+        stream
+            .consumer
+            .read_chunk(skip as usize)
+            .expect("checked buffered frames")
+            .commit_all();
+        self.restore_buffer_start = now;
+        true
     }
 
     pub(crate) fn restart(&mut self, transition_frames: u32) {
@@ -282,7 +343,7 @@ impl Voice {
         if self.source_finished {
             return VirtualAdvance::Finished(0);
         }
-        let total = event.clips[self.clip_index].asset.frames() as f64;
+        let total = self.virtual_source_end();
         let (_, rtpc_pitch, _) =
             eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
         self.rtpc_pitch.set_target(rtpc_pitch);
@@ -298,18 +359,14 @@ impl Voice {
                 }
                 if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64
                 {
-                    cursor = self.loop_start as f64
-                        + (cursor - self.loop_start as f64)
-                            .rem_euclid((self.loop_end - self.loop_start) as f64);
+                    cursor = self.source.wrap(cursor, self.loop_start, self.loop_end);
                 }
             }
         } else {
             let rate = self.pitch_rate(self.rtpc_pitch.current());
             cursor += rate * frames as f64;
             if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64 {
-                cursor = self.loop_start as f64
-                    + (cursor - self.loop_start as f64)
-                        .rem_euclid((self.loop_end - self.loop_start) as f64);
+                cursor = self.source.wrap(cursor, self.loop_start, self.loop_end);
             } else if !self.wrap_or_finish_cursor(cursor, total) {
                 let elapsed = ((total - self.source.cursor()) / rate).ceil() as usize;
                 return VirtualAdvance::Finished(elapsed.min(frames));
@@ -323,11 +380,17 @@ impl Voice {
         self.looping || cursor < total
     }
 
+    fn virtual_source_end(&self) -> f64 {
+        let asset = &self.event.as_ref().expect("active voice").clips[self.clip_index].asset;
+        if asset.is_streaming() && asset.frames() == 0 {
+            f64::INFINITY
+        } else {
+            asset.frames() as f64
+        }
+    }
+
     /// A virtual challenger can expire before the real owner's fade completes.
     pub(crate) fn virtual_span(&self, mut frames: usize, rtpcs: &[RtpcSlot]) -> usize {
-        if self.stream_restore_pending {
-            return frames;
-        }
         let event = self.event.as_ref().expect("active challenger");
         if let Some(ms) = event.max_virtual_ms {
             let timeout = self.timeout_frames(ms);
@@ -335,7 +398,7 @@ impl Voice {
             frames = frames.min(usize::try_from(remaining).unwrap_or(usize::MAX));
         }
         if !self.looping && self.realize_policy() == RealizePolicy::PlayFromElapsedTime {
-            let end = event.clips[self.clip_index].asset.frames() as f64;
+            let end = self.virtual_source_end();
             frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs)));
         }
         frames
@@ -404,6 +467,7 @@ impl Voice {
         Self {
             underrun: false,
             late: None,
+            requested_sample: None,
             has_started: false,
             active: false,
             handle: VoiceHandle(0),
@@ -448,6 +512,7 @@ impl Voice {
             stream_generation: 0,
             explicit_seek: false,
             stream_restore_pending: false,
+            restore_buffer_start: 0,
             selected: false,
             score_gain: 0.0,
             forced_virtual: false,
@@ -514,6 +579,7 @@ impl Voice {
         self.stream_generation = 1;
         self.explicit_seek = false;
         self.stream_restore_pending = false;
+        self.restore_buffer_start = 0;
         self.selected = false;
         self.forced_virtual = false;
         self.realize_requested = false;
@@ -556,7 +622,8 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     audio: &AudioConfig,
     listener: &Listener,
     attenuation_position: [f32; 3],
-    emitters: &[EmitterSlot],
+    emitters: &EmitterPositions,
+    filters: &crate::source::PitchFilters,
     rtpcs: &[RtpcSlot],
     block_start: u64,
     out: &mut AudioBuffer,
@@ -613,11 +680,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     let (left, right) = if voice.spatial_enabled {
         let position = match voice.spatial_position {
             SpatialPosition::Fixed(position) => position,
-            SpatialPosition::Emitter(id) => emitters
-                .iter()
-                .find(|slot| slot.active && slot.id == id)
-                .map(|slot| slot.position)
-                .unwrap_or(listener.position),
+            SpatialPosition::Emitter(id) => emitters.get(id).unwrap_or(listener.position),
             SpatialPosition::None => listener.position,
         };
         let output = spatialize_from(
@@ -671,9 +734,13 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         if OFFLINE && let Some(stream) = &voice.stream {
             voice.source.wait_for_stream_input(stream, rate);
         }
-        let sample = voice
-            .source
-            .read(&clip.asset.source, voice.stream.as_mut(), rate, region);
+        let sample = voice.source.read(
+            &clip.asset.source,
+            voice.stream.as_mut(),
+            rate,
+            region,
+            filters,
+        );
         let (sample, ended) = match sample {
             ReadResult::Sample { stereo, ended } => (stereo, ended),
             ReadResult::Underrun => {

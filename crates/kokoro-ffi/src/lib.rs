@@ -102,6 +102,61 @@ pub struct KokoroVoiceEvent {
     pub handle: u64,
     pub kind: u32,
     pub reason: u32,
+    pub instance_id: u64,
+    pub object_id: u64,
+    pub event_id: u64,
+    pub asset_id: u64,
+    pub asset_revision: u64,
+    pub requested_sample: u64,
+    pub sample_position: u64,
+    pub bus_id: u32,
+    pub transition: u32,
+    pub has_requested_sample: u32,
+}
+
+impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
+    fn from(trace: kokoro_engine::VoiceTrace) -> Self {
+        use kokoro_engine::VoiceEventKind::*;
+        use kokoro_engine::VoiceTransitionCause::*;
+        let event = trace.event;
+        let kind = match event.kind {
+            Started => 0,
+            Rejected => 1,
+            Finished => 2,
+            Stolen => 3,
+            EffectAdded => 4,
+            EffectRejected => 5,
+            StreamFailed => 6,
+            Scheduled => 7,
+            Cancelled => 8,
+            Virtualized => 9,
+            Realized => 10,
+        };
+        let transition = match event.transition {
+            None => 0,
+            Some(BelowThreshold) => 1,
+            Some(OverLimit) => 2,
+            Some(Radius) => 3,
+            Some(HostControl) => 4,
+            Some(Recovered) => 5,
+            Some(RadiusBudget) => 6,
+        };
+        Self {
+            handle: event.handle.raw(),
+            kind,
+            reason: event.reason.map_or(0, |r| r as u32),
+            instance_id: trace.instance.map_or(0, |x| x.0),
+            object_id: trace.object.map_or(0, |x| x.0),
+            event_id: trace.event_id.map_or(0, |x| x.0),
+            asset_id: trace.asset_id.map_or(0, |x| x.0),
+            asset_revision: trace.asset_revision,
+            requested_sample: trace.requested_sample.unwrap_or_default(),
+            sample_position: event.sample_position,
+            bus_id: trace.bus.map_or(u32::MAX, |x| x.0),
+            transition,
+            has_requested_sample: u32::from(trace.requested_sample.is_some()),
+        }
+    }
 }
 
 #[repr(C)]
@@ -1248,6 +1303,10 @@ pub unsafe extern "C" fn kokoro_engine_audio_time_seconds(engine: *mut KokoroEng
 }
 
 /// Returns 1 for a notification, 0 when empty, or a negative error code.
+///
+/// # Safety
+/// `engine` must be a live engine or null. A non-null `out` must be aligned
+/// and writable for the full `KokoroVoiceEvent` introduced in 0.4.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kokoro_engine_poll_voice_event(
     engine: *mut KokoroEngine,
@@ -1260,30 +1319,10 @@ pub unsafe extern "C" fn kokoro_engine_poll_voice_event(
         if out.is_null() {
             return KOKORO_ERR_NULL;
         }
-        let Some(event) = engine.control.poll_voice_event() else {
+        let Some(trace) = engine.control.poll_voice_trace() else {
             return 0;
         };
-        use kokoro_engine::VoiceEventKind::*;
-        let kind = match event.kind {
-            Started => 0,
-            Rejected => 1,
-            Finished => 2,
-            Stolen => 3,
-            EffectAdded => 4,
-            EffectRejected => 5,
-            StreamFailed => 6,
-            Scheduled => 7,
-            Cancelled => 8,
-            Virtualized => 9,
-            Realized => 10,
-        };
-        unsafe {
-            *out = KokoroVoiceEvent {
-                handle: event.handle.raw(),
-                kind,
-                reason: event.reason.map_or(0, |reason| reason as u32),
-            };
-        }
+        unsafe { out.write(trace.into()) };
         1
     })
 }

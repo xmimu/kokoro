@@ -161,6 +161,42 @@ pub unsafe extern "C" fn kokoro_engine_post_event(
     emitter: u32,
     out_voice: *mut u64,
 ) -> u64 {
+    unsafe { submit_instance(engine, name, object, emitter, None, out_voice) }
+}
+
+/// Schedule an object-scoped instance with an optional emitter and return a
+/// queryable instance ID. The legacy scheduler still returns a voice handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_schedule_instance(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    object: u64,
+    emitter: u32,
+    at: u64,
+    policy: u32,
+    grid: u64,
+    out_voice: *mut u64,
+) -> u64 {
+    unsafe {
+        submit_instance(
+            engine,
+            name,
+            object,
+            emitter,
+            Some((at, policy, grid)),
+            out_voice,
+        )
+    }
+}
+
+unsafe fn submit_instance(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    object: u64,
+    emitter: u32,
+    schedule: Option<(u64, u32, u64)>,
+    out_voice: *mut u64,
+) -> u64 {
     submit_handle(|| {
         let c = &unsafe { engine_ref(engine) }
             .ok_or(KOKORO_ERR_NULL)?
@@ -169,13 +205,14 @@ pub unsafe extern "C" fn kokoro_engine_post_event(
         if emitter != 0 {
             params.options = params.options.on_emitter(EmitterId(emitter));
         }
-        let ticket = c
-            .post_event(
-                unsafe { required_str(name) }?,
-                AudioObjectId(object),
-                params,
-            )
-            .map_err(map_audio_error)?;
+        let name = unsafe { required_str(name) }?;
+        let ticket = if let Some((at, policy, grid)) = schedule {
+            let late = LatePolicy::from_code(policy, grid).ok_or(KOKORO_ERR_INVALID)?;
+            c.schedule_instance(name, AudioObjectId(object), params, at, late)
+        } else {
+            c.post_event(name, AudioObjectId(object), params)
+        }
+        .map_err(map_audio_error)?;
         if !out_voice.is_null() {
             unsafe {
                 *out_voice = ticket.voice.raw();

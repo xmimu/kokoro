@@ -353,6 +353,77 @@ fn rejected_load_never_copies_the_payload() {
 }
 
 #[test]
+fn emitter_churn_and_layer_releases_do_not_allocate_during_fast_playback() {
+    let cfg = EngineConfig {
+        max_emitters: 8,
+        max_voices: 8,
+        ..EngineConfig::default()
+    };
+    let (c, mut r) =
+        create_engine_with_voice_management(cfg, VoiceManagementConfig::new(16)).unwrap();
+    let id = c
+        .load_asset_bytes_streaming(
+            "tone",
+            include_bytes!("../../../testdata/tone_440_1s.wav"),
+            Some("wav"),
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_priority(255)
+            .with_pitch(2.),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    let mut emitters: Vec<_> = (0..8).map(|_| c.create_emitter().unwrap()).collect();
+    for &emitter in emitters.iter().rev() {
+        c.set_emitter_position(emitter, [0.; 3]).unwrap();
+    }
+    let handle = c
+        .play_event_with("tone", PlayOptions::new().on_emitter(emitters[0]))
+        .unwrap();
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 128, vec![0.1; 128]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("amb", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop)
+            .with_pitch(1.5),
+    )
+    .unwrap();
+    for _ in 0..12 {
+        c.post_event("amb", actor, Default::default()).unwrap();
+    }
+    for i in 0..16 {
+        let j = i % emitters.len();
+        c.destroy_emitter(emitters[j]).unwrap();
+        emitters[j] = c.create_emitter().unwrap();
+        c.set_emitter_position(emitters[j], [1., 0., 0.]).unwrap();
+        let id = c.push_mix_state(&[(BusId::MASTER, -3.)], 2.).unwrap();
+        c.tick_logic();
+        realtime(|| r.render_block(32));
+        c.pop_mix_state(id, 0.5).unwrap();
+        realtime(|| r.render_block(32));
+        c.maintain();
+    }
+    let transitions: Vec<_> = std::iter::from_fn(|| c.poll_voice_trace())
+        .filter(|t| t.event.handle == handle)
+        .map(|t| t.event.kind)
+        .collect();
+    assert_eq!(transitions, [VoiceEventKind::Started]);
+    assert_eq!(c.stats().stream_underruns, 0);
+    c.stop_all_with_fade(0.).unwrap();
+    realtime(|| r.render_block(32));
+    assert_eq!(c.stats().active_voices, 0);
+}
+
+#[test]
 fn streaming_seek_and_emitter_retirement_are_allocator_free() {
     let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
     let emitter = c.create_emitter().unwrap();

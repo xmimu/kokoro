@@ -169,7 +169,9 @@ fn pitch_sample(blocked: bool) -> f32 {
         let _travel = c
             .play_event_with("travel", PlayOptions::new().with_pitch(2.0))
             .unwrap();
-        render(&mut r, 101)[100]
+        // Both paths must sample the same cursor (101 * 16 = 1616).
+        // The preceding frame is the filtered edge of the step at 1600.
+        render(&mut r, 102)[101]
     }
 }
 

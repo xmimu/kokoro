@@ -1,5 +1,5 @@
 use crate::VoiceManagementConfig;
-use kokoro_types::{EventInstanceId, VoiceHandle};
+use kokoro_types::{AssetId, AudioObjectId, BusId, EventId, EventInstanceId, VoiceHandle};
 use rtrb::Producer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -13,6 +13,8 @@ pub enum VoiceTransitionCause {
     Radius,
     HostControl,
     Recovered,
+    /// Insufficient neighborhood work budget to decide admission safely.
+    RadiusBudget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub enum VoiceRejectReason {
     MissedStart = 9,
     LogicalCapacity = 10,
     BelowThreshold = 11,
+    RadiusBudget = 12,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,8 @@ pub(crate) struct EngineShared {
     pub(crate) rejected_plays: AtomicU64,
     pub(crate) dropped_commands: AtomicU64,
     pub(crate) pending_commands: AtomicU64,
+    /// Reserved until every bus has completed the release envelope.
+    pub(crate) mix_slots: AtomicU64,
     pub(crate) commands_processed: AtomicU64,
     pub(crate) sample_position: AtomicU64,
     pub(crate) last_block_frames: AtomicU32,
@@ -204,6 +209,7 @@ impl EngineShared {
             rejected_plays: AtomicU64::new(0),
             dropped_commands: AtomicU64::new(0),
             pending_commands: AtomicU64::new(0),
+            mix_slots: AtomicU64::new(0),
             commands_processed: AtomicU64::new(0),
             sample_position: AtomicU64::new(0),
             last_block_frames: AtomicU32::new(0),
@@ -252,9 +258,29 @@ impl EngineShared {
     }
 }
 
-// Carry the association in the same bounded slot as the result. This also
-// works for rejections before admission and after a notification overflow.
-pub(crate) type Notification = (VoiceEvent, Option<EventInstanceId>);
+/// Copy-only playback diagnostics captured at the time of the notification.
+/// Unknown handles have no origin. Conditions can reject before a clip is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceTrace {
+    pub event: VoiceEvent,
+    pub instance: Option<EventInstanceId>,
+    pub object: Option<AudioObjectId>,
+    pub event_id: Option<EventId>,
+    pub bus: Option<BusId>,
+    pub asset_id: Option<AssetId>,
+    pub asset_revision: u64,
+    /// Original absolute schedule, before any NextGrid or late adjustment.
+    pub requested_sample: Option<u64>,
+}
+
+pub(crate) type Notification = VoiceTrace;
+
+#[derive(Clone, Copy)]
+pub(crate) struct TraceSource {
+    pub clip: Option<usize>,
+    pub bus: BusId,
+    pub requested_sample: Option<u64>,
+}
 
 pub(crate) struct Notifications {
     pub(crate) sample_position: u64,
@@ -264,7 +290,7 @@ pub(crate) struct Notifications {
 
 impl Notifications {
     pub(crate) fn notify(&mut self, voice: &crate::voice::Voice, kind: VoiceEventKind) {
-        self.notify_reason(voice.handle, voice.instance.as_deref(), kind, None);
+        self.notify_voice(voice, kind, None, None);
     }
 
     pub(crate) fn notify_transition(
@@ -273,49 +299,59 @@ impl Notifications {
         kind: VoiceEventKind,
         cause: VoiceTransitionCause,
     ) {
-        let sample_position = self.sample_position;
-        if self
-            .notifications
-            .push((
-                VoiceEvent {
-                    handle: voice.handle,
-                    kind,
-                    reason: None,
-                    sample_position,
-                    transition: Some(cause),
-                },
-                voice.instance.as_ref().map(|ctx| ctx.ticket.id),
-            ))
-            .is_err()
-        {
-            self.shared
-                .dropped_notifications
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        self.notify_voice(voice, kind, None, Some(cause));
     }
 
-    pub(crate) fn notify_reason(
+    pub(crate) fn notify_voice(
+        &mut self,
+        voice: &crate::voice::Voice,
+        kind: VoiceEventKind,
+        reason: Option<VoiceRejectReason>,
+        transition: Option<VoiceTransitionCause>,
+    ) {
+        let source = TraceSource {
+            clip: Some(voice.clip_index),
+            bus: voice.bus,
+            requested_sample: voice.requested_sample,
+        };
+        self.emit(
+            voice.handle,
+            voice.instance.as_deref(),
+            voice.event.as_deref().map(|e| (e, source)),
+            kind,
+            reason,
+            transition,
+        );
+    }
+
+    pub(crate) fn emit(
         &mut self,
         handle: VoiceHandle,
         instance: Option<&crate::instance::InstanceData>,
+        source: Option<(&crate::event::RegisteredEvent, TraceSource)>,
         kind: VoiceEventKind,
         reason: Option<VoiceRejectReason>,
+        transition: Option<VoiceTransitionCause>,
     ) {
-        let sample_position = self.sample_position;
-        if self
-            .notifications
-            .push((
-                VoiceEvent {
-                    handle,
-                    kind,
-                    reason,
-                    sample_position,
-                    transition: None,
-                },
-                instance.map(|ctx| ctx.ticket.id),
-            ))
-            .is_err()
-        {
+        let asset =
+            source.and_then(|(event, origin)| event.clips.get(origin.clip?).map(|c| &c.asset));
+        let trace = VoiceTrace {
+            event: VoiceEvent {
+                handle,
+                kind,
+                reason,
+                sample_position: self.sample_position,
+                transition,
+            },
+            instance: instance.map(|ctx| ctx.ticket.id),
+            object: instance.map(|ctx| ctx.ticket.object),
+            event_id: source.map(|(e, _)| e.id),
+            bus: source.map(|(_, s)| s.bus),
+            asset_id: asset.map(|a| a.id),
+            asset_revision: asset.map_or(0, |a| a.revision),
+            requested_sample: source.and_then(|(_, s)| s.requested_sample),
+        };
+        if self.notifications.push(trace).is_err() {
             self.shared
                 .dropped_notifications
                 .fetch_add(1, Ordering::Relaxed);

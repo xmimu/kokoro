@@ -41,17 +41,19 @@
 | 0.2.1：调度、静音、背压、热重载、共享流线程与流式循环区域修复 | 已完成（178 项测试，见 `CHANGELOG.md`） |
 | 0.3.0：Audio Object、Event Instance、参数作用域与 Audio Logic | 已发布（191 项测试，见 `CHANGELOG.md`） |
 | 0.4.0：Voice 管理、虚拟化策略、半径限制、宿主接口与流式预算 | 尚未发布；核心仓库覆盖范围见[测试与验证](docs/TESTING.md) |
-| WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
+| WAV / OGG / FLAC 解码、降采样抗混叠、Asset 缓存 | 已接入整段、异步和流式转换；加速播放使用预计算滤波器 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |
 | 离线渲染 + WAV 导出 | 已完成 |
-| 压力测试与性能基线（36 组矩阵 + churn + 长时） | 已完成（全部 PASS，见 `docs/BENCHMARKS.md`） |
+| 压力测试与性能基线 | 分开测量首次起播、集中预约、移动恢复、流带宽和稳态，见 [基准](docs/BENCHMARKS.md) |
 | C ABI（FFI） | 已完成 |
 | 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Switch/RTPC、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
 | Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
+| 内容校验与诊断 | 0.4.x 优先，已提供 `validate_bank_update`、`audio_check` 示例、`poll_voice_trace` 和 C `KokoroVoiceEvent` 播放追踪 |
+| 动态混音与 DSP | 已支持独立混音层过渡，0.5 优先扩展滤波与 Send 自动化 |
 | 高级空间 / 音乐容器 / Bank 编译 | 分别规划在 0.6 / 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
@@ -92,7 +94,7 @@ kokoro/
 ├── crates/
 │   ├── kokoro-types/      ID、Handle、AudioConfig、Planar AudioBuffer
 │   ├── kokoro-dsp/        AudioEffect trait 与内置效果器、EffectChain、参数平滑
-│   ├── kokoro-decoder/    Symphonia 解码（WAV/OGG/FLAC）与线性重采样
+│   ├── kokoro-decoder/    Symphonia 解码（WAV/OGG/FLAC）、帧定位与重采样
 │   ├── kokoro-assets/     AssetManager、AudioAsset、缓存/卸载
 │   ├── kokoro-spatial/    Listener、衰减模型、等功率声像、Doppler 计算
 │   ├── kokoro-mixer/      Bus 树、音量/静音/独奏、效果链、实时混音
@@ -187,8 +189,14 @@ cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8
 # Voice 管理性能：L=1024,R=128 动态移动、半径限制与批量恢复
 cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5
 
-# 额外对照有限音 Gain RTPC、循环组已满和全局有空槽的组合
-cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5 --features
+# 比较发声点表首尾的 256 路预约、全部 1024 路同帧起播和有限音 Gain RTPC
+cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5 --features --schedule-burst 256
+
+# 以 8 个真实会话的原速预算验证流式虚拟化
+cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8 --seconds 12 --stream-bandwidth 384000
+
+# 无声卡检查音频、循环区和带宽，打印预约与起播的实际帧
+cargo run -p kokoro --no-default-features --example audio_check -- testdata/tone_440_1s.wav --stream --loop 36000 48000 --bandwidth 48000 --trace
 ```
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
@@ -267,6 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源详解 |
 | [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载；五卷参考资料与验收依据 |
+| [docs/MIDDLEWARE_REVIEW_0_4.md](docs/MIDDLEWARE_REVIEW_0_4.md) | 五卷对照、修订前的复现实验及路线调整依据 |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | 游戏音频术语表：对象、事件、播放、混音与虚拟通道 |
 | [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收 |
 | [docs/AUTHORING.md](docs/AUTHORING.md) | Authoring、Bank 编译、编辑器与 Profiler 规划：分层、仓库归属、校验与分阶段验收 |
@@ -283,14 +292,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## 当前限制
 
 - 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环区域 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API。10 分钟实时 Streaming 验收已通过（Windows，见 `docs/TESTING.md`），人工听感确认待执行。
-- 重采样使用**线性插值**（非带限重采样）。
+- 降采样与加速播放使用有限长度 FIR 抑制混叠。实时变速在首尾、刚恢复或缺少足够样本时回退到线性插值。混音层每引擎最多 64 个，退出淡化中的层仍占名额。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
 - 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - 等待池与渲染槽已分开。管理模式的真实、虚拟和预约实例共享逻辑上限；永久抢占会终止播放。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
-- C ABI 尚未冻结；0.4 的 Voice 管理、策略与诊断采用单独的版本化接口，见 [kokoro.h](crates/kokoro-ffi/include/kokoro.h)。
+- C ABI 尚未冻结。0.4 扩大了 `KokoroVoiceEvent`，调用 `kokoro_engine_poll_voice_event` 的宿主必须用新版 [kokoro.h](crates/kokoro-ffi/include/kokoro.h) 重新编译。Voice 管理配置和事件策略仍使用各自的版本字段。
 
 ---
 

@@ -23,8 +23,14 @@ pub(crate) fn replacement(
         return Err(VoiceRejectReason::Cooldown);
     }
     let limit = event.concurrency.max_instances as usize;
-    if limit > 0 && voices.iter().filter(same).count() >= limit {
-        if event.concurrency.mode == ConcurrencyMode::Reject {
+    if limit > 0 {
+        let count = voices.iter().filter(same).count();
+        if count < limit {
+            return Ok(None);
+        }
+        // A reload may have reduced the cap below the number of survivors.
+        // Trading one for one would perpetuate that excess indefinitely.
+        if count > limit || event.concurrency.mode == ConcurrencyMode::Reject {
             return Err(VoiceRejectReason::Concurrency);
         }
         return voices

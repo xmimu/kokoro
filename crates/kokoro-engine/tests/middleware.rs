@@ -29,6 +29,59 @@ fn output(r: &mut EngineRenderer, count: usize) -> Vec<f32> {
 }
 
 #[test]
+fn trace_correlates_queued_late_and_rejected_instances_without_a_registry_lookup() {
+    let (c, mut r) = engine(2);
+    let actor = c.create_audio_object().unwrap();
+    let source = clip(&c, 0.25, 16);
+    let asset = source.asset.clone();
+    let id = c
+        .register_event(
+            EventDefinition::new("step", BusId::MASTER)
+                .with_clip(source.with_switch("floor", "rock")),
+        )
+        .unwrap();
+    r.render_block(20);
+    let played = c
+        .schedule_instance(
+            "step",
+            actor,
+            EventParameters::default().with_switch("floor", "rock"),
+            5,
+            LatePolicy::PlayImmediately,
+        )
+        .unwrap();
+    let rejected = c.post_event("step", actor, Default::default()).unwrap();
+    r.render_block(64);
+    c.unregister_event("step");
+    c.maintain();
+    let mut frames = vec![];
+    while let Some(trace) = c.poll_voice_trace() {
+        assert_eq!(trace.object, Some(actor));
+        assert_eq!(trace.event_id, Some(id));
+        assert_eq!(trace.bus, Some(BusId::MASTER));
+        if trace.instance == Some(played.id) {
+            assert_eq!(trace.asset_id, Some(asset.id));
+            assert_eq!(trace.asset_revision, asset.revision);
+            assert_eq!(trace.requested_sample, Some(5));
+            frames.push((trace.event.kind, trace.event.sample_position));
+        } else {
+            assert_eq!(trace.instance, Some(rejected.id));
+            assert_eq!(trace.asset_id, None);
+            assert_eq!(trace.event.reason, Some(VoiceRejectReason::Conditions));
+        }
+    }
+    assert_eq!(
+        frames,
+        [
+            (VoiceEventKind::Scheduled, 20),
+            (VoiceEventKind::Started, 20),
+            (VoiceEventKind::Finished, 36)
+        ]
+    );
+    assert_eq!(rejected.state(), InstanceState::Rejected);
+}
+
+#[test]
 fn notifications_carry_scoped_ids_for_admission_rejection_and_completion() {
     let (c, mut r) = engine(2);
     let actor = c.create_audio_object().unwrap();
@@ -220,14 +273,128 @@ fn bank_state_budget_uses_final_definitions_in_either_order() {
 }
 
 #[test]
-fn latest_mix_duration_applies_even_if_db_is_already_clamped() {
+fn shrinking_a_limit_does_not_renew_excess_voices() {
+    for managed in [false, true] {
+        for bank in [false, true] {
+            let (c, mut r) = if managed {
+                create_engine_with_voice_management(
+                    EngineConfig::new(AudioConfig {
+                        channels: 1,
+                        ..Default::default()
+                    })
+                    .with_max_voices(1),
+                    VoiceManagementConfig::new(4),
+                )
+                .unwrap()
+            } else {
+                engine(4)
+            };
+            let event = EventDefinition::new("water", BusId::MASTER)
+                .with_clip(clip(&c, 0.25, 128))
+                .with_loop_mode(LoopMode::Loop);
+            let id = c.register_event(event.clone()).unwrap();
+            let object = c.create_audio_object().unwrap();
+            let post = || c.post_event("water", object, Default::default()).unwrap();
+            let old = [post(), post()];
+            let baseline = output(&mut r, 1);
+            let new = event.with_concurrency(1, ConcurrencyMode::StealOldest);
+            if bank {
+                let mut update = c.begin_bank_update();
+                update.add_event(new).unwrap();
+                assert_eq!(c.commit_bank_update(update).unwrap(), [id]);
+            } else {
+                assert_eq!(c.replace_event(new).unwrap(), id);
+            }
+            let immediate = post();
+            let future = c
+                .schedule_instance("water", object, Default::default(), 5, LatePolicy::Skip)
+                .unwrap();
+            assert_eq!(output(&mut r, 8), vec![baseline[0]; 8]);
+            for ticket in [immediate, future] {
+                assert_eq!(ticket.reject_reason(), Some(VoiceRejectReason::Concurrency));
+            }
+            assert!(old.iter().all(|i| i.state() == InstanceState::Playing));
+            c.stop_immediately(old[1].voice).unwrap();
+            let next = post();
+            output(&mut r, 1);
+            assert_eq!(old[0].state(), InstanceState::Stolen);
+            assert_eq!(next.state(), InstanceState::Playing);
+            assert_eq!(c.stats().active_voices, 1);
+        }
+    }
+}
+
+#[test]
+fn overlapping_layers_keep_independent_ramps_and_releases() {
+    let (c, mut r) = engine(1);
+    c.register_event(
+        EventDefinition::new("x", BusId::MASTER)
+            .with_clip(clip(&c, 1., 128))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    c.play_event("x").unwrap();
+    let slow = c.push_mix_state(&[(BusId::MASTER, -20.)], 100.).unwrap();
+    let before = output(&mut r, 480)[479];
+    let neutral = c.push_mix_state(&[(BusId::MASTER, 0.)], 0.).unwrap();
+    assert!((output(&mut r, 1)[0] - before).abs() < 0.001);
+    c.pop_mix_state(neutral, 0.).unwrap();
+    let fast = c.push_mix_state(&[(BusId::MASTER, -6.)], 0.).unwrap();
+    let mid = output(&mut r, 1919)[1918];
+    assert!((mid - 0.55 * 10f32.powf(-6. / 20.)).abs() < 0.001, "{mid}");
+    c.pop_mix_state(fast, 10.).unwrap();
+    assert!((output(&mut r, 480)[479] - 0.46).abs() < 0.001);
+    assert!((output(&mut r, 1920)[1919] - 0.1).abs() < 0.001);
+    c.pop_mix_state(slow, 0.).unwrap();
+    assert_eq!(output(&mut r, 1), [1.]);
+}
+
+#[test]
+fn mix_slots_are_returned_after_the_slowest_bus_and_failed_submissions() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_commands(1)).unwrap();
+    let bus = c.create_bus("a", None).unwrap();
+    let push = || c.push_mix_state(&[(BusId::MASTER, 0.), (bus, -6.)], 0.);
+    for _ in 0..70 {
+        assert!(matches!(push(), Err(EngineError::CommandQueueFull)));
+    }
+    r.render_block(1);
+    let mut active = Vec::new();
+    for _ in 0..kokoro_mixer::MAX_MIX_LAYERS {
+        active.push(push().unwrap());
+        r.render_block(1);
+        c.maintain();
+    }
+    let last = active.pop().unwrap();
+    c.pop_mix_state(last, 5.).unwrap();
+    r.render_block(239);
+    assert!(matches!(push(), Err(EngineError::CapacityExceeded(_))));
+    r.render_block(1);
+    assert_ne!(push().unwrap(), last);
+}
+
+#[test]
+fn overlapping_saturated_layers_keep_their_own_duration() {
+    let (c, mut r) = engine(1);
+    c.register_event(EventDefinition::new("dc", BusId::MASTER).with_clip(clip(&c, 1., 5000)))
+        .unwrap();
+    c.play_event("dc").unwrap();
+    c.push_mix_state(&[(BusId::MASTER, -144.)], 100.).unwrap();
+    output(&mut r, 48);
+    c.push_mix_state(&[(BusId::MASTER, -6.)], 10.).unwrap();
+    let y = output(&mut r, 4752);
+    assert!((y[479] - 0.89 * 10f32.powf(-0.3)).abs() < 0.001);
+    assert!((y[4751] - 10f32.powf(-144. / 20.)).abs() < 1e-12);
+}
+
+#[test]
+fn retiming_the_same_layer_changes_its_own_ramp() {
     let (c, mut r) = engine(1);
     c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 1., 1024)))
         .unwrap();
     c.play_event("x").unwrap();
-    c.push_mix_state(&[(BusId::MASTER, -144.)], 1000.).unwrap();
+    let layer = c.push_mix_state(&[(BusId::MASTER, -144.)], 1000.).unwrap();
     output(&mut r, 48);
-    c.push_mix_state(&[(BusId::MASTER, -6.)], 10.).unwrap();
+    c.set_mix_weight(layer, 1., 10.).unwrap();
     let pcm = output(&mut r, 480);
     assert!(pcm[0] > 0.99 && pcm[239] > 0.49 && pcm[239] < 0.51);
     assert!((pcm[479] - 10f32.powf(-144. / 20.)).abs() < 1e-8);
@@ -919,6 +1086,35 @@ fn reload_publishes_asset_and_definition_together_and_rolls_back_on_error() {
             .is_err()
     );
     assert_eq!(c.asset(id).unwrap().revision, 2);
+}
+
+#[test]
+fn bank_preflight_rejects_unreachable_clips_without_advancing_registration() {
+    let (c, _r) = engine(2);
+    let mut u = c.begin_bank_update();
+    let asset = u
+        .load_bytes("step", &wav(12000), Some("wav"), LoadMode::Streaming)
+        .unwrap();
+    u.add_event(
+        EventDefinition::new("step", BusId::MASTER).with_clip(
+            ClipDefinition::new(asset)
+                .with_switch("floor", "stone")
+                .with_switch("floor", "wood"),
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        c.validate_bank_update(&u),
+        Err(EngineError::InvalidValue(_))
+    ));
+    assert!(c.asset_id("step").is_none());
+    assert!(c.event_id("step").is_none());
+    assert_eq!(
+        c.register_event(EventDefinition::new("ok", BusId::MASTER).with_clip(clip(&c, 1., 5)))
+            .unwrap()
+            .0,
+        1
+    );
 }
 
 #[test]

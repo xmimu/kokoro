@@ -45,6 +45,8 @@ Renderer 逻辑池按 `[0, R)` 真实槽、`[R, R+L)` 虚拟槽、`[R+L, R+2L)` 
 
 `Event.concurrency.max_instances` 仍限制同一 `EventId` 的**逻辑实例**，包含 Virtual。`Reject` 和 `StealOldest` 保留原含义。需要“十条河流都存活、最多听两条”时，事件上限允许十条，并将 Voice 组真实上限设为二。Bus 只负责信号路由。
 
+**热重载收紧上限**：存量实例保留旧定义。新请求按其定义的非零上限复核同 ID 总数；超过时两种策略都拒绝并报告 `Concurrency`，恰好达到上限时 `StealOldest` 才一换一。旧循环需宿主主动停止才能腾出超额名额。预约在起播点复核。
+
 **接纳顺序**：预约只占 L 中的等待名额，不消耗事件并发或冷却。L 满时拒绝预约，禁止提前替换旧实例。到点按 `LatePolicy`、素材、冷却、并发、组和预算检查，确定真实或直接虚拟起播是否可行，再一次性提交。`StealOldest` 只在此处终止旧实例。未通过检查发 `Rejected`，提前取消发 `Cancelled`；两者都不计入 `total_plays`。初次接纳后只允许恢复、结束或永久抢占。
 
 ## 3. 数据归属与实施位置
@@ -129,7 +131,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 5.2 可听性、排序与预算
 
-用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × 路由增益` 估算线性增益，`20 log10(gain)` 转 dB，零按负无穷处理。真实声的用户音量取当前值与目标值中较大者；下降时在越过阈值的采样帧切段。虚拟声不推进音量平滑，恢复评估直接使用目标音量。`realize_voice` 解除强制虚拟并立即复核，仍遵守事件的低于阈值策略。虚拟化淡出和恢复淡入包络不参与评分。距离判断独立于音量判断；超出有效 `max_distance` 视为不可听。
+用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × 路由增益` 估算线性增益，`20 log10(gain)` 转 dB，零按负无穷处理。已发声 Voice 的用户音量和 RTPC Gain 分别取当前与目标的较大值；在平滑器副本上预测下降过程，按真正越阈的采样帧切段。新声和虚拟声按当前场景的目标值判定。`realize_voice` 解除强制虚拟并立即复核，仍遵守事件的低于阈值策略。虚拟化淡出和恢复淡入包络不参与评分。超出有效 `max_distance` 视为不可听。
 
 按混音处理顺序的逆序，从 Master 向上游计算路径增益。每条 Bus 的自身系数为基础推子 × 混音层 × 玩家设置，乘以 `父路径 + Σ(send 增益 × 目标路径)`；Master 只取自身系数。静音或被 Solo 排除的节点路径为零。有效的 post-fader Send 可以绕过静音父 Bus。上式的用户音量指 Voice 倍率，Bus 玩家设置只乘一次。读取平滑值不调用 `next()`。自定义增益、旁链、计量和严格同步源可跳过阈值规则。
 
@@ -145,8 +147,9 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 **已实现：** `VoiceGroupBudget` 仍以 `max_real_voices` 限制组真实槽；可选 `max_within_radius`（`MaxWithinRadius { radius, max_count }`）按同组声源的世界坐标与半径计算局部上限，距离等于半径计入边界。无位置的声音只走组上限；不同组互不影响。
 
 - **贪心接纳与移动重评**：按优先级降序 → 预计可听性降序 → 已持槽优先 → handle 升序排序。加入候选时同时检查候选和已选邻居的邻域数量（含自身），均不得超过 `max_count`。当空槽或全局最低优先级槽无法解除冲突时，在同一检查预算内尝试替换能解除冲突的最低排名邻居。移动重评先计入暂停保留、停止及排尾的持槽声，再按排名处理其他候选。移动分开后按同一半径规则恢复。
-- **空间分桶与工作量上限**：Renderer 构造时预分配 `radius_buckets` 个哈希桶、每桶 `radius_bucket_capacity` 上限和 `max_radius_checks` 距离检查预算；桶边长取配置中最大半径，查询只扫 3×3×3 邻域并对重复桶去重。配置校验要求参数为正、半径有限且 `max_count > 0`。
-- **溢出策略**：索引插入或邻域检查超预算时，整体评估标记 `radius_bucket_overflows`，未检查候选推迟并累计 `radius_deferred`；接纳路径将循环降为虚拟槽、有限音拒绝，移动重评保持旧决策，绝不新增违反上限的真实槽。密集桶预算耗尽、A–B–C、重叠簇、半径边界、移动重评以及与全对参考算法的一致性由 `tests/virtualization.rs` 的 `radius` 模块覆盖。
+- **空间分桶与工作量上限**：Renderer 构造时预分配 `radius_buckets` 个哈希桶。每组在每个内部块有 `max_radius_checks` 次检查额度，接纳、移动、交接、恢复及所有子段共用。索引重建只清理碰过的桶，保留本组剩余额度。桶边长取配置中最大半径，查询只扫 3×3×3 邻域并对重复桶去重。参数为正、半径有限且 `max_count > 0`。
+- **溢出策略**：各组独立重评和提交。固定持槽声必须计入邻域；桶密集时仍可使用预分配的真实槽容量，检查次数受限。候选插入或距离检查超预算时记录 `radius_bucket_overflows` 和 `radius_deferred`，仅本组保留旧决定。接纳时优先验证排名最低的可替换邻居，找到满足全部约束的替换立即采用。现有硬上限和暂停持槽规则保持有效。
+- **诊断**：固定项超出 `radius_bucket_capacity` 但完成重评时只累计溢出。无法安全确定新请求是否合规时，允许虚拟的声音以 `RadiusBudget` 原因虚拟化；其他请求报告 `Rejected(RadiusBudget)`。C `KokoroVoiceEvent` 的拒绝码 `reason` 为 12，转换原因码 `transition` 为 6。已有 Rust 穷举匹配需要处理新枚举值。
 
 大世界静态对象在宿主侧先做空间筛选，避免无界创建逻辑实例。
 
@@ -160,9 +163,9 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 6.2 流式资源交接
 
-**已实现：** 启用 Voice 管理后，流式循环可按事件配置 `Restart / Resume / PlayFromElapsedTime`（默认 `Resume`），有限流式音显式 `Virtualize` 时同样支持 `PlayFromElapsedTime` 与 `Restart/Resume` 超时。Renderer 只在成功取得样本后按实际 Pitch 更新分数游标；`Restart` 重开定位 0，`Resume` 冻结分数游标，`PlayFromElapsedTime` 在虚拟期间推进并定位到整数目标帧；恢复时传入目标代次与目标帧，预读完成后恢复插值相位。显式循环区间按 `[start, end)` 回绕；没有指定终点时使用素材估算长度，未知长度或估算不准确的源跨 EOF 恢复可能有偏差。流式恢复预读等待期间冻结虚拟推进，避免旧目标帧迟到覆盖新位置。
+启用 Voice 管理后，流式循环可按事件配置 `Restart / Resume / PlayFromElapsedTime`（默认 `Resume`）。等待许可、预读和交接期间，`max_virtual_ms` 继续按输出帧计时；只有 Pause 冻结时限。`Restart` 重开定位 0，`Resume` 冻结分数游标，`PlayFromElapsedTime` 按实际 Pitch 和循环边界推进到当前逻辑位置。预读目标属于单次请求，不能覆盖之后推进的游标。超时或已到有限音末尾时一次性结束，迟到回复只回收。
 
-`configure_streams(1)` 可将会话上限设为 1。普通首次播放仍预填充，实例提交异步预填充；即时循环在初始音量为零或额度用尽时可延迟开流。预约仍在提交时申请许可。降级时 Renderer 将消费者送回回收队列，保留选片、循环区域及逻辑句柄。`maintain()` 关闭旧会话并提交非等待式开流任务；控制端与 worker 都释放许可后，额度才可重用。worker 从头解码并跳帧，远距离定位受带宽限制。等待期间可能有静音，离线驱动也需分块调用 `maintain()`。
+`configure_streams(1)` 可将会话上限设为 1。普通首次播放仍预填充，实例提交异步预填充；即时循环在初始音量为零或额度用尽时可延迟开流。预约仍在提交时申请许可。降级时 Renderer 将消费者送回回收队列，保留选片、循环区域及逻辑句柄。`maintain()` 关闭旧会话并提交非等待式开流任务；控制端与 worker 都释放许可后，额度才可重用。worker 优先使用准确定位，失败时重开并顺序跳帧。恢复前用当前整数游标校正环形缓冲，保留分数相位；超过预读窗口时释放旧读端并重新准备。离线驱动也需分块调用 `maintain()`。
 
 当会话上限小于真实槽数时，高优先级流可让低优先级、允许虚拟化的流释放许可。等待预读的流不占真实槽，已经就绪的 PCM 仍可发声。离线渲染推进的帧数不能用来推断后台预读进度；可按句柄检查 `Realized`，并通过 `preparing_streams` 观察等待数量。
 
@@ -194,7 +197,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 - `Scheduled` 在命令被处理时发出，`Started` 在目标采样帧发出。新请求低于阈值且策略为 `Kill` 时直接发 `Rejected(BelowThreshold)`，不触发冷却、不计入 `total_plays`，也不抢占已有 Voice。直接虚拟起播还会发 `Virtualized`。真实槽交接只发 `Virtualized / Realized`，附原因和精确采样位置；撤销尚未完成的淡出不发转换对。永久抢占发 `Stolen`，其他正常终止发 `Finished`。溢出时通过计数与实例状态恢复观察，不能依赖通知完成内部回收。
 - **已实现（Rust）**：`EngineControl::voice_management_config()`、`voice_management_diagnostics()` 返回互斥占用、峰值及 `virtualizations / realizations / radius_checks / radius_deferred / radius_bucket_overflows / source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams`。`set_voice_virtual(handle, bool)`、`virtualize_voice(handle)`、`realize_voice(handle)` 提供显式控制；Renderer 仍强制真实槽、组、半径和效果内存预算。`VoiceEvent` 增加 `sample_position` 与 `transition`（`Virtualized/Realized` 原因：阈值、预算、半径、宿主或恢复）。
-- **已实现（C）**：新增与旧布局隔离的 `KokoroVoiceGroupBudget`（含 `reserved_real_voices`）、`KokoroVoiceManagementConfig`（含 `version`/`size`、淡化/评估周期、效果内存预算）、`KokoroVoiceManagementStats`（含效果驻留与交叉诊断），以及 `kokoro_voice_management_config_default`、`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_voice_management_enabled`、`kokoro_engine_set_voice_virtual` / `virtualize_voice` / `realize_voice`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_register/replace_event_with_voice_group_and_policy` 与版本化 `KokoroEventVoicePolicy`。旧 `KokoroEngineConfig`、`KokoroStats`、`KokoroEventDesc`、`KokoroVoiceEvent` 布局不变。
+- **已实现（C）**：新增 `KokoroVoiceGroupBudget`（含 `reserved_real_voices`）、`KokoroVoiceManagementConfig`（含 `version`/`size`、淡化/评估周期、效果内存预算）、`KokoroVoiceManagementStats`（含效果驻留与交叉诊断），以及 `kokoro_voice_management_config_default`、`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_voice_management_enabled`、`kokoro_engine_set_voice_virtual` / `virtualize_voice` / `realize_voice`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_register/replace_event_with_voice_group_and_policy` 与版本化 `KokoroEventVoicePolicy`。`KokoroEngineConfig`、`KokoroStats`、`KokoroEventDesc` 布局不变。`kokoro_engine_poll_voice_event` 统一返回扩展后的 `KokoroVoiceEvent`，调用方须重新编译。
 - **Godot（独立仓库）**：`KokoroAudioManager`、`AudioEvent`、Demo 和冒烟测试见 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 的 `docs/GODOT.md`。本仓库 CI 验证核心运行时与 C ABI；Godot 测试应记录适配器和核心各自的提交版本。
 
 ## 8. 实施与验收清单

@@ -1,6 +1,6 @@
 # Authoring、Bank 与编辑器规划
 
-本文补充 [ROADMAP](ROADMAP.md) 的 0.8 与 0.9：定义 Authoring 数据、Bank 编译和编辑器之间的边界、仓库归属与分阶段验收。当前版本尚未实现本文的源 schema、编译器和编辑器；已经存在的是运行时发布机制 `BankUpdate`（见 [MIDDLEWARE](MIDDLEWARE.md) 第 5 节）与 Godot 侧 `AudioEvent` / `AudioBank` 资源。
+本文补充 [ROADMAP](ROADMAP.md) 的 0.4.x、0.8 与 0.9。先交付内容检查和运行时诊断，后续再定义完整源格式、编译器和编辑器。当前已有运行时发布机制 `BankUpdate`（见 [MIDDLEWARE](MIDDLEWARE.md) 第 5 节）与 Godot 侧 `AudioEvent` / `AudioBank` 资源。
 
 ## 1. 目标与非目标
 
@@ -130,7 +130,7 @@ EventDesc
 
 ## 6. 运行时接入
 
-已有 `begin_bank_update` → `BankUpdate::load_bytes` → `add_event` → `commit_bank_update` 是发布边界，见 [API](API.md) 与 [STABILITY](STABILITY.md)。
+当前可先用 `begin_bank_update` → `BankUpdate::load_bytes` → `add_event` → `validate_bank_update(&update)` 做无发布预检；`commit_bank_update(update)` 会再次校验。命令行示例 [audio_check](../crates/kokoro/examples/audio_check.rs) 处理单个音频文件，检查循环范围和指定带宽，`--trace` 输出一次离线预约的记录。宿主可通过 Rust `poll_voice_trace` 或 C `kokoro_engine_poll_voice_event` 获取播放记录。完整项目格式、依赖图、批量 CLI 和编辑器仍按下表推进。见 [API](API.md) 与 [STABILITY](STABILITY.md)。
 
 接入约定：
 
@@ -165,6 +165,8 @@ EventDesc
 
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
+| 0.4.x-A | 复用运行时校验的离线检查，输出事件、素材、字段及错误原因 | CI 可定位越界循环、失效引用、选片和预算问题；检查失败不修改线上注册表 |
+| 0.4.x-B | 可导出的播放记录、统一的宿主通知与实例预约 | 无需编辑器即可关联实例、Voice、时间和拒绝或虚拟化原因；采集端停顿不阻塞渲染 |
 | 0.8-A | `kokoro-authoring` 源 schema、稳定 ID、校验器与诊断 | 合法项目通过；重复名称、缺失引用、循环范围、模式冲突、路由环、预算超限均有可定位诊断；`kokoro-bankc validate` 可在 CI 运行 |
 | 0.8-B | `kokoro-bank` 确定性编译与加载、`CompiledBank` 版本与迁移 | 同一源项目两次编译字节一致；无 Godot 环境可加载；旧 schema 可迁移；不兼容版本明确报错 |
 | 0.8-C | 增量构建、删除规则、热更新接入 `BankUpdate` | 仅变化部分重建；损坏、过期、超预算或引用失效时回滚；旧实例完成且新触发使用新定义；资源和路由共同提交 |

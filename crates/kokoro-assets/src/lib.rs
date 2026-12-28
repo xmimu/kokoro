@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use kokoro_decoder::{
-    DecodeError, StreamDecoder, StreamSource, decode_bytes, decode_file, resample_linear,
+    DecodeError, StreamDecoder, StreamSource, decode_bytes, decode_file, resample,
 };
 use kokoro_types::{AssetId, AudioBuffer};
 
@@ -453,7 +453,7 @@ impl AssetManager {
         let buffer = if original_sample_rate == self.target_sample_rate {
             buffer
         } else {
-            resample_linear(&buffer, original_sample_rate, self.target_sample_rate)
+            resample(&buffer, original_sample_rate, self.target_sample_rate)
         };
         self.store_pcm(name, buffer, original_sample_rate)
     }

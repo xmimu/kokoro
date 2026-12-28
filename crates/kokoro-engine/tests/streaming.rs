@@ -159,6 +159,106 @@ fn streaming_loop_can_be_stopped() {
 }
 
 #[test]
+fn accelerated_playback_and_downsampling_reject_aliases_in_both_modes() {
+    for (rate, pitch, freq) in [
+        (96_000, 1., 30_000.),
+        (48_000, 2., 18_000.),
+        (96_000, 1., 1000.),
+        (48_000, 2., 1000.),
+    ] {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(
+            &mut cursor,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..9600 {
+            let phase = std::f64::consts::TAU * freq * i as f64 / rate as f64;
+            w.write_sample((8192. * phase.sin()) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        let run = |mode| {
+            let (c, mut r) = create_engine(EngineConfig::new(audio_config())).unwrap();
+            let id = c
+                .load_asset_bytes_with_mode("sine", cursor.get_ref(), Some("wav"), mode)
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("sine", BusId::MASTER)
+                    .with_pitch(pitch)
+                    .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+            )
+            .unwrap();
+            c.play_event("sine").unwrap();
+            let mut y = AudioBuffer::new(2, 4800);
+            r.render_planar_offline(&mut y);
+            let peak = y.channel(0)[128..4608]
+                .iter()
+                .fold(0f32, |p, x| p.max(x.abs()));
+            if freq > 10000. {
+                assert!(peak < 0.01, "{rate}, {pitch}, {mode:?}: alias {peak}");
+            } else {
+                assert!(
+                    (peak - 0.25).abs() < 0.01,
+                    "{rate}, {pitch}, {mode:?}: passband {peak}"
+                );
+            }
+            assert_eq!(c.stats().completed_voices, 1);
+            y
+        };
+        let a = run(kokoro_engine::LoadMode::DecompressOnLoad);
+        let b = run(kokoro_engine::LoadMode::Streaming);
+        assert!(
+            a.samples()
+                .iter()
+                .zip(b.samples())
+                .all(|(x, y)| (x - y).abs() < 1e-5)
+        );
+    }
+}
+
+#[test]
+fn shorter_streaming_revision_with_stale_loop_bounds_rolls_back() {
+    use kokoro_engine::LoadMode;
+    for mode in [LoadMode::Streaming, LoadMode::DecompressOnLoad] {
+        let (c, _r) = create_engine(EngineConfig::new(audio_config())).unwrap();
+        let update = |frames, start, end| {
+            let mut u = c.begin_bank_update();
+            let a = u
+                .load_bytes("song", &wav_bytes(1, frames, 440., 0.2), Some("wav"), mode)
+                .unwrap();
+            u.add_event(
+                EventDefinition::new("song", BusId::MASTER)
+                    .with_loop_mode(LoopMode::Loop)
+                    .with_clip(ClipDefinition::new(a).with_loop_region(start, Some(end))),
+            )
+            .unwrap();
+            let before = c.event_id("song");
+            let result = c.validate_bank_update(&u);
+            assert_eq!(c.event_id("song"), before);
+            let published = c.commit_bank_update(u);
+            assert_eq!(result.is_ok(), published.is_ok());
+            published
+        };
+        let id = update(4800, 3000, 4000).unwrap()[0];
+        for (start, end) in [(3000, 4000), (1200, 2401)] {
+            assert!(
+                matches!(update(2400, start, end), Err(EngineError::InvalidValue(_))),
+                "mode={mode:?}"
+            );
+            let previous = c.event(id).unwrap();
+            assert_eq!(previous.clips[0].asset.frames(), 4800);
+            assert_eq!(c.asset(previous.clips[0].asset.id).unwrap().revision, 1);
+        }
+        assert_eq!(update(2400, 1200, 2400).unwrap(), [id]);
+    }
+}
+
+#[test]
 fn streaming_loop_region_wraps_at_clip_bounds() {
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let bytes = wav_constant_segments(&[(2_400, 0.25), (2_400, 0.75), (2_400, 0.5)]);
@@ -676,6 +776,85 @@ mod managed {
             [Started, Virtualized, StreamFailed, Finished]
         );
         assert_eq!(c.stats().active_voices, 0);
+    }
+
+    #[test]
+    fn elapsed_restore_aligns_the_prefilled_audio_to_the_live_cursor() {
+        let (c, mut r) = setup();
+        let id = c
+            .load_asset_bytes_streaming(
+                "elapsed",
+                &wav_constant_segments(&[(512, 0.25), (4096, 0.75)]),
+                Some("wav"),
+            )
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("elapsed", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_on_realize(kokoro_engine::RealizePolicy::PlayFromElapsedTime),
+        )
+        .unwrap();
+        let h = c.play_event("elapsed").unwrap();
+        r.render_block(4);
+        c.virtualize_voice(h).unwrap();
+        r.render_block(4);
+        closed(&c);
+        c.realize_voice(h).unwrap();
+        for _ in 0..3 {
+            r.render_block(256);
+        }
+        ready(&c);
+        assert!((render(&mut r) - 0.75).abs() < 0.01);
+        assert_eq!(events(&c, h), [Started, Virtualized, Realized]);
+    }
+
+    #[test]
+    fn finite_virtual_stream_expires_while_a_future_play_holds_the_permit() {
+        use kokoro_engine::{RealizePolicy, VoicePolicy};
+        for policy in [
+            RealizePolicy::Restart,
+            RealizePolicy::Resume,
+            RealizePolicy::PlayFromElapsedTime,
+        ] {
+            let (c, mut r) = setup();
+            let id = c
+                .load_asset_bytes_streaming("finite", &wav_bytes(1, 2400, 220., 0.5), Some("wav"))
+                .unwrap();
+            let mut e = EventDefinition::new("finite", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_below_threshold(VoicePolicy::Virtualize)
+                .with_on_realize(policy);
+            let expires = if policy == RealizePolicy::PlayFromElapsedTime {
+                2400
+            } else {
+                e.max_virtual_ms = Some(10.);
+                480
+            };
+            c.register_event(e).unwrap();
+            let h = c
+                .play_event_with("finite", PlayOptions::new().with_volume(0.))
+                .unwrap();
+            r.render_block(64);
+            closed(&c);
+            let future = c.schedule_event("music", 480000).unwrap();
+            c.set_voice_volume(h, 1.).unwrap();
+            c.realize_voice(h).unwrap();
+            for _ in 0..48 {
+                r.render_block(64);
+                c.maintain();
+            }
+            let end: Vec<_> = std::iter::from_fn(|| c.poll_voice_event())
+                .filter(|ev| ev.handle == h && ev.kind == Finished)
+                .map(|ev| ev.sample_position)
+                .collect();
+            assert_eq!(end, [expires], "{policy:?}");
+            assert_eq!(c.voice_management_diagnostics().preparing_streams, 0);
+            c.stop_immediately(future).unwrap();
+            r.render_block(64);
+            closed(&c);
+            assert_eq!(render(&mut r), 0.);
+            assert!(events(&c, h).is_empty());
+        }
     }
 
     #[test]

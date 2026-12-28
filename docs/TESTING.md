@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-28 Windows x64 / Rust 1.96.0：`cargo test --workspace --locked` 分别使用默认配置、`--all-features`、`--release`，每轮 **300 项通过，0 失败，0 忽略**（含文档测试）。Clippy 1.96.0 和 1.101.0 严格检查、rustfmt、严格 rustdoc、Rust 1.94.1 全工作区全目标检查与 `kokoro` 无默认特性检查均通过。当前和 `v0.3.0` 的 C 测试程序分别使用对应版本的头文件链接并运行当前 DLL；当前头文件与 DLL 的 103 个函数名一致。10 个库已在本地离线打包并从包内编译。未重跑 Godot、声卡或其他平台的历史验收。
+2026-12-28 五卷复查修订后，Windows x64 / Rust 1.96.0：`cargo test --workspace --locked` 默认配置、`--all-features`、`--release` 各 **321 项通过，0 失败，0 忽略**（含文档测试）。严格 Clippy、rustfmt、严格 rustdoc、Rust 1.94.1 全工作区全目标检查和 `kokoro` 无默认特性检查通过。使用当前头文件编译的 C 程序已链接并运行当前 DLL，头文件和 DLL 的 104 个函数名一致。`KokoroVoiceEvent` 扩大后不再支持用旧头文件调用轮询。10 个库均在本地离线打包并通过包内编译验证。未重跑 Godot、声卡和其他平台的验收。
 
 2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 历史验证：**268 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc、`kokoro` 无默认特性检查和 C 头文件链接测试通过。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
@@ -45,24 +45,24 @@ cargo doc --workspace --no-deps --open
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、缩放混音、时间换算、配置校验 |
 | DSP | `crates/kokoro-dsp/src/*.rs` | 18 | 平滑、内置效果器、尾音/reset、数值稳定性 |
 | DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 6 | 参数平滑与限幅上限、准备前设参、驻留大小及延迟饱和 |
-| 解码 | `crates/kokoro-decoder/src/lib.rs` + `tests/testdata.rs` | 10 | WAV/OGG/FLAC、重采样、Streaming 分块一致性 |
+| 解码 | `crates/kokoro-decoder/src` + `tests/testdata.rs` | 11 | WAV/OGG/FLAC、重采样、定位和分块一致性 |
 | 资源 | `crates/kokoro-assets/src/lib.rs` | 8 | 重采样、缓存模式、重复热重载、卸载保活与预算 |
 | 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 声像、衰减、Doppler 数学 |
 | Mixer | `crates/kokoro-mixer/src/lib.rs` | 7 | Bus 路由、Mute/Solo、效果链、Send/Return |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 5 | 离线流式、调度、暂停/Seek、WAV 往返、跨内部块驱动与多声道错误 |
-| 引擎内部 | `crates/kokoro-engine/src` | 19 | 控制锁隔离、流生命周期、命令上限、计划版本与重试 |
+| 引擎内部 | `crates/kokoro-engine/src` | 22 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试 |
 | 接纳 | `crates/kokoro-engine/tests/admission.rs` | 9 | 并发、抢占、保留槽、淡出与虚拟化接纳 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、缓存命中、预算、重采样一致性 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | RTPC、Switch/State、选择、调度、效果与空间音频 |
-| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 33 | 对象/实例、快照、重载、通知、并发命令计数与状态查询 |
+| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 39 | 对象/实例、快照、Bank 预检与并发收紧、独立层包络与容量、追踪及状态查询 |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 8 | PCM/流式虚拟化和恢复、回收积压及批量更新 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 9 | PCM/流式虚拟化和恢复、加速播放、发声点回收、计划索引、混音层退出及批量更新 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、快照、尾音和逐帧一致性 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 30 | 单许可交接、混合选片、多圈 Seek 与恢复、等待期间 PCM 播放、效果重置、欠载与 EOF |
-| 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 20 | 逻辑容量、半径竞争、交接期间移出半径、暂停持槽、溢出、组预算与排序 |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 34 | 单许可交接、等待时限、恢复对齐、循环回滚、频谱、Seek、欠载与 EOF |
+| 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 24 | 逻辑容量、半径竞争、同块重要性、暂停持槽、溢出隔离、每组整块预算与替换顺序 |
 | Voice envelope | `crates/kokoro-engine/tests/voice_envelope.rs` | 5 | 虚拟化/停止淡化与欠载时钟 |
 | Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 16 | 有限音超时、源帧与尾音、关闭后计费、满队列时 Bus/Voice 析构重入 |
-| Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 13 | 交接取消、候补提前结束、Pitch 平滑、RTPC 批处理、四种路由淡化的跨块一致性 |
+| Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 15 | 交接取消、候补提前结束、变速循环滤波、RTPC 平滑越阈与四种路由的跨块一致性 |
 | FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 13 | C ABI、并发渲染、必填字符串错误、有限音超时、Voice 管理与诊断 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
 | 压力测试工具 | `examples/stress-test/src/main.rs` | 9 | TimingStats、CLI 参数、RSS 采样、回调超时门槛与模式解析 |
@@ -90,7 +90,17 @@ cargo doc --workspace --no-deps --open
 
 ---
 
-### 0.4 虚拟通道与流预算验收
+### 0.4 复查新增验收
+
+对应[修订前实验](MIDDLEWARE_REVIEW_0_4.md)，性能数据见[基准](BENCHMARKS.md)。默认、全特性和 Release 比修订前各多 21 个测试。以下场景必须同时核对状态和实际输出：
+
+- 同 ID 的上限降至 1，两个旧声存活时即时和预约播放均拒绝；停止一条后 `StealOldest` 恢复一换一。已知长度的 WAV 缩短后，失效循环区间在完整解码和流式下均拒绝发布。
+- 10 ms 的有限音等待唯一流许可，在采样帧 480 结束；`PlayFromElapsedTime` 的 2,400 帧短音按时到达 EOF，许可归还后都不能补播。预读仍有效时验证第一段 PCM 对齐当前游标。
+- 同一组内用 5、6、9、10 次检查验证局部替换，交换低优先级声音提交顺序得到相同结果。一个组溢出时另一个组可独立降级、恢复。无计划、先发计划、后发计划三种情况下，同块对象重要性命令都在半径重评前生效。
+- 0 dB 层进入时已有层继续渐变。5 ms RTPC 降至零后在 1/64/257 帧分块下同帧交接。96→48 kHz 和 2 倍速分别检查折叠频率与通带；加速循环回绕后滤波窗口不能再读取前奏。
+- `audio_check` 在 `testdata/tone_440_1s.wav` 的 `[36000,48000)` 输出预约帧 37 和实际起播帧 37。改为 `[36000,49000)` 或 2 倍速仅给 48,000 帧/秒，分别以范围和带宽错误退出。C 头文件程序通过同一轮询函数验证即时播放、预约帧、实例和素材来源、虚拟化原因、空指针及队列排空行为。
+
+### 0.4 虚拟通道与流预算验收（以下保留修订前数据）
 
 2026-12-28 Windows x64 Release 复测：36 组矩阵全部通过。以下三项使用 48 kHz、256 帧回调，均通过回调超时率和 RSS 检查，停止后活跃实例与流会话均归零。`managed` 与 `virtual` 的回调分配计数均为 0。新增 `managed --features` 的四组混合负载各测 938 块，超时和回调分配均为 0，见[性能基准](BENCHMARKS.md)。下文 600 秒长测为历史记录。
 
@@ -245,7 +255,7 @@ cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices
 | Voice 管理性能 | `managed`，L=1024 / R=128，48 kHz / Block 256，5 秒 | 渲染 p99 810.3 µs，超时率 0.533%（5/938，门槛 ≤1%），峰值真实 128 / 虚拟 1024，实际读帧 15,466,496，voice DSP 调用 0，RSS +0.8 MB，PASS |
 | 不变量 | `active_voices` 回落、`completed + stolen == total_plays`、时钟一致 | 全部 PASS |
 
-说明：压测工具使用 `--release` 构建；结果依赖机器性能，跨机器对比时请以相同环境复测。未单独计时的场景（单 Block 突发 512+ 命令、真实设备中断抖动、解码/重采样）见 `docs/BENCHMARKS.md` 第 6 节。
+说明：压测工具使用 `--release` 构建；结果依赖机器性能，跨机器对比时请以相同环境复测。同帧突发起播与紧带宽结果见[最新性能基准](BENCHMARKS.md)。设备中断与端到端延迟需单独实机测试。
 
 ### 4.5 Godot 导出验证
 

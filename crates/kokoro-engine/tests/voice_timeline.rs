@@ -53,6 +53,85 @@ fn poll_events(control: &EngineControl) -> Vec<VoiceEvent> {
 }
 
 #[test]
+fn pitched_pcm_loop_never_filters_the_intro_into_later_iterations() {
+    let (c, mut r) = create_engine(EngineConfig::new(audio(64))).unwrap();
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(
+                1,
+                256,
+                [vec![1.; 100], vec![0.; 100], vec![1.; 56]].concat(),
+            ),
+            SR,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("loop", BusId::MASTER)
+            .with_loop_mode(LoopMode::Loop)
+            .with_pitch(2.)
+            .with_clip(
+                ClipDefinition::new(c.asset(asset).unwrap()).with_loop_region(100, Some(200)),
+            ),
+    )
+    .unwrap();
+    c.play_event("loop").unwrap();
+    let pcm = render(&mut r, 256);
+    assert!(pcm[100..].iter().all(|&s| s == 0.));
+}
+
+#[test]
+fn rtpc_mute_crosses_threshold_after_the_audible_ramp() {
+    for block in [1, 64, 257] {
+        for mode in [LoopMode::Once, LoopMode::Loop] {
+            let (c, mut r) = managed(1, block, VoiceManagementConfig::new(2));
+            let id = c
+                .register_asset_buffer(
+                    None,
+                    AudioBuffer::from_planar(1, 1024, vec![0.25; 1024]),
+                    SR,
+                )
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("tone", BusId::MASTER)
+                    .with_loop_mode(mode)
+                    .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                    .with_rtpc_binding(RtpcBinding::new(
+                        "volume",
+                        RtpcTarget::Gain,
+                        0.,
+                        1.,
+                        0.,
+                        1.,
+                    )),
+            )
+            .unwrap();
+            c.set_rtpc("volume", 1.).unwrap();
+            c.play_event("tone").unwrap();
+            render(&mut r, 256);
+            c.set_rtpc("volume", 0.).unwrap();
+            let out = render(&mut r, 256);
+            assert!(
+                (out[119] - 0.125).abs() < 1e-5,
+                "block {block}: {}",
+                out[119]
+            );
+            assert!(out[239..].iter().all(|&s| s == 0.));
+            let ev = poll_events(&c);
+            assert_eq!(
+                ev[1].kind,
+                if mode == LoopMode::Once {
+                    VoiceEventKind::Finished
+                } else {
+                    VoiceEventKind::Virtualized
+                }
+            );
+            assert_eq!(ev[1].sample_position, 496);
+        }
+    }
+}
+
+#[test]
 fn route_fades_hand_off_on_the_same_frame_for_all_callback_sizes() {
     for mode in ["bus", "user", "mix", "send"] {
         for step in [1, 64, 257, 512] {

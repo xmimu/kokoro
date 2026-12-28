@@ -108,6 +108,7 @@ impl EventInstance {
             9 => Some(MissedStart),
             10 => Some(LogicalCapacity),
             11 => Some(BelowThreshold),
+            12 => Some(RadiusBudget),
             _ => None,
         }
     }

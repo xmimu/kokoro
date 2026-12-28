@@ -474,6 +474,13 @@ impl EngineControl {
     pub fn poll_voice_event_with_instance(
         &self,
     ) -> Option<(crate::VoiceEvent, Option<EventInstanceId>)> {
+        self.poll_voice_trace()
+            .map(|trace| (trace.event, trace.instance))
+    }
+
+    /// Consume one record from the same bounded notification queue, including
+    /// the original schedule and asset revision even after a reload or unload.
+    pub fn poll_voice_trace(&self) -> Option<crate::VoiceTrace> {
         self.inner
             .notifications
             .lock()
@@ -998,10 +1005,15 @@ impl EngineControl {
         self.register_event_inner(event, true)
     }
 
-    fn register_event_inner(&self, event: EventDefinition, replace: bool) -> EngineResult<EventId> {
+    fn register_event_inner(
+        &self,
+        mut event: EventDefinition,
+        replace: bool,
+    ) -> EngineResult<EventId> {
         let mut state = self.lock_state();
         self.check_event_capacity(&state, std::slice::from_ref(&event))?;
-        self.register_into(&mut state, event, replace)
+        event.on_realize = self.validate_definition(&state, &event, replace)?;
+        Ok(Self::publish_definition(&mut state, event))
     }
 
     // The caller has already ensured that the batch contains distinct names.
@@ -1026,17 +1038,17 @@ impl EngineControl {
         Ok(())
     }
 
-    fn register_into(
+    fn validate_definition(
         &self,
-        state: &mut ControlState,
-        mut event: EventDefinition,
+        state: &ControlState,
+        event: &EventDefinition,
         replace: bool,
-    ) -> EngineResult<EventId> {
+    ) -> EngineResult<RealizePolicy> {
         if event.name.trim().is_empty() {
             return Err(EngineError::InvalidValue("event name must not be empty"));
         }
         if event.clips.is_empty() {
-            return Err(EngineError::EmptyEvent(event.name));
+            return Err(EngineError::EmptyEvent(event.name.clone()));
         }
         if !event.volume.is_finite() || event.volume < 0.0 {
             return Err(EngineError::InvalidValue(
@@ -1076,9 +1088,10 @@ impl EngineControl {
                 "cooldown_ms must be finite and >= 0",
             ));
         }
-        if event.on_realize == RealizePolicy::Auto {
+        let mut on_realize = event.on_realize;
+        if on_realize == RealizePolicy::Auto {
             let streaming = event.clips[0].asset.is_streaming();
-            event.on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
+            on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
                 if event
                     .clips
                     .iter()
@@ -1112,7 +1125,7 @@ impl EngineControl {
                 || event.below_threshold.resolve(false) == VoicePolicy::Virtualize
                 || event.over_limit.resolve(false) == VoicePolicy::Virtualize);
         if finite_virtualizes
-            && event.on_realize != RealizePolicy::PlayFromElapsedTime
+            && on_realize != RealizePolicy::PlayFromElapsedTime
             && event.max_virtual_ms.is_none()
         {
             return Err(EngineError::InvalidValue(
@@ -1120,6 +1133,19 @@ impl EngineControl {
             ));
         }
         for clip in &event.clips {
+            if clip.switch_requirements.iter().enumerate().any(|(i, r)| {
+                clip.switch_requirements[..i]
+                    .iter()
+                    .any(|p| p.group == r.group && p.switch != r.switch)
+            }) || clip.state_requirements.iter().enumerate().any(|(i, r)| {
+                clip.state_requirements[..i]
+                    .iter()
+                    .any(|p| p.group == r.group && p.state != r.state)
+            }) {
+                return Err(EngineError::InvalidValue(
+                    "contradictory clip switch/state requirements",
+                ));
+            }
             if !clip.weight.is_finite() || clip.weight < 0.0 {
                 return Err(EngineError::InvalidValue(
                     "clip weight must be finite and >= 0",
@@ -1166,8 +1192,10 @@ impl EngineControl {
                     "clip loop_start_frames must be < loop_end_frames",
                 ));
             }
-            if !clip.asset.is_streaming() && clip.asset.metadata.frames > 0 {
-                let total = clip.asset.metadata.frames as u64;
+            // Both modes use engine-rate frame coordinates. A streaming source
+            // with no reported duration is checked by the worker at EOF.
+            if clip.asset.frames() > 0 {
+                let total = clip.asset.frames() as u64;
                 if clip.loop_start_frames >= total {
                     return Err(EngineError::InvalidValue(
                         "clip loop_start_frames is outside the asset",
@@ -1212,7 +1240,7 @@ impl EngineControl {
         }
 
         if !replace && state.event_names.contains_key(&event.name) {
-            return Err(EngineError::DuplicateEvent(event.name));
+            return Err(EngineError::DuplicateEvent(event.name.clone()));
         }
         if !state.buses.contains_key(&event.bus) {
             return Err(EngineError::BusNotFound(format!("{:?}", event.bus)));
@@ -1235,6 +1263,10 @@ impl EngineControl {
         {
             return Err(EngineError::InvalidValue("invalid spatial configuration"));
         }
+        Ok(on_realize)
+    }
+
+    fn publish_definition(state: &mut ControlState, mut event: EventDefinition) -> EventId {
         // A replacement is another definition of the same logical event. Live
         // voices keep their original definition but share the admission history.
         let id = if let Some(&id) = state.event_names.get(&event.name) {
@@ -1260,7 +1292,7 @@ impl EngineControl {
         });
         state.event_names.insert(arc.name.clone(), id);
         state.events.insert(id, arc);
-        Ok(id)
+        id
     }
 
     /// Removes an event from the registry by name.

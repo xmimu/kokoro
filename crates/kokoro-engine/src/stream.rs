@@ -146,8 +146,16 @@ impl Job {
         }
     }
     fn restart_pass(&mut self, position: u64) {
-        self.decoder = None;
-        self.skip = position;
+        if self
+            .decoder
+            .as_mut()
+            .is_some_and(|d| d.seek_to_frame(position).is_ok())
+        {
+            self.skip = 0;
+        } else {
+            self.decoder = None;
+            self.skip = position;
+        }
         self.pass_pos = position;
         self.pass_emitted = 0;
     }
@@ -155,10 +163,19 @@ impl Job {
     /// frames actually decoded (including skipped frames), and whether prefill is complete.
     fn step(&mut self, capacity: usize, allowance: usize) -> Result<StepOutcome, String> {
         if self.decoder.is_none() {
-            self.decoder = Some(
+            let open = || {
                 StreamDecoder::open(&self.source.source, self.source.target_sample_rate)
-                    .map_err(|e| e.to_string())?,
-            );
+                    .map_err(|e| e.to_string())
+            };
+            let mut decoder = open()?;
+            if self.skip > 0 {
+                if decoder.seek_to_frame(self.skip).is_ok() {
+                    self.skip = 0;
+                } else {
+                    decoder = open()?;
+                }
+            }
+            self.decoder = Some(decoder);
         }
         let free = self.producer.slots();
         if free == 0 {
@@ -192,22 +209,8 @@ impl Job {
             .map_err(|e| e.to_string())?
         else {
             if self.looping {
-                if self.pass_emitted == 0 {
-                    if self.pass_pos > 0 {
-                        self.loop_start = 0;
-                        self.loop_end = None;
-                        self.restart_pass(0);
-                        return Ok(StepOutcome {
-                            keep: true,
-                            decoded: 0,
-                            ready: false,
-                        });
-                    }
-                    return Ok(StepOutcome {
-                        keep: false,
-                        decoded: 0,
-                        ready: false,
-                    });
+                if self.pass_emitted == 0 || self.loop_end.is_some_and(|end| self.pass_pos < end) {
+                    return Err("stream ended outside the requested loop region".into());
                 }
                 let start = self.loop_start;
                 self.restart_pass(start);
@@ -304,15 +307,15 @@ impl Scheduler {
                         return Some((index, usize::MAX, true));
                     }
                     let free = job.producer.slots();
-                    // Round-robin within urgency bands. A long seek can stay
-                    // empty for many chunks and must not starve live streams.
-                    let buffered = self.capacity - free;
-                    let urgency = if buffered < PREFILL {
-                        2
-                    } else if buffered < self.capacity / 2 {
-                        1
+                    // Dispatches can consume very different token counts. FIFO
+                    // within a water band could repeatedly give the last few
+                    // tokens to a nearly empty stream. Prefer the smallest
+                    // actual buffer. Sequential seeks get a virtual half-prefill
+                    // until they can produce PCM, so live rings cannot starve.
+                    let urgency = if job.decoder.is_some() && job.skip > 0 {
+                        free.min(self.capacity - PREFILL / 2)
                     } else {
-                        0
+                        free
                     };
                     (free > 0 && !job.flags.parked()).then_some((index, urgency, false))
                 })
@@ -671,8 +674,48 @@ mod tests {
     }
 
     #[test]
+    fn tight_budget_refills_the_emptiest_live_ring_before_a_safer_one() {
+        let s = test_scheduler(CHUNK as f64, 0);
+        let (mut first, _a) = test_job(streaming_source(4096), true, (0, None), 0, 4096);
+        let (mut urgent, _b) = test_job(streaming_source(4096), true, (0, None), 0, 4096);
+        first.step(4096, 1024).unwrap();
+        urgent.step(4096, 32).unwrap();
+        let expected = urgent.flags.clone();
+        s.jobs.lock().unwrap().extend([first, urgent]);
+        let (selected, allowance) = s.take().unwrap();
+        assert!(Arc::ptr_eq(&expected, &selected.flags));
+        assert_eq!(allowance, CHUNK);
+    }
+
+    #[test]
+    fn loop_reentry_does_not_spend_the_decode_budget_on_the_intro() {
+        let (mut job, consumer) = test_job(
+            streaming_source(48000),
+            true,
+            (36000, Some(36512)),
+            36000,
+            4096,
+        );
+        for pass in 1..=3 {
+            let step = job.step(4096, 1024).unwrap();
+            assert_eq!(step.decoded, 512);
+            assert_eq!(consumer.slots(), 512 * pass);
+            assert_eq!(job.step(4096, 1024).unwrap().decoded, 0);
+        }
+    }
+
+    #[test]
+    fn actual_eof_rejects_an_unreachable_loop_instead_of_replaying_the_intro() {
+        let (mut job, _) = test_job(streaming_source(400), true, (500, Some(600)), 0, 4096);
+        assert_eq!(job.step(4096, 1024).unwrap().decoded, 400);
+        assert!(job.step(4096, 1024).is_err());
+    }
+
+    #[test]
     fn step_bills_decoded_frames_including_skip_and_loop_restart() {
         let (mut job, consumer) = test_job(streaming_source(500), true, (20, Some(100)), 20, 4096);
+        // Force the sequential fallback, including its charge for discarded PCM.
+        job.decoder = Some(StreamDecoder::open(&job.source.source, 48000).unwrap());
         let first = job.step(4096, 1024).unwrap();
         assert!(first.keep);
         assert_eq!(first.decoded, 80);

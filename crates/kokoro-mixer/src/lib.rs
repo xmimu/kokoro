@@ -116,12 +116,31 @@ struct BusSlot {
     volume: SmoothedValue,
     user_gain: SmoothedValue,
     mix_gain: SmoothedValue,
+    layers: Vec<LayerEnvelope>,
     meter: BusMeter,
     muted: bool,
     solo: bool,
     effects: EffectChain,
     sends: Vec<SendSlot>,
     scratch: AudioBuffer,
+}
+
+/// One bit per layer in the control/render retirement mask.
+pub const MAX_MIX_LAYERS: usize = u64::BITS as usize;
+
+struct LayerEnvelope {
+    slot: u8,
+    gain: SmoothedValue,
+    releasing: bool,
+}
+
+// Multiplying linear gains adds their dB contributions. Clamp the product
+// once, so opposing layers cancel regardless of their insertion order.
+fn layer_product(values: impl Iterator<Item = f32>) -> f32 {
+    values
+        .map(f64::from)
+        .product::<f64>()
+        .clamp(6.30957344480193e-8, 15.848931924611133) as f32
 }
 
 impl BusSlot {
@@ -138,6 +157,7 @@ impl BusSlot {
             volume: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
             user_gain: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
             mix_gain: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
+            layers: Vec::with_capacity(MAX_MIX_LAYERS),
             meter: BusMeter::default(),
             muted: false,
             solo: false,
@@ -308,6 +328,43 @@ impl Mixer {
         self.slot_mut(bus)?.mix_gain.ramp_to(gain, fade_ms);
         self.invalidate_route_cache();
         Ok(())
+    }
+
+    /// Start or retarget one layer. `None` fades it back to unity and retires
+    /// the slot. The caller owns slot assignment across all affected buses.
+    pub fn set_mix_layer(&mut self, bus: BusId, slot: u8, gain: Option<f32>, fade_ms: f32) -> bool {
+        if usize::from(slot) >= MAX_MIX_LAYERS || gain.is_some_and(|g| !g.is_finite() || g < 0.) {
+            return false;
+        }
+        let rate = self.config.audio.sample_rate;
+        let Ok(bus) = self.slot_mut(bus) else {
+            return false;
+        };
+        let entry = if let Some(i) = bus.layers.iter().position(|v| v.slot == slot) {
+            &mut bus.layers[i]
+        } else {
+            if gain.is_none() {
+                return false;
+            }
+            bus.layers.push(LayerEnvelope {
+                slot,
+                gain: SmoothedValue::new(1., rate, 0.),
+                releasing: false,
+            });
+            bus.layers.last_mut().unwrap()
+        };
+        entry.releasing = gain.is_none();
+        entry.gain.ramp_to(gain.unwrap_or(1.), fade_ms);
+        self.invalidate_route_cache();
+        true
+    }
+
+    /// Slots still contributing on at least one bus, including unfinished releases.
+    pub fn active_mix_layers(&self) -> u64 {
+        self.order
+            .iter()
+            .flat_map(|&i| &self.buses[i].layers)
+            .fold(0, |mask, v| mask | (1u64 << v.slot))
     }
 
     pub fn meter(&self, bus: BusId) -> Option<BusMeter> {
@@ -619,18 +676,9 @@ impl Mixer {
 
     fn route_estimates(&self, gains: &mut [f32], frames: usize) -> bool {
         let mut falling = false;
-        let mut estimate = |mut ramp: SmoothedValue| {
-            if ramp.current() > ramp.target() {
-                falling = true;
-                // Match the mixer's f32 rounding exactly, including endpoints.
-                if frames >= ramp.frames_remaining() as usize {
-                    return ramp.target();
-                }
-                for _ in 0..frames {
-                    ramp.next();
-                }
-            }
-            ramp.current().max(ramp.target())
+        let mut estimate = |ramp: SmoothedValue| {
+            falling |= ramp.current() > ramp.target();
+            ramp.upper_bound_after(frames)
         };
         let audible = self.route_audible.borrow();
         gains.fill(0.0);
@@ -643,7 +691,10 @@ impl Mixer {
             }
             let effective = audible[index] && !slot.muted;
             let self_gain = if effective {
-                estimate(slot.volume) * estimate(slot.user_gain) * estimate(slot.mix_gain)
+                estimate(slot.volume)
+                    * estimate(slot.user_gain)
+                    * estimate(slot.mix_gain)
+                    * layer_product(slot.layers.iter().map(|v| estimate(v.gain)))
             } else {
                 0.0
             };
@@ -734,7 +785,9 @@ impl Mixer {
                 let scratch = &mut slot.scratch;
                 let stride = scratch.frames();
                 for frame in 0..frames {
-                    let gain = volume.next() * slot.mix_gain.next();
+                    let gain = volume.next()
+                        * slot.mix_gain.next()
+                        * layer_product(slot.layers.iter_mut().map(|v| v.gain.next()));
                     if gain != 1.0 {
                         for channel in 0..channels {
                             let idx = channel * stride + frame;
@@ -742,6 +795,8 @@ impl Mixer {
                         }
                     }
                 }
+                slot.layers
+                    .retain(|v| !v.releasing || v.gain.is_smoothing());
                 slot.effects.process(scratch, frames);
                 // Mute/Solo gate post-FX output. The chain and all ramps keep
                 // advancing so time-dependent effects never replay stale audio.

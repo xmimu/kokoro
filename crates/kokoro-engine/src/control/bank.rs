@@ -79,8 +79,11 @@ impl EngineControl {
         }
     }
 
-    pub fn commit_bank_update(&self, update: BankUpdate) -> EngineResult<Vec<EventId>> {
-        let mut state = self.lock_state();
+    fn check_bank(
+        &self,
+        state: &ControlState,
+        update: &BankUpdate,
+    ) -> EngineResult<Vec<RealizePolicy>> {
         if !update.owner.ptr_eq(&Arc::downgrade(&self.inner))
             || !state.assets.same_registry(&update.base)
         {
@@ -108,43 +111,56 @@ impl EngineControl {
                 ));
             }
         }
-        self.check_event_capacity(&state, &update.definitions)?;
-        let old = (
-            state.events.clone(),
-            state.event_names.clone(),
-            state.selection_states.clone(),
-            state.next_event_id,
-        );
-        let mut ids = Vec::with_capacity(update.definitions.len());
-        let result = (|| {
-            for event in update.definitions {
-                ids.push(self.register_into(&mut state, event, true)?);
-            }
-            state.with_assets(|assets| {
-                let used = update.staged.memory_usage_bytes();
-                if let Some(limit) = assets.memory_budget()
-                    && used > limit
-                {
-                    return Err(AssetError::MemoryBudgetExceeded {
-                        used_bytes: 0,
-                        requested_bytes: used,
-                        budget_bytes: limit,
-                    });
-                }
-                *assets = update.staged;
-                Ok(())
-            })?;
-            Ok(ids)
-        })();
-        if result.is_err() {
-            (
-                state.events,
-                state.event_names,
-                state.selection_states,
-                state.next_event_id,
-            ) = old;
+        self.check_event_capacity(state, &update.definitions)?;
+        update
+            .definitions
+            .iter()
+            .map(|e| self.validate_definition(state, e, true))
+            .collect()
+    }
+
+    fn check_payload(current: &AssetManager, staged: &AssetManager) -> Result<(), AssetError> {
+        let used = staged.memory_usage_bytes();
+        if let Some(limit) = current.memory_budget()
+            && used > limit
+        {
+            return Err(AssetError::MemoryBudgetExceeded {
+                used_bytes: 0,
+                requested_bytes: used,
+                budget_bytes: limit,
+            });
         }
-        result
+        Ok(())
+    }
+
+    /// Run the same checks as publication without changing content, advancing
+    /// selection or consuming IDs. A subsequent commit always rechecks its inputs.
+    pub fn validate_bank_update(&self, update: &BankUpdate) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        self.check_bank(&state, update)?;
+        state.with_assets(|assets| Self::check_payload(assets, &update.staged))?;
+        Ok(())
+    }
+
+    pub fn commit_bank_update(&self, update: BankUpdate) -> EngineResult<Vec<EventId>> {
+        let mut state = self.lock_state();
+        let policies = self.check_bank(&state, &update)?;
+        // Finish all fallible checks (including pending loader reservations)
+        // before touching either registry. The same lock protects both updates.
+        state.with_assets(|assets| {
+            Self::check_payload(assets, &update.staged)?;
+            *assets = update.staged;
+            Ok(())
+        })?;
+        Ok(update
+            .definitions
+            .into_iter()
+            .zip(policies)
+            .map(|(mut event, policy)| {
+                event.on_realize = policy;
+                Self::publish_definition(&mut state, event)
+            })
+            .collect())
     }
 
     /// Explicit content reload; ordinary loads remain cache lookups.

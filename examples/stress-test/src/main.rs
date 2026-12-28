@@ -193,8 +193,8 @@ Options:
   --churn-per-block <n>              Play batch size per block in churn mode (default: 8)
   --churn-lifetime-blocks <n>        Blocks before a churn voice is stopped (default: 16)
   --objects <n>                      Audio objects updated every block in logic mode (default: 64)
-  --schedule-burst <n>               Scheduled instances per reservation burst in logic mode (default: 64)
-  --stream-bandwidth <frames/s>      Aggregate decode cap for stream mode (default: sample-rate x voices)
+  --schedule-burst <n>               Burst size for logic and managed --features (default: 64)
+  --stream-bandwidth <frames/s>      Aggregate decode cap for stream/virtual (default: sample-rate x voices)
   --cycle-seconds <s>                Virtualization cycle duration for virtual mode (default: 6)
   --radius <n>                       Max-within-radius distance for managed mode (default: 12; 0 disables)
   --max-within-radius <n>            Same-group neighbors allowed within radius (default: 2; 0 disables)
@@ -204,7 +204,8 @@ Options:
   --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
                                      RTPC binding and periodically update RTPC/switch/state/snapshot
                                      In managed mode also measure a finite Gain RTPC voice
-                                     with group-limited loops and spare global slots
+                                      with group-limited loops and spare global slots, plus
+                                      synchronized starts at both ends of the emitter table
   --max-rss-growth-mb <mb>           Allowed RSS growth (default: 32)
   --markdown                         Print matrix as a Markdown table
   --no-assert                        Print invariant failures but exit 0
@@ -1460,6 +1461,7 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
 
 struct ManagedSummary {
     summary: RunSummary,
+    startup_us: f64,
     diagnostics: VoiceManagementDiagnostics,
     timeout_rate: f64,
     peak_sessions: usize,
@@ -1477,6 +1479,90 @@ struct ManagedSummary {
 fn managed_move_plan(step: usize, batch: usize, logical: usize) -> (usize, bool) {
     let offset = (step / 2).saturating_mul(batch) % logical;
     (offset, step.is_multiple_of(2))
+}
+
+/// Time the block in which the starts actually fall. Submission, pre-roll,
+/// maintenance and draining are excluded, and all emitters are already placed.
+fn check_managed_onsets(
+    options: &Options,
+    c: &EngineControl,
+    r: &mut EngineRenderer,
+    emitters: &[EmitterId],
+    scratch: &mut [f32],
+    checks: &mut Checks,
+) -> Result<(), String> {
+    let n = emitters.len();
+    let burst = options.schedule_burst.min(n);
+    c.set_emitter_positions(
+        emitters
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (*e, [(i % burst) as f32 * 30., 0., 0.])),
+    )
+    .map_err(|e| e.to_string())?;
+    r.render_interleaved(scratch);
+    c.maintain();
+    while c.poll_voice_event().is_some() {}
+    let mut ranges = vec![(0, burst)];
+    if burst < n {
+        ranges.extend([(n - burst, burst), (0, n)]);
+    }
+    for (base, count) in ranges {
+        if count == n {
+            c.set_emitter_positions(
+                emitters
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (*e, [i as f32 * 30., 0., 0.])),
+            )
+            .map_err(|e| e.to_string())?;
+            r.render_interleaved(scratch);
+            c.maintain();
+        }
+        let mut timing = TimingStats::new(true, 15);
+        timing.deadline_ns = (options.budget_us() * 1000.) as u64;
+        let mut allocs = 0;
+        for _ in 0..15 {
+            let plays = c.stats().total_plays;
+            let target = c.sample_position() + 4 * options.block_size as u64;
+            for &emitter in &emitters[base..base + count] {
+                c.schedule_event_with(
+                    "Bench.Managed",
+                    target,
+                    PlayOptions::new().on_emitter(emitter),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            for _ in 0..4 {
+                allocs += render_tracked(r, scratch);
+                c.maintain();
+            }
+            if c.sample_position() != target || c.stats().scheduled_voices as usize != count {
+                return Err("managed burst did not reach the expected reservation point".into());
+            }
+            let start = Instant::now();
+            allocs += render_tracked(r, scratch);
+            timing.record(start.elapsed().as_nanos() as u64);
+            checks.check(
+                c.stats().total_plays == plays + count as u64,
+                "managed burst lost a start",
+            );
+            c.maintain();
+            drain_voices(c, r, scratch)?;
+            while c.poll_voice_event().is_some() {}
+        }
+        let (p50, _, p99) = timing.percentiles_us().unwrap();
+        println!(
+            "managed scheduled starts: count={count} first_slot={base} p50={p50:.1} us p99={p99:.1} us misses={}/15 allocator_ops={allocs}",
+            timing.deadline_misses
+        );
+        checks.check(allocs == 0, "managed burst allocated on the render thread");
+        checks.check(
+            p50 <= options.budget_us(),
+            format!("managed burst median {p50:.1} us exceeds block budget"),
+        );
+    }
+    Ok(())
 }
 
 /// A finite foreground voice must not force every virtual candidate to be
@@ -1672,9 +1758,17 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
     }
     let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
     let warmup_blocks = 4usize;
-    for _ in 0..warmup_blocks {
-        renderer.render_interleaved(&mut scratch);
-        black_box(&scratch[..]);
+    let mut startup_us = 0.;
+    let mut callback_allocs = 0u64;
+    let mut max_callback_allocs = 0u64;
+    for warmup in 0..warmup_blocks {
+        let start = Instant::now();
+        let allocs = render_tracked(&mut renderer, &mut scratch);
+        if warmup == 0 {
+            startup_us = start.elapsed().as_secs_f64() * 1e6;
+        }
+        callback_allocs += allocs;
+        max_callback_allocs = max_callback_allocs.max(allocs);
         control.maintain();
         while control.poll_voice_event().is_some() {}
     }
@@ -1693,8 +1787,6 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
     timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
     let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
     let mut command_errors = 0usize;
-    let mut callback_allocs = 0u64;
-    let mut max_callback_allocs = 0u64;
     let mut move_attempts = 0u64;
     let mut move_batches = 0u64;
     let mut move_noops = 0u64;
@@ -1896,7 +1988,18 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
         options.block_size,
     );
 
+    if options.extended_features {
+        check_managed_onsets(
+            options,
+            &control,
+            &mut renderer,
+            &emitters,
+            &mut scratch,
+            &mut checks,
+        )?;
+    }
     Ok(ManagedSummary {
+        startup_us,
         summary: RunSummary {
             timing,
             stats_before_stop,
@@ -1926,6 +2029,11 @@ fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String
 
 fn print_managed_summary(options: &Options, managed: &mut ManagedSummary) {
     let summary = &mut managed.summary;
+    println!(
+        "managed first block: {:.1} us, budget {:.1} us",
+        managed.startup_us,
+        options.budget_us()
+    );
     println!();
     println!(
         "=== managed ===\n  sample_rate={} Hz, block={} (budget {:.1} us), logical={}, real={}, radius={:.2}, max_within_radius={}\n  audio={:.3}s ({} blocks, warmup {} blocks), move_batches={}, restore_batches={}\n  radius_checks={}, radius_deferred={}, radius_bucket_overflows={}, command_errors={}",

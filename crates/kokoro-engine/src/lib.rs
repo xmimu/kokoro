@@ -50,7 +50,7 @@ pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};
 pub use renderer::EngineRenderer;
 pub use shared::{
     EngineStats, VoiceEvent, VoiceEventKind, VoiceManagementDiagnostics, VoiceRejectReason,
-    VoiceTransitionCause,
+    VoiceTrace, VoiceTransitionCause,
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 
@@ -81,7 +81,8 @@ pub struct VoiceManagementConfig {
     pub radius_buckets: usize,
     /// Maximum entries stored in one spatial bucket before work is deferred.
     pub radius_bucket_capacity: usize,
-    /// Maximum neighbor distance checks per evaluation pass.
+    /// Maximum neighbor checks per group per internal block, shared by
+    /// admission, movement, handoff and recovery.
     pub max_radius_checks: usize,
 }
 

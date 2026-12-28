@@ -513,6 +513,162 @@ mod radius {
     }
 
     #[test]
+    fn overflowing_fixed_owners_do_not_block_other_groups_or_hide_neighbors() {
+        for paused in [true, false] {
+            let mut m = VoiceManagementConfig::new(6);
+            m.radius_bucket_capacity = 2;
+            m.groups = vec![
+                VoiceGroupBudget::new(7, 4).with_max_within_radius(2., if paused { 1 } else { 4 }),
+                VoiceGroupBudget::new(8, 2).with_max_within_radius(2., 1),
+            ];
+            let (c, mut r) =
+                create_engine_with_voice_management(EngineConfig::default().with_max_voices(6), m)
+                    .unwrap();
+            add_loop(&c, "crowd", 0.1, 7, 10);
+            add_loop(&c, "pair", 0.2, 8, 120);
+            let crowd: Vec<_> = (0..4).map(|_| c.play_event("crowd").unwrap()).collect();
+            let pair: Vec<_> = (0..2).map(|_| c.play_event("pair").unwrap()).collect();
+            r.render_block(64);
+            if paused {
+                for &h in &crowd[..3] {
+                    c.pause(h).unwrap();
+                }
+            }
+            for &h in &crowd {
+                c.set_voice_position(h, [0.; 3]).unwrap();
+            }
+            for &h in &pair {
+                c.set_voice_position(h, [100., 0., 0.]).unwrap();
+            }
+            for _ in 0..3 {
+                r.render_block(64);
+                assert_eq!(c.stats().virtual_voices, if paused { 2 } else { 1 });
+            }
+            assert!(was_virtualized(&c, pair[1]));
+            c.set_voice_position(pair[1], [120., 0., 0.]).unwrap();
+            r.render_block(64);
+            assert_eq!(c.stats().virtual_voices, u32::from(paused));
+        }
+    }
+
+    #[test]
+    fn radius_checks_are_shared_across_the_block_but_isolated_by_group() {
+        let mut m = VoiceManagementConfig::new(16);
+        m.max_radius_checks = 1;
+        m.groups = vec![
+            VoiceGroupBudget::new(7, 8).with_max_within_radius(2., 1),
+            VoiceGroupBudget::new(8, 8).with_max_within_radius(2., 1),
+        ];
+        let (c, mut r) =
+            create_engine_with_voice_management(EngineConfig::default().with_max_voices(16), m)
+                .unwrap();
+        for (name, group) in [("a", 7), ("b", 8)] {
+            add_loop(&c, name, 0.2, group, 100);
+            for _ in 0..8 {
+                play_at(&c, name, [0.; 3]);
+            }
+        }
+        for block in 1..=3 {
+            r.render_block(64);
+            let d = c.voice_management_diagnostics();
+            assert_eq!(d.real_voices, 2);
+            assert_eq!(d.radius_checks, 2 * block);
+            assert!(d.radius_deferred > 0);
+        }
+    }
+
+    #[test]
+    fn replacement_checks_weakest_neighbor_first_with_a_tight_budget() {
+        for checks in [5, 6, 9, 10] {
+            for priorities in [[100, 50], [50, 100]] {
+                let mut m = VoiceManagementConfig::new(3);
+                m.groups = vec![VoiceGroupBudget::new(7, 3).with_max_within_radius(2., 2)];
+                m.max_radius_checks = checks;
+                let (c, mut r) = create_engine_with_voice_management(
+                    EngineConfig::default().with_max_voices(3),
+                    m,
+                )
+                .unwrap();
+                add_loop(&c, "loop", 0.1, 7, 1);
+                let handles = priorities.map(|p| {
+                    c.play_event_with(
+                        "loop",
+                        PlayOptions::new().at_position([0.; 3]).with_priority(p),
+                    )
+                    .unwrap()
+                });
+                r.render_block(1);
+                let actor = c.create_audio_object().unwrap();
+                let id = c
+                    .register_asset_buffer(None, AudioBuffer::new(1, 1024), 48000)
+                    .unwrap();
+                c.register_event(
+                    EventDefinition::new("hit", BusId::MASTER)
+                        .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                        .with_voice_group(7)
+                        .with_priority(200),
+                )
+                .unwrap();
+                let hit = c
+                    .post_event(
+                        "hit",
+                        actor,
+                        EventParameters::default()
+                            .with_options(PlayOptions::new().at_position([0.; 3])),
+                    )
+                    .unwrap();
+                r.render_block(1);
+                if checks < 6 {
+                    assert_eq!(hit.state(), InstanceState::Rejected);
+                    assert_eq!(hit.reject_reason(), Some(VoiceRejectReason::RadiusBudget));
+                    assert_eq!(c.stats().virtual_voices, 0);
+                } else {
+                    assert_eq!(
+                        hit.state(),
+                        InstanceState::Playing,
+                        "{priorities:?} {checks}"
+                    );
+                    assert!(was_virtualized(
+                        &c,
+                        handles[usize::from(priorities[0] != 50)]
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_block_movement_uses_latest_importance_with_or_without_a_plan() {
+        for plan in ["none", "before", "after"] {
+            let (c, mut r) = engine(
+                2,
+                2,
+                vec![VoiceGroupBudget::new(7, 2).with_max_within_radius(2., 1)],
+            );
+            add_loop(&c, "a", 0.1, 7, 100);
+            add_loop(&c, "b", 0.2, 7, 50);
+            let a = c.create_audio_object().unwrap();
+            let b = c.create_audio_object().unwrap();
+            let opts = |x| {
+                EventParameters::default().with_options(PlayOptions::new().at_position([x, 0., 0.]))
+            };
+            let first = c.post_event("a", a, opts(0.)).unwrap();
+            let second = c.post_event("b", b, opts(8.)).unwrap();
+            r.render_block(64);
+            if plan == "before" {
+                c.tick_logic();
+            }
+            c.set_voice_position(second.voice, [0.; 3]).unwrap();
+            c.set_object_importance(b, 100).unwrap();
+            if plan == "after" {
+                c.tick_logic();
+            }
+            r.render_block(64);
+            assert!(was_virtualized(&c, first.voice));
+        }
+    }
+
+    #[test]
     fn movement_overflow_counts_each_deferred_candidate() {
         let mut m = VoiceManagementConfig::new(6);
         m.groups = vec![VoiceGroupBudget::new(7, 6).with_max_within_radius(2., 6)];

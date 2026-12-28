@@ -9,6 +9,31 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.4.0] — Unreleased
 
+### Middleware review follow-up
+
+- Reject additional plays while the surviving instances of a reloaded event
+  exceed its new cap. Validate loop bounds and contradictory clip requirements
+  before publishing a bank. Add `validate_bank_update` and the `audio_check`
+  offline example.
+- Keep finite virtual timeouts and elapsed-time EOF running during stream
+  handoffs. Align prefilled readers to the live cursor. Seek in single-track
+  WAV, FLAC and OGG/Vorbis when supported, with sequential fallback, and favor
+  the emptiest stream rings under a shared bandwidth budget.
+- Index emitter positions and scoped plan handles, reuse same-frame scores,
+  and measure cold and synchronized starts in `stress-test --mode managed`.
+  Re-evaluate radius groups independently, account for paused owners and try
+  the weakest valid replacement first. `max_radius_checks` now limits each
+  group across a whole internal block. Handle the new `RadiusBudget` cause
+  and rejection reason in exhaustive Rust matches.
+- Smooth each mix layer independently, including its release. A maximum of
+  64 layers per engine includes queued layers and pending releases. Honor RTPC
+  gain ramps before virtualization. Low-pass downsampling and accelerated
+  playback; retain `resample_linear` as an explicit unfiltered option.
+- **Breaking C ABI change:** `kokoro_engine_poll_voice_event` now writes the
+  full playback trace into an enlarged `KokoroVoiceEvent`. Rebuild callers
+  with the matching header. Older buffers are too small. Add Rust
+  `poll_voice_trace` and C `kokoro_engine_schedule_instance`.
+
 ### Runtime and host fixes
 
 - Release rejected Bus and Voice effects outside control locks, clear shutdown

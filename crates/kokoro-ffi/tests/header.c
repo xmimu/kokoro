@@ -31,6 +31,14 @@ int main(void) {
     memset(&stats, 0, sizeof(stats));
     assert(kokoro_engine_stats(engine, &stats) == KOKORO_OK);
     assert(stats.total_plays == 1 && stats.sample_position == 256);
+    KokoroVoiceEvent trace;
+    assert(kokoro_engine_poll_voice_event(engine, NULL) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_poll_voice_event(engine, &trace) == 1);
+    assert(trace.handle == voice && trace.kind == 0 && trace.reason == 0);
+    assert(trace.instance_id == 0 && trace.object_id == 0 && trace.event_id == event);
+    assert(trace.asset_id == asset && trace.asset_revision == 1 && trace.bus_id == 0);
+    assert(trace.has_requested_sample == 0 && trace.sample_position == 0);
+    assert(trace.transition == KOKORO_TRANSITION_NONE);
     assert(kokoro_engine_stop_with_fade(engine, voice, 0.0f) == KOKORO_OK);
     assert(kokoro_engine_add_gain_effect(engine, 0, 1.0f) == KOKORO_OK);
     assert(kokoro_engine_add_gain_effect(engine, 0, 1.0f) == KOKORO_ERR_CAPACITY);
@@ -105,6 +113,27 @@ int main(void) {
     managed_desc.loop_mode = 1;
     assert(kokoro_engine_register_event_with_voice_group_and_policy(
                managed, &managed_desc, 1, true, &policy, &managed_event) == KOKORO_OK);
+    uint64_t actor = kokoro_engine_create_audio_object(managed);
+    uint64_t scheduled_voice = 0;
+    uint64_t scheduled_instance = kokoro_engine_schedule_instance(
+        managed, managed_desc.name, actor, 0, 37, 1, 0, &scheduled_voice);
+    assert(scheduled_instance && scheduled_voice && actor);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_poll_voice_event(managed, &trace) == 1);
+    assert(trace.kind == 7 && trace.sample_position == 0);
+    assert(trace.has_requested_sample == 1 && trace.requested_sample == 37);
+    assert(trace.instance_id == scheduled_instance && trace.object_id == actor);
+    assert(trace.handle == scheduled_voice && trace.event_id == managed_event);
+    assert(trace.asset_id == managed_asset && trace.asset_revision == 1 && trace.bus_id == 0);
+    assert(kokoro_engine_poll_voice_event(managed, &trace) == 1);
+    assert(trace.kind == 0 && trace.sample_position == 37);
+    assert(kokoro_engine_virtualize_voice(managed, scheduled_voice) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 64) == 64);
+    assert(kokoro_engine_poll_voice_event(managed, &trace) == 1);
+    assert(trace.kind == 9 && trace.transition == KOKORO_TRANSITION_HOST_CONTROL);
+    assert(kokoro_engine_poll_voice_event(managed, &trace) == 0);
+    assert(trace.handle == scheduled_voice && trace.kind == 9);
+    assert(kokoro_engine_stop_instance(managed, scheduled_instance) == KOKORO_OK);
     uint64_t managed_voice = kokoro_engine_play_event(managed, managed_desc.name);
     assert(managed_voice != 0);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);

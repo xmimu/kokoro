@@ -1,4 +1,4 @@
-//! Compile independent additive dB layers to a single command on the control side.
+//! Compile one sparse layer per command. The renderer owns its envelope.
 use super::*;
 use kokoro_types::MixStateId;
 use std::collections::BTreeMap;
@@ -11,11 +11,14 @@ pub(super) struct MixStates {
 
 #[derive(Clone)]
 struct Layer {
+    slot: u8,
     offsets: BTreeMap<BusId, f32>,
     weight: f32,
 }
 
 pub(crate) struct MixUpdate {
+    pub slot: u8,
+    pub remove: bool,
     pub gains: Vec<(BusId, f32)>,
     pub fade_ms: f32,
 }
@@ -75,15 +78,28 @@ impl EngineControl {
                 .checked_add(1)
                 .ok_or(EngineError::CapacityExceeded("mix ids"))?,
         );
-        self.change_layer(
+        // Writers are serialized by the registry lock. The renderer can only
+        // free a slot, and only after processing a corresponding removal.
+        let slots = &self.inner.shared.mix_slots;
+        let slot = slots.load(Ordering::Acquire).trailing_ones();
+        if slot == u64::BITS {
+            return Err(EngineError::CapacityExceeded("mix layers"));
+        }
+        slots.fetch_or(1 << slot, Ordering::AcqRel);
+        let result = self.change_layer(
             &mut state.mix,
             id,
             Some(Layer {
+                slot: slot as u8,
                 offsets: map,
                 weight: 1.0,
             }),
             fade_ms,
-        )?;
+        );
+        if let Err(err) = result {
+            slots.fetch_and(!(1 << slot), Ordering::Release);
+            return Err(err);
+        }
         state.mix.next = id.0;
         Ok(id)
     }
@@ -123,20 +139,15 @@ impl EngineControl {
             .ok_or(EngineError::InvalidValue("unknown mix state"))?;
         let gains = touched
             .offsets
-            .keys()
-            .map(|&bus| {
-                let db = mix
-                    .layers
-                    .iter()
-                    .filter(|(key, _)| **key != id)
-                    .map(|(_, layer)| layer)
-                    .chain(next.iter())
-                    .filter_map(|layer| layer.offsets.get(&bus).map(|db| db * layer.weight))
-                    .sum::<f32>();
-                (bus, 10.0f32.powf(db.clamp(-144.0, 24.0) / 20.0))
-            })
+            .iter()
+            .map(|(&bus, db)| (bus, 10.0f32.powf(db * touched.weight / 20.0)))
             .collect();
-        self.send(AudioCommand::SetMix(Box::new(MixUpdate { gains, fade_ms })))?;
+        self.send(AudioCommand::SetMix(Box::new(MixUpdate {
+            slot: touched.slot,
+            remove: next.is_none(),
+            gains,
+            fade_ms,
+        })))?;
         if let Some(layer) = next {
             mix.layers.insert(id, layer);
         } else {
