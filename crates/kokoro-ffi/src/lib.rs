@@ -67,7 +67,20 @@ unsafe fn required_str<'a>(value: *const c_char) -> Result<&'a str, i32> {
     if value.is_null() {
         return Err(KOKORO_ERR_NULL);
     }
-    unsafe { cstr(value) }.ok_or(KOKORO_ERR_UTF8)
+    unsafe { CStr::from_ptr(value) }
+        .to_str()
+        .map_err(|_| KOKORO_ERR_UTF8)
+}
+
+// The int-returning ABI uses guard closures, while handle APIs propagate
+// Result via `?`. Keep both on the same string validation path.
+macro_rules! ffi_try {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(code) => return code,
+        }
+    };
 }
 
 // `from_raw_parts` requires the complete slice layout to fit in `isize::MAX` bytes.
@@ -292,14 +305,6 @@ unsafe fn engine_ref<'a>(engine: *mut KokoroEngine) -> Option<&'a KokoroEngine> 
     }
 }
 
-unsafe fn cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
-    if ptr.is_null() {
-        None
-    } else {
-        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
-    }
-}
-
 fn map_audio_error(error: kokoro_engine::EngineError) -> i32 {
     use kokoro_engine::EngineError::*;
     match error {
@@ -415,9 +420,7 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_file(
         if out_asset_id.is_null() {
             return KOKORO_ERR_NULL;
         }
-        let Some(path) = (unsafe { cstr(path) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let path = ffi_try!(unsafe { required_str(path) });
         match engine.control.load_asset_file(path) {
             Ok(id) => {
                 unsafe { *out_asset_id = id.0 };
@@ -452,16 +455,11 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_bytes(
         if !valid_byte_len(len) {
             return KOKORO_ERR_INVALID;
         }
-        let Some(key) = (unsafe { cstr(key) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let key = ffi_try!(unsafe { required_str(key) });
         let extension = if extension.is_null() {
             None
         } else {
-            match unsafe { cstr(extension) } {
-                Some(value) => Some(value),
-                None => return KOKORO_ERR_UTF8,
-            }
+            Some(ffi_try!(unsafe { required_str(extension) }))
         };
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         match engine.control.load_asset_bytes(key, bytes, extension) {
@@ -495,9 +493,7 @@ pub unsafe extern "C" fn kokoro_engine_create_bus(
         if out_bus_id.is_null() {
             return KOKORO_ERR_NULL;
         }
-        let Some(name) = (unsafe { cstr(name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(name) });
         let parent = if parent_bus == KOKORO_MASTER_BUS {
             None
         } else {
@@ -558,9 +554,7 @@ pub(crate) unsafe fn register_event(
             return KOKORO_ERR_NULL;
         }
         let desc = unsafe { &*desc };
-        let Some(name) = (unsafe { cstr(desc.name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(desc.name) });
         if desc.clip_count == 0 || desc.asset_ids.is_null() {
             return KOKORO_ERR_INVALID;
         }
@@ -640,24 +634,16 @@ pub(crate) unsafe fn register_event(
                 && !groups[index].is_null()
                 && !values[index].is_null()
             {
-                let Some(group) = (unsafe { cstr(groups[index]) }) else {
-                    return KOKORO_ERR_UTF8;
-                };
-                let Some(value) = (unsafe { cstr(values[index]) }) else {
-                    return KOKORO_ERR_UTF8;
-                };
+                let group = ffi_try!(unsafe { required_str(groups[index]) });
+                let value = ffi_try!(unsafe { required_str(values[index]) });
                 clip = clip.with_switch(group, value);
             }
             if let (Some(groups), Some(values)) = (state_groups, state_values)
                 && !groups[index].is_null()
                 && !values[index].is_null()
             {
-                let Some(group) = (unsafe { cstr(groups[index]) }) else {
-                    return KOKORO_ERR_UTF8;
-                };
-                let Some(value) = (unsafe { cstr(values[index]) }) else {
-                    return KOKORO_ERR_UTF8;
-                };
+                let group = ffi_try!(unsafe { required_str(groups[index]) });
+                let value = ffi_try!(unsafe { required_str(values[index]) });
                 clip = clip.with_state(group, value);
             }
             event.add_clip(clip);
@@ -723,9 +709,7 @@ pub(crate) unsafe fn register_event(
                 std::slice::from_raw_parts(desc.rtpc_bindings, desc.rtpc_binding_count as usize)
             };
             for binding in bindings {
-                let Some(parameter) = (unsafe { cstr(binding.parameter) }) else {
-                    return KOKORO_ERR_UTF8;
-                };
+                let parameter = ffi_try!(unsafe { required_str(binding.parameter) });
                 let target = match binding.target {
                     0 => RtpcTarget::Gain,
                     1 => RtpcTarget::Pitch,
@@ -1382,9 +1366,7 @@ pub unsafe extern "C" fn kokoro_engine_unregister_event(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(name) = (unsafe { cstr(name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(name) });
         if engine.control.unregister_event(name) {
             KOKORO_OK
         } else {
@@ -1528,12 +1510,8 @@ pub unsafe extern "C" fn kokoro_engine_set_bus_effect_param(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(effect_name) = (unsafe { cstr(effect_name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
-        let Some(param_name) = (unsafe { cstr(param_name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let effect_name = ffi_try!(unsafe { required_str(effect_name) });
+        let param_name = ffi_try!(unsafe { required_str(param_name) });
         match engine
             .control
             .set_bus_effect_param(BusId(bus_id), effect_name, param_name, value)
@@ -1555,9 +1533,7 @@ pub unsafe extern "C" fn kokoro_engine_set_rtpc(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(name) = (unsafe { cstr(name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(name) });
         match engine.control.set_rtpc(name, value) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
@@ -1576,12 +1552,8 @@ pub unsafe extern "C" fn kokoro_engine_set_switch(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(group) = (unsafe { cstr(group) }) else {
-            return KOKORO_ERR_UTF8;
-        };
-        let Some(switch_value) = (unsafe { cstr(switch_value) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let group = ffi_try!(unsafe { required_str(group) });
+        let switch_value = ffi_try!(unsafe { required_str(switch_value) });
         match engine.control.set_switch(group, switch_value) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
@@ -1600,12 +1572,8 @@ pub unsafe extern "C" fn kokoro_engine_set_state(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(group) = (unsafe { cstr(group) }) else {
-            return KOKORO_ERR_UTF8;
-        };
-        let Some(state_name) = (unsafe { cstr(state_name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let group = ffi_try!(unsafe { required_str(group) });
+        let state_name = ffi_try!(unsafe { required_str(state_name) });
         match engine.control.set_state(group, state_name) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
@@ -1645,9 +1613,7 @@ pub unsafe extern "C" fn kokoro_engine_save_snapshot(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(name) = (unsafe { cstr(name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(name) });
         match engine.control.save_snapshot(name) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
@@ -1665,9 +1631,7 @@ pub unsafe extern "C" fn kokoro_engine_apply_snapshot(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(name) = (unsafe { cstr(name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(name) });
         match engine.control.apply_snapshot(name) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
@@ -1685,9 +1649,7 @@ pub unsafe extern "C" fn kokoro_engine_remove_snapshot(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(name) = (unsafe { cstr(name) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let name = ffi_try!(unsafe { required_str(name) });
         if engine.control.remove_snapshot(name) {
             KOKORO_OK
         } else {
@@ -1728,9 +1690,7 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_file_streaming(
         if out_asset_id.is_null() {
             return KOKORO_ERR_NULL;
         }
-        let Some(path) = (unsafe { cstr(path) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let path = ffi_try!(unsafe { required_str(path) });
         match engine.control.load_asset_file_streaming(path) {
             Ok(id) => {
                 unsafe { *out_asset_id = id.0 };
@@ -1761,16 +1721,11 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_bytes_streaming(
         if !valid_byte_len(len) {
             return KOKORO_ERR_INVALID;
         }
-        let Some(key) = (unsafe { cstr(key) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let key = ffi_try!(unsafe { required_str(key) });
         let extension = if extension.is_null() {
             None
         } else {
-            match unsafe { cstr(extension) } {
-                Some(value) => Some(value),
-                None => return KOKORO_ERR_UTF8,
-            }
+            Some(ffi_try!(unsafe { required_str(extension) }))
         };
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         match engine
@@ -1824,10 +1779,7 @@ pub unsafe extern "C" fn kokoro_engine_load_asset_bytes_async(
         let extension = if extension.is_null() {
             None
         } else {
-            match unsafe { cstr(extension) } {
-                Some(value) => Some(value),
-                None => return Err(KOKORO_ERR_UTF8),
-            }
+            Some(unsafe { required_str(extension) }?)
         };
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         engine
@@ -1927,9 +1879,7 @@ pub unsafe extern "C" fn kokoro_engine_set_bus_effect_param_at(
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let Some(param) = (unsafe { cstr(param) }) else {
-            return KOKORO_ERR_UTF8;
-        };
+        let param = ffi_try!(unsafe { required_str(param) });
         engine
             .control
             .set_bus_effect_param_at(BusId(bus), index as usize, param, value)

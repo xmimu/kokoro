@@ -338,6 +338,24 @@ fn snapshot_tracks_effect_instances_and_constructor_defaults() {
         .unwrap();
     control.play_event("dc").unwrap();
     assert!((render(&mut renderer, 512)[511] - 0.125).abs() < 1e-6);
+    // A snapshot only restores recorded parameters. Appended effects stay live.
+    let added = control
+        .add_bus_effect_with_id(BusId::MASTER, Box::new(Gain::new(1.)))
+        .unwrap();
+    control
+        .set_bus_effect_param_at(BusId::MASTER, added, "gain", 0.5)
+        .unwrap();
+    control.apply_snapshot("initial").unwrap();
+    assert!((render(&mut renderer, 512)[511] - 0.0625).abs() < 1e-6);
+    control.save_snapshot("current").unwrap();
+    assert!(
+        control
+            .snapshot("current")
+            .unwrap()
+            .effect_params
+            .iter()
+            .any(|p| p.index == added && p.value == 0.5)
+    );
 }
 
 #[test]

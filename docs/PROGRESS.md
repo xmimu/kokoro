@@ -1,10 +1,13 @@
 # Kokoro 开发进度（Progress Snapshot）
 
-> **快照时间**：2026-12-26  
+> **快照时间**：2026-12-28
+>
 > **最新发布版本**：`0.3.0`（Audio Object、Event Instance、参数作用域与 Audio Logic；`0.2.1` 稳定性修订；`0.1.0` 基线保留）  
-> **当前工作树**：`0.4.0`（版本号已更新，尚未创建 release tag）；0.4 阶段 1–6 与完整设计协议已实现并验收；Godot 适配已迁移到独立仓库
-> **代码规模**：59 个 Rust 源文件（含测试与示例）  
-> **本轮仓库自动化验证**：`268 passed / 0 failed`（`cargo test --workspace --all-features --locked`）；fmt、严格 Clippy、rustdoc、无默认特性检查和 C 头文件编译链接均通过。Godot 适配层已迁移到独立仓库，本轮未执行 Godot 验证。
+> **当前工作树**：`0.4.0`（尚未创建 release tag）。已修订 Voice 交接、RTPC 渲染跨度、流式定位、效果器回收、DSP 改参及宿主接口。Godot 适配已迁移到独立仓库。
+>
+> **代码规模**：63 个 Rust 源文件（含测试与示例）。
+>
+> **Windows x64 自动化验证**：默认、全特性和 Release 各 `300 passed / 0 failed`。fmt、严格 Clippy、rustdoc、Rust 1.94.1 检查、新旧 C 头文件程序和十个库的打包验证通过。具体覆盖和未执行项见[测试记录](TESTING.md)。
 
 **2026-12-25 0.3.0 发布快照**：
 
@@ -254,9 +257,9 @@
 ## 7. 下一步（建议顺序）
 
 1. **收尾并发布 0.4（优先）**
-   - 推送顺序：先推送核心仓库 `b84259e`，再推送 `kokoro-godot` 的 `e31f83a`；后者 `Cargo.toml` 已锁定核心提交 `b84259e`。
+   - 发布前先确认核心候选提交已推送，再更新独立 `kokoro-godot` 依赖并记录双方实际验收的提交号。不要沿用拆分时的历史固定版本。
    - 在真实平台补跑：Windows Godot 4.8 Dummy/WASAPI 与三平台 CI（fmt、严格 clippy、全量测试、C 头文件程序、rustdoc）；macOS Godot 4.7.2 Dummy/CoreAudio 已通过。
-   - 按完整 0.4 范围发布：更新版本号、`CHANGELOG.md`、README 与测试/基准快照，提交并打 `v0.4.0` tag。
+   - 核对工作区版本、内部依赖、变更记录和测试/基准快照。三平台与真实宿主验收通过后再打 `v0.4.0` tag。
 2. **已完成 0.4 剩余设计协议**
    - 已补齐每事件策略、`on_realize` 的 `Restart / Resume / PlayFromElapsedTime` 虚拟时钟与 `max_virtual_ms`、有限流式素材虚拟化、`reserved_real` 预留额度、效果器常驻内存预算与交接重置，以及路由路径增益预估；`tests/voice_policy.rs`、`tests/streaming.rs` 与 C 头文件程序覆盖。
    - 仍需后续优化的非阻塞项：把估值/排序完全移到回调外或独立逻辑线程、昂贵效果后台重建、Profiler/编辑器。

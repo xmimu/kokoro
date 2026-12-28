@@ -628,6 +628,29 @@ mod tests {
     use std::f32::consts::PI;
 
     #[test]
+    fn reloading_without_readers_keeps_only_the_current_payload_charged() {
+        let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+        for mode in [LoadMode::DecompressOnLoad, LoadMode::Streaming] {
+            let mut assets = AssetManager::new(48000);
+            let id = assets
+                .reload_bytes("tone", bytes, Some("wav"), mode)
+                .unwrap();
+            let used = assets.memory_usage_bytes();
+            assets.set_memory_budget(Some(used * 2));
+            for revision in 2..=10 {
+                assert_eq!(
+                    assets
+                        .reload_bytes("tone", bytes, Some("wav"), mode)
+                        .unwrap(),
+                    id
+                );
+                assert_eq!(assets.get(id).unwrap().revision, revision);
+                assert_eq!(assets.memory_usage_bytes(), used);
+            }
+        }
+    }
+
+    #[test]
     fn late_decode_cannot_modify_metadata_on_a_file_cache_hit() {
         let mut assets = AssetManager::new(48000);
         let path = PathBuf::from("same-file.wav");

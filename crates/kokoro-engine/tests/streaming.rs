@@ -739,6 +739,65 @@ mod managed {
     }
 
     #[test]
+    fn loop_seek_wrap_and_resume_keep_one_cursor() {
+        let (c, mut r) = setup();
+        let h = c.play_event("music").unwrap();
+        render(&mut r);
+        // First pass ends at 6144. Frame 6144 + 2400 wraps to 2912,
+        // which lies in the 0.5 segment, not the loop's 0.75 intro.
+        for target in [6144, 8544, 8544 + 5632 * 2] {
+            c.seek_voice(h, target as f32 / 48000.).unwrap();
+            render(&mut r);
+            ready(&c);
+            let expected = if target == 6144 { 0.75 } else { 0.5 };
+            assert!((render(&mut r) - expected).abs() < 0.001, "seek {target}");
+            c.virtualize_voice(h).unwrap();
+            render(&mut r);
+            closed(&c);
+            c.realize_voice(h).unwrap();
+            render(&mut r);
+            ready(&c);
+            assert!((render(&mut r) - expected).abs() < 0.001, "resume {target}");
+        }
+        c.stop_immediately(h).unwrap();
+        render(&mut r);
+        c.seek_voice(h, 0.).unwrap(); // already queued work may become a no-op
+        render(&mut r);
+        closed(&c);
+        assert!(matches!(
+            c.seek_voice(h, 0.),
+            Err(EngineError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn mixed_auto_resolves_against_selected_clip() {
+        let (c, mut r) = setup();
+        let pcm = c
+            .register_asset_buffer(
+                None,
+                AudioBuffer::from_planar(1, 1024, [vec![0.25; 256], vec![0.75; 768]].concat()),
+                48000,
+            )
+            .unwrap();
+        let stream = c.asset(c.asset_id("music").unwrap()).unwrap();
+        c.register_event(
+            EventDefinition::new("mixed", BusId::MASTER)
+                .with_loop_mode(LoopMode::Loop)
+                .with_selection(SelectionMode::Sequential)
+                .with_clip(ClipDefinition::new(c.asset(pcm).unwrap()))
+                .with_clip(ClipDefinition::new(stream)),
+        )
+        .unwrap();
+        let h = c.play_event("mixed").unwrap();
+        render(&mut r);
+        c.virtualize_voice(h).unwrap();
+        render(&mut r);
+        c.realize_voice(h).unwrap();
+        assert!((render(&mut r) - 0.25).abs() < 0.001);
+    }
+
+    #[test]
     fn restart_policy_preserves_explicit_seek_for_active_and_virtual_voices() {
         use kokoro_engine::RealizePolicy;
 

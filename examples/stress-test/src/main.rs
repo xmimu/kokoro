@@ -203,6 +203,8 @@ Options:
   --effects                          Add Gain + Lowpass on the SFX bus
   --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
                                      RTPC binding and periodically update RTPC/switch/state/snapshot
+                                     In managed mode also measure a finite Gain RTPC voice
+                                     with group-limited loops and spare global slots
   --max-rss-growth-mb <mb>           Allowed RSS growth (default: 32)
   --markdown                         Print matrix as a Markdown table
   --no-assert                        Print invariant failures but exit 0
@@ -424,7 +426,8 @@ fn run(options: &Options) -> Result<bool, String> {
             let seconds = options.resolved_seconds();
             let mut summary = run_managed(options, seconds)?;
             print_managed_summary(options, &mut summary);
-            Ok(summary.summary.checks.passed() || options.no_assert)
+            let mixed = !options.extended_features || check_managed_rtpc(options, seconds)?;
+            Ok((summary.summary.checks.passed() && mixed) || options.no_assert)
         }
     }
 }
@@ -1474,6 +1477,109 @@ struct ManagedSummary {
 fn managed_move_plan(step: usize, batch: usize, logical: usize) -> (usize, bool) {
     let offset = (step / 2).saturating_mul(batch) % logical;
     (offset, step.is_multiple_of(2))
+}
+
+/// A finite foreground voice must not force every virtual candidate to be
+/// rescored for every sample when a group cannot fill a spare real slot.
+fn check_managed_rtpc(options: &Options, seconds: f64) -> Result<bool, String> {
+    let logical = options.voices;
+    let real = options.real_voices.unwrap_or(logical.min(128));
+    if real < 3 || logical <= real {
+        return Err("managed --features requires 3 <= real voices < logical voices".into());
+    }
+    let audio = AudioConfig {
+        channels: CHANNELS,
+        sample_rate: options.sample_rate,
+        max_block_size: options.block_size,
+    };
+    let blocks = blocks_for_seconds(seconds, audio.sample_rate, audio.max_block_size);
+    let mut checks = Checks::new();
+    for (group_limit, bind) in [
+        (real - 1, false),
+        (real - 1, true),
+        (real - 2, false),
+        (real - 2, true),
+    ] {
+        let mut m = VoiceManagementConfig::new(logical);
+        m.groups.push(VoiceGroupBudget::new(7, group_limit));
+        let config = EngineConfig::new(audio)
+            .with_max_voices(real)
+            .with_max_commands(logical)
+            .with_max_buses(8);
+        let (c, mut r) =
+            create_engine_with_voice_management(config, m).map_err(|e| e.to_string())?;
+        // Repost the one-second foreground clip at EOF to keep memory bounded.
+        let frames =
+            (audio.sample_rate as usize).div_ceil(audio.max_block_size) * audio.max_block_size;
+        let data = AudioBuffer::from_planar(1, frames, vec![0.25 / real as f32; frames]);
+        let id = c
+            .register_asset_buffer(None, data, audio.sample_rate)
+            .map_err(|e| e.to_string())?;
+        let clip = ClipDefinition::new(c.asset(id).unwrap());
+        let mut hit = EventDefinition::new("hit", BusId::MASTER).with_clip(clip.clone());
+        if bind {
+            hit =
+                hit.with_rtpc_binding(RtpcBinding::new("level", RtpcTarget::Gain, 0., 1., 1., 2.));
+        }
+        c.register_event(hit).map_err(|e| e.to_string())?;
+        c.register_event(
+            EventDefinition::new("loop", BusId::MASTER)
+                .with_clip(clip)
+                .with_voice_group(7)
+                .with_loop_mode(LoopMode::Loop),
+        )
+        .map_err(|e| e.to_string())?;
+        for _ in 1..logical {
+            c.play_event("loop").map_err(|e| e.to_string())?;
+        }
+        r.render_block(audio.max_block_size);
+        c.maintain();
+        let mut scratch = vec![0.; audio.max_block_size * CHANNELS as usize];
+        let mut timing = TimingStats::new(true, blocks);
+        timing.deadline_ns = (options.budget_us() * 1000.) as u64;
+        let mut memory = MemoryTracker::new();
+        memory.start();
+        let mut allocations = 0;
+        let mut bad_blocks = 0;
+        let expected = 0.25 * (group_limit + 1) as f32 / real as f32;
+        for block in 0..blocks {
+            if block % (frames / audio.max_block_size) == 0 {
+                c.play_event("hit").map_err(|e| e.to_string())?;
+            }
+            let start = Instant::now();
+            allocations += render_tracked(&mut r, &mut scratch);
+            timing.record(start.elapsed().as_nanos() as u64);
+            if scratch
+                .iter()
+                .any(|&x| !x.is_finite() || (x - expected).abs() > 1e-4)
+            {
+                bad_blocks += 1;
+            }
+            c.maintain();
+            while c.poll_voice_event().is_some() {}
+            if block == blocks / 2 {
+                memory.sample();
+            }
+        }
+        let stats = c.stats();
+        drain_voices(&c, &mut r, &mut scratch)?;
+        memory.finish();
+        println!(
+            "managed RTPC: group={group_limit} binding={bind} deadline misses={}/{} allocator ops={allocations}",
+            timing.deadline_misses, timing.count
+        );
+        print_timing(
+            "render",
+            &mut timing,
+            audio_seconds(blocks, audio.max_block_size, audio.sample_rate),
+            options.budget_us(),
+        );
+        check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
+        checks.check(allocations==0 && bad_blocks==0 && stats.rejected_plays==0 && c.stats().active_voices==0,
+            format!("group {group_limit}, binding {bind}: {bad_blocks} unexpected PCM blocks, {allocations} allocator operations, {} rejected, {} remaining",stats.rejected_plays,c.stats().active_voices));
+    }
+    checks.print(options.no_assert);
+    Ok(checks.passed())
 }
 
 fn run_managed(options: &Options, seconds: f64) -> Result<ManagedSummary, String> {

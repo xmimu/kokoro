@@ -7,7 +7,8 @@ use crate::EngineError;
 pub struct EngineConfig {
     /// Audio format. Must match the backend output format.
     pub audio: AudioConfig,
-    /// Maximum simultaneous render slots. A separate pool of this size holds pending plays.
+    /// Maximum simultaneous render slots. Pending capacity defaults to this
+    /// value and uses `max_logical_voices` in managed mode.
     pub max_voices: usize,
     /// Maximum number of mixer buses including the master bus.
     pub max_buses: usize,

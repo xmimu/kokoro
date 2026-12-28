@@ -53,6 +53,175 @@ fn poll_events(control: &EngineControl) -> Vec<VoiceEvent> {
 }
 
 #[test]
+fn route_fades_hand_off_on_the_same_frame_for_all_callback_sizes() {
+    for mode in ["bus", "user", "mix", "send"] {
+        for step in [1, 64, 257, 512] {
+            let mut policy = VoiceManagementConfig::new(2);
+            policy.realize_fade_ms = 0.;
+            let (c, mut r) = managed(1, step, policy);
+            let parent = c.create_bus("parent", None).unwrap();
+            let bus = c.create_bus("sfx", Some(parent)).unwrap();
+            if mode == "send" {
+                c.set_bus_mute(parent, true).unwrap();
+                c.set_bus_send(bus, BusId::MASTER, 1.).unwrap();
+            }
+            add_loop(&c, "high", 0.25, 200);
+            add_loop(&c, "low", 0.75, 10);
+            c.play_event_with("high", PlayOptions::new().on_bus(bus))
+                .unwrap();
+            let low = c.play_event("low").unwrap();
+            render(&mut r, 64);
+            match mode {
+                "bus" => c.set_bus_volume(bus, 0.).unwrap(),
+                "user" => c.set_user_volume(bus, 0.).unwrap(),
+                "mix" => {
+                    c.push_mix_state(&[(bus, -120.)], 5.).unwrap();
+                }
+                _ => c.set_bus_send(bus, BusId::MASTER, 0.).unwrap(),
+            }
+            let out = render(&mut r, 600);
+            assert_eq!(
+                out.iter().position(|&v| v > 0.5),
+                Some(240),
+                "{mode} step={step}"
+            );
+            assert!(poll_events(&c).iter().any(|e| e.handle == low
+                && e.kind == VoiceEventKind::Realized
+                && e.sample_position == 304));
+        }
+    }
+}
+
+#[test]
+fn short_virtual_challenger_ending_during_a_handoff_releases_the_owner() {
+    let mut m = VoiceManagementConfig::new(2);
+    m.virtualize_fade_ms = 1.;
+    m.realize_fade_ms = 0.;
+    let (c, mut r) = managed(1, 128, m);
+    add_loop(&c, "old", 0.25, 10);
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::new(1, 8), SR)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("short", BusId::MASTER)
+            .with_priority(200)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_over_limit(VoicePolicy::Virtualize),
+    )
+    .unwrap();
+    let old = c.play_event("old").unwrap();
+    render(&mut r, 8);
+    c.play_event("short").unwrap();
+    let out = render(&mut r, 64);
+    assert_eq!(out[8], 0.25);
+    assert!(
+        poll_events(&c)
+            .iter()
+            .all(|e| e.handle != old || e.kind == VoiceEventKind::Started)
+    );
+}
+
+#[test]
+fn cancelled_competitor_does_not_restart_the_fading_owner() {
+    for delay in [0, 16] {
+        let mut m = VoiceManagementConfig::new(2);
+        m.virtualize_fade_ms = 1.;
+        m.realize_fade_ms = 0.;
+        let (c, mut r) = managed(1, 128, m);
+        add_loop(&c, "old", 0.25, 10);
+        add_loop(&c, "new", 0.75, 200);
+        let old = c.play_event("old").unwrap();
+        render(&mut r, 8);
+        let new = c.play_event("new").unwrap();
+        if delay != 0 {
+            render(&mut r, delay);
+        }
+        c.stop_immediately(new).unwrap();
+        assert!(render(&mut r, 64).iter().all(|&v| v == 0.25));
+        assert!(
+            poll_events(&c)
+                .iter()
+                .all(|e| e.handle != old || e.kind == VoiceEventKind::Started)
+        );
+    }
+}
+
+#[test]
+fn elapsed_restore_keeps_unfinished_pitch_ramp() {
+    let run = |park: bool| {
+        let mut m = VoiceManagementConfig::new(2);
+        m.realize_fade_ms = 0.;
+        let (c, mut r) = managed(1, 256, m);
+        let pcm = (0..1024).map(|i| i as f32 / 1024.).collect();
+        let id = c
+            .register_asset_buffer(None, AudioBuffer::from_planar(1, 1024, pcm), SR)
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("rpm", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_loop_mode(LoopMode::Loop)
+                .with_on_realize(RealizePolicy::PlayFromElapsedTime)
+                .with_rtpc_binding(RtpcBinding::new("rpm", RtpcTarget::Pitch, 0., 1., 1., 2.)),
+        )
+        .unwrap();
+        let h = c.play_event("rpm").unwrap();
+        r.render_block(1);
+        c.set_rtpc("rpm", 1.).unwrap();
+        if park {
+            c.virtualize_voice(h).unwrap();
+        }
+        r.render_block(10);
+        if park {
+            c.realize_voice(h).unwrap();
+        }
+        render(&mut r, 320)
+    };
+    let expected = run(false);
+    for (i, (a, b)) in expected.iter().zip(run(true)).enumerate() {
+        assert_eq!(*a, b, "frame {i}");
+    }
+}
+
+#[test]
+fn finite_rtpc_voice_batches_when_virtual_group_has_no_eligible_slots() {
+    let mut policy = VoiceManagementConfig::new(32);
+    policy.groups.push(VoiceGroupBudget::new(7, 1));
+    let (c, mut r) = managed(8, 256, policy);
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 4096, vec![0.25; 4096]),
+            SR,
+        )
+        .unwrap();
+    let clip = ClipDefinition::new(c.asset(id).unwrap());
+    c.register_event(
+        EventDefinition::new("short", BusId::MASTER)
+            .with_clip(clip.clone())
+            .with_rtpc_binding(RtpcBinding::new("gain", RtpcTarget::Gain, 0., 1., 1., 2.))
+            .with_rtpc_binding(RtpcBinding::new("speed", RtpcTarget::Pitch, 0., 1., 1., 2.)),
+    )
+    .unwrap();
+    c.register_event(
+        EventDefinition::new("ambience", BusId::MASTER)
+            .with_clip(clip)
+            .with_loop_mode(LoopMode::Loop)
+            .with_voice_group(7),
+    )
+    .unwrap();
+    c.play_event("short").unwrap();
+    for _ in 1..32 {
+        c.play_event("ambience").unwrap();
+    }
+    assert_eq!(render(&mut r, 256), vec![0.5; 256]);
+    c.set_rtpc("speed", 1.).unwrap();
+    assert_eq!(render(&mut r, 256), vec![0.5; 256]);
+    let d = c.voice_management_diagnostics();
+    assert_eq!(d.virtual_voices, 30);
+    assert_eq!(d.rendered_voice_blocks, 4);
+}
+
+#[test]
 fn quiet_voice_cannot_take_a_slot_on_explicit_realize() {
     let (c, mut r) = managed(1, 64, VoiceManagementConfig::new(2));
     add_loop(&c, "low", 0.25, 1);

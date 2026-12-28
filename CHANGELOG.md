@@ -9,6 +9,28 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.4.0] — Unreleased
 
+### Runtime and host fixes
+
+- Release rejected Bus and Voice effects outside control locks, clear shutdown
+  charges, and keep the live command count within queue capacity. Limit the
+  render-side plan exchange to one attempt per block.
+- Batch finite PCM and streaming voices using pitch and available input, keep
+  elapsed-time pitch ramps across recovery, and cancel obsolete handoffs before
+  the old reader is detached. Predict threshold crossings through Bus, player,
+  mix-layer and Send ramps. Exclude tails and underrun silence from source counts.
+- Resolve mixed-loop `Auto` per selected clip. Managed finite `Restart`/`Resume`
+  now require a positive timeout even for host-only virtualization. Normalize
+  loop seeks before reopening and run offline logic once per internal block.
+- Smooth reverb and compressor controls and upward limiter threshold changes.
+  Lower limiter ceilings take effect immediately. Clamp Gain to 0–4 and limiter
+  release to 1–2000 ms. Account for boxed effects and buffer capacities and
+  saturate effect-chain latency sums.
+- Distinguish null required strings from malformed UTF-8 in C status APIs.
+  Report unsupported default channel counts with `UnsupportedChannelCount`.
+  Strengthen device soak checks and add `managed --features` mixed RTPC runs.
+- Add strict rustdoc and workspace packaging checks to CI. Supply version
+  requirements and repository metadata for local library dependencies.
+
 ### Voice management and virtualization
 
 - Complete opt-in 0.4 Voice management: PCM and streaming loop

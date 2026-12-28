@@ -21,21 +21,21 @@ version = "0.4.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
-repository = "https://example.invalid/kokoro"
+repository = "https://github.com/xmimu/kokoro"
 authors = ["Kokoro Contributors"]
 keywords = ["audio", "game-audio", "middleware", "gamedev"]
 categories = ["game-development", "multimedia::audio"]
 
 [workspace.dependencies]
-kokoro-types = { path = "crates/kokoro-types" }
-kokoro-dsp = { path = "crates/kokoro-dsp" }
-kokoro-decoder = { path = "crates/kokoro-decoder" }
-kokoro-assets = { path = "crates/kokoro-assets" }
-kokoro-spatial = { path = "crates/kokoro-spatial" }
-kokoro-mixer = { path = "crates/kokoro-mixer" }
-kokoro-engine = { path = "crates/kokoro-engine" }
-kokoro-backend = { path = "crates/kokoro-backend", default-features = false }
-kokoro = { path = "crates/kokoro" }
+kokoro-types = { version = "0.4.0", path = "crates/kokoro-types" }
+kokoro-dsp = { version = "0.4.0", path = "crates/kokoro-dsp" }
+kokoro-decoder = { version = "0.4.0", path = "crates/kokoro-decoder" }
+kokoro-assets = { version = "0.4.0", path = "crates/kokoro-assets" }
+kokoro-spatial = { version = "0.4.0", path = "crates/kokoro-spatial" }
+kokoro-mixer = { version = "0.4.0", path = "crates/kokoro-mixer" }
+kokoro-engine = { version = "0.4.0", path = "crates/kokoro-engine" }
+kokoro-backend = { version = "0.4.0", path = "crates/kokoro-backend", default-features = false }
+kokoro = { version = "0.4.0", path = "crates/kokoro" }
 
 cpal = "0.18"
 hound = "3.5"

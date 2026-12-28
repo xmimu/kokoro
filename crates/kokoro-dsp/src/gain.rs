@@ -18,31 +18,34 @@ pub struct Gain {
 impl Gain {
     /// Creates a gain effect with a default `5 ms` smoothing time.
     pub fn new(gain: f32) -> Self {
-        Self {
-            gain: SmoothedValue::new(crate::finite_or(gain, 1.0), 48_000, 5.0),
-            smoothing_ms: 5.0,
-            sample_rate: 48_000,
-        }
+        Self::with_smoothing(gain, 5.)
     }
 
     /// Creates a gain effect with a custom smoothing time.
     pub fn with_smoothing(gain: f32, smoothing_ms: f32) -> Self {
         Self {
-            gain: SmoothedValue::new(crate::finite_or(gain, 1.0), 48_000, smoothing_ms),
+            gain: SmoothedValue::new(
+                crate::finite_or(gain, 1.0).clamp(0., 4.),
+                48_000,
+                smoothing_ms,
+            ),
             smoothing_ms,
             sample_rate: 48_000,
         }
     }
 
-    /// Sets the target gain.
+    /// Sets the target gain in `[0, 4]`. Non-finite updates are ignored.
     pub fn set_gain(&mut self, gain: f32) {
-        self.gain.set_target(gain);
+        if gain.is_finite() {
+            self.gain.set_target(gain.clamp(0., 4.));
+        }
     }
 
     /// Sets the target gain immediately without smoothing.
     pub fn set_gain_immediate(&mut self, gain: f32) {
-        self.gain
-            .set_immediate(crate::finite_or(gain, self.gain.current()));
+        if gain.is_finite() {
+            self.gain.set_immediate(gain.clamp(0., 4.));
+        }
     }
 
     /// Returns the current (possibly smoothing) gain value.

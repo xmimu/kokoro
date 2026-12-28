@@ -56,15 +56,15 @@ const PARAMS: &[ParamDesc] = &[
 /// Stereo-linked feed-forward compressor with soft-knee support.
 ///
 /// The detector links all channels so stereo images stay stable. Gain reduction
-/// uses a one-pole attack/release envelope in dB; makeup gain is smoothed to
-/// avoid clicks when changed at runtime.
+/// uses a one-pole attack/release envelope in dB. Curve and makeup changes
+/// ramp over 5 ms without resetting that envelope.
 pub struct Compressor {
-    threshold_db: f32,
-    ratio: f32,
+    threshold_db: SmoothedValue,
+    ratio: SmoothedValue,
     attack_ms: f32,
     release_ms: f32,
     makeup_db: f32,
-    knee_db: f32,
+    knee_db: SmoothedValue,
     sample_rate: u32,
     attack_coeff: f32,
     release_coeff: f32,
@@ -77,12 +77,16 @@ impl Compressor {
     /// Creates a compressor with zero knee and zero makeup gain.
     pub fn new(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32) -> Self {
         let mut compressor = Self {
-            threshold_db: crate::finite_or(threshold_db, -12.0).clamp(-60.0, 0.0),
-            ratio: crate::finite_or(ratio, 1.0).clamp(1.0, 20.0),
+            threshold_db: SmoothedValue::new(
+                crate::finite_or(threshold_db, -12.0).clamp(-60.0, 0.0),
+                48000,
+                5.,
+            ),
+            ratio: SmoothedValue::new(crate::finite_or(ratio, 1.0).clamp(1.0, 20.0), 48000, 5.),
             attack_ms: crate::finite_or(attack_ms, 5.0).clamp(0.1, 200.0),
             release_ms: crate::finite_or(release_ms, 100.0).clamp(1.0, 2_000.0),
             makeup_db: 0.0,
-            knee_db: 0.0,
+            knee_db: SmoothedValue::new(0., 48000, 5.),
             sample_rate: 48_000,
             attack_coeff: 0.0,
             release_coeff: 0.0,
@@ -103,18 +107,19 @@ impl Compressor {
 
     /// Sets soft-knee width in dB (`0` = hard knee).
     pub fn with_knee_db(mut self, knee_db: f32) -> Self {
-        self.knee_db = crate::finite_or(knee_db, self.knee_db).clamp(0.0, 24.0);
+        self.knee_db
+            .set_immediate(crate::finite_or(knee_db, self.knee_db()).clamp(0., 24.));
         self
     }
 
     /// Threshold in dB.
     pub fn threshold_db(&self) -> f32 {
-        self.threshold_db
+        self.threshold_db.target()
     }
 
     /// Compression ratio.
     pub fn ratio(&self) -> f32 {
-        self.ratio
+        self.ratio.target()
     }
 
     /// Attack time in milliseconds.
@@ -134,17 +139,19 @@ impl Compressor {
 
     /// Soft-knee width in dB.
     pub fn knee_db(&self) -> f32 {
-        self.knee_db
+        self.knee_db.target()
     }
 
     /// Sets threshold in dB, clamped to `[-60, 0]`.
     pub fn set_threshold_db(&mut self, threshold_db: f32) {
-        self.threshold_db = crate::finite_or(threshold_db, self.threshold_db).clamp(-60.0, 0.0);
+        self.threshold_db
+            .set_target(crate::finite_or(threshold_db, self.threshold_db()).clamp(-60., 0.));
     }
 
     /// Sets ratio, clamped to `[1, 20]`.
     pub fn set_ratio(&mut self, ratio: f32) {
-        self.ratio = crate::finite_or(ratio, self.ratio).clamp(1.0, 20.0);
+        self.ratio
+            .set_target(crate::finite_or(ratio, self.ratio()).clamp(1., 20.));
     }
 
     /// Sets attack time in milliseconds, clamped to `[0.1, 200]`.
@@ -167,7 +174,8 @@ impl Compressor {
 
     /// Sets soft-knee width in dB, clamped to `[0, 24]`.
     pub fn set_knee_db(&mut self, knee_db: f32) {
-        self.knee_db = crate::finite_or(knee_db, self.knee_db).clamp(0.0, 24.0);
+        self.knee_db
+            .set_target(crate::finite_or(knee_db, self.knee_db()).clamp(0., 24.));
     }
 
     fn update_coefficients(&mut self) {
@@ -192,20 +200,27 @@ impl AudioEffect for Compressor {
         self.sample_rate = config.sample_rate;
         self.update_coefficients();
         self.envelope_db = 0.0;
-        self.makeup = SmoothedValue::from_config(self.makeup.target(), config, self.smoothing_ms);
+        for parameter in [
+            &mut self.makeup,
+            &mut self.threshold_db,
+            &mut self.ratio,
+            &mut self.knee_db,
+        ] {
+            *parameter = SmoothedValue::from_config(parameter.target(), config, self.smoothing_ms);
+        }
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {
         let channels = buffer.channels() as usize;
         let frames = frames.min(buffer.frames());
-        let threshold = self.threshold_db;
-        let slope = 1.0 - 1.0 / self.ratio.max(1.0);
-        let knee = self.knee_db;
         let attack = self.attack_coeff;
         let release = self.release_coeff;
         let mut envelope = self.envelope_db;
 
         for frame in 0..frames {
+            let threshold = self.threshold_db.next();
+            let slope = 1.0 - 1.0 / self.ratio.next().max(1.0);
+            let knee = self.knee_db.next();
             let mut peak = 0.0_f32;
             for channel in 0..channels {
                 peak = peak.max(buffer.sample(channel, frame).abs());
@@ -246,8 +261,14 @@ impl AudioEffect for Compressor {
 
     fn reset(&mut self) {
         self.envelope_db = 0.0;
-        let target = self.makeup.target();
-        self.makeup.set_immediate(target);
+        for parameter in [
+            &mut self.makeup,
+            &mut self.threshold_db,
+            &mut self.ratio,
+            &mut self.knee_db,
+        ] {
+            parameter.set_immediate(parameter.target());
+        }
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {
@@ -289,12 +310,12 @@ impl AudioEffect for Compressor {
     }
     fn param_value(&self, param: &str) -> Option<f32> {
         match param {
-            "threshold_db" => Some(self.threshold_db),
-            "ratio" => Some(self.ratio),
+            "threshold_db" => Some(self.threshold_db()),
+            "ratio" => Some(self.ratio()),
             "attack_ms" => Some(self.attack_ms),
             "release_ms" => Some(self.release_ms),
             "makeup_db" => Some(self.makeup_db),
-            "knee_db" => Some(self.knee_db),
+            "knee_db" => Some(self.knee_db()),
             _ => None,
         }
     }

@@ -30,7 +30,8 @@ stops live instances. Emitter removal only detaches spatial tracking.
 `kokoro_engine_instance_status`, Godot: `instance_status`) query a bounded
 control-side registry without draining notifications. Non-terminal records are
 always retained; terminal records are evicted FIFO at capacity
-`2 * max_voices + max_commands + lifecycle_reserve + 32`. Unknown or evicted
+`2*L + Q + min(floor(Q/4), L+1) + 32`. Here `Q = max_commands`, `R = max_voices`,
+and `L` is `max_logical_voices` in managed mode and `R` otherwise. Unknown or evicted
 instances return `None` / `KOKORO_ERR_INVALID` / an empty dictionary. A full
 registry with no terminal record to evict rejects new submissions with
 `CapacityExceeded`. Rejection reasons are written before the terminal state
@@ -39,7 +40,9 @@ becomes visible.
 `EngineControl::tick_logic()` publishes a versioned priority plan outside the
 audio callback into a preallocated triple buffer. The renderer reads the latest
 published plan once per block through atomics only, after processing commands.
-It verifies that the plan is complete, within the entry budget (`2 * max_voices`)
+The reader attempts one atomic exchange. If a producer wins the race, the
+reader retains its current bank and retries on the next block.
+It verifies that the plan is complete, within the entry budget (`2 * L`)
 and matches the object/route versions, then updates priorities only for handles
 whose instance is still live and non-terminal. Entries whose effective frame has
 not been reached yet are retried on later blocks. On a version mismatch or an
@@ -76,12 +79,18 @@ until maintenance and subsequent render blocks drain the backlog.
 
 `stats()` reads the last completed internal block without reclaiming objects.
 The writer publishes alternate atomic buffers and only readers retry. Command
-drops are read live. Bus peak and RMS are published together per bus, aggregated
+drops and pending commands are read live. The producer reserves the count before
+publishing and the sole consumer claims it before releasing the ring slot.
+Bus peak and RMS are published together per bus, aggregated
 across all its sub-blocks. `CpalStream::error_count()` tracks device errors.
 
 Effect `process`, `set_param`, `reset`, `tail_frames` and `latency_frames` must
 obey realtime constraints. Prepare and destroy effects on control threads.
-Destroy renderers/backends outside active audio callbacks.
+Destroy renderers/backends outside active audio callbacks. Bus and Voice
+submissions release control locks before dropping a rejected effect. The
+resident-byte estimate includes the boxed built-in effect and its buffers;
+shutdown clears outstanding charges for queued and live effects. Source frame
+counts exclude tail processing and silence synthesized on underrun.
 
 `render_planar`, `render_interleaved` and `render_block` keep realtime underrun
 behavior. `render_planar_offline` and the backend export helpers may wait for
@@ -124,11 +133,15 @@ rejected by the renderer. Selection and RNG changes commit only on enqueue.
 Opening a stream and waiting for prefill happen outside the registry lock. The
 definition, emitter and selection are checked again before publication. When the
 selection keeps changing, the caller gets a stream error after three opens.
-Legacy plays and Seek wait up to five seconds for prefill. Scoped plays submit
+Synchronous opens wait up to five seconds for prefill. Scoped plays submit
 asynchronously. Up to two workers per engine schedule sessions by buffer level,
 skipping paused and full rings. A session holds a permit through retirement;
-the default limit is `max_voices + 1`. Seek needs a spare permit while both
-sessions are alive. `stream_usage()` reports permits and PCM ring payload bytes.
+the default limit is `R + 1` and explicit limits range from `1` to `2*R + Q`.
+Default-engine Seek needs a spare permit while both sessions are alive. Managed
+Seek closes first and reopens via `maintain()`, so a single permit suffices.
+Stop can supersede a queued Seek. Loop targets at or beyond a known end wrap
+to `start + (target - start) % (end - start)` before cursor and decoder handoff.
+`stream_usage()` reports permits and PCM ring payload bytes.
 Admission rejects empty decoded sources before stealing a voice.
 
 `configure_streams` and the first streaming play serialize worker startup on
@@ -140,8 +153,9 @@ limit; a play after failed configuration will try the default limit.
 `max_event_states` limits registered stateful events. Unregistering releases the
 registration slot. Replacing a definition preserves its ID, concurrency group
 and existing cooldown history while restarting clip sequencing. Existing voices
-keep their old definition. Pending starts use a separate pool of `max_voices`
-slots. Only at onset do they compete for concurrency, cooldown and render slots.
+keep their old definition. Pending starts use a separate pool of `L` slots.
+In managed mode they also count against the shared logical limit. Only at
+onset do they compete for concurrency, cooldown and render slots.
 `Scheduled` is followed by admission (`Started`), cancellation (`Cancelled`),
 or rejection. `active_voices` includes `scheduled_voices`; `total_plays` counts
 only admissions. Both immediate and scheduled admissions record cooldown at
@@ -162,7 +176,8 @@ Applying a snapshot publishes one prepared command. Bus/send/effect changes happ
 together at a block boundary; a failed enqueue changes neither audio state nor
 the control mirror. Snapshot parameters are keyed by effect instance, including
 built-in constructor defaults. Absent sends are removed and release their slots.
-Existing send gains retain smoothing. Snapshots do not change effect topology.
+Existing send gains retain smoothing. Snapshots do not change effect topology;
+effects appended after capture retain their current parameter values.
 User volume and weighted dB layers live outside snapshots. Parent and Send edges
 must form an acyclic graph. Mute and Solo gate post-effect output; delay history,
 filter transitions and gain ramps continue to advance.
@@ -211,8 +226,9 @@ silence, different block sizes produce identical ramps, and loop endpoints wrap.
 It also covers capacity exhaustion/recovery, atomic snapshots, stale emitters,
 event replacement, scheduled cancellation, async cancellation and concurrent Seek.
 
-CI runs workspace tests, strict Clippy, rustfmt, no-default-feature checks and
-FFI builds on Windows, Linux and macOS, plus a minimum-Rust core check.
+CI runs workspace tests, strict Clippy and rustdoc, rustfmt, no-default-feature
+checks and FFI builds on Windows, Linux and macOS, plus a minimum-Rust core
+check and a Linux package assembly check for the ten library crates.
 `kokoro-ffi/tests/header.c` is compiled, linked and run against the real C library.
 Godot adapter, audio-device and exported-project checks live in the separate
 `kokoro-godot` repository and remain host integration tests.

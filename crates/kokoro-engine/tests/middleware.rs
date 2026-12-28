@@ -1030,6 +1030,34 @@ fn scoped_streams_are_prepared_by_bounded_workers() {
 }
 
 #[test]
+fn pending_commands_stays_within_physical_capacity_during_concurrent_submission() {
+    let (c, mut r) = create_engine(
+        EngineConfig::default()
+            .with_max_voices(1)
+            .with_max_buses(1)
+            .with_max_commands(1),
+    )
+    .unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..50_000 {
+                let _ = c.set_master_volume(0.9);
+            }
+        });
+        s.spawn(|| {
+            for _ in 0..10_000 {
+                r.render_block(1);
+            }
+        });
+        for _ in 0..50_000 {
+            assert!(c.stats().pending_commands <= 1);
+        }
+    });
+    r.render_block(1);
+    assert_eq!(c.stats().pending_commands, 0);
+}
+
+#[test]
 fn pending_commands_tracks_queue_depth_until_renderer_consumes() {
     let (c, mut r) = engine(4);
     c.register_event(

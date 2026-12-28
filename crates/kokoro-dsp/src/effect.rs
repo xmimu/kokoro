@@ -72,7 +72,8 @@ pub trait AudioEffect: Send {
         0
     }
 
-    /// Approximate resident heap bytes owned by this prepared effect.
+    /// Approximate resident heap bytes including the boxed value and owned
+    /// buffer capacities, excluding allocator bookkeeping.
     fn resident_bytes(&self) -> usize {
         0
     }
@@ -211,7 +212,9 @@ impl EffectChain {
 
     /// Total latency frames of all effects.
     pub fn latency_frames(&self) -> usize {
-        self.effects.iter().map(|e| e.latency_frames()).sum()
+        self.effects
+            .iter()
+            .fold(0usize, |total, e| total.saturating_add(e.latency_frames()))
     }
 }
 

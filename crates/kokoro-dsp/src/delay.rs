@@ -194,7 +194,8 @@ impl AudioEffect for Delay {
     }
 
     fn resident_bytes(&self) -> usize {
-        self.buffer.capacity() * std::mem::size_of::<f32>()
+        std::mem::size_of::<Self>()
+            .saturating_add(self.buffer.capacity() * std::mem::size_of::<f32>())
     }
     fn tail_frames(&self) -> usize {
         if self.mix == 0.0 {

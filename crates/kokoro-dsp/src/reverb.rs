@@ -107,11 +107,11 @@ impl AllpassFilter {
 /// `width` can be changed at runtime. All delay memories are allocated in
 /// [`AudioEffect::prepare`].
 pub struct Reverb {
-    room_size: f32,
-    damping: f32,
+    room_size: SmoothedValue,
+    damping: SmoothedValue,
     wet: SmoothedValue,
     dry: SmoothedValue,
-    width: f32,
+    width: SmoothedValue,
     sample_rate: u32,
     smoothing_ms: f32,
     combs: Vec<CombFilter>,
@@ -123,11 +123,15 @@ impl Reverb {
     /// Creates a reverb with dry `1.0` and width `1.0`.
     pub fn new(room_size: f32, damping: f32, wet: f32) -> Self {
         Self {
-            room_size: crate::finite_or(room_size, 0.5).clamp(0.0, 1.0),
-            damping: crate::finite_or(damping, 0.5).clamp(0.0, 1.0),
+            room_size: SmoothedValue::new(
+                crate::finite_or(room_size, 0.5).clamp(0.0, 1.0),
+                48000,
+                5.,
+            ),
+            damping: SmoothedValue::new(crate::finite_or(damping, 0.5).clamp(0.0, 1.0), 48000, 5.),
             wet: SmoothedValue::new(crate::finite_or(wet, 0.0).clamp(0.0, 1.0), 48_000, 5.0),
             dry: SmoothedValue::new(1.0, 48_000, 5.0),
-            width: 1.0,
+            width: SmoothedValue::new(1., 48000, 5.),
             sample_rate: 48_000,
             smoothing_ms: 5.0,
             combs: Vec::new(),
@@ -145,18 +149,19 @@ impl Reverb {
 
     /// Sets the stereo width in `[0, 1]`.
     pub fn with_width(mut self, width: f32) -> Self {
-        self.width = crate::finite_or(width, self.width).clamp(0.0, 1.0);
+        self.width
+            .set_immediate(crate::finite_or(width, self.width.target()).clamp(0.0, 1.0));
         self
     }
 
     /// Room size in `[0, 1]`.
     pub fn room_size(&self) -> f32 {
-        self.room_size
+        self.room_size.target()
     }
 
     /// Damping in `[0, 1]`.
     pub fn damping(&self) -> f32 {
-        self.damping
+        self.damping.target()
     }
 
     /// Wet level in `[0, 1]`.
@@ -171,17 +176,19 @@ impl Reverb {
 
     /// Stereo width in `[0, 1]`.
     pub fn width(&self) -> f32 {
-        self.width
+        self.width.target()
     }
 
     /// Sets room size in `[0, 1]`.
     pub fn set_room_size(&mut self, room_size: f32) {
-        self.room_size = crate::finite_or(room_size, self.room_size).clamp(0.0, 1.0);
+        self.room_size
+            .set_target(crate::finite_or(room_size, self.room_size()).clamp(0., 1.));
     }
 
     /// Sets damping in `[0, 1]`.
     pub fn set_damping(&mut self, damping: f32) {
-        self.damping = crate::finite_or(damping, self.damping).clamp(0.0, 1.0);
+        self.damping
+            .set_target(crate::finite_or(damping, self.damping()).clamp(0., 1.));
     }
 
     /// Sets wet level in `[0, 1]`.
@@ -196,7 +203,8 @@ impl Reverb {
 
     /// Sets stereo width in `[0, 1]`.
     pub fn set_width(&mut self, width: f32) {
-        self.width = crate::finite_or(width, self.width).clamp(0.0, 1.0);
+        self.width
+            .set_target(crate::finite_or(width, self.width()).clamp(0., 1.));
     }
 }
 
@@ -226,10 +234,15 @@ impl AudioEffect for Reverb {
                 self.allpasses.push(AllpassFilter::new(len));
             }
         }
-        let wet = self.wet.target();
-        let dry = self.dry.target();
-        self.wet = SmoothedValue::new(wet, config.sample_rate, self.smoothing_ms);
-        self.dry = SmoothedValue::new(dry, config.sample_rate, self.smoothing_ms);
+        for parameter in [
+            &mut self.wet,
+            &mut self.dry,
+            &mut self.room_size,
+            &mut self.damping,
+            &mut self.width,
+        ] {
+            *parameter = SmoothedValue::from_config(parameter.target(), config, self.smoothing_ms);
+        }
         self.reset();
     }
 
@@ -239,10 +252,10 @@ impl AudioEffect for Reverb {
             return;
         }
         let channels = buffer.channels().min(2) as usize;
-        let feedback = 0.7 + 0.28 * self.room_size;
-        let damp = self.damping * 0.4;
-
         for frame in 0..frames {
+            let feedback = 0.7 + 0.28 * self.room_size.next();
+            let damp = self.damping.next() * 0.4;
+            let width = self.width.next();
             let in_l = buffer.sample(0, frame);
             let in_r = if channels >= 2 {
                 buffer.sample(1, frame)
@@ -272,8 +285,8 @@ impl AudioEffect for Reverb {
             let wet_level = self.wet.next();
             let dry_level = self.dry.next();
             if channels >= 2 {
-                let wet1 = wet_level * (self.width * 0.5 + 0.5);
-                let wet2 = wet_level * ((1.0 - self.width) * 0.5);
+                let wet1 = wet_level * (width * 0.5 + 0.5);
+                let wet2 = wet_level * ((1.0 - width) * 0.5);
                 *buffer.sample_mut(0, frame) = dry_level * in_l + wet1 * wet_l + wet2 * wet_r;
                 *buffer.sample_mut(1, frame) = dry_level * in_r + wet1 * wet_r + wet2 * wet_l;
             } else {
@@ -289,10 +302,15 @@ impl AudioEffect for Reverb {
         for allpass in &mut self.allpasses {
             allpass.reset();
         }
-        let wet = self.wet.target();
-        self.wet.set_immediate(wet);
-        let dry = self.dry.target();
-        self.dry.set_immediate(dry);
+        for parameter in [
+            &mut self.wet,
+            &mut self.dry,
+            &mut self.room_size,
+            &mut self.damping,
+            &mut self.width,
+        ] {
+            parameter.set_immediate(parameter.target());
+        }
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {
@@ -336,15 +354,19 @@ impl AudioEffect for Reverb {
             .iter()
             .map(|allpass| allpass.buffer.capacity() * std::mem::size_of::<f32>())
             .sum();
-        combs.saturating_add(allpasses)
+        std::mem::size_of::<Self>()
+            .saturating_add(self.combs.capacity() * std::mem::size_of::<CombFilter>())
+            .saturating_add(self.allpasses.capacity() * std::mem::size_of::<AllpassFilter>())
+            .saturating_add(combs)
+            .saturating_add(allpasses)
     }
     fn tail_frames(&self) -> usize {
         if self.wet.target() == 0.0 {
             return 0;
         }
-        let comb_tail = self
-            .max_delay_len
-            .saturating_mul(crate::decay_repeats(0.7 + 0.28 * self.room_size));
+        let comb_tail = self.max_delay_len.saturating_mul(crate::decay_repeats(
+            0.7 + 0.28 * self.room_size.current().max(self.room_size.target()),
+        ));
         let diffusion_tail: usize = self
             .allpasses
             .iter()
@@ -355,11 +377,11 @@ impl AudioEffect for Reverb {
     }
     fn param_value(&self, param: &str) -> Option<f32> {
         match param {
-            "room_size" => Some(self.room_size),
-            "damping" => Some(self.damping),
+            "room_size" => Some(self.room_size()),
+            "damping" => Some(self.damping()),
             "wet" => Some(self.wet.target()),
             "dry" => Some(self.dry.target()),
-            "width" => Some(self.width),
+            "width" => Some(self.width()),
             _ => None,
         }
     }

@@ -179,6 +179,16 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_output_reports_actual_channels_and_supported_layouts() {
+        let message = super::BackendError::UnsupportedChannelCount(6).to_string();
+        assert!(
+            message.contains("6 channels")
+                && message.contains("mono")
+                && message.contains("stereo")
+        );
+    }
+
+    #[test]
     fn offline_logic_driver_ticks_the_control_side_once_per_block() {
         let (control, mut renderer) =
             create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
@@ -207,5 +217,9 @@ mod tests {
         assert_eq!(instance.state(), InstanceState::Playing);
         // One tick before the helper's render plus the explicit tick after it.
         assert_eq!(control.tick_logic(), first + 2);
+        let frames = renderer.audio_config().max_block_size * 2 + 1;
+        let buffer = render_offline_with_logic(&control, &mut renderer, frames);
+        assert!(buffer.samples().iter().all(|&s| s == 0.5));
+        assert_eq!(control.tick_logic(), first + 6);
     }
 }

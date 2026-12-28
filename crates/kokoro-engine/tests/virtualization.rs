@@ -395,6 +395,31 @@ mod radius {
     }
 
     #[test]
+    fn leaving_radius_during_a_handoff_preserves_the_old_reader() {
+        let mut m = VoiceManagementConfig::new(3);
+        m.groups
+            .push(VoiceGroupBudget::new(4, 2).with_max_within_radius(10., 1));
+        m.virtualize_fade_ms = 1.;
+        m.realize_fade_ms = 0.;
+        let config = EngineConfig::new(AudioConfig {
+            channels: 1,
+            ..Default::default()
+        })
+        .with_max_voices(2);
+        let (c, mut r) = create_engine_with_voice_management(config, m).unwrap();
+        add_loop(&c, "a", 0.25, 4, 10);
+        add_loop(&c, "b", 0.5, 4, 200);
+        let old = play_at(&c, "a", [0.; 3]);
+        render(&mut r, 8);
+        let new = play_at(&c, "b", [0.; 3]);
+        render(&mut r, 8);
+        c.set_voice_position(new, [20., 0., 0.]).unwrap();
+        render(&mut r, 64);
+        assert!(!was_virtualized(&c, old));
+        assert_eq!(c.voice_management_diagnostics().real_voices, 2);
+    }
+
+    #[test]
     fn moving_sources_are_reevaluated_and_restore_when_apart() {
         let (c, mut r) = engine(
             2,

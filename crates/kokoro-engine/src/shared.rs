@@ -129,7 +129,8 @@ pub struct EngineStats {
     pub rejected_plays: u64,
     /// Commands rejected because the queue was full.
     pub dropped_commands: u64,
-    /// Commands currently waiting in the queue for the audio thread.
+    /// Live command count, including producer reservations and excluding
+    /// commands claimed by the consumer. Bounded by the physical capacity.
     pub pending_commands: u64,
     /// Commands processed by the audio thread.
     pub commands_processed: u64,
@@ -166,7 +167,7 @@ pub struct VoiceManagementDiagnostics {
     pub radius_deferred: u64,
     /// Evaluation passes that exceeded a bucket or neighbor work budget.
     pub radius_bucket_overflows: u64,
-    /// Source/output frames rendered by real voices.
+    /// Output frames with a source sample, excluding tails and underrun silence.
     pub source_frames_read: u64,
     /// Render calls of real voices; virtual voices are skipped.
     pub rendered_voice_blocks: u64,

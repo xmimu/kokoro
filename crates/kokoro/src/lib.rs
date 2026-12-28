@@ -1,9 +1,9 @@
 //! # Kokoro
 //!
 //! Kokoro (心, Japanese for "heart") is a Rust game audio middleware inspired
-//! by FMOD Core and Wwise. It has an engine-independent realtime runtime and
-//! ships with a Godot 4 adapter, a CPAL standalone backend and an offline
-//! renderer.
+//! by FMOD Core and Wwise. It includes an engine-independent runtime, a CPAL
+//! standalone backend and an offline renderer. The [Godot 4 adapter](https://github.com/xmimu/kokoro-godot)
+//! is distributed separately.
 //!
 //! ## Quick start
 //!

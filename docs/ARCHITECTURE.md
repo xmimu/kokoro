@@ -44,7 +44,7 @@
 │  ┌──────────────────────┐      ┌───────────────────────────┐ │
 │  │ EngineControl        │ Cmd  │ EngineRenderer            │ │
 │  │  AssetManager        │─────▶│  Voice Pool (prealloc)    │ │
-│  │  Event Registry      │      │  Event selection / RNG    │ │
+│  │  Events / Clip choice│      │  Admission / gain & pitch │ │
 │  │  Bus/Emitters        │◀─────│  Mixer / DSP / Spatial    │ │
 │  │  Handles / Stats     │Garb. │  Render blocks            │ │
 │  └──────────────────────┘      └───────────────────────────┘ │
@@ -157,7 +157,7 @@ enum Garbage {
 }
 ```
 
-- `R=max_voices`，`E=max_effects_per_voice`。两个池全部退休最多归还 `T=2R×(E+3)` 项（效果、定义、流、实例）。回收队列容量 `2T+C+P+32`，消费命令前检查至少 `2T+1` 个空位，覆盖整池停止与剩余播放自然结束。
+- `R=max_voices`，管理模式 `L=max_logical_voices`，默认模式 `L=R`，`E=max_effects_per_voice`。单份退休余量 `T=2L×(E+3)`（效果、定义、流、实例）。回收环容量 `2T+C+min(⌊C/4⌋, L+1)+32`；命令环保留量仍按 R 计算。消费命令前检查至少 `2T+1` 个空位，覆盖整池停止与剩余播放自然结束。
 - 主循环调用 `maintain()` 释放载荷，Godot 在 `process()` 代办。`stats()` 只读统计。
 
 ### 3.5 音频线程实时安全契约
@@ -468,25 +468,28 @@ pub trait AudioEffect: Send {
     fn reset(&mut self);
     fn set_param(&mut self, param: &str, value: f32) -> bool { false }
     fn params(&self) -> &'static [ParamDesc] { &[] }
+    fn param_value(&self, _param: &str) -> Option<f32> { None }
     fn tail_frames(&self) -> usize { 0 }
     fn latency_frames(&self) -> usize { 0 }
+    fn resident_bytes(&self) -> usize { 0 }
+    fn supports_handoff_reset(&self) -> bool { true }
 }
 ```
 
 - `process` 接收显式 `frames`：Buffer 始终按 `max_block_size` 分配，但每次只处理本次回调的实际帧数，使延迟/尾音在变长回调下保持正确。
-- `prepare` 在 `EngineControl::add_bus_effect` 中自动调用（控制线程）；用户无需手动 prepare。
+- `prepare`、效果名称、参数表和快照初值在控制侧读取。提交失败先解锁再释放效果，允许析构函数重入查询。`resident_bytes` 计入装箱对象及自有堆缓冲的容量，`supports_handoff_reset` 决定交接时是否重置。效果链尾音、延迟和计费采用饱和加法。
 
 ### 7.2 内置效果器
 
 | 效果 | 说明 |
 | --- | --- |
-| `Gain` | 线性增益，`SmoothedValue` 5ms 平滑；`set_gain` / `set_gain_immediate`。 |
+| `Gain` | 线性增益范围 0..4，默认 5 ms 平滑；`set_gain_immediate` 立即切换。 |
 | `Pan` | 等功率立体声声像，`pan ∈ [-1, 1]`，5ms 平滑；Mono 不变。 |
 | `Biquad` | RBJ 二阶滤波器：`FilterKind::LowPass` / `HighPass`，TDF-II，每声道独立状态。 |
 | `Delay` | 反馈延迟线，`delay_ms` / `feedback` / `mix`；环形缓冲在 `prepare` 分配，`max_delay_ms` 默认 2000ms。 |
-| `Limiter` | 瞬时 attack + 指数 release 的峰值限幅器，保证幅度不超过 threshold；用作 Master 安全限幅。 |
-| `Compressor` | 立体声联动前馈压缩器，参数 `threshold_db` / `ratio` / `attack_ms` / `release_ms` / `makeup_db` / `knee_db`；dB 域 one-pole 包络，makeup 平滑。 |
-| `Reverb` | Freeverb 风格混响（每声道 8 Comb + 4 Allpass，左右延迟微差），参数 `room_size` / `damping` / `wet` / `dry` / `width`；缓冲在 `prepare` 分配。 |
+| `Limiter` | 降低阈值立即限幅，升高阈值用 5 ms 平滑。指数释放时间为 1..2000 ms。 |
+| `Compressor` | 立体声联动前馈压缩器；阈值、比率、拐点和补偿增益用 5 ms 平滑，修改 attack/release 保留检测包络。 |
+| `Reverb` | Freeverb 风格混响（每声道 8 Comb + 4 Allpass），`room_size` / `damping` / `wet` / `dry` / `width` 均用 5 ms 平滑；缓冲在 `prepare` 分配。 |
 | `Chorus` | 立体声调制延迟合唱（右声道 LFO 相差 90°），参数 `rate_hz` / `depth_ms` / `delay_ms` / `mix` / `feedback`；参数平滑，环形缓冲在 `prepare` 分配。 |
 
 `EffectChain` 按插入顺序处理，预留容量 `max_effects_per_bus`；`push` 满时返回 `Err(effect)` 以便归还 garbage 队列。
@@ -508,11 +511,11 @@ for frame in 0..frames { let g = gain.next(); ... }
 
 - Biquad 改频率和 Q 时用 5ms 交叉淡化切换两套固定系数，过渡中再次改参合并至下一轮。Delay 用 5ms 平滑分数读头、反馈和湿声；重置时失效历史，避免扫描整条延迟线。
 
-- 支持运行时通过 `EngineControl::set_bus_effect_param` / `AudioCommand::SetBusEffectParam` 修改 Bus 效果器参数；名称使用固定 32 字节内联 `ShortName`，音频线程不分配/释放堆字符串。
+- 控制侧将 `EngineControl::set_bus_effect_param` 解析为稳定索引，发送 `AudioCommand::SetBusEffectParamAt`；参数名使用固定 32 字节内联 `ShortName`。
 - 支持每 Voice 效果链，源结束后进入独立的零输入尾音阶段，按实际结束帧计时。
 - 不支持效果器移除（避免音频线程 drop）。
 - 没有动态 DSP Graph；Master/Bus 的 Effect Chain 是固定顺序。
-- 暂无 RTPC/参数自动化曲线与效果器旁路开关（0.2 后续）。
+- 已有 Voice Gain/Pitch/Pan 的线性 RTPC 映射。自定义曲线和效果器旁路开关仍待实现。
 
 ---
 
@@ -543,7 +546,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 - 支持的容器/编码：WAV、OGG/Vorbis、FLAC、PCM（由 workspace `symphonia` features 启用）。
 - 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。
 - Streaming：每路有独立立体声环（`target_rate / 4`，限 2048..65536 帧），共享 worker 按缓冲水位轮转，每次最多 1024 帧。欠载输出静音并保留游标；循环在 EOF 或循环终点回到循环起点，由生产者重开。兼容播放等待预填充，实例接口异步预读。`maintain()` 释放旧会话，销毁流管理器时统一 join。
-- `seek_voice(handle, seconds)` 锁外开新会话，从头跳帧；循环时到循环终点回绕到循环起点（未设置循环终点则在 EOF 回绕）。复核旧 `stream_id` 后提交替换并重置插值，失败保留旧会话。新旧会话重叠计费。
+- `seek_voice(handle, seconds)` 在控制侧按循环区间归一化目标，worker 和逻辑游标使用同一帧。默认模式锁外同步开流，新旧会话重叠计费；复核 `stream_id` 后才替换，失败保留旧会话。管理模式通过 `maintain()` 异步先关后开，可在单许可下工作。
 - 异步加载：使用按需启动的 2 个工作线程、最多 16 个未轮询完成的句柄。分块解码支持协作取消；完成结果在 `poll_asset_load` 时注册，保留原始采样率。
 - 内存预算：统计已注册/仍被引用的资产 payload 与异步加载暂存 payload。`unload` 只移除映射，仍被资产/Event/Voice 引用保活的资产继续计费。此预算不等同进程 RSS，详细范围见稳定性说明。
 - `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载。10 分钟实时流式验收通过 `standalone-player --soak-seconds 600` 执行，结果见 `docs/TESTING.md`。
@@ -602,7 +605,7 @@ pub enum AttenuationModel {
 
 - `KokoroAudioEmitter3D` 每帧调用 `set_emitter_position`；Renderer 更新 `EmitterSlot`。
 - Voice 渲染时每个 Block 计算目标左右增益，通过 `SmoothedValue` 逐帧过渡，避免更新步进造成 click。
-- `doppler_pitch()` 数学函数已实现并测试（靠近源音高升高），但 0.1 未接入 Voice（需要速度数据），列入 0.2。
+- `doppler_pitch()` 数学函数已实现并测试（靠近源音高升高），Voice 尚未接入速度数据。后续空间能力见[路线图](ROADMAP.md)。
 
 ---
 
@@ -710,7 +713,7 @@ Godot AudioServer
 
 - `kokoro-backend::render_offline(renderer, frames) -> AudioBuffer`：调用 `renderer.render_planar_offline`，无需声卡。即时播放按提交顺序等待预读，预约播放到期时等待预读。消费时保留插值和变速跳帧所需的前瞻数据；等待期间采样时钟保持不变。
 - `render_offline_to_wav` / `write_wav_file`：16-bit PCM WAV 写出（`hound`）。
-- `EngineRenderer` 的所有状态（RNG 种子、命令顺序、播放顺序）确定：
+- `render_offline_with_logic` 逐内部块发布计划，渲染后执行维护。异步开流、重新预读和 I/O 完成时刻受后台进度影响。对已就绪的 PCM：
   - 相同配置、相同命令序列、相同分块调用 → 相同 PCM 输出。
   - 测试 `interleaved_and_planar_render_match`、`renderer_splits_large_callbacks_deterministically` 验证了两种驱动方式与不同 Block 大小下时钟/输出行为一致。
 - `render_planar` / `render_interleaved` 支持任意帧数，内部自动按 `max_block_size` 切块，因此宿主回调大于或小于 Engine Block 都不会出错。
@@ -722,7 +725,7 @@ Godot AudioServer
 ```text
 kokoro/
 ├── Cargo.toml                     # workspace、统一依赖与 profile
-├── rust-toolchain.toml?           # 未固定，要求 Rust >= 1.94
+├── Cargo.lock / .github/workflows/ci.yml
 ├── LICENSE / README.md / CHANGELOG.md
 ├── crates/
 │   ├── kokoro-types/src/lib.rs
@@ -731,18 +734,18 @@ kokoro/
 │   ├── kokoro-assets/src/lib.rs
 │   ├── kokoro-spatial/src/lib.rs
 │   ├── kokoro-mixer/src/lib.rs
-│   ├── kokoro-engine/src/{lib,config,error,event,parameters,snapshot,command,rng,shared,stream,voice,control,renderer}.rs
-│   ├── kokoro-engine/tests/{engine,pipeline,streaming,async_load}.rs
-│   │                              + tests/{engine,pipeline}.rs
+│   ├── kokoro-engine/src/{lib,config,error,event,parameters,snapshot,command,rng,shared,stream,voice,control,renderer,instance,loader,logic,plan,source}.rs
+│   │   └── control/{bank,mix,objects}.rs
+│   ├── kokoro-engine/tests/{admission,async_load,engine,middleware,pipeline,realtime,regressions,streaming,virtualization,voice_envelope,voice_policy,voice_timeline}.rs
 │   ├── kokoro-backend/src/{lib,error,offline,cpal_backend}.rs
-│   ├── kokoro-ffi/src/lib.rs + include/kokoro.h + tests/ffi.rs
+│   ├── kokoro-ffi/src/{lib,middleware}.rs + include/kokoro.h + tests/{ffi.rs,header.c}
 │   └── kokoro/src/lib.rs
 ├── examples/
 │   ├── offline-render/src/main.rs
 │   ├── standalone-player/src/main.rs
 │   └── stress-test/src/main.rs
 ├── testdata/{tone_440_1s.wav,tone_440_1s.ogg,tone_440_1s.flac,stereo_tone.wav}
-└── docs/{ARCHITECTURE,VOICE_MANAGEMENT,STABILITY,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING}.md
+└── docs/{ARCHITECTURE,VOICE_MANAGEMENT,STABILITY,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING,AUTHORING,GLOSSARY,MIDDLEWARE}.md
 ```
 
 ---

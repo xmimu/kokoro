@@ -82,6 +82,7 @@ struct VoiceStream {
     looping: bool,
     loop_start: u64,
     loop_end: Option<u64>,
+    estimated_end: Option<u64>,
 }
 
 struct Restore {
@@ -295,6 +296,12 @@ impl EngineControl {
     }
 
     fn send(&self, command: AudioCommand) -> EngineResult<()> {
+        self.try_send(command).map_err(|(error, _)| error)
+    }
+
+    // Keep rejected user effects alive until the caller releases its registry lock.
+    #[allow(clippy::result_large_err)] // Returning the original command avoids an extra allocation.
+    fn try_send(&self, command: AudioCommand) -> Result<(), (EngineError, AudioCommand)> {
         let mut sender = self
             .inner
             .commands
@@ -302,7 +309,7 @@ impl EngineControl {
             .unwrap_or_else(|e| e.into_inner());
         // Renderer teardown closes submissions under this same lock.
         if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
-            return Err(EngineError::Closed);
+            return Err((EngineError::Closed, command));
         }
         let reserve = if command.lifecycle() {
             0
@@ -314,18 +321,12 @@ impl EngineControl {
                 .shared
                 .dropped_commands
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(EngineError::CommandQueueFull);
+            return Err((EngineError::CommandQueueFull, command));
         }
         // This producer is serialized. A concurrent pop can only increase space.
         let changes_objects = command.changes_objects();
         let changes_routes = command.changes_routes();
-        sender
-            .push(command)
-            .map_err(|_| EngineError::CommandQueueFull)?;
-        self.inner
-            .shared
-            .pending_commands
-            .fetch_add(1, Ordering::Relaxed);
+        self.publish(&mut sender, command)?;
         if changes_objects {
             self.inner.object_version.fetch_add(1, Ordering::Release);
         }
@@ -333,6 +334,23 @@ impl EngineControl {
             self.inner.route_version.fetch_add(1, Ordering::Release);
         }
         Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn publish(
+        &self,
+        sender: &mut Producer<AudioCommand>,
+        command: AudioCommand,
+    ) -> Result<(), (EngineError, AudioCommand)> {
+        // Reserve the count before the ring publishes the entry to its consumer.
+        let pending = &self.inner.shared.pending_commands;
+        pending.fetch_add(1, Ordering::Relaxed);
+        sender
+            .push(command)
+            .map_err(|rtrb::PushError::Full(command)| {
+                pending.fetch_sub(1, Ordering::Relaxed);
+                (EngineError::CommandQueueFull, command)
+            })
     }
 
     /// Engine configuration.
@@ -372,6 +390,8 @@ impl EngineControl {
             state.voice_streams.clear();
             state.streams.clear();
             state.restores.clear();
+            // Queued and active effects are dropped directly during shutdown.
+            state.resident_effect_bytes = 0;
         } else if self.inner.shared.management.is_some()
             && let Some(manager) = self.inner.stream_manager.get()
         {
@@ -427,19 +447,17 @@ impl EngineControl {
                 .unwrap()
                 .stream_id = stream.id;
             state.streams.insert(stream.id, owner);
-            self.inner
-                .shared
-                .pending_commands
-                .fetch_add(1, Ordering::Relaxed);
             assert!(
-                sender
-                    .push(AudioCommand::RestoreStream {
+                self.publish(
+                    &mut sender,
+                    AudioCommand::RestoreStream {
                         handle: request.handle,
                         generation: request.generation,
                         target_frame: request.target_frame,
                         stream
-                    })
-                    .is_ok()
+                    }
+                )
+                .is_ok()
             );
         }
     }
@@ -619,7 +637,10 @@ impl EngineControl {
             .inner
             .shared
             .diagnostics(self.inner.config.audio.sample_rate);
-        diagnostics.resident_effect_bytes = self.lock_state().resident_effect_bytes as u64;
+        let state = self.lock_state();
+        if self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            diagnostics.resident_effect_bytes = state.resident_effect_bytes as u64;
+        }
         diagnostics
     }
 
@@ -633,7 +654,8 @@ impl EngineControl {
         })
     }
 
-    /// Requests virtualization of a looping voice.
+    /// Requests virtualization. Finite Restart/Resume voices require a timeout
+    /// at registration, including when only the host will virtualize them.
     pub fn virtualize_voice(&self, handle: VoiceHandle) -> EngineResult<()> {
         self.set_voice_virtual(handle, true)
     }
@@ -1055,9 +1077,16 @@ impl EngineControl {
             ));
         }
         if event.on_realize == RealizePolicy::Auto {
-            let streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
+            let streaming = event.clips[0].asset.is_streaming();
             event.on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
-                if streaming {
+                if event
+                    .clips
+                    .iter()
+                    .any(|clip| clip.asset.is_streaming() != streaming)
+                {
+                    // The concrete default depends on the clip selected at play time.
+                    RealizePolicy::Auto
+                } else if streaming {
                     RealizePolicy::Resume
                 } else {
                     RealizePolicy::Restart
@@ -1079,7 +1108,8 @@ impl EngineControl {
             ));
         }
         let finite_virtualizes = event.loop_mode != crate::event::LoopMode::Loop
-            && (event.below_threshold.resolve(false) == VoicePolicy::Virtualize
+            && (self.inner.shared.management.is_some()
+                || event.below_threshold.resolve(false) == VoicePolicy::Virtualize
                 || event.over_limit.resolve(false) == VoicePolicy::Virtualize);
         if finite_virtualizes
             && event.on_realize != RealizePolicy::PlayFromElapsedTime
@@ -1527,14 +1557,6 @@ impl EngineControl {
         mut effect: Box<dyn AudioEffect>,
     ) -> EngineResult<usize> {
         effect.prepare(&self.inner.config.audio);
-        let mut state = self.lock_state();
-        let record = state
-            .buses
-            .get_mut(&bus)
-            .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?;
-        if record.effects.len() >= self.inner.config.max_effects_per_bus {
-            return Err(EngineError::CapacityExceeded("bus effects"));
-        }
         let name = effect.name().to_string();
         let params = effect.params();
         if ShortName::new(&name).is_none()
@@ -1546,7 +1568,6 @@ impl EngineControl {
                 "effect and parameter names must be 1..=32 bytes",
             ));
         }
-        let index = record.effects.len();
         let initial: Vec<_> = params
             .iter()
             .filter_map(|param| {
@@ -1555,7 +1576,20 @@ impl EngineControl {
                     .map(|value| (param.name.to_string(), value))
             })
             .collect();
-        self.send(AudioCommand::AddBusEffect { bus, effect })?;
+        let mut state = self.lock_state();
+        let record = state
+            .buses
+            .get_mut(&bus)
+            .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?;
+        let index = record.effects.len();
+        if index >= self.inner.config.max_effects_per_bus {
+            return Err(EngineError::CapacityExceeded("bus effects"));
+        }
+        if let Err((error, rejected)) = self.try_send(AudioCommand::AddBusEffect { bus, effect }) {
+            drop(state);
+            drop(rejected);
+            return Err(error);
+        }
         record.effects.push(EffectRecord { name, params });
         for (param, value) in initial {
             state.effect_params.insert((bus, index, param), value);
@@ -1641,19 +1675,23 @@ impl EngineControl {
     ) -> EngineResult<()> {
         effect.prepare(&self.inner.config.audio);
         let bytes = effect.resident_bytes();
+        let mut state = self.lock_state();
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
+        let total = state
+            .resident_effect_bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= self.inner.config.max_effect_memory_bytes)
+            .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
+        if let Err((error, rejected)) =
+            self.try_send(AudioCommand::AddVoiceEffect { handle, effect })
         {
-            let mut state = self.lock_state();
-            state.resident_effect_bytes = state
-                .resident_effect_bytes
-                .checked_add(bytes)
-                .filter(|&total| total <= self.inner.config.max_effect_memory_bytes)
-                .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
+            drop(state);
+            drop(rejected);
+            return Err(error);
         }
-        // A rejected command drops the user's effect, whose destructor can call us back.
-        if let Err(err) = self.send(AudioCommand::AddVoiceEffect { handle, effect }) {
-            self.lock_state().resident_effect_bytes -= bytes;
-            return Err(err);
-        }
+        state.resident_effect_bytes = total;
         Ok(())
     }
 
@@ -2030,22 +2068,32 @@ impl EngineControl {
     /// Returns `InvalidValue` for non-streaming/unknown voices or invalid
     /// positions. Managed voices reopen asynchronously via `maintain()`; the
     /// default engine pre-fills before sending the seek command. In both modes
-    /// looping streams wrap at the clip's loop end (or source EOF) and return
-    /// to its loop start.
+    /// targets past a known loop end preserve their offset modulo loop length.
+    /// Success means queued. A stop can win before consumption; the mapping
+    /// for a retired voice is removed by `maintain()`.
     pub fn seek_voice(&self, handle: VoiceHandle, position_seconds: f32) -> EngineResult<()> {
         if !position_seconds.is_finite() || position_seconds < 0.0 {
             return Err(EngineError::InvalidValue(
                 "seek position must be finite and >= 0",
             ));
         }
-        let (source, looping, loop_start, loop_end, old_stream_id) = {
+        let (source, looping, loop_start, loop_end, old_stream_id, target_frame) = {
             let state = self.lock_state();
             let Some(info) = state.voice_streams.get(&handle) else {
                 return Err(EngineError::InvalidValue("voice is not a streaming voice"));
             };
+            // Normalize once, before either the worker or the logical cursor
+            // sees the seek. Preserve the intro for targets before loop_end.
+            let mut frame =
+                (position_seconds as f64 * info.source.target_sample_rate as f64).round() as u64;
+            if info.looping
+                && let Some(end) = info.loop_end.or(info.estimated_end)
+                && end > info.loop_start
+                && frame >= end
+            {
+                frame = info.loop_start + (frame - info.loop_start) % (end - info.loop_start);
+            }
             if self.inner.shared.management.is_some() {
-                let frame = (position_seconds as f64 * info.source.target_sample_rate as f64)
-                    .round() as u64;
                 return self.send(AudioCommand::SeekManaged(handle, frame));
             }
             (
@@ -2054,10 +2102,9 @@ impl EngineControl {
                 info.loop_start,
                 info.loop_end,
                 info.stream_id,
+                frame,
             )
         };
-        let target_frame =
-            (position_seconds as f64 * source.target_sample_rate as f64).round() as u64;
         let new_stream_id = {
             let mut state = self.lock_state();
             let id = state.next_stream_id;
@@ -2093,16 +2140,11 @@ impl EngineControl {
             drop(control);
             return Err(err);
         }
-        state.voice_streams.insert(
-            handle,
-            VoiceStream {
-                stream_id: new_stream_id,
-                source,
-                looping,
-                loop_start,
-                loop_end,
-            },
-        );
+        state
+            .voice_streams
+            .get_mut(&handle)
+            .expect("validated stream")
+            .stream_id = new_stream_id;
         // The old producer stays alive until the renderer has actually replaced
         // its consumer; maintenance then releases the old session.
         Ok(())
@@ -2299,6 +2341,7 @@ impl EngineControl {
                     handle,
                     VoiceStream {
                         stream_id: stream.as_ref().map_or(0, |s| s.id),
+                        estimated_end: index.map(|i| event.clips[i].asset.frames() as u64),
                         source,
                         looping,
                         loop_start,

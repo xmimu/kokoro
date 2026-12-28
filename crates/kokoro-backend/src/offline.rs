@@ -14,7 +14,7 @@ pub fn render_offline(renderer: &mut EngineRenderer, frames: usize) -> AudioBuff
     out
 }
 
-/// Renders one offline block while driving the control side on the same
+/// Renders offline blocks while driving the control side on the same
 /// thread. Publishes a fresh low-frequency logic plan before rendering and
 /// drains garbage afterwards so hosts without an audio device still advance
 /// priority decisions on the offline sample clock.
@@ -23,9 +23,19 @@ pub fn render_offline_with_logic(
     renderer: &mut EngineRenderer,
     frames: usize,
 ) -> AudioBuffer {
-    control.tick_logic();
-    let buffer = render_offline(renderer, frames);
-    control.maintain();
+    let audio = renderer.audio_config();
+    let mut buffer = AudioBuffer::new(audio.channels, frames);
+    let mut block = AudioBuffer::new(audio.channels, frames.min(audio.max_block_size));
+    for offset in (0..frames).step_by(audio.max_block_size) {
+        let count = (frames - offset).min(audio.max_block_size);
+        if count != block.frames() {
+            block = AudioBuffer::new(audio.channels, count);
+        }
+        control.tick_logic();
+        renderer.render_planar_offline(&mut block);
+        control.maintain();
+        buffer.copy_prefix_into_at(offset, &block, count);
+    }
     buffer
 }
 

@@ -8,7 +8,7 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Kokoro: a Rust game audio middleware with an independent runtime and Godot adapter."
+description = "Kokoro: engine-independent Rust game audio middleware with realtime and offline output."
 
 [features]
 default = ["cpal"]

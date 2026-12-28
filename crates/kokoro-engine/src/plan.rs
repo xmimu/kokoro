@@ -244,28 +244,25 @@ impl LogicPlanMailbox {
     /// front plan is returned so a failed validation can be retried next block.
     /// A writer in progress leaves the previous complete plan available.
     pub(crate) fn read_render(&self) -> LogicPlanReader<'_> {
-        let mut old = self.state.load(Ordering::Acquire);
-        loop {
-            let front = slot(old, 4);
-            if old & FRESH == 0 {
-                return LogicPlanReader {
-                    bank: &self.banks[front],
-                };
-            }
+        let old = self.state.load(Ordering::Acquire);
+        let front = slot(old, 4);
+        if old & FRESH != 0 {
             let back = slot(old, 0);
             let middle = slot(old, 2);
             let new = encode(back, front, middle, false);
-            match self
+            if self
                 .state
-                .compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
-                Ok(_) => {
-                    return LogicPlanReader {
-                        bank: &self.banks[middle],
-                    };
-                }
-                Err(actual) => old = actual,
+                return LogicPlanReader {
+                    bank: &self.banks[middle],
+                };
             }
+        }
+        // Only this reader can rotate front. A racing writer leaves it intact.
+        LogicPlanReader {
+            bank: &self.banks[front],
         }
     }
 }

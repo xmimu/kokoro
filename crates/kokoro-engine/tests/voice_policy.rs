@@ -92,7 +92,8 @@ fn full_queue_releases_effect_without_holding_state_or_leaking_budget() {
             let _ = self.0.memory_usage_bytes();
         }
     }
-    let (c, _r) = create_engine(EngineConfig::new(audio()).with_max_commands(1)).unwrap();
+    let (c, r) = create_engine(EngineConfig::new(audio()).with_max_commands(1)).unwrap();
+    let mut renderer = Some(r);
     c.register_event(event_with_samples(
         &c,
         "loop",
@@ -110,6 +111,73 @@ fn full_queue_releases_effect_without_holding_state_or_leaking_budget() {
     let result = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     assert!(matches!(result, Err(EngineError::CommandQueueFull)));
     assert_eq!(c.voice_management_diagnostics().resident_effect_bytes, 0);
+    for closed in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = c.clone();
+        std::thread::spawn(move || {
+            let effect = Box::new(InspectOnDrop(producer.clone()));
+            let _ = tx.send(producer.add_bus_effect(BusId::MASTER, effect));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        if closed {
+            assert!(matches!(result, Err(EngineError::Closed)));
+        } else {
+            assert!(matches!(result, Err(EngineError::CommandQueueFull)));
+            drop(renderer.take());
+        }
+    }
+}
+
+#[test]
+fn finite_frozen_policy_needs_timeout_even_for_host_only_virtualization() {
+    let (c, _r) = managed(1, 1, VoiceManagementConfig::new(1));
+    for policy in [RealizePolicy::Resume, RealizePolicy::Restart] {
+        let event =
+            event_with_samples(&c, "short", vec![0.5; 48], LoopMode::Once).with_on_realize(policy);
+        assert!(matches!(
+            c.register_event(event),
+            Err(EngineError::InvalidValue(_))
+        ));
+    }
+}
+
+#[test]
+fn source_count_excludes_effect_tail() {
+    let (c, mut r) = managed(1, 1, VoiceManagementConfig::new(1));
+    c.register_event(event_with_samples(&c, "tone", vec![1.], LoopMode::Once))
+        .unwrap();
+    let h = c.play_event("tone").unwrap();
+    c.add_voice_effect(h, Box::new(kokoro_dsp::Delay::new(1., 0., 1.)))
+        .unwrap();
+    assert_eq!(render(&mut r, 64)[48], 1.);
+    assert_eq!(c.voice_management_diagnostics().source_frames_read, 1);
+}
+
+#[test]
+fn renderer_shutdown_balances_queued_live_and_retired_voice_effects() {
+    let (c, mut r) = managed(1, 3, VoiceManagementConfig::new(3));
+    c.register_event(event_with_samples(&c, "fx", vec![0.5; 256], LoopMode::Loop))
+        .unwrap();
+    let add = || {
+        let h = c.play_event("fx").unwrap();
+        c.add_voice_effect(h, Box::new(kokoro_dsp::Gain::new(1.)))
+            .unwrap();
+        h
+    };
+    let first = add();
+    add();
+    r.render_block(8);
+    c.stop_immediately(first).unwrap();
+    r.render_block(8);
+    add();
+    assert!(c.voice_management_diagnostics().resident_effect_bytes > 0);
+    drop(r);
+    c.maintain();
+    assert_eq!(c.voice_management_diagnostics().resident_effect_bytes, 0);
+    assert!(matches!(
+        c.add_voice_effect(first, Box::new(kokoro_dsp::Gain::new(1.))),
+        Err(EngineError::Closed)
+    ));
 }
 
 #[test]

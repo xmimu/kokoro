@@ -8,6 +8,8 @@ int main(void) {
     KokoroEngine* engine = kokoro_engine_create_with_effect_limits(&config, 1, 2);
     assert(engine != NULL);
     uint64_t asset = 0, event = 0;
+    assert(kokoro_engine_load_asset_file(engine, NULL, &asset) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_load_asset_file(engine, "\xff", &asset) == KOKORO_ERR_UTF8);
     assert(kokoro_engine_load_asset_file(engine, "testdata/tone_440_1s.wav", &asset) == KOKORO_OK);
     KokoroEventDesc desc;
     memset(&desc, 0, sizeof(desc));

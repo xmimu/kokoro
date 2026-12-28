@@ -91,6 +91,7 @@ pub(crate) struct Voice {
     pub(crate) pitch_factor: f32,
     rtpc_gain: SmoothedValue,
     rtpc_pitch: SmoothedValue,
+    pitch_initialized: bool,
     rtpc_pan: SmoothedValue,
     looping: bool,
     pub(crate) bus: BusId,
@@ -125,13 +126,15 @@ pub(crate) struct Voice {
     pub(crate) forced_virtual: bool,
     pub(crate) realize_requested: bool,
     pub(crate) rendered_frames: u32,
+    pub(crate) source_frames: u32,
     pub(crate) dsp_calls: u32,
     sample_rate: u32,
     pub(crate) virtual_elapsed_frames: u64,
     pub(crate) virtualizing: bool,
     pub(crate) virtualize_remaining: u32,
     virtualize_total: u32,
-    pub(crate) virtualize_from_threshold: bool,
+    /// Candidate which needs this slot, if the fade was caused by contention.
+    pub(crate) handoff_to: Option<VoiceHandle>,
     pub(crate) virtualize_cause: VoiceTransitionCause,
 }
 
@@ -160,10 +163,10 @@ impl Voice {
             .event
             .as_ref()
             .map_or(RealizePolicy::Restart, |event| event.on_realize);
-        if policy == RealizePolicy::Auto {
-            RealizePolicy::Restart
-        } else {
-            policy
+        match policy {
+            RealizePolicy::Auto if self.streaming() => RealizePolicy::Resume,
+            RealizePolicy::Auto => RealizePolicy::Restart,
+            explicit => explicit,
         }
     }
 
@@ -208,6 +211,9 @@ impl Voice {
         self.fade_in_from = 0.0;
         self.spatial_initialized = false;
         self.has_started = false;
+        // An elapsed timeline keeps its live pitch ramp across rebinds. Other
+        // parameters still initialize from the current scene on the first frame.
+        self.pitch_initialized = self.realize_policy() == RealizePolicy::PlayFromElapsedTime;
         self.virtual_elapsed_frames = 0;
     }
 
@@ -218,7 +224,7 @@ impl Voice {
         self.virtualizing = true;
         self.virtualize_remaining = frames;
         self.virtualize_total = frames;
-        self.virtualize_from_threshold = cause == VoiceTransitionCause::BelowThreshold;
+        self.handoff_to = None;
         self.virtualize_cause = cause;
     }
 
@@ -231,7 +237,7 @@ impl Voice {
         self.virtualizing = false;
         self.virtualize_remaining = 0;
         self.virtualize_total = 0;
-        self.virtualize_from_threshold = false;
+        self.handoff_to = None;
         self.virtualize_cause = VoiceTransitionCause::OverLimit;
         self.fade_in_frames = fade_in_frames;
         self.fade_in_pos = 0;
@@ -262,7 +268,7 @@ impl Voice {
         let mut outcome = VirtualAdvance::Continue;
         let mut frames = frames;
         if let Some(max_ms) = event.max_virtual_ms {
-            let timeout = ((max_ms as f64 / 1000.0 * self.sample_rate as f64).ceil() as u64).max(1);
+            let timeout = self.timeout_frames(max_ms);
             let remaining = timeout.saturating_sub(self.virtual_elapsed_frames);
             if remaining <= frames as u64 {
                 frames = remaining as usize;
@@ -317,8 +323,39 @@ impl Voice {
         self.looping || cursor < total
     }
 
+    /// A virtual challenger can expire before the real owner's fade completes.
+    pub(crate) fn virtual_span(&self, mut frames: usize, rtpcs: &[RtpcSlot]) -> usize {
+        if self.stream_restore_pending {
+            return frames;
+        }
+        let event = self.event.as_ref().expect("active challenger");
+        if let Some(ms) = event.max_virtual_ms {
+            let timeout = self.timeout_frames(ms);
+            let remaining = timeout.saturating_sub(self.virtual_elapsed_frames).max(1);
+            frames = frames.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        }
+        if !self.looping && self.realize_policy() == RealizePolicy::PlayFromElapsedTime {
+            let end = event.clips[self.clip_index].asset.frames() as f64;
+            frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs)));
+        }
+        frames
+    }
+
+    fn timeout_frames(&self, ms: f32) -> u64 {
+        ((ms as f64 / 1000. * self.sample_rate as f64).ceil() as u64).max(1)
+    }
+
+    fn max_rate(&self, rtpcs: &[RtpcSlot]) -> f64 {
+        let event = self.event.as_ref().expect("active voice");
+        // Only pitch changes source time. A linear ramp is bounded by its
+        // faster endpoint, including an RTPC target queued this block.
+        let (_, target, _) =
+            eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
+        self.pitch_rate(self.rtpc_pitch.current().max(target))
+    }
+
     /// Conservative distance to a possible slot release while a loop waits.
-    pub(crate) fn render_span(&self, frames: usize) -> usize {
+    pub(crate) fn render_span(&self, frames: usize, rtpcs: &[RtpcSlot]) -> usize {
         if !self.active || self.paused {
             return frames;
         }
@@ -343,14 +380,14 @@ impl Voice {
         {
             return frames;
         }
-        if self.stream.is_some() {
-            return 1;
-        }
         let event = self.event.as_ref().expect("active voice");
-        if !event.rtpc_bindings.is_empty() {
-            return 1;
+        let rate = self.max_rate(rtpcs);
+        if let Some(stream) = &self.stream {
+            return frames.min(self.source.stream_span(stream, rate));
         }
-        let rate = self.pitch_rate(self.rtpc_pitch.current());
+        if self.streaming() {
+            return frames;
+        }
         let end = event.clips[self.clip_index].asset.frames() as f64;
         frames.min(self.source.decoded_span(end, rate))
     }
@@ -381,6 +418,7 @@ impl Voice {
             pitch_factor: 1.0,
             rtpc_gain: smooth(1.0),
             rtpc_pitch: smooth(1.0),
+            pitch_initialized: false,
             rtpc_pan: smooth(0.0),
             looping: false,
             bus: BusId::MASTER,
@@ -415,13 +453,14 @@ impl Voice {
             forced_virtual: false,
             realize_requested: false,
             rendered_frames: 0,
+            source_frames: 0,
             dsp_calls: 0,
             sample_rate,
             virtual_elapsed_frames: 0,
             virtualizing: false,
             virtualize_remaining: 0,
             virtualize_total: 0,
-            virtualize_from_threshold: false,
+            handoff_to: None,
             virtualize_cause: VoiceTransitionCause::OverLimit,
         }
     }
@@ -442,6 +481,7 @@ impl Voice {
         self.pitch_factor = init.pitch_factor;
         self.rtpc_gain = smooth(init.rtpc_gain);
         self.rtpc_pitch = smooth(init.rtpc_pitch);
+        self.pitch_initialized = false;
         self.rtpc_pan = smooth(init.rtpc_pan);
         self.looping = init.looping;
         self.bus = init.bus;
@@ -469,7 +509,7 @@ impl Voice {
         self.virtualizing = false;
         self.virtualize_remaining = 0;
         self.virtualize_total = 0;
-        self.virtualize_from_threshold = false;
+        self.handoff_to = None;
         self.virtualize_cause = VoiceTransitionCause::OverLimit;
         self.stream_generation = 1;
         self.explicit_seek = false;
@@ -525,6 +565,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     out.clear_prefix(frames);
     voice.underrun = false;
     voice.rendered_frames = 0;
+    voice.source_frames = 0;
     voice.dsp_calls = 0;
     if voice.paused || (voice.stream.is_none() && voice.streaming()) {
         return false;
@@ -564,6 +605,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         )
     {
         voice.rendered_frames = available as u32;
+        voice.source_frames = available as u32;
         voice.spatial_initialized = true;
         return false;
     }
@@ -604,7 +646,10 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, voice.instance.as_deref());
     if first_frame {
         voice.rtpc_gain.set_immediate(gain);
-        voice.rtpc_pitch.set_immediate(pitch);
+        if !voice.pitch_initialized {
+            voice.rtpc_pitch.set_immediate(pitch);
+            voice.pitch_initialized = true;
+        }
         voice.rtpc_pan.set_immediate(pan);
     }
     voice.rtpc_gain.set_target(gain);
@@ -674,6 +719,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                 continue;
             }
         };
+        voice.source_frames += 1;
         let fade_in = if voice.fade_in_pos < voice.fade_in_frames {
             voice.fade_in_pos += 1;
             voice.fade_in_from

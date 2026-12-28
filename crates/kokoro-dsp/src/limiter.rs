@@ -1,6 +1,6 @@
 use kokoro_types::{AudioBuffer, AudioConfig};
 
-use crate::{AudioEffect, ParamDesc, ParamKind};
+use crate::{AudioEffect, ParamDesc, ParamKind, SmoothedValue};
 
 const PARAMS: &[ParamDesc] = &[
     ParamDesc {
@@ -27,7 +27,7 @@ const PARAMS: &[ParamDesc] = &[
 /// look-ahead limiter. It guarantees the output magnitude never exceeds the
 /// threshold by a meaningful amount.
 pub struct Limiter {
-    threshold: f32,
+    threshold: SmoothedValue,
     release_ms: f32,
     release_coeff: f32,
     envelope: f32,
@@ -43,8 +43,12 @@ impl Limiter {
     /// Creates a limiter with a custom release time.
     pub fn with_release(threshold: f32, release_ms: f32) -> Self {
         let mut limiter = Self {
-            threshold: crate::finite_or(threshold, 0.95).clamp(0.01, 1.0),
-            release_ms: crate::finite_or(release_ms, 100.0).max(1.0),
+            threshold: SmoothedValue::new(
+                crate::finite_or(threshold, 0.95).clamp(0.01, 1.0),
+                48000,
+                5.,
+            ),
+            release_ms: crate::finite_or(release_ms, 100.0).clamp(1., 2000.),
             release_coeff: 0.0,
             envelope: 0.0,
             sample_rate: 48_000,
@@ -53,14 +57,20 @@ impl Limiter {
         limiter
     }
 
-    /// Sets the linear threshold in `[0.01, 1.0]`.
+    /// Lower ceilings apply immediately for peak safety. Raising the ceiling
+    /// takes 5 ms, avoiding a sudden increase in output level.
     pub fn set_threshold(&mut self, threshold: f32) {
-        self.threshold = crate::finite_or(threshold, self.threshold).clamp(0.01, 1.0);
+        let value = crate::finite_or(threshold, self.threshold.target()).clamp(0.01, 1.);
+        if value <= self.threshold.current() {
+            self.threshold.set_immediate(value);
+        } else {
+            self.threshold.set_target(value);
+        }
     }
 
-    /// Sets the release time in milliseconds.
+    /// Sets the release time in `[1, 2000]` ms. The envelope stays continuous.
     pub fn set_release_ms(&mut self, release_ms: f32) {
-        self.release_ms = crate::finite_or(release_ms, self.release_ms).max(1.0);
+        self.release_ms = crate::finite_or(release_ms, self.release_ms).clamp(1., 2000.);
         self.update_release();
     }
 
@@ -77,6 +87,7 @@ impl AudioEffect for Limiter {
 
     fn prepare(&mut self, config: &AudioConfig) {
         self.sample_rate = config.sample_rate;
+        self.threshold = SmoothedValue::from_config(self.threshold.target(), config, 5.);
         self.update_release();
         self.envelope = 0.0;
     }
@@ -92,8 +103,9 @@ impl AudioEffect for Limiter {
                 peak = peak.max(data[channel * stride + frame].abs());
             }
             self.envelope = peak.max(self.envelope * self.release_coeff);
-            let gain = if self.envelope > self.threshold {
-                self.threshold / self.envelope
+            let threshold = self.threshold.next();
+            let gain = if self.envelope > threshold {
+                threshold / self.envelope
             } else {
                 1.0
             };
@@ -107,6 +119,7 @@ impl AudioEffect for Limiter {
 
     fn reset(&mut self) {
         self.envelope = 0.0;
+        self.threshold.set_immediate(self.threshold.target());
     }
 
     fn set_param(&mut self, param: &str, value: f32) -> bool {
@@ -135,7 +148,7 @@ impl AudioEffect for Limiter {
     }
     fn param_value(&self, param: &str) -> Option<f32> {
         match param {
-            "threshold" => Some(self.threshold),
+            "threshold" => Some(self.threshold.target()),
             "release_ms" => Some(self.release_ms),
             _ => None,
         }

@@ -20,15 +20,7 @@ impl CpalBackend {
         let supported = device.default_output_config()?;
         let channels = supported.channels();
         if channels == 0 || channels > 2 {
-            return Err(BackendError::ConfigMismatch {
-                engine: AudioConfig {
-                    sample_rate: supported.sample_rate(),
-                    channels,
-                    max_block_size: 512,
-                },
-                device_sample_rate: supported.sample_rate(),
-                device_channels: channels,
-            });
+            return Err(BackendError::UnsupportedChannelCount(channels));
         }
         Ok(AudioConfig {
             sample_rate: supported.sample_rate(),

@@ -118,11 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             control.stop_all_with_fade(300.0)?;
         }
 
-        control.tick_logic();
-        let mut rendered = AudioBuffer::new(2, frames);
-        renderer.render_planar(&mut rendered);
+        let rendered = kokoro::backend::render_offline_with_logic(&control, &mut renderer, frames);
         output.copy_prefix_into_at(offset, &rendered, frames);
-        control.maintain();
         offset += frames;
         step += 1;
     }

@@ -97,16 +97,37 @@ fn run_stream_soak(
     let started = Instant::now();
     let duration = Duration::from_secs_f64(seconds);
     let mut last_tick = Duration::ZERO;
+    let mut failures = Vec::new();
+    let mut last_signal = Duration::ZERO;
+    let mut longest_silence = Duration::ZERO;
     loop {
         std::thread::sleep(Duration::from_millis(100));
         control.maintain();
         let elapsed = started.elapsed();
+        let stats = control.stats();
+        longest_silence = longest_silence.max(elapsed.saturating_sub(last_signal));
+        if stats.master_peak.is_finite() && stats.master_peak > 1e-5 {
+            last_signal = elapsed;
+        }
+        while let Some(event) = control.poll_voice_event() {
+            if event.handle == handle
+                && matches!(
+                    event.kind,
+                    VoiceEventKind::Finished
+                        | VoiceEventKind::StreamFailed
+                        | VoiceEventKind::Rejected
+                        | VoiceEventKind::Stolen
+                        | VoiceEventKind::Cancelled
+                )
+            {
+                failures.push(format!("loop ended before stop: {event:?}"));
+            }
+        }
         if elapsed >= duration {
             break;
         }
         if elapsed.saturating_sub(last_tick) >= Duration::from_secs(10) {
             last_tick = elapsed;
-            let stats = control.stats();
             println!(
                 "[soak] {:.0}s audio={:.1}s underruns={} dropped={} errors={} active={}",
                 elapsed.as_secs_f64(),
@@ -120,14 +141,46 @@ fn run_stream_soak(
     }
 
     let stats = control.stats();
+    if stats.active_voices != 1
+        || stats.total_plays != 1
+        || stats.completed_voices != 0
+        || stats.rejected_plays != 0
+    {
+        failures.push(format!("unexpected loop state before stop: {stats:?}"));
+    }
+    if last_signal.is_zero() || longest_silence > Duration::from_secs(1) {
+        failures.push(format!(
+            "missing test tone; longest gap {longest_silence:?}"
+        ));
+    }
     control.stop_immediately(handle)?;
-    std::thread::sleep(Duration::from_millis(200));
-    control.maintain();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        control.maintain();
+        if control.stats().active_voices == 0 && control.stream_usage() == (0, 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let final_stats = control.stats();
     println!("Soak final: {final_stats:?}");
 
     let expected_audio = seconds * 0.95;
-    let mut failures = Vec::new();
+    if final_stats.active_voices != 0
+        || final_stats.completed_voices != 1
+        || control.stream_usage() != (0, 0)
+    {
+        failures.push(format!(
+            "loop did not drain; stream usage={:?}",
+            control.stream_usage()
+        ));
+    }
+    if final_stats.dropped_notifications != 0
+        || std::iter::from_fn(|| control.poll_voice_event())
+            .any(|e| e.kind == VoiceEventKind::StreamFailed)
+    {
+        failures.push("lost notifications or stream failed during shutdown".into());
+    }
     if final_stats.stream_underruns != 0 {
         failures.push(format!("stream_underruns={}", final_stats.stream_underruns));
     }

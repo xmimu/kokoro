@@ -157,6 +157,9 @@ pub struct Mixer {
     route_audible: RefCell<Vec<bool>>,
     route_gains: RefCell<Vec<f32>>,
     route_cache_valid: Cell<bool>,
+    falling_routes: Cell<bool>,
+    projected_gains: RefCell<Vec<f32>>,
+    projected_offset: Cell<Option<usize>>,
 }
 
 /// Levels at the bus output after effects, user gain and mute.
@@ -195,6 +198,9 @@ impl Mixer {
             route_audible: RefCell::new(vec![false; max_buses]),
             route_gains: RefCell::new(vec![0.0; max_buses]),
             route_cache_valid: Cell::new(false),
+            falling_routes: Cell::new(false),
+            projected_gains: RefCell::new(vec![0.; max_buses]),
+            projected_offset: Cell::new(None),
         }
     }
 
@@ -220,6 +226,7 @@ impl Mixer {
 
     fn invalidate_route_cache(&self) {
         self.route_cache_valid.set(false);
+        self.projected_offset.set(None);
     }
 
     fn find_index(&self, bus: BusId) -> Option<usize> {
@@ -552,6 +559,20 @@ impl Mixer {
         self.route_gains.borrow()[root]
     }
 
+    /// Predict the same audibility estimate after `frames` samples, without
+    /// advancing any mixer state. Rising ramps already use their target.
+    pub fn estimated_route_gain_after(&self, bus: BusId, frames: usize) -> f32 {
+        let now = self.estimated_route_gain(bus);
+        if frames == 0 || now == 0. || !self.falling_routes.get() {
+            return now;
+        }
+        if self.projected_offset.get() != Some(frames) {
+            self.route_estimates(&mut self.projected_gains.borrow_mut(), frames);
+            self.projected_offset.set(Some(frames));
+        }
+        self.projected_gains.borrow()[self.find_index(bus).expect("active route")]
+    }
+
     /// Solo includes descendants, plus the parent and send paths they feed.
     /// Use the same mask for admission estimates and post-effect output.
     fn update_audibility(&self) {
@@ -591,8 +612,27 @@ impl Mixer {
 
     fn rebuild_route_cache(&self) {
         self.update_audibility();
+        self.falling_routes
+            .set(self.route_estimates(&mut self.route_gains.borrow_mut(), 0));
+        self.route_cache_valid.set(true);
+    }
+
+    fn route_estimates(&self, gains: &mut [f32], frames: usize) -> bool {
+        let mut falling = false;
+        let mut estimate = |mut ramp: SmoothedValue| {
+            if ramp.current() > ramp.target() {
+                falling = true;
+                // Match the mixer's f32 rounding exactly, including endpoints.
+                if frames >= ramp.frames_remaining() as usize {
+                    return ramp.target();
+                }
+                for _ in 0..frames {
+                    ramp.next();
+                }
+            }
+            ramp.current().max(ramp.target())
+        };
         let audible = self.route_audible.borrow();
-        let mut gains = self.route_gains.borrow_mut();
         gains.fill(0.0);
         // `order` is topological: parent and send targets precede the buses
         // that route into them, so every dependency is already cached.
@@ -603,10 +643,7 @@ impl Mixer {
             }
             let effective = audible[index] && !slot.muted;
             let self_gain = if effective {
-                let volume = slot.volume.current().max(slot.volume.target());
-                let user = slot.user_gain.current().max(slot.user_gain.target());
-                let mix = slot.mix_gain.current().max(slot.mix_gain.target());
-                volume * user * mix
+                estimate(slot.volume) * estimate(slot.user_gain) * estimate(slot.mix_gain)
             } else {
                 0.0
             };
@@ -623,7 +660,7 @@ impl Mixer {
                     if send.active
                         && let Some(target_index) = self.find_index(send.target)
                     {
-                        let send_gain = send.gain.current().max(send.gain.target());
+                        let send_gain = estimate(send.gain);
                         downstream += send_gain * gains[target_index];
                     }
                 }
@@ -635,7 +672,7 @@ impl Mixer {
                 0.0
             };
         }
-        self.route_cache_valid.set(true);
+        falling
     }
 
     fn slot_mut(&mut self, bus: BusId) -> Result<&mut BusSlot, MixerError> {

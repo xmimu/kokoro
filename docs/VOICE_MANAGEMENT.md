@@ -6,16 +6,16 @@
 
 玩家走近瀑布，听到循环水声。战斗开始，重要音效占满渲染预算；战斗结束后，水声应自动恢复。整个过程中游戏只调用一次 `play_event`，始终用同一个 `VoiceHandle` 调音量、移动声源或停止播放。玩家在战斗期间关掉水闸，之后就不能再听到这条水声。
 
-当前 `max_voices` 限制同时渲染的槽数，另有等量待启动槽。池满时按优先级拒播或永久抢占；距离衰减到零仍会读音源、执行效果并送入 Bus。预约不会提前抢占，但 Streaming 在接纳前就会申请会话。目标是让已经起播的声音也能让出资源并按策略恢复。
+默认引擎的 `max_voices` 限制同时渲染的槽数，另有等量待启动槽。池满时按优先级拒播或永久抢占。启用管理模式后，真实声、虚拟声与预约共享逻辑容量，已起播的声音能让出渲染槽并按策略恢复。
 
 首个可合并目标：用内存 PCM、一个低优先级循环音、一个高优先级短音和一个真实槽，完成上述场景和逐样本验证。先保留一个 Event 实例对应一个逻辑 Voice；多层容器、HRTF、游戏世界空间索引和通用 DSP 状态序列化另行设计。
 
 ## 2. 接口与兼容性
 
-默认关闭虚拟化，现有 `create_engine(config)`、`with_max_voices(n)`、C 创建函数和 Godot 场景保持原有语义，现有抢占、调度与通知测试继续通过。新模式由引擎创建时显式启用；不在运行中调整池容量。以下是接口草案：
+默认关闭虚拟化，现有 `create_engine(config)`、`with_max_voices(n)` 和默认 C 创建函数保持原有语义。新模式由引擎创建时显式启用；运行中不调整池容量。示例：
 
 ```rust
-// 示意，非当前可编译 API。R 只取自 EngineConfig.max_voices。
+// 假定已导入 kokoro::prelude::* 并准备好 audio。R 取自 EngineConfig.max_voices。
 let config = EngineConfig::new(audio).with_max_voices(128);
 let (control, renderer) = create_engine_with_voice_management(config, VoiceManagementConfig {
     max_logical_voices: 1024,
@@ -33,7 +33,7 @@ let (control, renderer) = create_engine_with_voice_management(config, VoiceManag
 ```
 `EngineConfig::max_effect_memory_bytes`（默认 16 MiB）限制所有 per-Voice 效果器报告并预分配的常驻字节；`AudioEffect::resident_bytes` 与 `supports_handoff_reset` 为效果器提供驻留计费及交接重置声明。
 
-这些数值供首轮压测使用。配置校验：`1 ≤ R ≤ L`，`0 ≤ S ≤ R`；所有浮点值有限，进入阈值低于恢复阈值，淡化时长非负，评估周期转换后至少一帧。容量乘加和毫秒转帧在控制侧检查溢出。`S=0` 禁用流式播放，注册含流式 Clip 的事件时明确报错。
+配置要求 `1 ≤ R ≤ L`。流式会话上限 `S` 默认 `R+1`，首次开流前可配置 `1 ≤ S ≤ 2R + max_commands`；传 0 返回 `InvalidValue`。纯 PCM 项目无需创建流管理器。阈值、淡化时长和评估周期须有限，进入阈值低于恢复阈值，淡化时长非负，评估周期为正且转换后至少一帧。
 
 | 预算 | 计入内容 | 满时处理 |
 | --- | --- | --- |
@@ -49,11 +49,11 @@ Renderer 逻辑池按 `[0, R)` 真实槽、`[R, R+L)` 虚拟槽、`[R+L, R+2L)` 
 
 ## 3. 数据归属与实施位置
 
-低频的候选选择由 Audio Logic 执行，Renderer 独占采样游标、槽位交接和硬预算复核。逻辑计划只描述哪些句柄应当发声，不持有第二份可写游标。先在 `kokoro-engine` 内实现。所有回调侧池、索引、计数和过渡缓冲在建引擎时分配。
+控制侧 Audio Logic 计算实例优先级。Renderer 负责候选选择、采样游标、槽位交接和硬预算复核。逻辑计划不持有可写游标。回调侧池、索引、计数和过渡缓冲在创建引擎时分配。
 
 ```text
 EngineControl → 对象、实例、选片 → FIFO 命令 ──────────────┐
-Audio Logic ← 只读状态快照 → 候选计划（版本、生效帧、代次） ─┤
+Audio Logic ← 非终态实例 → 优先级计划（版本、生效帧、代次）─┤
                                                          ▼
 EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 R → Mixer
                    │                            ▲
@@ -62,16 +62,16 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 | 修改位置（现有文件） | 实施职责 |
 | --- | --- |
-| [config.rs](../crates/kokoro-engine/src/config.rs)、[event.rs](../crates/kokoro-engine/src/event.rs) | 引擎预算、分组定义、事件策略及校验；控制侧把组名解析为固定索引 |
-| [control.rs](../crates/kokoro-engine/src/control.rs)、[command.rs](../crates/kokoro-engine/src/command.rs) | 保留提交时选片、失败不推进序列/RNG、稳定 EventId；新模式的 Play 携带选定音源描述，开流延迟至预算决策之后 |
+| [config.rs](../crates/kokoro-engine/src/config.rs)、[event.rs](../crates/kokoro-engine/src/event.rs)、[lib.rs](../crates/kokoro-engine/src/lib.rs) | 引擎预算、分组定义、事件策略及校验；按组 ID 查找预算 |
+| [control.rs](../crates/kokoro-engine/src/control.rs)、[command.rs](../crates/kokoro-engine/src/command.rs) | 提交时选片、失败不推进序列/RNG、稳定 EventId；首次开流与延迟预读条件见第 6.2 节 |
 | [logic.rs](../crates/kokoro-engine/src/logic.rs) 与 [renderer.rs](../crates/kokoro-engine/src/renderer.rs) | 已分开接纳判断、到期项收集和破坏性提交。后续把估值、组和空间排序移到回调外；实时端只做有界校验与提交 |
 | [voice.rs](../crates/kokoro-engine/src/voice.rs)、[source.rs](../crates/kokoro-engine/src/source.rs) | 分离逻辑时间线和音源采样；真实和虚拟路径共享速率、循环、EOF 规则，虚拟路径不取 PCM |
 | [kokoro-mixer](../crates/kokoro-mixer/src/lib.rs)、[kokoro-spatial](../crates/kokoro-spatial/src/lib.rs) | 先于 Voice 渲染提供只读路由增益与距离估计；复用现有 Solo、Mute 和 Send 语义 |
 | [stream.rs](../crates/kokoro-engine/src/stream.rs)、[共享统计](../crates/kokoro-engine/src/shared.rs) | 资源请求、代次、取消、回收确认、可观测性。文件操作和线程管理留在音频回调外 |
 
-**逻辑槽**持有 handle、事件与选定 Clip 引用、一次性随机结果、优先级、路由、位置绑定、时间线、RTPC 平滑、策略、状态、流请求代次及可选真实槽索引。**真实槽**持有 owner handle、插值缓存、流消费者和渲染过渡包络。两者一一绑定，释放真实槽时清空 owner 和采样历史，不复用逻辑 handle。游标只有一份权威值，避免恢复时重复推进。
+**槽位交接**：同一个 `Voice` 保存 handle、事件、选定 Clip、随机结果、路由、位置、RTPC 平滑、游标、插值缓存和流请求代次。Renderer 在真实、虚拟和预约分区之间交换 `Voice`，保持 handle 不变。虚拟化时归还流消费者。每个实例只有一个游标。
 
-**效果器驻留**：`Box<dyn AudioEffect>` 无通用重建能力。首版保留已准备的链，虚拟期间停止处理；`Draining` 保留真实槽。按常驻字节和实例数分别限额，Virtual 或 Scheduled 追加效果也要计费。只有声明支持有界重置的效果才能在交接时 `reset()`；大型延迟线用有效历史长度失效，昂贵重建在后台准备。未知成本或必须连续运行的链使用 `ContinueToPlay` 并预留额度。恢复不保证重建历史混响。
+**效果器驻留**：虚拟期间保留已准备的效果链、停止处理；`Draining` 保留真实槽。按常驻字节和实例数分别限额，Virtual 或 Scheduled 追加效果也要计费。只有声明支持有界重置的效果才能在交接时 `reset()`。需要连续运行的链可使用 `ContinueToPlay` 并预留额度。恢复不保证重建历史混响，昂贵效果的后台重建仍待实现。
 
 ## 4. 声音策略与状态转换
 
@@ -94,7 +94,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 | `Resume` | 保存解绑时的分数游标 | 10 秒 | 允许暂停的机械循环 |
 | `PlayFromElapsedTime` | 随引擎采样时钟推进，处理 Pitch、Loop Region、自然结束 | 30 秒，若已过 EOF 则永不恢复 | 有时间序列的内存音频、长音效 |
 
-循环音默认 `Restart`；显式允许虚拟化的有限音默认 `PlayFromElapsedTime`。有限音使用 `Restart/Resume` 必须提供有限且正的 `max_virtual_ms`，超时终止，避免永久排队。循环音由宿主负责停止；`unregister_event` 不停止存量实例。恢复不重新选片、不重掷随机值、不触发冷却、不增加 `total_plays`。
+混合素材的循环事件保留 `Auto`，根据实际选中 Clip 决定 PCM `Restart` 或流式 `Resume`。有限音默认 `PlayFromElapsedTime`。管理模式下，即使仅由宿主调用 `virtualize_voice`，有限音使用 `Restart/Resume` 也必须设置有限正的 `max_virtual_ms`。循环音由宿主负责停止；`unregister_event` 不停止存量实例。恢复不重新选片、不重掷随机值、不触发冷却、不增加 `total_plays`。
 
 ### 4.2 状态机
 
@@ -122,10 +122,10 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 1. 沿用有界命令消费和回收余量检查。按 FIFO 处理命令；先验证事件、Clip、空素材、冷却与逻辑容量，再提交任何不可逆抢占。先应用 Stop/Seek 等已消费命令的结果，再核对后台回复，避免迟到消息复活播放。
 2. 以音频帧为单位，把 `[block_start, block_end)` 按预约起点、评估时刻、源或尾音结束点与过渡结束点切成非空子段。同帧先处理结束/取消，再处理起播和恢复。`at_sample == block_end` 留给下一块。时间点数量受 `L`、帧数和预分配工作区约束，禁止为每个时间点分配集合。
-3. Audio Logic 在回调外按固定音频帧周期或脏组重评，发布有版本的排序列表和候补。当前块无新计划时沿用上一份有效选择；只在候补中进行有界复核。每块配置最大恢复和降级次数，超额推迟并计数。全量逐帧排序只作为离线参考。
+3. `tick_logic` 在回调外发布有版本的优先级计划。Renderer 每块至多一次尝试交换计划，冲突时保留原计划。可听性、分组与邻域仍在 Renderer 复核。周期评估、命令批次或槽位变化触发候选重评；仅因预测 EOF 提前切段且无状态变化时复用当前选择。
 4. 先扣除暂停保留、停止、排尾的真实槽。交接中的旧实例仍可重新获选，实际槽要等它解绑才能复用。沿用现有分段混音、写回对应区间与整块电平合并。每个逻辑实例在该子段只推进一次。
 
-首版用逐帧调度作为参考，只有确认区间内无状态变化时才批量推进。当前 `render_voice` 只返回是否结束，拆分时须暴露准确的结束偏移。例如 B 在一个 257 帧 Block 的前 64 帧结束，零过渡且 A 仍可听时，A 应从偏移 64 开始恢复，不能等到下一个 Block。
+渲染跨度按当前和目标 Pitch 的较大者估算，流式源还要扣除待跳过帧并计入插值样本。恒定增益和声像绑定不触发逐帧全池评估。`rendered_frames` 记录本次实际处理长度，`source_frames_read` 仅计成功取得源样本的输出帧。若 B 在 257 帧 Block 的前 64 帧结束，零过渡且 A 仍可听时，A 从偏移 64 开始恢复。
 
 ### 5.2 可听性、排序与预算
 
@@ -138,7 +138,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 - 按顺序检查组、局部、全局和流式额度；候选必须满足全部硬限制。保留额度从 R 内划分，总和不得超过 R。组保留不足时可借给可虚拟化的实例；要求采样同步的专用名额不可外借。落选者按 `over_limit` 处理，**真实预算降级不能触发 `StealOldest` 这样的逻辑终止规则**。
 - 交接期间旧 Voice 仍计入 R。普通候选等待淡出完成再绑定；不可延迟的短音效按策略拒绝或使用预留槽，禁止迟到补播。需要精确起播的流必须在截止时间前预读并取得保留额度，否则报告 `MissedStart`。首版零淡化允许同一采样点直接交接。
 
-**已实现：** 可听性使用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × Mixer 路径增益`；`Mixer::estimated_route_gain` 从目标 Bus 沿父链和 post-fader Send 递归求和，包含 Bus 推子、用户音量、混音层、Mute/Solo、Send 旁路静音父 Bus，且只读当前/目标较大值、不推进平滑。路由估值按 Mixer 状态缓存，相关参数或平滑推进后失效。`VoiceGroupBudget::reserved_real_voices` 保证组的保留真实槽（总和不超过 R）：保护候选可替换未保留且可虚拟化的真实槽，虚拟化候选可临时借用未使用保留额，`Kill/严格` 候选不能借用；恢复排序先处理需要保留额度的候选。
+**已实现：** `Mixer::estimated_route_gain` 按拓扑顺序汇总父链和 post-fader Send，使用当前与目标增益中的较大值。`estimated_route_gain_after` 在平滑器副本上预测未来增益，配合 Voice 音量定位阈值穿越帧。路由缓存随参数或平滑变化失效。`VoiceGroupBudget::reserved_real_voices` 保证组的保留真实槽（总和不超过 R）：保护候选可替换未保留且可虚拟化的真实槽，虚拟化候选可临时借用未使用保留额，`Kill` 候选不能借用。竞争者取消、提前结束或移出半径后，尚未交接的原声重新获选时会反转淡出，保留读取器。
 
 ### 5.3 分组与 Max Within Radius
 
@@ -156,7 +156,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 `advance_virtual_time` 对虚拟中的 `PlayFromElapsedTime` 声源按当前 Pitch 与 RTPC Pitch 平滑推进（恒速批量、平滑期间逐帧），处理循环区间回绕、非循环 EOF 终止和 `max_virtual_ms` 超时；暂停冻结虚拟时间与超时。内存音源统一使用引擎采样率下的 `f64` 分数游标。对每个有效输出帧，按现有顺序取当前 Pitch、推进源位置、再推进平滑；`rate = clamp(base_pitch × pitch_factor × rtpc_pitch, 0.01, 16)`。虚拟 `PlayFromElapsedTime` 也要积分这一速率。平滑结束后的恒速区间可批量推进 `frames × rate`，变化区间先用逐帧参考实现。`Restart/Resume` 只冻结源位置，仍接受参数和位置更新。
 
-首次从素材起点播放，越过半开循环区间 `[start, end)` 时按 `start + (cursor - start) mod (end - start)` 回绕，保留小数部分；非循环源到达总帧数立即结束。虚拟期间不生成新的 DSP 尾音。逻辑起播（含直接进入 Virtual）只记录一次冷却；恢复时按当前参数重建空间增益，独立淡入，禁止重复执行事件起播逻辑。
+首次从素材起点播放，越过半开循环区间 `[start, end)` 时按 `start + (cursor - start) mod (end - start)` 回绕，保留小数部分；流式 Seek 超过已知终点时也按此规则统一解码目标和逻辑游标。非循环源到达总帧数立即结束。虚拟期间不生成新的 DSP 尾音。逻辑起播只记录一次冷却；恢复时重建空间增益，独立淡入，`PlayFromElapsedTime` 保留进行中的 Pitch 平滑。
 
 ### 6.2 流式资源交接
 
@@ -178,7 +178,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 6.3 容量推导和失败路径
 
-**已实现：** Renderer 预分配 `[0,R)` 真实槽、`[R,R+L)` 虚拟槽和 `[R+L,R+2L)` 预约暂存区，共 `R + 2L` 个 Voice；垃圾容量按 `L × (2 + E)` 估算并保留批量停止与自然结束双份余量，命令与垃圾队列满时延迟接纳/回收。
+**已实现：** 管理模式预分配 `[0,R)` 真实槽、`[R,R+L)` 虚拟槽和 `[R+L,R+2L)` 预约暂存区，共 `R + 2L` 个 Voice。令 `E=max_effects_per_voice`、`Q=max_commands`，单份退休余量 `T=2L(E+3)`，垃圾环容量为 `2T+Q+min(⌊Q/4⌋, L+1)+32`。剩余空间不足 `2T+1` 时暂停消费命令，已有播放继续。命令入队失败返回 `CommandQueueFull`。
 
 每次接纳或消费携带所有权的命令/回复前检查剩余回收额度。额度不足时延迟接纳，继续已有音频和必要的终止处理。状态转换、预读请求、关闭确认都要有每 Block 上限。禁止在回调里分配、释放最后引用、开流、锁等待、打印日志或调用 Godot。容量公式必须有溢出校验、极小容量测试和停止维护时的分配检测，参见 [实时安全清单](TESTING.md)。
 
@@ -199,7 +199,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ## 8. 实施与验收清单
 
-下列为拟新增测试。以 `cargo test -p kokoro-engine --locked` 为每个阶段的入口，先验证公开控制接口、PCM 与通知，再检查内部预算。新增文件建议为 `tests/virtualization.rs` 和 `tests/virtual_streaming.rs`，分配检测扩展现有 `tests/realtime.rs`。
+执行 `cargo test -p kokoro-engine --locked` 验证控制接口、PCM、通知和预算。重点用例在 `tests/virtualization.rs`、`tests/streaming.rs`、`tests/voice_*.rs` 和 `tests/realtime.rs`。实测数据见[测试记录](TESTING.md)。
 
 | 阶段 | 实施范围 | 必须通过的验收 |
 | --- | --- | --- |

@@ -4,6 +4,44 @@ use std::ptr;
 use kokoro_ffi::*;
 
 #[test]
+fn required_strings_distinguish_null_from_invalid_utf8() {
+    let engine = unsafe { kokoro_engine_create(ptr::null()) };
+    let mut id = 0;
+    let mut bus = 0;
+    let invalid = [255u8, 0];
+    for (value, code) in [
+        (ptr::null(), KOKORO_ERR_NULL),
+        (invalid.as_ptr().cast(), KOKORO_ERR_UTF8),
+    ] {
+        assert_eq!(
+            unsafe { kokoro_engine_load_asset_file(engine, value, &mut id) },
+            code
+        );
+        assert_eq!(
+            unsafe { kokoro_engine_create_bus(engine, value, 0, &mut bus) },
+            code
+        );
+        assert_eq!(unsafe { kokoro_engine_play_event(engine, value) }, 0);
+        assert_eq!(kokoro_last_handle_error(), code);
+    }
+    let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+    assert_eq!(
+        unsafe {
+            kokoro_engine_load_asset_bytes(
+                engine,
+                c"tone".as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                ptr::null(),
+                &mut id,
+            )
+        },
+        KOKORO_OK
+    );
+    unsafe { kokoro_engine_destroy(engine) };
+}
+
+#[test]
 fn ffi_end_to_end_offline() {
     let cfg = kokoro_engine_config_default();
     assert_eq!(cfg.channels, 2);
@@ -1351,6 +1389,32 @@ fn ffi_managed_mode_keeps_real_slot_holder_on_equal_score() {
             .iter()
             .any(|&(handle, kind, _)| handle == strict && kind == 1)
     );
+    unsafe { kokoro_engine_destroy(engine) };
+}
+
+#[test]
+fn ffi_finite_frozen_policy_requires_a_virtual_timeout() {
+    let mut cfg = kokoro_engine_config_default();
+    cfg.max_voices = 1;
+    let vm = kokoro_voice_management_config_default(2);
+    let engine = unsafe { kokoro_engine_create_with_voice_management(&cfg, &vm) };
+    assert!(!engine.is_null());
+    let ids = [load_pcm_wav(engine, "short", &[0.25; 48])];
+    let name = CString::new("finite").unwrap();
+    let desc = event_desc(&name, &ids, 0, 1., 128);
+    for policy_code in [0, 1] {
+        let mut policy = kokoro_event_voice_policy_default();
+        policy.on_realize = policy_code;
+        let mut event = 0;
+        assert_eq!(
+            unsafe {
+                kokoro_engine_register_event_with_voice_group_and_policy(
+                    engine, &desc, 0, false, &policy, &mut event,
+                )
+            },
+            KOKORO_ERR_INVALID
+        );
+    }
     unsafe { kokoro_engine_destroy(engine) };
 }
 

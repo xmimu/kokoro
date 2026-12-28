@@ -27,6 +27,15 @@ impl SourceReader {
         (((end - self.cursor) / rate) as usize).max(1)
     }
 
+    /// Lower bound on distance to EOF using only frames already published.
+    /// Include the interpolation pair and account for pending pitch skips.
+    pub(crate) fn stream_span(&self, stream: &StreamHandle, rate: f64) -> usize {
+        let ready = stream.consumer.slots()
+            + usize::from(self.current.is_some())
+            + usize::from(self.next.is_some());
+        (((ready as f64 - self.fraction) / rate) as usize).max(1)
+    }
+
     /// Keep lookahead through the next source position, so even a fast pitch
     /// that skips the last frame sees EOF before this output sample completes.
     pub(crate) fn wait_for_stream_input(&self, stream: &StreamHandle, rate: f64) {

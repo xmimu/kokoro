@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.4.0 的 Rust API、C ABI 与 Godot GDScript API。主要公开项均附带 rustdoc，可用以下命令生成完整文档：
+本文档汇总 Kokoro 0.4.0 的 Rust API 与 C ABI。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -56,7 +56,7 @@ pub struct EventId(pub u64);
 pub struct BusId(pub u32);          // BusId::MASTER == BusId(0)
 pub struct EmitterId(pub u32);
 pub struct VoiceHandle(pub u64);    // 单调递增，从 1 开始
-pub struct EventInstanceId(pub u64); // 预留，0.1 未使用
+pub struct EventInstanceId(pub u64); // 0.3 起用于实例票据、状态查询和控制
 ```
 
 - `BusId::raw(self) -> u32`
@@ -254,10 +254,9 @@ impl EventDefinition {
     pub fn with_below_threshold(self, policy: VoicePolicy) -> Self;
     pub fn with_over_limit(self, policy: VoicePolicy) -> Self;
     pub fn with_on_realize(self, policy: RealizePolicy) -> Self;
+    pub fn set_on_realize(&mut self, policy: RealizePolicy);
     pub fn with_max_virtual_ms(self, max_virtual_ms: f32) -> Self;
     pub fn with_bus(self, bus: BusId) -> Self;
-    pub fn with_rtpc_binding(self, binding: RtpcBinding) -> Self;
-    pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self;
 }
 ```
 
@@ -273,10 +272,10 @@ impl EventDefinition {
 | --- | --- |
 | `config(&self) -> &EngineConfig` | 引擎配置 |
 | `audio_config(&self) -> AudioConfig` | 音频格式 |
-| `maintain(&self)` | 回收音频线程返回的 garbage |
+| `maintain(&self)` | 控制线程回收已退休对象、归还流许可并推进托管流预读、重试和交接；每帧调用 |
 | `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
 | `poll_voice_event_with_instance() -> Option<(VoiceEvent, Option<EventInstanceId>)>` | 从同一队列取出一条通知，附带已知的实例 ID。旧播放接口无实例 ID |
-| `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()`。`pending_commands` 为控制侧命令队列中尚未被 Renderer 消费的命令数（实时原子读取），不改变 C `KokoroStats` 布局 |
+| `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()`。`pending_commands` 实时计入生产者已预留、消费者尚未领取的命令，受物理队列容量限制；C `KokoroStats` 布局不变 |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
 | `instance_state(id) -> Option<InstanceState>` | 查询有界实例注册表中的当前状态；未知或已淘汰返回 `None` |
@@ -301,7 +300,7 @@ control.destroy_audio_object(actor)?;
 
 - `post_event(name, object, parameters)` 与 `schedule_instance(name, object, parameters, at_sample, policy)` 返回 `Result<EventInstance, EngineError>`。`EventParameters` 支持 `with_switch`、`with_rtpc`、`with_options(PlayOptions)`。流预读异步进行。
 - 票据含 `id: EventInstanceId`、`object: AudioObjectId`、`voice: VoiceHandle`。`state()` 返回 `Submitted / Scheduled / Playing / Finished / Stolen / Rejected / Cancelled`；暂停、停止淡出和尾音仍可能显示 `Playing`。票据可克隆，通知队列溢出不影响终态。通过 `voice` 调用已有 Pause/Seek/效果接口。
-- 控制侧另维护有界实例注册表（容量 `2 × max_voices + max_commands + lifecycle_reserve + 32`），`instance_state` / `instance_reject_reason` 可按实例 ID 查询，不依赖轮询通知。非终态记录全部保留；达到容量后按插入顺序淘汰最早终态记录，无终态可淘汰时新提交返回 `CapacityExceeded`。
+- 记 `R = max_voices`、`Q = max_commands`。默认模式 `L = R`，管理模式 `L = max_logical_voices`。实例注册表容量为 `2L + Q + min(⌊Q/4⌋, L+1) + 32`，计划最多 `2L` 条；实际命令环容量为 `Q + min(⌊Q/4⌋, R+1)`。`instance_state` / `instance_reject_reason` 可按 ID 查询。非终态记录全部保留；满时按插入顺序淘汰最早终态记录，无终态可淘汰则返回 `CapacityExceeded`。
 - `tick_logic()` 由宿主或离线渲染按低频周期调用，发布带版本、对象/路由版本与生效帧的优先级计划。Renderer 每块从预分配三缓冲无锁读取最新完整计划，校验条目预算与版本，复核实例存活与非终态后才更新 Voice 优先级；版本不匹配、不完整或条目尚未到生效帧时下一块重试，过期计划不会复活已停止实例。
 - `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复全局值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
 - `set_emitter_positions(iter)` 接受 `(EmitterId, [f32; 3])` 批次；同 ID 取最后值。`set_attenuation_position(Some(position))` 单独指定距离参考点，传 `None` 跟随 Listener。
@@ -314,7 +313,7 @@ control.destroy_audio_object(actor)?;
 | `push_mix_state(&[(bus, db)], fade_ms)` | 新增权重 1 的层，返回 `MixStateId`。每 Bus 一项，偏移 -144..24 dB |
 | `set_mix_weight(id, weight, fade_ms)` / `pop_mix_state(id, fade_ms)` | 权重 0..1，按 dB 加权求和，合成目标按线性增益淡化，0ms 立即生效 |
 | `bus_meter(bus) -> Option<BusMeter>` | 最近内部块的门控后 `peak` / `rms`，含全部起播子段 |
-| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限和聚合解码帧率上限；默认帧率为采样率乘会话上限。查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。Seek 需额外许可 |
+| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限（`1..=2R+Q`，默认 `R+1`）和正的聚合解码帧率（默认采样率乘会话上限）。查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。仅默认模式 Seek 需要额外许可 |
 | `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
 | `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 
@@ -369,7 +368,7 @@ control.destroy_audio_object(actor)?;
 | `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；禁止环路、Master 作为源、自 Send；gain 0..16 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
-| `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子快照命令，在 Block 边界整体恢复；已有增益沿用 5ms 平滑；快照外的 Send 被删除并释放槽位 |
+| `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子命令，在 Block 边界恢复已记录的参数；已有增益沿用 5 ms 平滑。快照外的 Send 被删除并释放槽位；保存后追加的效果器及其参数保持当前值 |
 | `remove_snapshot(name) -> bool` | 删除快照 |
 | `snapshot(name) -> Option<Snapshot>` | 查询快照内容 |
 
@@ -402,7 +401,7 @@ control.destroy_audio_object(actor)?;
 | `schedule_event_with(name, at_sample, PlayOptions)` / `schedule_event_id(id, at_sample, PlayOptions)` | 带选项/按 ID 调度 |
 | `schedule_event_after(name, delay_seconds)` / `schedule_event_after_with(...)` | 相对当前音频时钟延迟调度 |
 | `schedule_event_quantized(name, quantum_frames) -> Result<VoiceHandle, EngineError>` | 调度到当前时钟之后的下一个 Grid/Beat/Bar 边界 |
-| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 定位到源起点后指定秒数。默认引擎同步预填充替换流；`create_engine_with_voice_management` 下异步先关后开，支持单会话，虚拟期间只更新目标位置。非流式或未知句柄返回 `InvalidValue`。控制线程须定期调用 `maintain()` 推进关闭、重试和预读交接，详见 [流式资源交接](VOICE_MANAGEMENT.md#62-流式资源交接) |
+| `seek_voice(handle, position_seconds) -> Result<(), EngineError>` | 秒数从源起点计算。越过已知循环终点按循环长度取余，保留前奏。默认引擎同步预填充替换流；管理模式异步先关后开，支持单许可，虚拟期间只更新目标。成功表示已入队；已停止或停止中的声音可忽略命令。`maintain()` 推进交接并移除已退休映射，非流式或未知句柄返回 `InvalidValue`。详见 [流式资源交接](VOICE_MANAGEMENT.md#62-流式资源交接) |
 | `stop(handle) -> Result<(), EngineError>` | 使用事件默认淡出 |
 | `stop_with_fade(handle, fade_ms) -> Result<(), EngineError>` | 自定义淡出；0 立即 |
 | `stop_immediately(handle) -> Result<(), EngineError>` | 立即停止 |
@@ -435,7 +434,7 @@ let (control, renderer) = create_engine_with_voice_management(config, management
 | --- | --- |
 | `VoiceManagementConfig { max_logical_voices, virtualize_below_db, realize_above_db, virtualize_fade_ms, realize_fade_ms, evaluation_interval_ms, groups, radius_buckets, radius_bucket_capacity, max_radius_checks }` | 显式启用虚拟化；阈值进入低于恢复，淡化/评估周期非负/正，半径/桶/检查预算为正。默认阈值 -60/-54 dB、virtualize fade 0 ms、realize fade 5 ms、evaluation 20 ms。恢复候选的竞争按该周期评估；明确 Realize 请求会触发立即复核 |
 | `VoiceGroupBudget::{new(id, max_real_voices), with_reserved_real_voices(n), with_max_within_radius(radius, max_count)}` | 组真实槽硬上限、保留真实槽（总和不超过 R）和可选同组半径上限（边界计入） |
-| `EventDefinition::{with_below_threshold, with_over_limit, with_on_realize, with_max_virtual_ms}` | 每事件策略 `VoicePolicy::{ContinueToPlay, Kill, Virtualize, KillIfFiniteElseVirtual}` 与 `RealizePolicy::{Auto, Restart, Resume, PlayFromElapsedTime}`；`Auto` 按循环模式和素材类型选择默认策略；有限音 Restart/Resume 虚拟化须提供正的 `max_virtual_ms`；`over_limit` 禁止 ContinueToPlay |
+| `EventDefinition::{with_below_threshold, with_over_limit, with_on_realize, with_max_virtual_ms}` | `Auto` 对有限音选 `PlayFromElapsedTime`，循环音按实际选中 Clip 选择 PCM `Restart` 或流式 `Resume`。混合循环事件注册后保留 `Auto`。管理模式下，有限音显式 `Restart/Resume` 必须提供有限正的 `max_virtual_ms`，即使只由宿主强制虚拟化。`over_limit` 禁止 `ContinueToPlay` |
 | `EngineConfig::max_effect_memory_bytes / with_max_effect_memory_bytes` | per-Voice 效果器常驻字节预算（默认 16 MiB）；`AudioEffect::resident_bytes` 计费，交接时按 `supports_handoff_reset` 调用 `reset` |
 | `control.voice_management_config() -> Option<VoiceManagementConfig>` | 查询创建策略 |
 | `control.voice_management_diagnostics() -> VoiceManagementDiagnostics` | `real_voices / virtual_voices / scheduled_voices`、峰值、`virtualizations / realizations`、`radius_checks / radius_deferred / radius_bucket_overflows`、`source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams` |
@@ -467,7 +466,7 @@ impl EngineRenderer {
 
 - `render_planar` / `render_interleaved` 自动按 `max_block_size` 切块。
 - `render_offline` 与 `render_offline_to_wav` 使用 `render_planar_offline`。导出时请保留 `EngineControl`，以便后台线程持续解码。超时或卡住的文件读取可能延长导出时间。
-- `render_offline_with_logic` 在每个内部块前调用 `control.tick_logic()`，渲染后调用 `control.maintain()`，适合离线宿主按块驱动低频计划；`offline-render` 示例同样每块显式调用 `tick_logic`。
+- `render_offline_with_logic` 在每个内部块前调用 `control.tick_logic()`，渲染后调用 `control.maintain()`，尾部不足一块时也执行一轮。`offline-render` 示例通过此函数导出。托管流重新开流仍由后台异步执行，完成时间取决于预读进度。
 - 每次 `render_block` 的顺序：检查余量 → 有界消费命令 → 收集到期项 → 按预约起点分段接纳、渲染和混音 → 发布整块统计。回收使用独立 SPSC 队列。
 
 ---
@@ -482,12 +481,17 @@ pub trait AudioEffect: Send {
     fn reset(&mut self);
     fn set_param(&mut self, param: &str, value: f32) -> bool { false }
     fn params(&self) -> &'static [ParamDesc] { &[] }
+    fn param_value(&self, _param: &str) -> Option<f32> { None }
     fn tail_frames(&self) -> usize { 0 }
     fn latency_frames(&self) -> usize { 0 }
     fn resident_bytes(&self) -> usize { 0 }
     fn supports_handoff_reset(&self) -> bool { true }
 }
 ```
+
+内置效果器的 `resident_bytes` 估算装箱对象和自有缓冲容量，排除分配器开销。`source_frames_read` 按成功取得源样本的输出帧计数，排除效果尾音与欠载静音；变速时不等于解码帧数。关闭 Renderer 后效果器驻留计费归零。
+
+运行时改参：Gain 范围 `0..=4`；Reverb 的五项参数、Compressor 的阈值、比率、拐点和补偿增益以 5 ms 平滑。Limiter 降低限幅阈值立即生效，升高用 5 ms 过渡，释放时间限制在 `1..=2000 ms`。动态处理器的时间常数更新保留检测包络。自定义效果的 `ParamKind` 范围用于提示，实际处理由效果器定义。
 
 内置效果器：
 
@@ -561,6 +565,7 @@ pub enum AssetSource {
 }
 pub struct StreamingSource { pub source: StreamSource, pub target_sample_rate: u32 }
 pub struct AudioAsset {
+    pub revision: u64,         // 显式热重载保留 id 并递增 revision
     pub id: AssetId,
     pub name: Option<Arc<str>>,
     pub metadata: AudioMetadata,
@@ -678,6 +683,8 @@ impl Mixer {
     pub fn push_effect(&mut self, bus: BusId, effect: Box<dyn AudioEffect>) -> Result<(), Box<dyn AudioEffect>>;
     pub fn effect_count(&self, bus: BusId) -> usize;
     pub fn set_effect_param(&mut self, bus: BusId, effect_name: &str, param: &str, value: f32) -> bool;
+    pub fn estimated_route_gain(&self, bus: BusId) -> f32;
+    pub fn estimated_route_gain_after(&self, bus: BusId, frames: usize) -> f32;
     pub fn begin_block(&mut self, frames: usize);
     pub fn add_to_bus(&mut self, bus: BusId, src: &AudioBuffer, frames: usize) -> bool;
     pub fn process(&mut self, frames: usize, out: &mut AudioBuffer);
@@ -711,6 +718,7 @@ impl CpalBackend {
 }
 pub struct CpalStream { /* ... */ }
 impl CpalStream {
+    pub fn error_count(&self) -> u64;
     pub fn play(&self) -> Result<(), BackendError>;
     pub fn pause(&self) -> Result<(), BackendError>;
     pub fn audio_config(&self) -> AudioConfig;
@@ -721,11 +729,13 @@ impl CpalStream {
 - 自动匹配设备配置：优先默认配置，否则在 `supported_output_configs` 中查找匹配声道与采样率的配置（优先 F32）。
 - 支持设备采样格式：F32/F64/I8/U8/I16/U16/I32/U32；其它格式返回 `UnsupportedSampleFormat`。
 - 回调内先 clamp 到 `[-1, 1]` 再 `FromSample`。
-- `BackendError`：`NoOutputDevice`、`ConfigMismatch`、`UnsupportedSampleFormat`、`Wav`、`Io`、`Cpal`。
+- `BackendError`：`NoOutputDevice`、`UnsupportedChannelCount(u16)`（默认设备非单/双声道）、`ConfigMismatch`、`UnsupportedSampleFormat`、`Wav`、`Io`、`Cpal`。
 
 ---
 
 ## 9. `kokoro-ffi`（C ABI）
+
+必填字符串为 `NULL` 时返回 `KOKORO_ERR_NULL`，非法 UTF-8 返回 `KOKORO_ERR_UTF8`；可选 `extension` 允许 `NULL`。返回句柄的入口失败时通过 `kokoro_last_handle_error()` 查询。管理模式请从 `kokoro_engine_voice_management_stats` 读取 `real_voices`，旧结构的 `active_voices` 同时包含预约和虚拟声。
 
 `kokoro_engine_block_stats(engine, &block)` 一次读取 `KokoroBlockStats`，包含兼容的 `stats` 及 `block_number`、`scheduled_voices`、`late_plays`。`kokoro_engine_clear_object_switch`、`kokoro_engine_clear_object_rtpc`、`kokoro_engine_clear_instance_parameter` 可解除对应的局部覆盖。
 

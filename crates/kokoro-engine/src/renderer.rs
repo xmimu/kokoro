@@ -46,11 +46,6 @@ pub(crate) enum Garbage {
     Snapshot(Box<crate::Snapshot>),
 }
 
-/// Audio-thread half of a Kokoro engine.
-///
-/// `EngineRenderer` is owned exclusively by one audio thread (or driven
-/// synchronously for offline rendering). Only the explicit offline entry point
-/// may wait for decoding. Destroy the renderer outside the callback.
 const NONE_ENTRY: u32 = u32::MAX;
 
 struct RadiusEntry {
@@ -214,6 +209,9 @@ impl RadiusIndex {
     }
 }
 
+/// Audio-thread half of a Kokoro engine. One thread owns the renderer.
+/// Only the explicit offline entry point may wait for decoding. Destroy the
+/// renderer outside the callback.
 pub struct EngineRenderer {
     config: EngineConfig,
     audio: AudioConfig,
@@ -485,6 +483,7 @@ impl EngineRenderer {
         }
 
         let mut offset = 0;
+        let mut restore_due = true;
         while offset < frames {
             let now = block_start + offset as u64;
             self.events.sample_position = now;
@@ -493,13 +492,14 @@ impl EngineRenderer {
                 if at <= now {
                     self.starts.pop();
                     self.activate_scheduled(first + index, now);
+                    restore_due = true;
                     continue;
                 }
                 count = (at - now) as usize;
             }
             if self.shared.management.is_some() {
-                self.recover_virtualizing_voices();
-                count = self.virtualize_quiet_loops(count);
+                count = self.recover_virtualizing_voices(count);
+                count = self.virtualize_quiet_loops(count, &mut restore_due);
             }
             if let Some(m) = &self.shared.management {
                 let evaluate = now >= self.next_evaluation;
@@ -511,11 +511,17 @@ impl EngineRenderer {
                 }
                 if self.virtual_count > 0 {
                     count = count.min((self.next_evaluation - now) as usize);
-                    self.restore_loops(evaluate);
+                    // A conservative EOF prediction can split a block without
+                    // releasing a slot. Don't rescore the same blocked group
+                    // until a transition, a new command batch or the next tick.
+                    if evaluate || restore_due {
+                        self.restore_loops(evaluate, &mut count);
+                        restore_due = false;
+                    }
                 }
                 for voice in &self.voices[..self.config.max_voices] {
                     if self.virtual_count > 0 || voice.virtualizing {
-                        count = voice.render_span(count);
+                        count = voice.render_span(count, &self.rtpcs);
                     }
                 }
             }
@@ -524,9 +530,11 @@ impl EngineRenderer {
                 self.advance_virtual_voices(count);
             }
             self.mixer.begin_block(count);
-            self.render_voices::<OFFLINE>(count, now, virtual_at_start);
+            restore_due |= self.render_voices::<OFFLINE>(count, now, virtual_at_start);
             self.events.sample_position = now + count as u64;
+            let before = self.virtual_count;
             self.finish_virtualizing_voices();
+            restore_due |= before != self.virtual_count;
             if count == frames {
                 self.mixer.process(count, &mut self.output_scratch);
             } else {
@@ -606,10 +614,13 @@ impl EngineRenderer {
             if self.garbage.slots() < self.retirement_reserve * 2 + 1 {
                 break;
             }
-            let Ok(command) = self.commands.pop() else {
-                break;
-            };
+            // The initial slots() snapshot guarantees this single consumer a
+            // command. Account for it before pop makes its slot reusable.
             self.shared.pending_commands.fetch_sub(1, Ordering::Relaxed);
+            let command = self
+                .commands
+                .pop()
+                .expect("command included in block budget");
             // During export decoder timing must not let a later immediate play
             // overtake a scoped stream. Future starts wait only when due.
             if OFFLINE
@@ -1641,6 +1652,7 @@ impl EngineRenderer {
                     }
                     if can_wait && virtual_slot.is_some() {
                         self.virtualize_voice_index(slot, reason);
+                        self.voices[slot].handoff_to = Some(self.voices[candidate].handle);
                     }
                 }
             }
@@ -1710,26 +1722,63 @@ impl EngineRenderer {
         }
     }
 
-    fn recover_virtualizing_voices(&mut self) {
+    fn recover_virtualizing_voices(&mut self, mut frames: usize) -> usize {
         let Some(management) = self.shared.management.as_ref() else {
-            return;
+            return frames;
         };
         let realize_db = management.realize_above_db;
         let fade_in = ms_to_frames(self.audio.sample_rate, management.realize_fade_ms)
             .min(u32::MAX as usize) as u32;
+        let mut refreshed = false;
         for index in 0..self.config.max_voices {
             if !self.voices[index].active
                 || !self.voices[index].virtualizing
-                || !self.voices[index].virtualize_from_threshold
                 || self.voices[index].forced_virtual
+                || self.voices[index].paused
             {
                 continue;
             }
-            let gain = self.estimated_gain(&self.voices[index]);
-            if gain > 0.0 && 20.0 * gain.log10() >= realize_db {
+            let owner = &self.voices[index];
+            let recover = if let Some(handle) = owner.handoff_to {
+                // Recheck the original competition before detaching a live
+                // reader. A cancelled or demoted challenger no longer needs it.
+                let challenger = (self.config.max_voices..self.staging_start).find(|&i| {
+                    let v = &self.voices[i];
+                    v.active && v.handle == handle && !v.paused && !v.forced_virtual
+                });
+                if let Some(i) = challenger {
+                    if !refreshed {
+                        self.refresh_scores();
+                        refreshed = true;
+                    }
+                    let v = &self.voices[i];
+                    self.voices[i].score_gain = self.gain_before_volume(v) * v.volume.target();
+                    // Reuse admission rules (including reservations and radius),
+                    // making just this fading owner eligible for replacement.
+                    self.voices[index].virtualizing = false;
+                    let needed = self.eligible_to_realize(&self.voices[i])
+                        && self
+                            .choose_slot(i, None, 0)
+                            .is_ok_and(|(slot, _)| slot == index);
+                    self.voices[index].virtualizing = true;
+                    if needed {
+                        frames = self.voices[i].virtual_span(frames, &self.rtpcs);
+                    }
+                    !needed
+                } else {
+                    true
+                }
+            } else {
+                let gain = self.estimated_gain(owner);
+                owner.virtualize_cause == VoiceTransitionCause::BelowThreshold
+                    && gain > 0.
+                    && 20. * gain.log10() >= realize_db
+            };
+            if recover {
                 self.voices[index].cancel_virtualizing(fade_in);
             }
         }
+        frames
     }
 
     fn enforce_radius_limits(&mut self) {
@@ -1803,6 +1852,24 @@ impl EngineRenderer {
                 }
             }
             self.radius_kills = kills;
+            // A movement-driven fade is reversible when the owner is selected
+            // again. Keep admission handoffs separate from movement decisions.
+            for &index in &candidates {
+                let v = &self.voices[index];
+                if v.active
+                    && v.virtualizing
+                    && v.virtualize_cause == VoiceTransitionCause::Radius
+                    && v.handoff_to.is_none()
+                    && !v.forced_virtual
+                    && !self.radius_demotions.contains(&index)
+                {
+                    let fade = ms_to_frames(
+                        self.audio.sample_rate,
+                        self.shared.management.as_ref().unwrap().realize_fade_ms,
+                    );
+                    self.voices[index].cancel_virtualizing(fade.min(u32::MAX as usize) as u32);
+                }
+            }
             let demotions = std::mem::take(&mut self.radius_demotions);
             for &index in &demotions {
                 let _ = self.virtualize_voice_index(index, VoiceTransitionCause::Radius);
@@ -1916,7 +1983,7 @@ impl EngineRenderer {
         }
     }
 
-    fn restore_loops(&mut self, evaluate: bool) {
+    fn restore_loops(&mut self, evaluate: bool, frames: &mut usize) {
         let real = self.config.max_voices;
         let virtuals = &self.voices[real..self.staging_start];
         let compete = evaluate
@@ -1956,9 +2023,22 @@ impl EngineRenderer {
                 .then_with(|| self.compare_voices(&self.voices[a], &self.voices[b]))
         });
 
+        let pending_handoff = self.voices[..real]
+            .iter()
+            .any(|v| v.active && v.virtualizing && v.handoff_to.is_some());
         let mut waiting = 0usize;
         let mut weakest = None;
         for i in candidates.iter().copied() {
+            // One challenger must never start fading a second owner while
+            // waiting for its original slot. Keep any prefetched stream alive.
+            if pending_handoff
+                && self.voices[..real].iter().any(|v| {
+                    v.active && v.virtualizing && v.handoff_to == Some(self.voices[i].handle)
+                })
+            {
+                self.voices[i].selected = true;
+                continue;
+            }
             let free = self.free_real_slots();
             if waiting > 0 && free <= waiting && self.voices[i].streaming() {
                 continue;
@@ -2012,7 +2092,9 @@ impl EngineRenderer {
                 if self.voices[slot].can_virtualize_for(PolicyTrigger::OverLimit) {
                     self.virtualize_voice_index(slot, cause);
                     if self.voices[slot].active {
+                        self.voices[slot].handoff_to = Some(self.voices[i].handle);
                         self.voices[i].selected = true;
+                        *frames = self.voices[i].virtual_span(*frames, &self.rtpcs);
                         break;
                     }
                 } else {
@@ -2073,6 +2155,10 @@ impl EngineRenderer {
     }
 
     fn gain_before_volume(&self, voice: &Voice) -> f32 {
+        (self.gain_before_route(voice) * self.mixer.estimated_route_gain(voice.bus)).max(0.)
+    }
+
+    fn gain_before_route(&self, voice: &Voice) -> f32 {
         let Some(event) = &voice.event else {
             return 0.0;
         };
@@ -2097,7 +2183,6 @@ impl EngineRenderer {
             )
             .gain;
         }
-        gain *= self.mixer.estimated_route_gain(voice.bus);
         gain.max(0.0)
     }
 
@@ -2124,7 +2209,7 @@ impl EngineRenderer {
     }
 
     /// Apply the current threshold decision and split at the next crossing.
-    fn virtualize_quiet_loops(&mut self, mut frames: usize) -> usize {
+    fn virtualize_quiet_loops(&mut self, mut frames: usize, restore_due: &mut bool) -> usize {
         let Some(management) = &self.shared.management else {
             return frames;
         };
@@ -2138,21 +2223,43 @@ impl EngineRenderer {
             if action == VoicePolicy::ContinueToPlay {
                 continue;
             }
-            let gain = self.gain_before_volume(v);
+            let source_gain = self.gain_before_route(v);
+            let gain = source_gain * self.mixer.estimated_route_gain(v.bus);
             if gain * Self::estimated_volume(v) > threshold {
-                // Follow the same f32 steps as render_voice on a copy. Only a
-                // falling ramp whose target is quiet can change this decision.
-                if v.volume.is_smoothing() && gain * v.volume.target() <= threshold {
-                    let mut ramp = v.volume;
-                    for offset in 1..=frames.min(ramp.frames_remaining() as usize) {
-                        if gain * ramp.next() <= threshold {
-                            frames = offset;
-                            break;
+                // The route estimate and max(current, target) are monotone
+                // until the next command. Search only if a crossing is due.
+                let quiet_at = |offset: usize| {
+                    let route = self.mixer.estimated_route_gain_after(v.bus, offset);
+                    if source_gain * route * v.volume.target() > threshold {
+                        return false;
+                    }
+                    let mut volume = v.volume;
+                    if offset >= volume.frames_remaining() as usize
+                        || Self::estimated_volume(v) == volume.target()
+                    {
+                        return true;
+                    }
+                    for _ in 0..offset {
+                        volume.next();
+                    }
+                    source_gain * route * volume.current() <= threshold
+                };
+                // No need to split if the crossing coincides with the end
+                // of the current span (including a previously found split).
+                if frames > 1 && quiet_at(frames - 1) {
+                    let mut first = 1;
+                    while first < frames {
+                        let mid = first + (frames - first) / 2;
+                        if quiet_at(mid) {
+                            frames = mid;
+                        } else {
+                            first = mid + 1;
                         }
                     }
                 }
                 continue;
             }
+            *restore_due = true;
             match action {
                 VoicePolicy::Kill => self.deactivate_voice(index, false),
                 VoicePolicy::Virtualize => {
@@ -2422,7 +2529,7 @@ impl EngineRenderer {
         frames: usize,
         block_start: u64,
         virtual_at_start: usize,
-    ) {
+    ) -> bool {
         let mut active_count = (self.pending_count + self.virtual_count) as u32;
 
         let mut finished_count = (virtual_at_start - self.virtual_count) as u32;
@@ -2448,7 +2555,7 @@ impl EngineRenderer {
             if voice.rendered_frames > 0 {
                 self.shared
                     .source_frames_read
-                    .fetch_add(voice.rendered_frames as u64, Ordering::Relaxed);
+                    .fetch_add(voice.source_frames as u64, Ordering::Relaxed);
                 self.shared
                     .rendered_voice_blocks
                     .fetch_add(1, Ordering::Relaxed);
@@ -2479,6 +2586,7 @@ impl EngineRenderer {
         self.shared
             .peak_real_voices
             .fetch_max(real_used, Ordering::Relaxed);
+        finished_count != 0
     }
 
     fn push_garbage(&mut self, item: Garbage) {

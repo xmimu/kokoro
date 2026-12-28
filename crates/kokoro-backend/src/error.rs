@@ -6,6 +6,9 @@ pub enum BackendError {
     /// No default output device is available.
     #[error("no default output device")]
     NoOutputDevice,
+    /// The device's default layout cannot be rendered by the mono/stereo engine.
+    #[error("default output has {0} channels; Kokoro supports only mono (1) or stereo (2)")]
+    UnsupportedChannelCount(u16),
     /// The device does not support the requested engine format.
     #[error(
         "output config mismatch: engine wants {} Hz / {} ch, device default is {} Hz / {} ch",

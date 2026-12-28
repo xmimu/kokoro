@@ -5,8 +5,10 @@
  * rendering explicitly with kokoro_engine_render_interleaved(). The rendered
  * PCM (interleaved f32) can be sent to any audio API or written to disk.
  *
- * All functions are panic-safe. Functions returning int return KOKORO_OK (0)
- * on success and a negative error code on failure. Functions returning a
+ * Status functions return KOKORO_OK (0) on success and a negative error code
+ * on failure. Render and poll functions can also return positive counts/status.
+ * Required strings: NULL returns KOKORO_ERR_NULL, invalid UTF-8 returns
+ * KOKORO_ERR_UTF8. Optional extensions may be NULL. Functions returning a
  * handle/pointer return 0/NULL on failure.
  * Control calls may run concurrently with rendering and other control calls.
  * Only one render call may be active; concurrent render calls return BUSY.
@@ -74,7 +76,7 @@ typedef struct KokoroEngineConfig {
     uint32_t sample_rate;     /* Output sample rate in Hz (e.g. 48000). */
     uint16_t channels;        /* 1 (mono) or 2 (stereo). */
     uint32_t max_block_size;  /* Maximum internal block size in frames. */
-    uint32_t max_voices;      /* Render slots; same number of separate pending slots. */
+    uint32_t max_voices;      /* Real slots. Managed pending plays count toward max_logical_voices. */
     uint32_t max_buses;       /* Maximum mixer buses including master. */
     uint32_t max_emitters;    /* Maximum spatial emitters. */
     uint32_t max_commands;    /* Ordinary capacity, excluding lifecycle reserve. */
@@ -141,7 +143,8 @@ typedef struct KokoroStats {
 } KokoroStats;
 
 /* Additional block counters without changing the legacy KokoroStats layout.
-   Render slots in use = stats.active_voices - scheduled_voices. */
+   Legacy render slots = stats.active_voices - scheduled_voices. Managed
+   active_voices also includes virtual voices; use KokoroVoiceManagementStats.real_voices. */
 typedef struct KokoroBlockStats {
     KokoroStats stats;
     uint64_t block_number;
@@ -271,6 +274,8 @@ int kokoro_engine_remove_snapshot(KokoroEngine* engine, const char* name);
 
 uint64_t kokoro_engine_schedule_event(KokoroEngine* engine, const char* name,
                                       uint64_t at_sample);
+/* Legacy Seek needs a spare session. Managed Seek closes before reopening;
+   call maintain regularly. Successful submission can be superseded by Stop. */
 int kokoro_engine_seek_voice(KokoroEngine* engine, uint64_t voice, float position_seconds);
 
 int kokoro_engine_add_voice_gain_effect(KokoroEngine* engine, uint64_t voice, float gain);
@@ -365,7 +370,7 @@ typedef struct KokoroVoiceManagementStats {
     uint64_t radius_checks;
     uint64_t radius_deferred;
     uint64_t radius_bucket_overflows;
-    uint64_t source_frames_read;
+    uint64_t source_frames_read; /* Output frames with source samples, excluding underruns and tails. */
     uint64_t rendered_voice_blocks;
     uint64_t dsp_calls;
     uint64_t resident_effect_bytes;
@@ -394,7 +399,7 @@ typedef struct KokoroEventVoicePolicy {
     uint32_t over_limit;      /* 1 Kill, 2 Virtualize, 3 KillIfFiniteElseVirtual. */
     uint32_t on_realize;      /* 0 Restart, 1 Resume, 2 PlayFromElapsedTime, 3 Auto. */
     uint32_t has_max_virtual_ms;
-    float max_virtual_ms;
+    float max_virtual_ms; /* Managed finite Restart/Resume requires a positive timeout and has_max_virtual_ms. */
 } KokoroEventVoicePolicy;
 KokoroEventVoicePolicy kokoro_event_voice_policy_default(void);
 int kokoro_engine_register_event_with_voice_group_and_policy(

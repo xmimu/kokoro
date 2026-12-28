@@ -128,7 +128,7 @@ kokoro-types
 
 ### 环境要求
 
-- Rust 1.94+（当前环境 1.98 已验证）
+- Rust 1.94+（各平台和工具链验证范围见[测试记录](docs/TESTING.md)）
 - 可选：系统音频输出设备（用于 CPAL 实时示例）
 
 ### 1. 运行全部测试
@@ -186,6 +186,9 @@ cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8
 
 # Voice 管理性能：L=1024,R=128 动态移动、半径限制与批量恢复
 cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5
+
+# 额外对照有限音 Gain RTPC、循环组已满和全局有空槽的组合
+cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5 --features
 ```
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
@@ -285,9 +288,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
 - 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
-- 等待池与渲染槽已分开；抢占（Steal）会立即终止播放，之后不会自动恢复。正常 `stop` 支持淡出。
+- 等待池与渲染槽已分开。管理模式的真实、虚拟和预约实例共享逻辑上限；永久抢占会终止播放。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
-- C ABI 尚未冻结；已同步 0.2 的效果器/参数、RTPC/State/Switch、Send/Snapshot、Streaming/Seek、异步加载与每 Voice 效果接口（见 `include/kokoro.h`）。
+- C ABI 尚未冻结；0.4 的 Voice 管理、策略与诊断采用单独的版本化接口，见 [kokoro.h](crates/kokoro-ffi/include/kokoro.h)。
 
 ---
 

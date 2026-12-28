@@ -2,6 +2,82 @@ use kokoro_dsp::{AudioEffect, Biquad, Delay};
 use kokoro_types::{AudioBuffer, AudioConfig};
 
 #[test]
+fn automation_preserves_limiter_ceiling_and_smooths_compression() {
+    use kokoro_dsp::{Compressor, Gain, Limiter};
+    let mut input = AudioBuffer::from_planar(1, 512, vec![1.; 512]);
+    let mut gain = Gain::new(1.);
+    gain.set_gain(f32::NAN);
+    gain.process(&mut input, 512);
+    assert_eq!(input.peak(), 1.);
+    gain.set_gain(5.);
+    assert_eq!(gain.param_value("gain"), Some(4.));
+    let mut compressor = Compressor::new(0., 1., 0.1, 50.);
+    compressor.prepare(&AudioConfig::stereo_48k());
+    compressor.set_threshold_db(-40.);
+    compressor.set_ratio(16.);
+    compressor.set_knee_db(6.);
+    compressor.process(&mut input, 512);
+    assert!(input.sample(0, 0) > 0.99);
+    assert!(input.sample(0, 511) < 0.1);
+    let mut limiter = Limiter::new(1.);
+    limiter.set_release_ms(2500.);
+    assert_eq!(limiter.param_value("release_ms"), Some(2000.));
+    limiter.set_threshold(0.2);
+    input.samples_mut().fill(1.);
+    limiter.process(&mut input, 512);
+    assert!(input.peak() <= 0.200001);
+    limiter.set_threshold(1.);
+    input.samples_mut().fill(1.);
+    limiter.process(&mut input, 512);
+    assert!(input.sample(0, 0) < 0.21 && input.sample(0, 239) == 1.);
+}
+
+#[test]
+fn reverb_smooths_width_without_losing_snapshot_targets() {
+    let mut effect = kokoro_dsp::Reverb::new(0.7, 0.5, 1.).with_dry(0.);
+    effect.prepare(&AudioConfig::stereo_48k());
+    let mut impulse = AudioBuffer::new(2, 1215);
+    *impulse.sample_mut(0, 0) = 1.;
+    effect.process(&mut impulse, 1215);
+    effect.set_width(0.);
+    assert_eq!(effect.param_value("width"), Some(0.));
+    let mut tail = AudioBuffer::new(2, 2);
+    effect.process(&mut tail, 2);
+    assert!(tail.channel(0).iter().any(|&x| x.abs() > 0.001));
+    assert!(tail.channel(1).iter().all(|&x| x.abs() < 0.001));
+}
+
+#[test]
+fn effect_memory_includes_box_and_latency_saturates() {
+    use kokoro_dsp::{Chorus, EffectChain, Reverb};
+    let effects: Vec<Box<dyn AudioEffect>> = vec![
+        Box::new(Delay::new(1., 0., 1.)),
+        Box::new(Chorus::new(1., 2., 5., 0.)),
+        Box::new(Reverb::new(0.5, 0.5, 1.)),
+    ];
+    for effect in effects {
+        assert!(effect.resident_bytes() >= std::mem::size_of_val(&*effect));
+    }
+    struct Slow;
+    impl AudioEffect for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn prepare(&mut self, _: &AudioConfig) {}
+        fn process(&mut self, _: &mut AudioBuffer, _: usize) {}
+        fn reset(&mut self) {}
+        fn latency_frames(&self) -> usize {
+            usize::MAX
+        }
+    }
+    let mut chain = EffectChain::new(2);
+    for _ in 0..2 {
+        assert!(chain.push(Box::new(Slow)).is_ok());
+    }
+    assert_eq!(chain.latency_frames(), usize::MAX);
+}
+
+#[test]
 fn prepare_preserves_targets_set_before_insertion() {
     use kokoro_dsp::{Chorus, Gain, Pan, Reverb};
     let mut effects: Vec<(Box<dyn AudioEffect>, &str)> = vec![
