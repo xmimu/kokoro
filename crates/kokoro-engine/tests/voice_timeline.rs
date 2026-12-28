@@ -53,6 +53,86 @@ fn poll_events(control: &EngineControl) -> Vec<VoiceEvent> {
 }
 
 #[test]
+fn quiet_voice_cannot_take_a_slot_on_explicit_realize() {
+    let (c, mut r) = managed(1, 64, VoiceManagementConfig::new(2));
+    add_loop(&c, "low", 0.25, 1);
+    add_loop(&c, "high", 0.5, 250);
+    c.play_event("low").unwrap();
+    let h = c
+        .play_event_with("high", PlayOptions::new().with_volume(0.))
+        .unwrap();
+    render(&mut r, 64);
+    c.realize_voice(h).unwrap();
+    assert_eq!(render(&mut r, 64), vec![0.25; 64]);
+    c.set_voice_volume(h, 1.).unwrap();
+    c.realize_voice(h).unwrap();
+    render(&mut r, 1);
+    assert!(
+        poll_events(&c)
+            .iter()
+            .any(|e| e.handle == h && e.kind == VoiceEventKind::Realized)
+    );
+    // A parked voice does not advance its user-volume smoother.
+    c.virtualize_voice(h).unwrap();
+    render(&mut r, 256);
+    c.set_voice_volume(h, 0.).unwrap();
+    c.realize_voice(h).unwrap();
+    assert_eq!(render(&mut r, 64), vec![0.25; 64]);
+}
+
+#[test]
+fn virtual_eof_inside_first_block_counts_towards_peak() {
+    let (c, mut r) = managed(1, 64, VoiceManagementConfig::new(2));
+    add_loop(&c, "high", 0.5, 250);
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::new(1, 32), SR)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("short", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_over_limit(VoicePolicy::Virtualize),
+    )
+    .unwrap();
+    c.play_event("high").unwrap();
+    c.play_event("short").unwrap();
+    render(&mut r, 64);
+    assert_eq!(c.stats().completed_voices, 1);
+    assert_eq!(c.stats().peak_voices, 2);
+}
+
+#[test]
+fn volume_ramp_handoff_is_sample_accurate_across_blocks() {
+    // At -12 dB the threshold is crossed before the 5 ms ramp completes.
+    for (threshold, ramp_frames) in [(-60., 240), (-12., 180)] {
+        for block in [1, 64, 257, 512] {
+            let mut settings = VoiceManagementConfig::new(2);
+            settings.virtualize_below_db = threshold;
+            settings.realize_above_db = threshold + 6.;
+            settings.realize_fade_ms = 0.;
+            let (c, mut r) = managed(1, block, settings);
+            add_loop(&c, "low", 0.25, 1);
+            add_loop(&c, "high", 0.5, 250);
+            let low = c.play_event("low").unwrap();
+            let high = c.play_event("high").unwrap();
+            render(&mut r, 64);
+            c.set_voice_volume(high, 0.).unwrap();
+            let pcm = render(&mut r, 512);
+            let ev = poll_events(&c);
+            let at = ev
+                .iter()
+                .find(|e| e.handle == low && e.kind == VoiceEventKind::Realized)
+                .unwrap();
+            assert_eq!(
+                at.sample_position,
+                64 + ramp_frames as u64,
+                "block={block}, threshold={threshold}"
+            );
+            assert!(pcm[ramp_frames..].iter().all(|&s| s == 0.25));
+        }
+    }
+}
+
+#[test]
 fn play_from_elapsed_time_eof_is_block_split_invariant() {
     #[derive(Debug, PartialEq)]
     struct Run {

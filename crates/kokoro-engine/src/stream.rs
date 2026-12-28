@@ -6,7 +6,7 @@ use kokoro_decoder::StreamDecoder;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -15,8 +15,7 @@ use std::time::Instant;
 
 const CHUNK: usize = 1024;
 const PREFILL: usize = 2048;
-const PREFILL_STALL_TIMEOUT: Duration = Duration::from_secs(5);
-const STARTUP_POLL: Duration = Duration::from_millis(50);
+const PREFILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 thread_local! {
@@ -124,7 +123,6 @@ struct Job {
     failed: Arc<AtomicBool>,
     flags: Arc<Flags>,
     startup: Option<mpsc::SyncSender<Result<(), String>>>,
-    progress: Arc<AtomicU64>,
     _permit: Arc<Permit>,
 }
 
@@ -226,9 +224,6 @@ impl Job {
             });
         };
         let decoded = chunk.frames;
-        if decoded > 0 {
-            self.progress.fetch_add(decoded as u64, Ordering::Release);
-        }
         let skip = self.skip.min(decoded as u64) as usize;
         self.skip -= skip as u64;
         let left = chunk.channel(0);
@@ -417,33 +412,16 @@ impl Scheduler {
 
 fn wait_for_startup(
     rx: &mpsc::Receiver<Result<(), String>>,
-    progress: &AtomicU64,
-    stall_timeout: Duration,
+    timeout: Duration,
 ) -> Result<(), EngineError> {
-    let mut seen = progress.load(Ordering::Acquire);
-    let mut last_progress = Instant::now();
-    loop {
-        let poll = stall_timeout
-            .min(STARTUP_POLL)
-            .max(Duration::from_millis(1));
-        match rx.recv_timeout(poll) {
-            Ok(result) => return result.map_err(EngineError::Stream),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(EngineError::Stream(
-                    "stream worker stopped before prefill".into(),
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let current = progress.load(Ordering::Acquire);
-                if current != seen {
-                    seen = current;
-                    last_progress = Instant::now();
-                } else if last_progress.elapsed() >= stall_timeout {
-                    return Err(EngineError::Stream(
-                        "stream prefill timed out without progress".into(),
-                    ));
-                }
-            }
+    // Synchronous play and seek have one deadline, including partial reads and skips.
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result.map_err(EngineError::Stream),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(EngineError::Stream(
+            "stream worker stopped before prefill".into(),
+        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(EngineError::Stream("stream prefill timed out".into()))
         }
     }
 }
@@ -518,7 +496,6 @@ impl StreamManager {
             _permit: permit.clone(),
         };
         let (tx, rx) = mpsc::sync_channel(1);
-        let progress = Arc::new(AtomicU64::new(0));
         scheduler
             .jobs
             .lock()
@@ -537,12 +514,11 @@ impl StreamManager {
                 failed: failed.clone(),
                 flags: flags.clone(),
                 startup: wait.then_some(tx),
-                progress: progress.clone(),
                 _permit: permit,
             });
         scheduler.wake.notify_one();
         if wait {
-            wait_for_startup(&rx, &progress, PREFILL_STALL_TIMEOUT)?;
+            wait_for_startup(&rx, PREFILL_TIMEOUT)?;
         }
         Ok((
             StreamHandle {
@@ -673,7 +649,6 @@ mod tests {
             failed: Arc::new(AtomicBool::new(false)),
             flags: Arc::new(Flags::default()),
             startup: None,
-            progress: Arc::new(AtomicU64::new(0)),
             _permit: Arc::new(Permit(Arc::new(AtomicUsize::new(1)))),
         };
         (job, consumer)
@@ -702,7 +677,6 @@ mod tests {
         assert!(first.keep);
         assert_eq!(first.decoded, 80);
         assert_eq!(consumer.slots(), 60);
-        assert_eq!(job.progress.load(Ordering::Acquire), 80);
 
         let scheduler = test_scheduler(0.0, 0);
         scheduler.settle(1024, first.decoded);
@@ -717,7 +691,6 @@ mod tests {
         assert!(wrap.keep);
         assert_eq!(wrap.decoded, 0);
         assert_eq!(consumer.slots(), 80);
-        assert_eq!(job.progress.load(Ordering::Acquire), 100);
     }
 
     #[test]
@@ -762,30 +735,21 @@ mod tests {
     }
 
     #[test]
-    fn startup_wait_extends_while_progress_continues() {
+    fn partial_prefill_does_not_extend_startup_deadline() {
+        let (mut job, consumer) = test_job(streaming_source(4096), false, (0, None), 0, 4096);
         let (tx, rx) = mpsc::sync_channel(1);
-        let progress = Arc::new(AtomicU64::new(0));
-        let feeder = progress.clone();
-        let sender = thread::spawn(move || {
-            for _ in 0..4 {
-                thread::sleep(Duration::from_millis(15));
-                feeder.fetch_add(1, Ordering::Release);
-            }
-            thread::sleep(Duration::from_millis(10));
-            tx.send(Ok(())).unwrap();
-        });
-        let started = Instant::now();
-        wait_for_startup(&rx, &progress, Duration::from_millis(40)).unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(60));
-        sender.join().unwrap();
+        job.startup = Some(tx);
+        assert!(!job.step(4096, CHUNK).unwrap().ready);
+        assert_eq!(consumer.slots(), CHUNK);
+        let err = wait_for_startup(&rx, Duration::from_millis(10)).unwrap_err();
+        assert!(matches!(err, EngineError::Stream(ref msg) if msg.contains("timed out")));
     }
 
     #[test]
     fn startup_wait_times_out_without_progress_and_reports_disconnect() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let progress = AtomicU64::new(0);
         let started = Instant::now();
-        let err = wait_for_startup(&rx, &progress, Duration::from_millis(30)).unwrap_err();
+        let err = wait_for_startup(&rx, Duration::from_millis(30)).unwrap_err();
         assert!(matches!(err, EngineError::Stream(_)));
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -793,7 +757,7 @@ mod tests {
 
         let (tx, rx) = mpsc::sync_channel(1);
         drop(tx);
-        let err = wait_for_startup(&rx, &progress, Duration::from_secs(5)).unwrap_err();
+        let err = wait_for_startup(&rx, PREFILL_TIMEOUT).unwrap_err();
         assert!(matches!(err, EngineError::Stream(ref msg) if msg.contains("stopped")));
     }
 }

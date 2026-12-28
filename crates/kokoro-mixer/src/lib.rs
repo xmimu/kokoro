@@ -119,7 +119,6 @@ struct BusSlot {
     meter: BusMeter,
     muted: bool,
     solo: bool,
-    audible: bool,
     effects: EffectChain,
     sends: Vec<SendSlot>,
     scratch: AudioBuffer,
@@ -142,7 +141,6 @@ impl BusSlot {
             meter: BusMeter::default(),
             muted: false,
             solo: false,
-            audible: false,
             effects: EffectChain::new(max_effects),
             sends,
             scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
@@ -186,7 +184,6 @@ impl Mixer {
             master.id = BusId::MASTER;
             master.name = Some(Arc::from("Master"));
             master.parent = None;
-            master.audible = true;
         }
         let mut order = Vec::with_capacity(max_buses);
         order.push(0);
@@ -279,7 +276,6 @@ impl Mixer {
         slot.parent = parent;
         slot.muted = false;
         slot.solo = false;
-        slot.audible = true;
         slot.volume.set_immediate(1.0);
         slot.effects.reset();
         for send in &mut slot.sends {
@@ -556,42 +552,45 @@ impl Mixer {
         self.route_gains.borrow()[root]
     }
 
-    fn rebuild_route_cache(&self) {
+    /// Solo includes descendants, plus the parent and send paths they feed.
+    /// Use the same mask for admission estimates and post-effect output.
+    fn update_audibility(&self) {
         let any_solo = self.buses.iter().any(|slot| slot.active && slot.solo);
-        {
-            let mut audible = self.route_audible.borrow_mut();
-            for (index, slot) in self.buses.iter().enumerate() {
-                audible[index] = slot.active && if any_solo { slot.solo } else { true };
-            }
-            if any_solo {
-                for index in 1..self.buses.len() {
-                    if let Some(parent) = self.buses[index].parent
-                        && let Some(parent_index) = self.find_index(parent)
-                        && audible[parent_index]
-                    {
-                        audible[index] = true;
-                    }
+        let mut audible = self.route_audible.borrow_mut();
+        for (index, slot) in self.buses.iter().enumerate() {
+            audible[index] = slot.active && (!any_solo || slot.solo);
+        }
+        if any_solo {
+            for index in 1..self.buses.len() {
+                if let Some(parent) = self.buses[index].parent
+                    && let Some(parent_index) = self.find_index(parent)
+                    && audible[parent_index]
+                {
+                    audible[index] = true;
                 }
-                for &index in self.order.iter().rev() {
-                    if !self.buses[index].active || !audible[index] {
-                        continue;
-                    }
-                    if let Some(parent_id) = self.buses[index].parent
-                        && let Some(parent_index) = self.find_index(parent_id)
+            }
+            for &index in self.order.iter().rev() {
+                if !self.buses[index].active || !audible[index] {
+                    continue;
+                }
+                if let Some(parent_id) = self.buses[index].parent
+                    && let Some(parent_index) = self.find_index(parent_id)
+                {
+                    audible[parent_index] = true;
+                }
+                for send in &self.buses[index].sends {
+                    if send.active
+                        && let Some(target_index) = self.find_index(send.target)
                     {
-                        audible[parent_index] = true;
-                    }
-                    for send in &self.buses[index].sends {
-                        if send.active
-                            && let Some(target_index) = self.find_index(send.target)
-                        {
-                            audible[target_index] = true;
-                        }
+                        audible[target_index] = true;
                     }
                 }
             }
         }
+    }
 
+    fn rebuild_route_cache(&self) {
+        self.update_audibility();
         let audible = self.route_audible.borrow();
         let mut gains = self.route_gains.borrow_mut();
         gains.fill(0.0);
@@ -679,48 +678,17 @@ impl Mixer {
             .min(out.frames());
         out.clear_prefix(frames);
 
-        let any_solo = self.buses.iter().any(|b| b.active && b.solo);
-        for slot in &mut self.buses {
-            slot.audible = if any_solo { slot.solo } else { true };
+        if !self.route_cache_valid.get() {
+            self.update_audibility();
         }
-        if any_solo {
-            // A soloed bus includes its descendants, not just its own voices.
-            // Parents always precede children in this fixed topology.
-            for index in 1..self.buses.len() {
-                if let Some(parent) = self.buses[index].parent
-                    && let Some(parent_index) = self.find_index(parent)
-                    && self.buses[parent_index].audible
-                {
-                    self.buses[index].audible = true;
-                }
-            }
-            for &index in self.order.iter().rev() {
-                if !self.buses[index].active || !self.buses[index].audible {
-                    continue;
-                }
-                if let Some(parent_id) = self.buses[index].parent
-                    && let Some(parent_index) = self.find_index(parent_id)
-                {
-                    self.buses[parent_index].audible = true;
-                }
-                for send_index in 0..self.buses[index].sends.len() {
-                    if self.buses[index].sends[send_index].active {
-                        let target_id = self.buses[index].sends[send_index].target;
-                        if let Some(target_index) = self.find_index(target_id) {
-                            self.buses[target_index].audible = true;
-                        }
-                    }
-                }
-            }
-        }
-
+        let audible = self.route_audible.borrow();
         let channels = self.config.audio.channels as usize;
         for &index in self.order.iter().rev() {
             if !self.buses[index].active {
                 continue;
             }
             let parent_id = self.buses[index].parent;
-            let effective = self.buses[index].audible && !self.buses[index].muted;
+            let effective = audible[index] && !self.buses[index].muted;
             let is_master = self.buses[index].id == BusId::MASTER;
 
             {

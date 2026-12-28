@@ -21,8 +21,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   limits.
 - Expose Rust `VoiceManagementConfig` diagnostics and explicit
   virtualization/realization controls, additive versioned C configuration,
-  stats and control entry points, and Godot Manager properties, diagnostics and
-  demo keys.
+  stats and control entry points. Godot Manager properties and demo keys live
+  in the separate adapter repository.
 - Add per-event Voice policies (`ContinueToPlay`, `Kill`, `Virtualize`,
   `KillIfFiniteElseVirtual`), `Restart`/`Resume`/`PlayFromElapsedTime` virtual
   clock realization, finite virtual timeouts, `reserved_real` group guarantees,
@@ -41,6 +41,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   callback allocation detection.
 - Validate C ABI slice lengths before constructing Rust slices and reject
   unknown event and RTPC enum values with `KOKORO_ERR_INVALID`.
+- Keep rejected effect destructors outside the control lock and restore the
+  five-second total timeout for synchronous stream prefill. Let ready PCM use
+  render slots during stream handoff and respect effect reset declarations.
+- Recheck audibility on explicit realization, split at user-volume threshold
+  crossings, and include short-lived virtual voices in peak counts. Preserve
+  paused slots and honor priority during radius conflicts; validate bucket
+  sizes and count deferred candidates on overflow.
+- Enforce callback deadlines and RSS limits in both streaming stress modes.
 
 ### Repository split
 

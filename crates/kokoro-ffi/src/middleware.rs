@@ -765,13 +765,6 @@ pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group_and_polic
     policy: *const KokoroEventVoicePolicy,
     out_event_id: *mut u64,
 ) -> i32 {
-    if policy.is_null() {
-        return KOKORO_ERR_NULL;
-    }
-    let parsed = match parse_event_voice_policy(unsafe { &*policy }) {
-        Ok(parsed) => parsed,
-        Err(err) => return err,
-    };
     unsafe {
         register_event_with_policy(
             engine,
@@ -779,7 +772,7 @@ pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group_and_polic
             out_event_id,
             false,
             has_voice_group.then_some(voice_group),
-            Some(parsed),
+            policy,
         )
     }
 }
@@ -794,13 +787,6 @@ pub unsafe extern "C" fn kokoro_engine_replace_event_with_voice_group_and_policy
     policy: *const KokoroEventVoicePolicy,
     out_event_id: *mut u64,
 ) -> i32 {
-    if policy.is_null() {
-        return KOKORO_ERR_NULL;
-    }
-    let parsed = match parse_event_voice_policy(unsafe { &*policy }) {
-        Ok(parsed) => parsed,
-        Err(err) => return err,
-    };
     unsafe {
         register_event_with_policy(
             engine,
@@ -808,23 +794,34 @@ pub unsafe extern "C" fn kokoro_engine_replace_event_with_voice_group_and_policy
             out_event_id,
             true,
             has_voice_group.then_some(voice_group),
-            Some(parsed),
+            policy,
         )
     }
 }
 
-pub(crate) unsafe fn register_event_with_policy(
+unsafe fn register_event_with_policy(
     engine: *mut KokoroEngine,
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
     replace: bool,
     voice_group: Option<u32>,
-    policy: Option<(
-        kokoro_engine::VoicePolicy,
-        kokoro_engine::VoicePolicy,
-        Option<kokoro_engine::RealizePolicy>,
-        Option<f32>,
-    )>,
+    policy: *const KokoroEventVoicePolicy,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, replace, voice_group, policy) }
+    let Some(policy) = (unsafe { policy.as_ref() }) else {
+        return KOKORO_ERR_NULL;
+    };
+    let parsed = match parse_event_voice_policy(policy) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    unsafe {
+        register_event(
+            engine,
+            desc,
+            out_event_id,
+            replace,
+            voice_group,
+            Some(parsed),
+        )
+    }
 }

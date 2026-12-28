@@ -162,6 +162,8 @@ pub fn create_engine_with_voice_management(
         || management.evaluation_interval_ms <= 0.0
         || management.virtualize_below_db >= management.realize_above_db
         || management.radius_buckets == 0
+        // Each bucket requires a head and a load counter.
+        || std::alloc::Layout::array::<[u32; 2]>(management.radius_buckets).is_err()
         || management.radius_bucket_capacity == 0
         || management.max_radius_checks == 0
         || management.groups.iter().any(|group| {

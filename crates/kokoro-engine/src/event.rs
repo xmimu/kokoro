@@ -328,7 +328,6 @@ pub struct EventDefinition {
     pub on_realize: RealizePolicy,
     /// Maximum time a finite virtual voice may wait before termination.
     pub max_virtual_ms: Option<f32>,
-    pub(crate) on_realize_explicit: bool,
 }
 
 impl EventDefinition {
@@ -357,7 +356,6 @@ impl EventDefinition {
             over_limit: VoicePolicy::default(),
             on_realize: RealizePolicy::Auto,
             max_virtual_ms: None,
-            on_realize_explicit: false,
         }
     }
 
@@ -400,13 +398,6 @@ impl EventDefinition {
     /// Sets the loop mode.
     pub fn with_loop_mode(mut self, loop_mode: LoopMode) -> Self {
         self.loop_mode = loop_mode;
-        if !self.on_realize_explicit && self.on_realize == RealizePolicy::Auto {
-            self.on_realize = if loop_mode == LoopMode::Loop {
-                RealizePolicy::Restart
-            } else {
-                RealizePolicy::PlayFromElapsedTime
-            };
-        }
         self
     }
 
@@ -454,10 +445,9 @@ impl EventDefinition {
         self
     }
 
-    /// Marks the current on-realize rule as explicitly configured.
+    /// Sets the rule. `Auto` is resolved at registration once all clips are known.
     pub fn set_on_realize(&mut self, policy: RealizePolicy) {
         self.on_realize = policy;
-        self.on_realize_explicit = true;
     }
 
     /// Sets the finite virtual timeout in milliseconds.

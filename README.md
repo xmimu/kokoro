@@ -40,7 +40,7 @@
 | 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成 |
 | 0.2.1：调度、静音、背压、热重载、共享流线程与流式循环区域修复 | 已完成（178 项测试，见 `CHANGELOG.md`） |
 | 0.3.0：Audio Object、Event Instance、参数作用域与 Audio Logic | 已发布（191 项测试，见 `CHANGELOG.md`） |
-| 0.4.0：Voice 管理、虚拟化策略、半径限制、宿主接口与流式预算 | 代码完成并验收，未打 release tag（268 项测试） |
+| 0.4.0：Voice 管理、虚拟化策略、半径限制、宿主接口与流式预算 | 尚未发布；核心仓库覆盖范围见[测试与验证](docs/TESTING.md) |
 | WAV / OGG / FLAC 解码、线性重采样、Asset 缓存 | 已完成 |
 | 3D Spatial：Listener、Emitter、距离衰减、等功率声像、移动声源 | 已完成 |
 | CPAL 独立实时输出 | 已完成（CoreAudio 实机运行通过） |

@@ -182,6 +182,14 @@ impl Voice {
         self.source.set_stream_cursor(frame as f64);
     }
 
+    /// A stream handoff only repositions the reader. The actual bind resets
+    /// eligible effects once, in `restart`.
+    pub(crate) fn prepare_stream_restore(&mut self) {
+        if !self.explicit_seek && self.realize_policy() == RealizePolicy::Restart {
+            self.source.set_stream_cursor(0.0);
+        }
+    }
+
     pub(crate) fn resume_stream(&mut self) {
         self.source.set_stream_cursor(self.source.cursor());
     }

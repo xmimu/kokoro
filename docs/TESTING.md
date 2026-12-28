@@ -32,7 +32,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 本地验证：**268 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc、`kokoro` 无默认特性检查和 C 头文件链接测试通过。Godot 适配层已迁移到独立仓库，本轮没有执行 Godot 验证。覆盖契约见 [STABILITY.md](STABILITY.md)。
+2026-12-28 Windows x64 / Rust 1.96.0：默认特性和 `--all-features` 两轮各 **281 项通过，0 失败**（含文档测试）。Clippy 1.96.0 和 1.101.0 严格检查、rustfmt、rustdoc、Rust 1.94.1 的 `kokoro` 无默认特性检查均通过。当前和 `v0.3.0` 的 C 头文件测试程序均已链接并运行当前 DLL。Godot 适配层由独立仓库维护，本轮未执行 Godot 验证。
+
+2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 历史验证：**268 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc、`kokoro` 无默认特性检查和 C 头文件链接测试通过。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
 ---
 
@@ -56,14 +58,14 @@ cargo doc --workspace --no-deps --open
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
 | 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 8 | PCM/流式虚拟化和恢复、回收积压及批量更新 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、快照、尾音和逐帧一致性 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 25 | 许可交接、恢复策略、并发 Seek、欠载与 EOF |
-| 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 15 | 逻辑容量、半径、组预算、迟滞与排序 |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 28 | 单许可交接、等待期间 PCM 播放、效果重置、并发 Seek、欠载与 EOF |
+| 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 19 | 逻辑容量、半径竞争、暂停持槽、溢出、组预算与排序 |
 | Voice envelope | `crates/kokoro-engine/tests/voice_envelope.rs` | 5 | 虚拟化/停止淡化与欠载时钟 |
-| Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 11 | 策略、虚拟时间、路由增益与效果预算 |
-| Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 5 | 调度、恢复通知与块边界一致性 |
+| Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 13 | 显式策略、虚拟时间、路由增益、效果预算与队列满时的析构 |
+| Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 8 | 调度、恢复通知、块内峰值、音量阈值与块边界一致性 |
 | FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 11 | C ABI、并发渲染、输入校验、Voice 管理与诊断 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
-| 压力测试工具 | `examples/stress-test/src/main.rs` | 8 | TimingStats、CLI 参数、RSS 采样与模式解析 |
+| 压力测试工具 | `examples/stress-test/src/main.rs` | 9 | TimingStats、CLI 参数、RSS 采样、回调超时门槛与模式解析 |
 
 ### `kokoro-engine/tests/engine.rs` 28 个集成测试覆盖
 
@@ -90,6 +92,14 @@ cargo doc --workspace --no-deps --open
 
 ### 0.4 虚拟通道与流预算验收
 
+2026-12-28 Windows x64 Release 复测：36 组矩阵全部通过。以下三项使用 48 kHz、256 帧回调，均通过回调超时率和 RSS 检查，停止后活跃实例与流会话均归零。`managed` 与 `virtual` 的回调分配计数均为 0。下文 600 秒长测为历史记录。
+
+| 模式 | 配置 | 回调超时 | 流式欠载 |
+| --- | --- | ---: | ---: |
+| `managed` | 1024 逻辑 / 128 真实，5 秒音频 | 0 / 938 | 不适用 |
+| `stream` | 32 个流，实时 6 秒 | 0 / 1125 | 0 |
+| `virtual` | 1024 逻辑 / 128 真实，实时 12 秒，6 秒一周期 | 0 / 2250 | 0 |
+
 首个用例使用内存 PCM、两个逻辑槽、一个真实槽、零流式额度及零过渡时长。先播放低优先级循环 A（恒定 0.25），再播放 64 帧的高优先级短音 B（恒定 0.75）。每次渲染 64 帧，断言三段输出依次全为 0.25、0.75、0.25，原 handle 有效，A 没有收到 `Stolen`。另一轮把 B 延长到 128 帧，在 B 的两个 Block 之间停止 A，B 结束后应静音。随后按 [设计第 8 节](VOICE_MANAGEMENT.md) 补充分块对照、流式乱序回复、分组与宿主回归。
 
 PCM 虚拟化基础与增益/迟滞/组预算由 `crates/kokoro-engine/tests/virtualization.rs` 覆盖。流 worker 的带宽预算、并发 Seek 与取消生命周期由 `streaming.rs`、内部 stream 测试和 `stress-test --mode stream` 覆盖。该模式的实时时长按 wall clock 计算；离线渲染 600 秒 PCM 不能代替 10 分钟实时 Streaming 验收。
@@ -98,7 +108,9 @@ PCM 虚拟化基础与增益/迟滞/组预算由 `crates/kokoro-engine/tests/vir
 
 `cargo test -p kokoro-engine --locked --test streaming managed::` 覆盖单许可下的会话归还、双流交接、原句柄续播、虚拟与真实 Seek、取消、文件重开失败，以及在 Ready 前后排入控制命令。`tests/realtime.rs` 检查渲染线程在交接、Seek、半径移动重评和显式虚拟化控制期间的分配与释放。上面的十分钟数据来自常规流式压力测试；虚拟化反复往返由如下 `stress-test --mode virtual` 实时长测单独验收。
 
-`crates/kokoro-engine/tests/virtualization.rs` 的 `radius` 模块（8 项）覆盖 A–B–C 链式邻域、重叠簇独立、半径边界包含与刚超出、组隔离与无位置声源、移动重评与恢复、密集桶溢出诊断及硬上限、稀疏布局下与全对参考贪心算法完全一致，以及非法半径配置拒绝。`crates/kokoro-engine/tests/voice_policy.rs`（11 项）覆盖每事件策略、有限音虚拟推进/EOF/超时、循环恢复位置、路由增益、`reserved_real`、效果驻留预算/重置与虚拟化淡化。`crates/kokoro-ffi/tests/ffi.rs::ffi_voice_management_config_diagnostics_and_control` 覆盖 C 版本化配置/策略校验、组/半径事件、统计读取与显式虚拟化/恢复调用。
+`crates/kokoro-engine/tests/virtualization.rs` 的 `radius` 模块覆盖 A–B–C 链式邻域、重叠簇、边界、组隔离与无位置声源、移动重评与恢复、暂停持槽、邻居替换、溢出诊断、参考算法对照及非法配置。`voice_policy.rs` 覆盖显式策略、有限音虚拟推进/EOF/超时、循环恢复位置、路由增益、`reserved_real`、效果预算和满队列回滚。`crates/kokoro-ffi/tests/ffi.rs::ffi_voice_management_config_diagnostics_and_control` 覆盖 C 版本化配置/策略校验、组/半径事件、统计读取与显式虚拟化/恢复调用。
+
+`voice_timeline.rs` 对照 1、64、257、512 帧回调：第 64 帧将高优先级声的音量设为零，48 kHz、5 ms 平滑、零交接淡化时，阈值设为 -60 dB 和 -12 dB 时低优先级声分别在第 304、244 帧恢复。`streaming.rs` 的 `pending_stream_does_not_reserve_a_render_slot_or_block_pcm` 用句柄核对顺序：预读完成前先验证 PCM 恢复和非零输出，再调用 `maintain()` 等待就绪并验证高优先级流恢复。
 
 2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 实时虚拟化长测通过：
 

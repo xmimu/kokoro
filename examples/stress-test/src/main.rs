@@ -699,6 +699,12 @@ struct TimingStats {
 }
 
 impl TimingStats {
+    fn realtime(options: &Options) -> Self {
+        let mut timing = Self::new(false, 0);
+        timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
+        timing
+    }
+
     fn new(collect_samples: bool, capacity: usize) -> Self {
         Self {
             samples: if collect_samples {
@@ -1004,12 +1010,21 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
     let mut scratch = vec![0.0_f32; frames];
     let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
     let interval = options.block_size as f64 / options.sample_rate as f64;
+    let mut timing = TimingStats::realtime(options);
+    let sample_interval = blocks_for_seconds(5.0, options.sample_rate, options.block_size).max(1);
+    let mut memory = MemoryTracker::new();
+    memory.start();
     let started = Instant::now();
     let mut peak = 0.0_f32;
     for block in 0..blocks {
+        let start = Instant::now();
         renderer.render_interleaved(&mut scratch);
+        timing.record(start.elapsed().as_nanos() as u64);
         peak = peak.max(scratch.iter().fold(0.0_f32, |p, value| p.max(value.abs())));
         control.maintain();
+        if block > 0 && block % sample_interval == 0 {
+            memory.sample();
+        }
         let target = Duration::from_secs_f64(interval * (block + 1) as f64);
         let elapsed = started.elapsed();
         if target > elapsed {
@@ -1034,6 +1049,7 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
     }
     let after_stop = control.stats();
     let usage_after = control.stream_usage();
+    memory.finish();
     println!(
         "=== stream ===\n  sample_rate={} Hz, block={}, voices={}, decode_cap={} frames/s\n  wall={:.3}s, peak={:.4}\n  sessions={} ring_payload={} bytes, underruns={}\n  after stop: active={}, sessions={}, ring_payload={} bytes",
         options.sample_rate,
@@ -1057,14 +1073,21 @@ fn run_streaming(options: &Options, seconds: f64) -> Result<bool, String> {
         && wall_seconds >= seconds * 0.95
         && after_stop.active_voices == 0
         && usage_after == (0, 0);
-    if !passed {
-        eprintln!(
-            "  FAIL: streaming budget, underrun, pacing, output, or retirement invariant failed"
-        );
-    } else {
-        println!("Assertions: PASS");
-    }
-    Ok(passed || options.no_assert)
+    let mut checks = Checks::new();
+    checks.check(
+        passed,
+        "streaming budget, underrun, pacing, output, or retirement invariant failed",
+    );
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
+    print_timing(
+        "render",
+        &mut timing,
+        audio_seconds(blocks, options.block_size, options.sample_rate),
+        options.budget_us(),
+    );
+    println!("{}", memory.report());
+    checks.print(options.no_assert);
+    Ok(checks.passed() || options.no_assert)
 }
 
 fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
@@ -1152,6 +1175,7 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
     .max(16);
     let quarter = (cycle_blocks / 4).max(4);
     let interval = options.block_size as f64 / options.sample_rate as f64;
+    let mut timing = TimingStats::realtime(options);
     let mut memory = MemoryTracker::new();
     memory.start();
     let mut peak_sessions = 0usize;
@@ -1216,7 +1240,9 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
             last_phase = phase;
         }
 
+        let start = Instant::now();
         let allocs = render_tracked(&mut renderer, &mut scratch);
+        timing.record(start.elapsed().as_nanos() as u64);
         callback_allocs = callback_allocs.saturating_add(allocs);
         max_callback_allocs = max_callback_allocs.max(allocs);
         control.maintain();
@@ -1288,11 +1314,8 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
     let stats_after_stop = control.stats();
     let usage_after_stop = control.stream_usage();
     memory.finish();
-    let memory_growth_ok = memory
-        .growth_kb()
-        .is_some_and(|growth| growth <= (options.max_rss_growth_mb * 1024.0) as i64);
-
     let mut checks = Checks::new();
+    check_runtime_budget(&mut checks, &timing, &memory, options.max_rss_growth_mb);
     checks.check(
         wall_seconds >= seconds * 0.95,
         format!("wall={wall_seconds:.3}s"),
@@ -1377,7 +1400,6 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
         usage_after_stop == (0, 0),
         format!("stream usage after stop = {usage_after_stop:?}"),
     );
-    checks.check(memory_growth_ok, memory.report());
 
     let mut latencies = recoveries.clone();
     latencies.sort_by(|a, b| a.total_cmp(b));
@@ -1421,6 +1443,12 @@ fn run_virtual(options: &Options, seconds: f64) -> Result<bool, String> {
         stats_after_stop.active_voices,
         usage_after_stop.0,
         usage_after_stop.1,
+    );
+    print_timing(
+        "render",
+        &mut timing,
+        audio_seconds(blocks, options.block_size, options.sample_rate),
+        options.budget_us(),
     );
     println!("{}", memory.report());
     checks.print(options.no_assert);
@@ -2371,8 +2399,7 @@ fn run_long(options: &Options, minutes: f64) -> Result<RunSummary, String> {
 
     let mut memory = MemoryTracker::new();
     memory.start();
-    let mut timing = TimingStats::new(false, 0);
-    timing.deadline_ns = (options.budget_us() * 1000.0) as u64;
+    let mut timing = TimingStats::realtime(options);
     let mut expected_plays = options.voices as u64;
     let mut replacements = 0u64;
     let mut command_errors = 0usize;
@@ -3026,6 +3053,27 @@ fn print_matrix_table(rows: &[MatrixRow], markdown: bool, seconds: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_budget_enforces_both_rss_and_deadline_limits() {
+        let mut timing = TimingStats::realtime(&Options::default());
+        let mut memory = MemoryTracker::new();
+        memory.start_kb = Some(100);
+        memory.end_kb = Some(1124);
+        let passes = |stats: &TimingStats, max_mb| {
+            let mut checks = Checks::new();
+            check_runtime_budget(&mut checks, stats, &memory, max_mb);
+            checks.passed()
+        };
+        for _ in 0..99 {
+            timing.record(timing.deadline_ns);
+        }
+        timing.record(timing.deadline_ns + 1);
+        assert!(passes(&timing, 1.0));
+        assert!(!passes(&timing, 0.5));
+        timing.record(timing.deadline_ns + 1);
+        assert!(!passes(&timing, 1.0));
+    }
 
     #[test]
     fn missing_intermediate_rss_sample_invalidates_measurement() {

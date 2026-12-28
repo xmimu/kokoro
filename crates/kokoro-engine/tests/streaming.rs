@@ -330,8 +330,12 @@ mod managed {
     };
 
     fn setup() -> (EngineControl, EngineRenderer) {
+        setup_with_slots(1)
+    }
+
+    fn setup_with_slots(real: usize) -> (EngineControl, EngineRenderer) {
         let (c, r) = create_engine_with_voice_management(
-            EngineConfig::new(audio_config()).with_max_voices(1),
+            EngineConfig::new(audio_config()).with_max_voices(real),
             VoiceManagementConfig::new(3),
         )
         .unwrap();
@@ -392,6 +396,116 @@ mod managed {
             .filter(|e| e.handle == h)
             .map(|e| e.kind)
             .collect()
+    }
+
+    #[test]
+    fn pending_stream_does_not_reserve_a_render_slot_or_block_pcm() {
+        for slots in [1, 2] {
+            let (c, mut r) = setup_with_slots(slots);
+            let id = c
+                .register_asset_buffer(None, AudioBuffer::from_planar(1, 32, vec![0.5; 32]), 48_000)
+                .unwrap();
+            c.register_event(
+                EventDefinition::new("pcm", BusId::MASTER)
+                    .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                    .with_priority(1)
+                    .with_loop_mode(LoopMode::Loop),
+            )
+            .unwrap();
+            let low = c.play_event("music").unwrap();
+            render(&mut r);
+            let high = c
+                .play_event_with("music", PlayOptions::new().with_priority(200))
+                .unwrap();
+            let pcm = c
+                .play_event_with("pcm", PlayOptions::new().with_volume(0.))
+                .unwrap();
+            render(&mut r);
+            c.set_voice_volume(pcm, 1.).unwrap();
+            // The worker cannot deliver a new stream until maintain runs.
+            assert!(render(&mut r) > 0.0);
+            assert!(events(&c, pcm).contains(&Realized));
+            ready(&c);
+            render(&mut r);
+            assert!(events(&c, high).contains(&Realized));
+            assert_eq!(c.voice_management_diagnostics().real_voices as usize, slots);
+            c.stop_immediately(high).unwrap();
+            render(&mut r);
+            ready(&c);
+            render(&mut r);
+            assert!(events(&c, low).contains(&Realized));
+            assert_eq!(c.stream_usage().0, 1);
+        }
+    }
+
+    #[test]
+    fn explicit_realize_only_prefills_audible_streams() {
+        let (c, mut r) = setup();
+        let h = c
+            .play_event_with("music", PlayOptions::new().with_volume(0.))
+            .unwrap();
+        render(&mut r);
+        c.realize_voice(h).unwrap();
+        render(&mut r);
+        assert_eq!(c.voice_management_diagnostics().preparing_streams, 0);
+        c.maintain();
+        assert_eq!(c.stream_usage().0, 0);
+        c.set_voice_volume(h, 1.).unwrap();
+        render(&mut r);
+        ready(&c);
+        render(&mut r);
+        assert!(events(&c, h).contains(&Realized));
+    }
+
+    #[test]
+    fn restart_only_resets_opted_in_effects_once_at_handoff() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct History(Arc<AtomicUsize>, bool);
+        impl kokoro_dsp::AudioEffect for History {
+            fn name(&self) -> &'static str {
+                "history"
+            }
+            fn prepare(&mut self, _: &AudioConfig) {}
+            fn process(&mut self, _: &mut AudioBuffer, _: usize) {}
+            fn reset(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn supports_handoff_reset(&self) -> bool {
+                self.1
+            }
+        }
+        let (c, mut r) = setup();
+        let id = c
+            .load_asset_bytes_streaming("fx", &wav_bytes(1, 4096, 440., 0.5), Some("wav"))
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("fx", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_loop_mode(LoopMode::Loop)
+                .with_on_realize(kokoro_engine::RealizePolicy::Restart),
+        )
+        .unwrap();
+        let h = c.play_event("fx").unwrap();
+        let counts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        for (i, count) in counts.iter().enumerate() {
+            c.add_voice_effect(h, Box::new(History(count.clone(), i == 1)))
+                .unwrap();
+        }
+        render(&mut r);
+        c.virtualize_voice(h).unwrap();
+        render(&mut r);
+        closed(&c);
+        c.realize_voice(h).unwrap();
+        for _ in 0..5 {
+            render(&mut r);
+        }
+        assert!(counts.iter().all(|n| n.load(Ordering::Relaxed) == 0));
+        ready(&c);
+        render(&mut r);
+        assert_eq!(counts.map(|n| n.load(Ordering::Relaxed)), [0, 1]);
     }
 
     #[test]

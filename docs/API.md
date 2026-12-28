@@ -283,7 +283,7 @@ impl EventDefinition {
 | `instance_reject_reason(id) -> Option<VoiceRejectReason>` | 查询被拒绝实例的原因；未知、未拒绝或已淘汰返回 `None` |
 | `tick_logic() -> u64` | 重建并发布低频策略计划（活跃实例优先级），返回递增计划版本；由宿主或离线渲染同步驱动 |
 
-`EngineStats` 字段：`block_number`、`active_voices`、`scheduled_voices`、`peak_voices`、`total_plays`、`late_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`pending_commands`、`dropped_notifications`、`stream_underruns`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。`active_voices - scheduled_voices` 是已占用的渲染槽数，最大 `max_voices`。等待池另有 `max_voices` 个槽。
+`EngineStats` 字段：`block_number`、`active_voices`、`scheduled_voices`、`virtual_voices`、`peak_voices`、`total_plays`、`late_plays`、`completed_voices`、`stolen_voices`、`rejected_plays`、`dropped_commands`、`pending_commands`、`dropped_notifications`、`stream_underruns`、`commands_processed`、`sample_position`、`audio_time_seconds`、`master_peak`、`last_block_frames`。真实渲染槽占用数为 `active_voices - scheduled_voices - virtual_voices`，上限为 `max_voices`。`peak_voices` 统计逻辑实例峰值，包括块内已结束的虚拟声。
 
 #### 对象和事件实例
 
@@ -439,9 +439,9 @@ let (control, renderer) = create_engine_with_voice_management(config, management
 | `EngineConfig::max_effect_memory_bytes / with_max_effect_memory_bytes` | per-Voice 效果器常驻字节预算（默认 16 MiB）；`AudioEffect::resident_bytes` 计费，交接时按 `supports_handoff_reset` 调用 `reset` |
 | `control.voice_management_config() -> Option<VoiceManagementConfig>` | 查询创建策略 |
 | `control.voice_management_diagnostics() -> VoiceManagementDiagnostics` | `real_voices / virtual_voices / scheduled_voices`、峰值、`virtualizations / realizations`、`radius_checks / radius_deferred / radius_bucket_overflows`、`source_frames_read / rendered_voice_blocks / dsp_calls / resident_effect_bytes / paused_voices / draining_voices / preparing_streams` |
-| `control.set_voice_virtual(handle, bool)` / `virtualize_voice(handle)` / `realize_voice(handle)` | 显式强制虚拟或恢复正常恢复策略；Renderer 仍强制执行真实/组/半径/效果内存上限 |
+| `control.set_voice_virtual(handle, bool)` / `virtualize_voice(handle)` / `realize_voice(handle)` | `true` 强制虚拟；`false` 或 `realize_voice` 解除强制虚拟并立即复核可听性和预算。符合条件才会恢复，实际恢复以 `Realized` 通知为准 |
 
-C 侧对应版本化接口见 `kokoro.h`：`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_{register,replace}_event_with_voice_group_and_policy`（`KokoroEventVoicePolicy`）、`kokoro_engine_{set_voice_virtual,virtualize_voice,realize_voice}`。Godot 侧见 `KokoroAudioManager.voice_management_config()`、`stats()` 新字段，`AudioEvent.voice_group` 与策略/超时属性。
+C 侧对应版本化接口见 `kokoro.h`：`kokoro_engine_create_with_voice_management`、`kokoro_engine_voice_management_stats`、`kokoro_engine_register_event_with_voice_group`、`kokoro_engine_{register,replace}_event_with_voice_group_and_policy`（`KokoroEventVoicePolicy`）、`kokoro_engine_{set_voice_virtual,virtualize_voice,realize_voice}`。Godot 的 `KokoroAudioManager` 和 `AudioEvent` 接口见独立仓库 [kokoro-godot](https://github.com/xmimu/kokoro-godot) 的 `docs/GODOT.md`。
 
 ### `EngineRenderer`（Audio Thread）
 

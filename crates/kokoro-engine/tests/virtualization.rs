@@ -429,6 +429,86 @@ mod radius {
     }
 
     #[test]
+    fn stronger_neighbor_can_replace_even_with_free_or_unrelated_weaker_slots() {
+        for full in [false, true] {
+            let (c, mut r) = engine(
+                2,
+                4,
+                vec![VoiceGroupBudget::new(7, 2).with_max_within_radius(2., 1)],
+            );
+            add_loop(&c, "low", 0.1, 7, 10);
+            add_loop(&c, "high", 0.2, 7, 250);
+            if full {
+                add_loop(&c, "unrelated", 0.1, 8, 1);
+                c.play_event("unrelated").unwrap();
+            }
+            let low = play_at(&c, "low", [0.; 3]);
+            render(&mut r, 1);
+            let high = play_at(&c, "high", [0.; 3]);
+            render(&mut r, 1);
+            assert!(was_virtualized(&c, low));
+            assert_eq!(c.stats().virtual_voices, 1);
+            c.stop_immediately(high).unwrap();
+            render(&mut r, 1);
+            assert_eq!(c.stats().virtual_voices, 0);
+        }
+    }
+
+    #[test]
+    fn paused_real_owner_keeps_slot_during_radius_recheck() {
+        let (c, mut r) = engine(
+            2,
+            2,
+            vec![VoiceGroupBudget::new(7, 2).with_max_within_radius(2., 1)],
+        );
+        add_loop(&c, "low", 0.1, 7, 1);
+        add_loop(&c, "high", 0.2, 7, 250);
+        let low = play_at(&c, "low", [3., 0., 0.]);
+        let high = play_at(&c, "high", [0.; 3]);
+        render(&mut r, 1);
+        c.pause(low).unwrap();
+        c.set_voice_position(low, [0.; 3]).unwrap();
+        render(&mut r, 1);
+        assert!(was_virtualized(&c, high));
+        assert_eq!(c.voice_management_diagnostics().real_voices, 1);
+    }
+
+    #[test]
+    fn tiny_radius_handles_saturated_cell_coordinates() {
+        let (c, mut r) = engine(
+            2,
+            2,
+            vec![VoiceGroupBudget::new(7, 2).with_max_within_radius(1e-20, 1)],
+        );
+        add_loop(&c, "loop", 0.1, 7, 1);
+        play_at(&c, "loop", [1., -1., 0.]);
+        play_at(&c, "loop", [1., -1., 0.]);
+        render(&mut r, 1);
+        assert_eq!(c.stats().virtual_voices, 1);
+    }
+
+    #[test]
+    fn movement_overflow_counts_each_deferred_candidate() {
+        let mut m = VoiceManagementConfig::new(6);
+        m.groups = vec![VoiceGroupBudget::new(7, 6).with_max_within_radius(2., 6)];
+        m.radius_buckets = 1;
+        m.radius_bucket_capacity = 1;
+        let (c, mut r) =
+            create_engine_with_voice_management(EngineConfig::default().with_max_voices(6), m)
+                .unwrap();
+        add_loop(&c, "loop", 0.1, 7, 1);
+        let handles: Vec<_> = (0..6).map(|_| c.play_event("loop").unwrap()).collect();
+        r.render_block(1);
+        for h in handles {
+            c.set_voice_position(h, [0.; 3]).unwrap();
+        }
+        r.render_block(1);
+        let d = c.voice_management_diagnostics();
+        assert_eq!(d.radius_bucket_overflows, 1);
+        assert_eq!(d.radius_deferred, 5); // Failed insertion plus four unexamined voices.
+    }
+
+    #[test]
     fn dense_bucket_overflow_defers_candidates_with_diagnostics() {
         let mut management = VoiceManagementConfig::new(6);
         management.radius_buckets = 1;
@@ -583,6 +663,7 @@ mod radius {
                     .push(VoiceGroupBudget::new(1, 1).with_max_within_radius(1.0, 0))
             },
             |m: &mut VoiceManagementConfig| m.radius_buckets = 0,
+            |m: &mut VoiceManagementConfig| m.radius_buckets = usize::MAX,
             |m: &mut VoiceManagementConfig| m.radius_bucket_capacity = 0,
             |m: &mut VoiceManagementConfig| m.max_radius_checks = 0,
         ] {

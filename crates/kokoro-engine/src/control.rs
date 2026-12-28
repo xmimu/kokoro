@@ -594,6 +594,10 @@ impl EngineControl {
         });
         let manager = StreamManager::new(self.audio_config().sample_rate, limit, bandwidth)
             .map_err(EngineError::Stream)?;
+        self.inner
+            .shared
+            .stream_limit
+            .store(limit, Ordering::Release);
         Ok(self.inner.stream_manager.get_or_init(|| manager))
     }
 
@@ -1050,7 +1054,7 @@ impl EngineControl {
                 "cooldown_ms must be finite and >= 0",
             ));
         }
-        if !event.on_realize_explicit || event.on_realize == RealizePolicy::Auto {
+        if event.on_realize == RealizePolicy::Auto {
             let streaming = event.clips.iter().any(|clip| clip.asset.is_streaming());
             event.on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
                 if streaming {
@@ -1637,14 +1641,19 @@ impl EngineControl {
     ) -> EngineResult<()> {
         effect.prepare(&self.inner.config.audio);
         let bytes = effect.resident_bytes();
-        let mut state = self.lock_state();
-        if state.resident_effect_bytes.saturating_add(bytes)
-            > self.inner.config.max_effect_memory_bytes
         {
-            return Err(EngineError::CapacityExceeded("voice effect memory"));
+            let mut state = self.lock_state();
+            state.resident_effect_bytes = state
+                .resident_effect_bytes
+                .checked_add(bytes)
+                .filter(|&total| total <= self.inner.config.max_effect_memory_bytes)
+                .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
         }
-        self.send(AudioCommand::AddVoiceEffect { handle, effect })?;
-        state.resident_effect_bytes = state.resident_effect_bytes.saturating_add(bytes);
+        // A rejected command drops the user's effect, whose destructor can call us back.
+        if let Err(err) = self.send(AudioCommand::AddVoiceEffect { handle, effect }) {
+            self.lock_state().resident_effect_bytes -= bytes;
+            return Err(err);
+        }
         Ok(())
     }
 

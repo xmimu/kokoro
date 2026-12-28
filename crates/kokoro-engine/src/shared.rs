@@ -2,7 +2,7 @@ use crate::VoiceManagementConfig;
 use kokoro_types::{EventInstanceId, VoiceHandle};
 use rtrb::Producer;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// An audio-thread execution result. Queue acceptance alone does not imply playback.
 /// Cause attached to Virtualized/Realized transitions.
@@ -96,6 +96,8 @@ pub(crate) struct EngineShared {
     pub(crate) paused_voices: AtomicU32,
     pub(crate) draining_voices: AtomicU32,
     pub(crate) preparing_streams: AtomicU32,
+    /// Published before the first stream submission; the scheduler owns actual permits.
+    pub(crate) stream_limit: AtomicUsize,
 }
 
 /// Snapshot of engine statistics.
@@ -218,6 +220,7 @@ impl EngineShared {
             paused_voices: AtomicU32::new(0),
             draining_voices: AtomicU32::new(0),
             preparing_streams: AtomicU32::new(0),
+            stream_limit: AtomicUsize::new(0),
         }
     }
 

@@ -58,6 +58,61 @@ fn events(c: &EngineControl) -> Vec<(VoiceHandle, VoiceEventKind)> {
 }
 
 #[test]
+fn direct_realize_policy_survives_registration_and_finite_validation() {
+    let (c, _r) = managed(1, 2, VoiceManagementConfig::new(2));
+    let mut event = event_with_samples(&c, "loop", vec![0.5; 32], LoopMode::Loop);
+    event.on_realize = RealizePolicy::Resume;
+    let id = c.register_event(event.clone()).unwrap();
+    assert_eq!(c.event(id).unwrap().on_realize, RealizePolicy::Resume);
+    event.name = "finite".into();
+    event.loop_mode = LoopMode::Once;
+    event.over_limit = VoicePolicy::Virtualize;
+    assert!(matches!(
+        c.register_event(event),
+        Err(EngineError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn full_queue_releases_effect_without_holding_state_or_leaking_budget() {
+    struct InspectOnDrop(EngineControl);
+    impl AudioEffect for InspectOnDrop {
+        fn name(&self) -> &'static str {
+            "inspect"
+        }
+        fn prepare(&mut self, _: &AudioConfig) {}
+        fn process(&mut self, _: &mut AudioBuffer, _: usize) {}
+        fn reset(&mut self) {}
+        fn resident_bytes(&self) -> usize {
+            100
+        }
+    }
+    impl Drop for InspectOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.memory_usage_bytes();
+        }
+    }
+    let (c, _r) = create_engine(EngineConfig::new(audio()).with_max_commands(1)).unwrap();
+    c.register_event(event_with_samples(
+        &c,
+        "loop",
+        vec![0.5; 32],
+        LoopMode::Loop,
+    ))
+    .unwrap();
+    let handle = c.play_event("loop").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let producer = c.clone();
+    std::thread::spawn(move || {
+        let effect = Box::new(InspectOnDrop(producer.clone()));
+        let _ = tx.send(producer.add_voice_effect(handle, effect));
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(result, Err(EngineError::CommandQueueFull)));
+    assert_eq!(c.voice_management_diagnostics().resident_effect_bytes, 0);
+}
+
+#[test]
 fn policy_configuration_is_validated() {
     let (c, _r) = create_engine(EngineConfig::new(audio())).unwrap();
     let asset = c
