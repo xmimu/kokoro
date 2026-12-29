@@ -1,0 +1,85 @@
+use super::{AudioCommand, BusId, EmitterId, EngineControl, EngineError, EngineResult};
+use crate::spatial::{Listeners, MAX_REVERB_ZONES, Occlusion};
+use kokoro_spatial::{MAX_LISTENERS, ReverbZone, SpatialListener, Vec3};
+
+impl EngineControl {
+    /// Replace the full split-screen mix atomically. The indices are stable
+    /// occlusion slots. `set_listener` returns to one stationary camera and
+    /// keeps slot zero's independent attenuation anchor.
+    pub fn set_listeners(&self, listeners: &[SpatialListener]) -> EngineResult<()> {
+        if listeners.len() > MAX_LISTENERS
+            || !listeners.iter().all(SpatialListener::is_valid)
+            || !listeners.iter().any(|v| v.weight > 0.)
+        {
+            return Err(EngineError::InvalidValue("invalid spatial listeners"));
+        }
+        let mut state = self.lock_state();
+        self.send(AudioCommand::SetListeners(Listeners::new(listeners)))?;
+        state.last_listener = None;
+        Ok(())
+    }
+
+    /// Publish a position and velocity (metres per second) together. No speed
+    /// is inferred from position changes. Position-only APIs reset velocity.
+    pub fn set_emitter_motion(
+        &self,
+        emitter: EmitterId,
+        position: Vec3,
+        velocity: Vec3,
+    ) -> EngineResult<()> {
+        if !position.iter().chain(&velocity).all(|v| v.is_finite()) {
+            return Err(EngineError::InvalidValue("emitter motion must be finite"));
+        }
+        let mut state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        if state.positions.get(&emitter) == Some(&(position, velocity)) {
+            return Ok(());
+        }
+        self.send(AudioCommand::SetEmitterPosition {
+            emitter,
+            position,
+            velocity,
+        })?;
+        state.positions.insert(emitter, (position, velocity));
+        Ok(())
+    }
+
+    /// Submit a host measurement for one emitter and listener slot. Older
+    /// results are ignored; the last command wins for equal sample frames.
+    pub fn set_emitter_occlusion(
+        &self,
+        emitter: EmitterId,
+        listener: usize,
+        result: Occlusion,
+    ) -> EngineResult<()> {
+        if listener >= MAX_LISTENERS
+            || !(0.0..=1.0).contains(&result.amount)
+            || result.sample_frame > self.sample_position()
+        {
+            return Err(EngineError::InvalidValue("invalid occlusion measurement"));
+        }
+        let state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        self.send(AudioCommand::SetOcclusion(emitter, listener, result))
+    }
+
+    /// Replace the emitter regions feeding a dedicated wet-only return bus.
+    /// The send taps the voice after its effects, before its dry bus fader.
+    /// Use a common parent for volume/mute. An empty list fades out all sends.
+    pub fn set_reverb_zones(&self, return_bus: BusId, zones: &[ReverbZone]) -> EngineResult<()> {
+        if zones.len() > MAX_REVERB_ZONES || !zones.iter().all(ReverbZone::is_valid) {
+            return Err(EngineError::InvalidValue("invalid reverb zones"));
+        }
+        let state = self.lock_state();
+        if return_bus == BusId::MASTER || !state.buses.contains_key(&return_bus) {
+            return Err(EngineError::InvalidValue(
+                "expected a dedicated reverb return bus",
+            ));
+        }
+        self.send(AudioCommand::SetReverbZones(return_bus, zones.into()))
+    }
+}

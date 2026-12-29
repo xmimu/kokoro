@@ -50,6 +50,83 @@ fn realtime(call: impl FnOnce()) {
 }
 
 #[test]
+fn split_screen_motion_occlusion_and_zone_replacement_do_not_touch_allocator() {
+    use kokoro_spatial::{
+        AttenuationCurve, AttenuationModel, MAX_LISTENERS, ReverbZone, SpatialConfig,
+        SpatialListener,
+    };
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::default().with_max_voices(1),
+        VoiceManagementConfig::new(2),
+    )
+    .unwrap();
+    c.set_playback_diagnostics(true);
+    let wet = c.create_bus("wet", None).unwrap();
+    c.add_bus_effect(
+        wet,
+        Box::new(kokoro_dsp::Reverb::new(0.5, 0.4, 1.).with_dry(0.)),
+    )
+    .unwrap();
+    let room = ReverbZone {
+        center: [0.; 3],
+        inner_radius: 2.,
+        outer_radius: 6.,
+        send: 1.,
+    };
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 64, vec![0.25; 64]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("spatial", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop)
+            .with_on_realize(RealizePolicy::PlayFromElapsedTime)
+            .with_spatial(SpatialConfig {
+                attenuation: AttenuationModel::Curve(
+                    AttenuationCurve::new(&[(0.5, 0.25)]).unwrap(),
+                ),
+                ..Default::default()
+            }),
+    )
+    .unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_listeners(&[SpatialListener::default(); MAX_LISTENERS])
+        .unwrap();
+    c.set_reverb_zones(wet, &[room; MAX_REVERB_ZONES]).unwrap();
+    c.set_emitter_motion(id, [4., 0., 0.], [-100., 0., 0.])
+        .unwrap();
+    c.play_event_with("spatial", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    realtime(|| r.render_block(64));
+    for amount in [1., 0.] {
+        for slot in 0..MAX_LISTENERS {
+            c.set_emitter_occlusion(
+                id,
+                slot,
+                Occlusion {
+                    sample_frame: c.sample_position(),
+                    amount,
+                },
+            )
+            .unwrap();
+        }
+        c.set_emitter_positions([(id, [-3., 0., 0.])]).unwrap();
+        c.set_reverb_zones(wet, &[room]).unwrap();
+        realtime(|| {
+            for _ in 0..5 {
+                r.render_block(64);
+            }
+        });
+        assert_eq!(c.stats().virtual_voices, u32::from(amount > 0.));
+        c.maintain();
+    }
+    c.destroy_emitter(id).unwrap();
+    c.set_reverb_zones(wet, &[]).unwrap();
+    c.stop_all_with_fade(0.).unwrap();
+    realtime(|| r.render_block(64));
+}
+
+#[test]
 fn stalled_diagnostics_consumer_does_not_delay_pcm_terminal_state_or_reclamation() {
     let (c, mut r) = create_engine(
         EngineConfig::default()

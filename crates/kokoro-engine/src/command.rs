@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use kokoro_dsp::AudioEffect;
-use kokoro_spatial::Listener;
+use kokoro_spatial::{Listener, ReverbZone};
 use kokoro_types::{BusId, EmitterId, VoiceHandle};
 
 use crate::control::automation::{BusUpdate, BusUpdates};
@@ -112,6 +112,9 @@ impl PlayOptions {
 /// Every variant is fixed-size or carries `Arc`/`Box` ownership, so the command
 /// queue never allocates and is safe to use across the thread boundary.
 pub(crate) enum AudioCommand {
+    SetListeners(crate::spatial::Listeners),
+    SetReverbZones(BusId, Box<[ReverbZone]>),
+    SetOcclusion(EmitterId, usize, crate::Occlusion),
     SetAttenuationPosition(Option<[f32; 3]>),
     EmitterBatch(Box<[(EmitterId, [f32; 3])]>),
     SetUserGain(BusId, f32),
@@ -229,6 +232,7 @@ pub(crate) enum AudioCommand {
     SetEmitterPosition {
         emitter: EmitterId,
         position: [f32; 3],
+        velocity: [f32; 3],
     },
 }
 
@@ -258,6 +262,7 @@ impl AudioCommand {
         matches!(
             self,
             Self::AddBus { .. }
+                | Self::SetReverbZones(..)
                 | Self::SetUserGain(..)
                 | Self::SetMix(_)
                 | Self::SetBusVolume { .. }

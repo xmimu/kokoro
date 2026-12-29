@@ -25,6 +25,7 @@ mod bank;
 pub(crate) mod mix;
 mod objects;
 pub(crate) mod routing;
+mod spatial;
 use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
@@ -102,7 +103,7 @@ struct InstanceRecord {
 
 struct ControlState {
     mix: mix::MixStates,
-    positions: HashMap<EmitterId, [f32; 3]>,
+    positions: HashMap<EmitterId, ([f32; 3], [f32; 3])>,
     last_listener: Option<Listener>,
     assets: AssetManager,
     events: HashMap<EventId, Arc<RegisteredEvent>>,
@@ -1916,7 +1917,7 @@ impl EngineControl {
     // Spatial
     // ------------------------------------------------------------------
 
-    /// Updates the listener pose used for spatialization.
+    /// Returns to one stationary listener, retaining the first distance anchor.
     pub fn set_listener(&self, listener: Listener) -> EngineResult<()> {
         if !listener
             .position
@@ -1936,7 +1937,7 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Independent distance reference for third-person cameras. `None` follows the listener.
+    /// Independent distance reference for camera zero. `None` follows the camera.
     pub fn set_attenuation_position(&self, position: Option<[f32; 3]>) -> EngineResult<()> {
         if position.is_some_and(|p| p.iter().any(|v| !v.is_finite())) {
             return Err(EngineError::InvalidValue("invalid attenuation position"));
@@ -1984,24 +1985,13 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Updates the world-space position of an emitter.
+    /// Updates the world-space position of an emitter and clears its velocity.
     pub fn set_emitter_position(&self, emitter: EmitterId, position: [f32; 3]) -> EngineResult<()> {
-        if !position.iter().all(|v| v.is_finite()) {
-            return Err(EngineError::InvalidValue("emitter position must be finite"));
-        }
-        let mut state = self.lock_state();
-        if !state.emitters.contains(&emitter) {
-            return Err(EngineError::InvalidValue("unknown emitter"));
-        }
-        if state.positions.get(&emitter) == Some(&position) {
-            return Ok(());
-        }
-        self.send(AudioCommand::SetEmitterPosition { emitter, position })?;
-        state.positions.insert(emitter, position);
-        Ok(())
+        self.set_emitter_motion(emitter, position, [0.; 3])
     }
 
-    /// Coalesce a simulation tick's poses; validate every ID before publishing one batch.
+    /// Coalesce a simulation tick's poses, clearing their velocities. Validates
+    /// every ID before publishing one batch.
     pub fn set_emitter_positions(
         &self,
         updates: impl IntoIterator<Item = (EmitterId, [f32; 3])>,
@@ -2021,14 +2011,16 @@ impl EngineControl {
         if changed.keys().any(|id| !state.emitters.contains(id)) {
             return Err(EngineError::InvalidValue("unknown emitter"));
         }
-        changed.retain(|id, p| state.positions.get(id) != Some(p));
+        changed.retain(|id, p| state.positions.get(id) != Some(&(*p, [0.; 3])));
         if changed.is_empty() {
             return Ok(());
         }
         self.send(AudioCommand::EmitterBatch(
             changed.iter().map(|(&id, &p)| (id, p)).collect(),
         ))?;
-        state.positions.extend(changed);
+        state
+            .positions
+            .extend(changed.into_iter().map(|(id, p)| (id, (p, [0.; 3]))));
         Ok(())
     }
 

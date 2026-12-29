@@ -32,6 +32,7 @@ mod rng;
 mod shared;
 mod snapshot;
 mod source;
+mod spatial;
 mod stream;
 mod voice;
 
@@ -54,6 +55,7 @@ pub use shared::{
     VoiceTrace, VoiceTransitionCause,
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
+pub use spatial::{MAX_REVERB_ZONES, Occlusion};
 
 use std::sync::{Arc, Mutex};
 
