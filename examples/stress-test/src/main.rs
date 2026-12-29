@@ -6,7 +6,6 @@ use std::hint::black_box;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use kokoro::engine::ResamplingQuality;
 use kokoro::prelude::*;
 
 thread_local! {
@@ -90,6 +89,7 @@ struct Options {
     warmup_seconds: f64,
     pitch: Option<f32>,
     quality: Option<ResamplingQuality>,
+    binaural: bool,
     spatial: bool,
     effects: bool,
     extended_features: bool,
@@ -119,6 +119,7 @@ impl Default for Options {
             warmup_seconds: 0.25,
             pitch: None,
             quality: None,
+            binaural: false,
             spatial: false,
             effects: false,
             extended_features: false,
@@ -206,6 +207,7 @@ Options:
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
   --pitch <rate>                     Steady PCM playback rate (0.01..16, default: 1)
   --quality <linear|balanced|high>   Steady PCM pitch quality (default: balanced)
+  --binaural                         Enable parametric headphones (steady, implies --spatial)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
   --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
@@ -392,6 +394,10 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                 }
                 options.pitch = Some(rate);
             }
+            "--binaural" => {
+                options.binaural = true;
+                options.spatial = true;
+            }
             "--spatial" => options.spatial = true,
             "--effects" => options.effects = true,
             "--features" => options.extended_features = true,
@@ -405,6 +411,9 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
     }
     if options.quality.is_some() && options.mode != Mode::Steady {
         return Err("--quality requires --mode steady".into());
+    }
+    if options.binaural && options.mode != Mode::Steady {
+        return Err("--binaural requires --mode steady".into());
     }
     Ok(options)
 }
@@ -2145,6 +2154,11 @@ fn print_managed_summary(options: &Options, managed: &mut ManagedSummary) {
 
 fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let (control, mut renderer) = setup_engine(options, options.voices)?;
+    if options.binaural {
+        control
+            .set_binaural(BinauralMode::Parametric)
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(quality) = options.quality {
         control
             .set_resampling_quality(quality)
@@ -2924,7 +2938,7 @@ fn print_common_checks(summary: &RunSummary, options: &Options) {
 fn print_steady_summary(options: &Options, summary: &mut RunSummary, label: &str) {
     println!();
     println!(
-        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, pitch={}, quality={:?}, spatial={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
+        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, pitch={}, quality={:?}, spatial={}, binaural={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
         options.sample_rate,
         options.block_size,
         options.budget_us(),
@@ -2932,6 +2946,7 @@ fn print_steady_summary(options: &Options, summary: &mut RunSummary, label: &str
         options.pitch.unwrap_or(1.),
         options.quality.unwrap_or_default(),
         options.spatial,
+        options.binaural,
         options.effects,
         summary.audio_seconds,
         summary.blocks,
@@ -3373,6 +3388,11 @@ mod tests {
         assert_eq!(defaults.mode, Mode::Steady);
         assert_eq!(defaults.voices, 256);
         assert_eq!(defaults.resolved_seconds(), 5.0);
+        let headphones = parse_args_from(vec!["--binaural".into()]).unwrap();
+        assert!(headphones.spatial && headphones.binaural);
+        assert!(
+            parse_args_from(vec!["--mode".into(), "stream".into(), "--binaural".into()]).is_err()
+        );
         assert_eq!(
             parse_args_from(vec!["--quality".into(), "high".into()])
                 .unwrap()

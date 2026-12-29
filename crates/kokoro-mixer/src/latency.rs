@@ -39,13 +39,20 @@ impl DelayLine {
         }
         // Charge before allocation, including staging. Partial failures drop
         // the charge on this control thread along with all prepared lines.
-        charge
-            .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_add(length)
-                    .filter(|&sum| sum <= MAX_RESIDENT_FRAMES)
-            })
-            .ok()?;
+        // 1.94 lacks try_update; fetch_update is deprecated in 1.101.
+        let mut used = charge.0.load(Ordering::Relaxed);
+        loop {
+            let next = used
+                .checked_add(length)
+                .filter(|&n| n <= MAX_RESIDENT_FRAMES)?;
+            match charge
+                .0
+                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
+        }
         charge.1 = total;
         Some(Self {
             samples: vec![[0.; 2]; length],

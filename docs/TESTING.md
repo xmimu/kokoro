@@ -32,9 +32,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-### 0.5 / 0.6 Rust 本地集成
+### 0.5 / 0.6 本地集成
 
-2026-12-29，Windows x64 / Rust 1.96.0。以 `cefaeec` 为起点，合并动态混音 `93937f4` 与空间音频 `3d54cf3`，补门面联动回归。工作区默认、全特性、Release 各 357 项通过。全目标全特性严格 Clippy、严格 rustdoc、rustfmt、Rust 1.94.1 全目标、无默认特性的 `kokoro` 检查和 MSVC `/W4 /WX` C 头文件程序通过。本次 C 验证覆盖既有接口。未进行本次新功能的跨平台 CI、Godot 接入、声卡听感或长测。
+2026-12-29，Windows x64 / Rust 1.96.0。以 `cefaeec` 为起点，合并动态混音、空间音频、补偿与重采样 `21035a4`、双耳与滤波遮挡 `21c64b4`，补门面和宿主联动回归。工作区默认、全特性、Release 各 **387 项通过**。全目标全特性严格 Clippy、严格 rustdoc、rustfmt、Rust 1.94.1 全目标、无默认特性的 `kokoro` 检查和 MSVC `/W4 /WX` C 头文件程序通过。未进行本次新功能的跨平台 CI、第三方实测 HRIR 听评或设备长测。
+
+- [延迟补偿](../crates/kokoro-engine/tests/latency.rs)：两条音乐路径处理延迟相差 17 帧，同帧 37 触发 UI 和两条音乐路径。UI 仍在帧 37 输出，音乐两路左耳在帧 54 叠加，右耳保留合成 HRIR 的两帧时差，在帧 56 叠加。对照分块 1/7/64/257，另覆盖旁路、创作回声和超预算回滚。
+- [C 头文件程序](../crates/kokoro-ffi/tests/header.c) 验证控制接口、预算失败和返回 Bus 电平。头文件与 DLL 的 120 个函数名一致。`ffi.rs` 在提交后覆盖原始 HRIR 数组，验证 PCM 仍使用已复制的脉冲，非法替换保留旧版本。
+- 独立 Godot 集成分支在 Windows Godot 4.8 的 Dummy / WASAPI（44100 Hz）上通过。分屏区域发送与 RTPC 联动，切换内置模型到外部合成脉冲，清除 RTPC 后返回电平归零。停止后双耳池计费归零，丢命令、丢通知、流欠载均为 0。
 
 - [混音测试](MIX_AUTOMATION.md#自动验证)：按优先级绑定、解除、快照回落、36 种进出顺序、扫频、脉冲、效果旁路、路由图替换及队列失败原子性。
 - [空间测试](SPATIAL_AUDIO.md#平滑实时约束与验证)：分屏、第三人称、瞬移、乱序遮挡、区域边界、Doppler 在虚拟时间和流式读取中的一致性。
@@ -74,16 +78,19 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 | DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 7 | 参数平滑、取消滤波目标保留尾音、限幅上限、准备前设参、驻留大小及延迟饱和 |
 | 解码 | `crates/kokoro-decoder/src` + `tests/testdata.rs` | 11 | WAV/OGG/FLAC、重采样、定位和分块一致性 |
 | 资源 | `crates/kokoro-assets/src/lib.rs` | 8 | 重采样、缓存模式、重复热重载、卸载保活与预算 |
-| 空间 | `crates/kokoro-spatial/src/lib.rs` + `tests/scene.rs` | 8 | 声像、衰减、Doppler 数学、多视角与区域边界 |
+| 空间 | `crates/kokoro-spatial` | 11 | 声像、衰减、Doppler、多视角、区域边界、HRIR 校验与内置模型 |
 | Mixer | `crates/kokoro-mixer/src` | 9 | Bus 路由、Mute/Solo、效果链、Send/Return 与整批规划 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 5 | 离线流式、调度、暂停/Seek、WAV 往返、跨内部块驱动与多声道错误 |
-| 引擎内部 | `crates/kokoro-engine/src` | 22 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试 |
+| 引擎内部 | `crates/kokoro-engine/src` | 23 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试、变速等价性 |
 | 接纳 | `crates/kokoro-engine/tests/admission.rs` | 9 | 并发、抢占、保留槽、淡出与虚拟化接纳 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、缓存命中、预算、重采样一致性 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | RTPC、Switch/State、选择、调度、效果与空间音频 |
 | 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 41 | 对象/实例、快照、Bank 多条诊断与并发收紧、独立层包络与容量、路由追踪及状态查询 |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 12 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角与区域更新 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 14 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角、区域、双耳与补偿切换 |
+| 双耳 | `crates/kokoro-engine/tests/binaural.rs` | 13 | 方向平滑、遮挡、尾音、暂停、Seek、槽位复用和预算 |
+| 补偿 | `crates/kokoro-engine/tests/latency.rs` | 6 | 分组对齐、旁路、耳间时差、重排与预算 |
+| 变速 | `crates/kokoro-engine/tests/resampling.rs` | 4 | PCM 和流式频谱、切档、短循环、背压 |
 | 动态混音 | `crates/kokoro-engine/tests/mix_automation.rs` | 9 | 滤波、Send、优先级、旁路与尾音、路由计划及背压 |
 | 空间渲染 | `crates/kokoro-engine/tests/spatial_audio.rs` | 11 | 多视角、Doppler、遮挡、虚拟化与逐 Voice 区域发送 |
 | 门面集成 | `crates/kokoro/tests/spatial_mix.rs` | 1 | 区域、RTPC Send、快照及诊断分块一致性 |
@@ -93,7 +100,7 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 | Voice envelope | `crates/kokoro-engine/tests/voice_envelope.rs` | 5 | 虚拟化/停止淡化与欠载时钟 |
 | Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 16 | 有限音超时、源帧与尾音、关闭后计费、满队列时 Bus/Voice 析构重入 |
 | Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 15 | 交接取消、候补提前结束、变速循环滤波、RTPC 平滑越阈与四种路由的跨块一致性 |
-| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 13 | C ABI、并发渲染、必填字符串错误、有限音超时、Voice 管理与诊断 |
+| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 14 | C ABI、并发渲染、字符串与数组校验、HRIR 复制、有限音超时、Voice 管理与诊断 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
 | 检查与追踪示例 | `crates/kokoro/examples` | 3 | 好坏清单、预算边界、双角色脚步的五种原因与 JSONL 导出 |
 | 压力测试工具 | `examples/stress-test/src/main.rs` | 9 | TimingStats、CLI 参数、RSS 采样、回调超时门槛与模式解析 |

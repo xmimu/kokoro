@@ -125,7 +125,7 @@ enum AudioCommand {
     ObjectRtpc / InstanceRtpc / ObjectImportance / StopInstance / DestroyObject,
     EmitterBatch / SetAttenuationPosition / SetUserGain / SetMix / ApplyMixPlan,
     SetRtpc / SetBusAutomation / SetBusEffectBypass,
-    SetListeners / SetOcclusion / SetReverbZones,
+    SetListeners / SetOcclusion / SetReverbZones / SetBinaural / SetResamplingQuality,
     Stop { handle, fade_ms: Option<f32> },
     SetPaused { handle, paused },
     SetVoiceVolume { handle, volume },
@@ -377,7 +377,7 @@ Game Thread                                   Audio Thread
 
 - **播放速率**：`rate = (base_pitch * pitch_factor * rtpc_pitch_smoothed).clamp(0.01, 16.0)`。
   - 因为 Asset 已重采样到 Engine 采样率，`rate = 1.0` 即原速。
-  - `rate > 1` 且有完整窗口时，按速率插值预计算的 33 抽头低通 FIR 系数，在滤波后的两个样本间线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘、预读不足或速度不超过原速时使用线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
+  - `Balanced` 默认在 `rate > 1` 且有完整窗口时以 33 抽头低通 FIR 过滤相邻采样再插值。`High` 用 64 抽头窗函数 sinc；`Linear` 只用线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘或预读不足时回退到线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
 - **声道映射**：
   - 源 mono → 输出 stereo：左右相同。
   - 源 stereo → 输出 stereo：L/R 独立。
@@ -448,6 +448,7 @@ Game Thread                                   Audio Thread
 - Send 为 **post-fader**：Bus 经过音量平滑与效果链处理后的信号，除送往父 Bus 外，还按 Send 增益累加到目标 Bus 的输入 scratch。
 - Control 检查目标到源的可达性，拒绝包含父子边的环；Mixer 新增反向索引边时用预分配标记表增量调整拓扑顺序。
 - `replace_bus_sends` 与 `apply_snapshot` 在 Control 端编译最终拓扑，Renderer 在块边界核对布局并复用按目标匹配的增益包络。空间区域在 Voice 效果之后直接送往返回 Bus，独立于普通 Send 图。
+- `set_bus_latency_compensation` 选择汇合 Bus。Control 按拓扑计算处理延迟差、检查预算和准备延迟线；Renderer 保留长度和目标未变的历史，旧计划由控制线程回收。仅补偿 Bus 效果声明的固定延迟。
 - Master 不能作为 Send 源，禁止自 Send；`set_bus_send` 可新增或更新（5ms 平滑）Send 增益，默认 0..16。
 - Solo 传播同时沿父 Bus 与 Send 目标传播，Solo 源 Bus 时其 Return Bus 保持可听。
 - Snapshot：Control 跟踪 Bus、Send 与实例索引对应的效果器参数（含内置构造初值）。`apply_snapshot` 发布单条预构建命令，在 Block 边界整体应用；已有增益沿用平滑，额外 Send 被删除并释放槽位。Snapshot 不包含效果器拓扑变化。
@@ -611,6 +612,7 @@ pub enum AttenuationModel {
 - `KokoroAudioEmitter3D` 每帧调用 `set_emitter_position`；只更新位置时速度归零。
 - Voice 渲染时每个 Block 计算目标左右增益，通过 `SmoothedValue` 逐帧过渡，避免更新步进造成 click。
 - `spatialize_listeners` 按每个视角的可听功率加权合成 Doppler，真实和按时间推进的虚拟声共用源时钟。区域混响、遮挡和分屏合成见[空间音频](SPATIAL_AUDIO.md)。
+- 双耳模式的卷积历史按真实槽预留，内置模型与外部脉冲共用直接 FIR。空间音源在双耳处理后依次经过遮挡低通、RTPC 声像、Voice 效果和区域发送。外部数据由宿主解析。
 
 ---
 

@@ -462,6 +462,12 @@ int kokoro_engine_bind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBu
 int kokoro_engine_unbind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target);
 int kokoro_engine_clear_rtpc(KokoroEngine* engine, const char* name);
 int kokoro_engine_set_bus_effect_bypass(KokoroEngine* engine, uint32_t bus, uint32_t index, bool bypass, float fade_ms);
+/* Align inputs and bypass paths of this group. 0 disables; max 65536 frames. */
+int kokoro_engine_set_bus_latency_compensation(KokoroEngine* engine, uint32_t bus, uint32_t max_frames);
+#define KOKORO_RESAMPLE_LINEAR 0u
+#define KOKORO_RESAMPLE_BALANCED 1u
+#define KOKORO_RESAMPLE_HIGH 2u
+int kokoro_engine_set_resampling_quality(KokoroEngine* engine, uint32_t quality);
 /* Atomically replace the full set of post-fader sends; count=0 clears all. */
 int kokoro_engine_replace_bus_sends(KokoroEngine* engine, const KokoroBusSend* sends, uint32_t count);
 
@@ -477,6 +483,21 @@ typedef struct KokoroReverbZone {
 int kokoro_engine_set_listeners(KokoroEngine* engine, const KokoroSpatialListener* views, uint32_t count);
 int kokoro_engine_set_emitter_motion(KokoroEngine* engine, uint32_t id, float x, float y, float z, float vx, float vy, float vz);
 int kokoro_engine_set_emitter_occlusion(KokoroEngine* engine, uint32_t id, uint32_t slot, uint64_t sample_frame, float amount);
+/* 20 Hz through Nyquist. The unfiltered call clears the low-pass. */
+int kokoro_engine_set_emitter_occlusion_filtered(KokoroEngine* engine, uint32_t id, uint32_t slot,
+    uint64_t sample_frame, float amount, float cutoff_hz);
+#define KOKORO_DEFAULT_BINAURAL_TAP_BUDGET 32768u
+/* Stereo only. true uses the built-in model; false fades out either model.
+   Budget in stereo tap pairs per frame across all real voice slots. */
+int kokoro_engine_set_binaural(KokoroEngine* engine, bool enabled, uint32_t tap_budget);
+typedef struct KokoroHrirDirection {
+    float direction[3]; /* listener-local: +X right, +Y up, -Z front */
+    uint32_t taps; /* 1..256 coefficients in each array */
+    const float *left, *right;
+} KokoroHrirDirection;
+/* Copies 1..2048 responses at engine sample rate before returning. */
+int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
+    const KokoroHrirDirection* points, uint32_t count, uint32_t tap_budget);
 /* 0..8 zones, one pre-bus return. Empty array fades out sends. */
 int kokoro_engine_set_reverb_zones(KokoroEngine* engine, uint32_t bus, const KokoroReverbZone* zones, uint32_t count);
 typedef struct KokoroAttenuationPoint { float distance, gain; } KokoroAttenuationPoint;

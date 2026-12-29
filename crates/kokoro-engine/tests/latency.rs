@@ -40,6 +40,61 @@ fn events(pcm: &[f32]) -> Vec<(usize, f32)> {
 }
 
 #[test]
+fn compensation_preserves_interaural_delay_and_leaves_ui_on_its_own_clock() {
+    use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
+    for block in [1, 7, 64, 257] {
+        let (c, mut r) = create_engine(
+            EngineConfig::new(AudioConfig {
+                max_block_size: block,
+                ..AudioConfig::stereo_48k()
+            })
+            .with_max_voices(3),
+        )
+        .unwrap();
+        c.set_resampling_quality(ResamplingQuality::High).unwrap();
+        let group = c.create_bus("music", None).unwrap();
+        let slow = c.create_bus("slow", Some(group)).unwrap();
+        c.add_bus_effect(slow, lag(17)).unwrap();
+        c.set_bus_latency_compensation(group, 17).unwrap();
+        let bank = HrirBank::new(
+            48000,
+            &[HrirDirection {
+                direction: [0., 0., -1.],
+                left: &[1., 0., 0.],
+                right: &[0., 0., 0.5],
+            }],
+        )
+        .unwrap();
+        c.set_binaural(BinauralMode::Hrir(bank)).unwrap();
+        let asset = c
+            .register_asset_buffer(None, AudioBuffer::from_planar(1, 1, vec![0.25]), 48000)
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("tap", group)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+        )
+        .unwrap();
+        for bus in [slow, group] {
+            c.schedule_event_with(
+                "tap",
+                37,
+                PlayOptions::new().on_bus(bus).at_position([0., 0., -1.]),
+            )
+            .unwrap();
+        }
+        c.schedule_event_with("tap", 37, PlayOptions::new().on_bus(BusId::MASTER))
+            .unwrap();
+        let mut pcm = [[0.; 2]; 80];
+        r.render_interleaved(pcm.as_flattened_mut());
+        let mut expected = [[0.; 2]; 80];
+        expected[37] = [0.25; 2];
+        expected[54] = [0.5, 0.];
+        expected[56] = [0., 0.25];
+        assert_eq!(pcm, expected);
+    }
+}
+
+#[test]
 fn aligns_nested_parent_direct_and_send_inputs_only_in_the_selected_group() {
     for block in [1, 7, 64, 257] {
         for enabled in [false, true] {

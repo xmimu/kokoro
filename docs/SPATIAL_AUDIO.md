@@ -121,4 +121,4 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 - `kokoro-spatial/tests/binaural.rs`、`kokoro-engine/tests/binaural.rs`：自制脉冲、内置头影与时差、方向和模式中途切换、滤波与尾音、最长抽头、分屏、暂停/恢复、虚拟与复用、流式 Seek、队列与预算失败。
 - `kokoro-engine/tests/realtime.rs`：跟踪分配、扩容和释放，覆盖四视角、八区域、变速、遮挡虚拟化/恢复、区域数组替换、双耳数据集替换、效果处理及销毁发声点。
 
-内置模型是参数近似；自动测试使用合成响应，未评价第三方实测数据的定位质量或个体适配。分屏不提供独立多设备输出。此次核心测试未验证真实声卡、耳机听感、长时间压力、跨平台或 C/Godot 接口。
+内置模型是参数近似；自动测试使用合成响应，未评价第三方实测数据的定位质量或个体适配。分屏不提供独立多设备输出。C 与 Godot 的 Windows 联调见[测试记录](TESTING.md)，双耳和三档变速联合抽测见[性能基准](BENCHMARKS.md)。未进行耳机听评、设备长测和跨平台复测。

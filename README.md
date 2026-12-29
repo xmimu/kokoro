@@ -53,8 +53,8 @@
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
 | 内容校验与诊断 | 0.4.x 工作树（未发布）：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
-| 动态混音与 DSP | [0.5 Rust 开发版](docs/MIX_AUTOMATION.md)：全局 RTPC 驱动滤波与 Send，按实例旁路，整批替换 Send 图 |
-| 高级空间 | [0.6 Rust 开发版](docs/SPATIAL_AUDIO.md)：分屏、Doppler、自定义衰减、带时间戳的遮挡与混响区域 |
+| 动态混音与 DSP | [0.5 开发版](docs/MIX_AUTOMATION.md)：全局 RTPC 驱动滤波与 Send，按实例旁路，整批替换 Send 图，按组延迟补偿和变速质量档 |
+| 高级空间 | [0.6 开发版](docs/SPATIAL_AUDIO.md)：分屏、Doppler、自定义衰减、滤波遮挡、混响区域和可选双耳模型或外部 HRIR |
 | 音乐容器 / Bank 编译 | 分别规划在 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
@@ -301,8 +301,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环区域 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API。10 分钟实时 Streaming 验收已通过（Windows，见 `docs/TESTING.md`），人工听感确认待执行。
 - 降采样与加速播放使用有限长度 FIR 抑制混叠。实时变速在首尾、刚恢复或缺少足够样本时回退到线性插值。混音层每引擎最多 64 个，退出淡化中的层仍占名额。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
-- 交互式音乐、任意 DSP Graph、路径延迟补偿和可选重采样质量档尚未实现。
-- 0.5 和 0.6 新接口目前只在 Rust 核心提供。最多 4 个监听视角混为一份单声道或立体声输出，最多 8 个区域共享一个返回 Bus。遮挡由宿主测量；尚无 HRTF。
+- 交互式音乐、任意 DSP Graph 和动态修改 Bus 父级尚未实现。分组补偿默认关闭，只处理 Bus 效果声明的固定处理延迟。
+- 0.5 和 0.6 在 Rust、C 和独立 Godot 适配器的开发分支接入。最多 4 个监听视角混为一份输出，最多 8 个区域共享一个返回 Bus。遮挡由宿主测量。双耳模式仅支持立体声，默认关闭；外部 HRIR 由宿主提供，不随库分发。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - 等待池与渲染槽已分开。管理模式的真实、虚拟和预约实例共享逻辑上限；永久抢占会终止播放。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。

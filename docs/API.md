@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.4.0 及后续开发接口。0.4.x 的诊断已接入 Rust、C 与 Godot；[0.5 混音](MIX_AUTOMATION.md) 和 [0.6 空间音频](SPATIAL_AUDIO.md) 的新接口目前仅在 Rust 开发分支提供。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
+本文档汇总 Kokoro 0.4.0 及后续开发接口。[0.5 混音](MIX_AUTOMATION.md) 和 [0.6 空间音频](SPATIAL_AUDIO.md) 在 Rust、C 与 Godot 的本地集成分支提供。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -420,7 +420,9 @@ while let Some(row) = control.poll_voice_trace() {
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；禁止环路、Master 作为源、自 Send；gain 0..16 |
 | `replace_bus_sends(&[BusSendState])` | 控制端检查最终图及容量，块边界整批替换，保留相同边的增益平滑。空切片移除全部普通 Send，保留空间区域发送 |
-| `set_bus_effect_bypass(bus, index, bypass, fade_ms)` | 按效果索引在干湿信号间过渡。旁路不冻结效果历史或尾音；不做路径延迟补偿 |
+| `set_bus_effect_bypass(bus, index, bypass, fade_ms)` | 按效果索引过渡，旁路继续处理效果历史和尾音。选定补偿组内的干声延迟与效果声明匹配 |
+| `set_bus_latency_compensation(bus, max_frames)` | 默认关闭。1–65536 帧为组内路径处理延迟上限，0 撤销该组请求。对齐直达、子 Bus 和 Send 输入，保留创作回声与耳间时差；超预算保留原图 |
+| `set_resampling_quality(ResamplingQuality)` | `Linear` / `Balanced`（默认）/ `High`。下个内部块同时切换 PCM 和流式变速，保留游标。首次 High 在控制端构造约 1.94 MiB 系数表 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
 | `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子命令，在 Block 边界恢复已记录的参数；已有增益沿用 5 ms 平滑。快照外的 Send 被删除并释放槽位；保存后追加的效果器及其参数保持当前值 |
@@ -451,9 +453,13 @@ while let Some(row) = control.poll_voice_trace() {
 | `set_emitter_position(emitter, [x,y,z]) -> Result<(), EngineError>` | 更新位置并清零速度，批量位置更新同理 |
 | `set_emitter_motion(emitter, position, velocity)` | 一起提交位置（米）与速度（米/秒）；Doppler 参与真实及虚拟播放速率 |
 | `set_emitter_occlusion(emitter, slot, Occlusion { sample_frame, amount })` | 按发声点与视角槽 0..3 记录遮挡。拒绝未来测量帧，忽略旧帧，遮挡量 0..1 |
+| `set_emitter_occlusion_filtered(emitter, slot, result, cutoff_hz)` | 同一测量同时提交遮挡量与低通截止频率 `Some(20.0..=采样率/2)`；`None` 或普通遮挡调用清除低通 |
+| `set_binaural(mode)` / `set_binaural_with_budget(mode, tap_pairs_per_frame)` | `BinauralMode::Off`（默认）、`Parametric` 或 `Hrir(HrirBank)`；仅立体声空间 Voice。默认预算每帧 32768 对抽头，按真实槽上限核算，驻留字节与 Voice 效果共用预算 |
 | `set_reverb_zones(return_bus, &[ReverbZone])` | 最多 8 个球形区域，重叠取最大值。逐 Voice 发送到同一非 Master 返回 Bus。空数组淡出 |
 
 区域发送在 Voice 效果链后、干声 Bus 前分出。要统一控制两路音量或静音，应使用共同父 Bus。参见[分屏与区域接入示例](SPATIAL_AUDIO.md)。
+
+`HrirBank::new(sample_rate, &[HrirDirection { direction, left, right }])` 复制已解码、与引擎采样率一致的脉冲。支持 1–2048 个方向，每耳 1–256 个抽头，左右等长。坐标 +X 右、+Y 上、−Z 前。宿主负责数据许可、格式解析和采样率转换。
 
 #### 播放
 
@@ -748,6 +754,7 @@ impl Mixer {
     pub fn set_send_gain(&mut self, bus: BusId, target: BusId, gain: f32) -> bool;
     pub fn set_effect_bypass(&mut self, bus: BusId, index: usize, bypass: bool, fade_ms: f32) -> bool;
     pub fn apply_routing_plan(&mut self, plan: &RoutingPlan) -> bool;
+    pub fn apply_prepared_routing(&mut self, plan: &mut PreparedRouting) -> bool;
     pub fn send_count(&self, bus: BusId) -> usize;
     pub fn bus_volume(&self, bus: BusId) -> Option<f32>;
     pub fn set_bus_mute(&mut self, bus: BusId, muted: bool) -> Result<(), MixerError>;
@@ -893,6 +900,14 @@ typedef struct KokoroEventDesc {
 **预约和追踪**：`kokoro_engine_schedule_instance(engine, name, object, emitter, at, policy, grid, out_voice)` 沿用迟到策略编号，返回可查询的实例 ID；`emitter=0` 表示无发声点，`out_voice` 可为空。`kokoro_engine_poll_voice_event(engine, &trace)` 成功返回 1 并写入一条 `KokoroVoiceEvent`，空队列返回 0，出错返回负值。直接读取 `trace.handle`、`trace.kind`、`trace.reason`、实例和对象、事件与素材 ID、素材版本、Bus、原始预约帧和实际通知帧。`transition` 使用 `KOKORO_TRANSITION_*` 原因码；`has_requested_sample` 区分第 0 帧预约和即时请求；未知 Bus 为 `UINT32_MAX`。通知仍可能丢失，实例终态查 `kokoro_engine_instance_status`。
 
 0.4.x 新增 `kokoro_engine_set_playback_diagnostics(engine, true)`，成功返回 `KOKORO_OK`。`KokoroVoiceEvent` 保持 0.4.0 布局，原有 kind 0–10 不变。新 kind 11–16 依次为 `KOKORO_VOICE_STREAM_WAITING`、`STREAM_STARVED`、`STREAM_READY`、`STREAM_WAIT_CANCELLED`、`ROUTE_MUTED`、`ROUTE_RESTORED`（均带 `KOKORO_VOICE_` 前缀）。关闭后已入队的记录仍可读。
+
+#### 0.5 / 0.6 控制接口
+
+以下函数名省略 `kokoro_engine_`，返回状态码。均由控制线程调用，数组在调用期间须有效；空数组可用 `NULL, 0`，仍须符合各接口的最小数量。新增参数通过独立结构和函数传入，`KokoroEventDesc`、`KokoroEngineConfig`、`KokoroVoiceEvent` 布局不变。见 [C 联调用例](../crates/kokoro-ffi/tests/header.c)。
+
+- `bind_bus_rtpc` / `unbind_bus_rtpc` 使用 `KokoroBusRtpcTarget { kind, bus, index_or_target }`。`kind` 0/1 分别设置滤波器频率/Q，最后一个字段为效果索引；2 设置 Send 增益，最后一个字段为目标 Bus。`clear_rtpc` 清除全局值。`set_bus_effect_bypass`、`replace_bus_sends` 和 `set_bus_latency_compensation` 沿用 Rust 语义。`set_resampling_quality` 接受 0 线性、1 均衡、2 高质量。
+- `register_spatial_event` 同时接收旧事件描述和 `KokoroSpatialEvent`，可指定曲线、组、可选策略和是否替换。`set_listeners` 提交 1–4 个视角；`set_emitter_motion` 提交位置与速度；`set_emitter_occlusion` 和 `set_emitter_occlusion_filtered` 使用同一组时间戳；`set_reverb_zones` 整组替换区域。
+- `set_binaural(engine, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET)` 开启内置模型。`set_hrir(engine, sample_rate, points, count, budget)` 切到外部模型，复制各 `KokoroHrirDirection` 的脉冲。传 `set_binaural(engine, false, 0)` 淡出任一模式。预算不足返回 `KOKORO_ERR_CAPACITY`，参数非法返回 `KOKORO_ERR_INVALID`。
 
 C 侧典型流程：
 

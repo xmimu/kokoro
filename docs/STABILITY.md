@@ -260,6 +260,22 @@ the wet signal. Use a common parent to gate both paths. Voice scoring and route
 notifications include the return and its downstream sends. The renderer retires
 replaced zone storage through the garbage queue. See [spatial audio](SPATIAL_AUDIO.md).
 
+Latency compensation is off by default. An opt-in group aligns incoming bus
+edges, direct inputs and bypass paths according to fixed post-prepare effect
+latency. New or resized lines start with silence. Rejected plans leave the old
+graph intact. Each group permits up to 65,536 frames, each plan up to 8 MiB of
+delay samples and an engine up to 32 MiB across staging, queued, live and
+retired plans. Voice notifications retain the original timeline. Keep rendering
+after voices finish to drain delayed samples. Echoes and interaural time
+differences remain part of the signal.
+
+Stereo binaural processing is optional. The control thread copies decoded HRIR
+coefficients, validates tap and effect-memory budgets and prepares histories for
+real slots. A paused voice can retain the old pool until it resumes or stops.
+Switching resampling quality preserves source position and changes kernels at a
+block boundary. The High table is initialized outside the callback. No external
+HRIR files are bundled or read by the renderer.
+
 ## Asset loading and budget scope
 
 Cache hits must match the requested loading mode. Conflicts return

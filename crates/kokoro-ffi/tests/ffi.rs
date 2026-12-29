@@ -4,6 +4,118 @@ use std::ptr;
 use kokoro_ffi::*;
 
 #[test]
+fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
+    let cfg = KokoroEngineConfig {
+        max_voices: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let engine = kokoro_engine_create(&cfg);
+        assert!(!engine.is_null());
+        assert_eq!(
+            kokoro_engine_set_listeners(engine, ptr::null(), 0),
+            KOKORO_ERR_INVALID
+        );
+        assert_eq!(
+            kokoro_engine_set_reverb_zones(engine, 1, ptr::null(), 9),
+            KOKORO_ERR_INVALID
+        );
+        assert_eq!(
+            kokoro_engine_replace_bus_sends(engine, ptr::null(), 1),
+            KOKORO_ERR_NULL
+        );
+        assert_eq!(
+            kokoro_engine_replace_bus_sends(engine, ptr::null(), u32::MAX),
+            KOKORO_ERR_INVALID
+        );
+        let mut point = KokoroHrirDirection {
+            direction: [0., 0., -1.],
+            taps: 1,
+            left: ptr::null(),
+            right: ptr::null(),
+        };
+        let apply = |p: &KokoroHrirDirection| kokoro_engine_set_hrir(engine, 48000, p, 1, 256);
+        assert_eq!(apply(&point), KOKORO_ERR_NULL);
+        point.taps = 257;
+        assert_eq!(apply(&point), KOKORO_ERR_INVALID);
+        let mut left = [0.5f32, 0.];
+        let mut right = [0., 0.25f32];
+        point.taps = 2;
+        point.left = left.as_ptr();
+        point.right = right.as_ptr();
+        assert_eq!(apply(&point), KOKORO_OK);
+        left.fill(0.);
+        right.fill(0.);
+        point.left = left.as_ptr();
+        point.right = right.as_ptr();
+        assert_eq!(apply(&point), KOKORO_ERR_INVALID);
+        let mut bytes = Vec::new();
+        let mut w = hound::WavWriter::new(
+            std::io::Cursor::new(&mut bytes),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        w.write_sample(16384i16).unwrap();
+        w.finalize().unwrap();
+        let mut asset = 0;
+        assert_eq!(
+            kokoro_engine_load_asset_bytes(
+                engine,
+                c"tap".as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                c"wav".as_ptr(),
+                &mut asset
+            ),
+            KOKORO_OK
+        );
+        // The ABI descriptor contains only scalars and nullable raw pointers.
+        let mut desc: KokoroEventDesc = std::mem::zeroed();
+        desc.name = c"tap".as_ptr();
+        desc.volume = 1.;
+        desc.pitch = 1.;
+        desc.asset_ids = &asset;
+        desc.clip_count = 1;
+        let mut event = 0;
+        let mut spatial = KokoroSpatialEvent {
+            min_distance: 1.,
+            max_distance: 10.,
+            gain: 1.,
+            point_count: 1,
+            points: ptr::null(),
+            has_voice_group: 0,
+            voice_group: 0,
+            policy: ptr::null(),
+        };
+        assert_eq!(
+            kokoro_engine_register_spatial_event(engine, &desc, &spatial, false, &mut event),
+            KOKORO_ERR_NULL
+        );
+        spatial.point_count = 0;
+        assert_eq!(
+            kokoro_engine_register_spatial_event(engine, &desc, &spatial, false, &mut event),
+            KOKORO_OK
+        );
+        assert_ne!(
+            kokoro_engine_play_event_at(engine, desc.name, 0., 0., -1.),
+            0
+        );
+        let mut pcm = [0.; 8];
+        assert_eq!(
+            kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 4),
+            4
+        );
+        assert_eq!(pcm, [0.25, 0., 0., 0.125, 0., 0., 0., 0.]);
+        kokoro_engine_destroy(engine);
+    }
+}
+
+#[test]
 fn required_strings_distinguish_null_from_invalid_utf8() {
     let engine = unsafe { kokoro_engine_create(ptr::null()) };
     let mut id = 0;

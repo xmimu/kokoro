@@ -64,19 +64,20 @@ pub mod prelude {
     };
     pub use crate::engine::{
         AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusRtpcBinding, BusRtpcTarget,
-        BusSendState, ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig,
-        EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition, EventInstance,
-        EventInstanceId, EventParameters, InstanceState, LatePolicy, LoopMode, MAX_REVERB_ZONES,
-        MaxWithinRadius, MixStateId, Occlusion, PlayOptions, RealizePolicy, RtpcBinding,
-        RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
-        VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
-        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTrace,
-        VoiceTransitionCause, create_engine, create_engine_with_voice_management,
-        default_engine_config,
+        BusSendState, ClipDefinition, ConcurrencyMode, ConcurrencySettings,
+        DEFAULT_BINAURAL_TAP_BUDGET, EngineConfig, EngineControl, EngineError, EngineRenderer,
+        EngineStats, EventDefinition, EventInstance, EventInstanceId, EventParameters,
+        InstanceState, LatePolicy, LoopMode, MAX_REVERB_ZONES, MaxWithinRadius, MixStateId,
+        Occlusion, PlayOptions, RealizePolicy, ResamplingQuality, RtpcBinding, RtpcTarget,
+        SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement, VoiceEvent,
+        VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig, VoiceManagementDiagnostics,
+        VoicePolicy, VoiceRejectReason, VoiceTrace, VoiceTransitionCause, create_engine,
+        create_engine_with_voice_management, default_engine_config,
     };
-    pub use crate::mixer::{BusMeter, RoutingPlan};
+    pub use crate::mixer::{BusMeter, MAX_GROUP_LATENCY, RoutingPlan};
     pub use crate::spatial::{
-        AttenuationCurve, AttenuationModel, Listener, MAX_LISTENERS, ReverbZone, SpatialConfig,
+        AttenuationCurve, AttenuationModel, BinauralMode, HrirBank, HrirDirection, Listener,
+        MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS, MAX_LISTENERS, ReverbZone, SpatialConfig,
         SpatialListener, SpatialMix, SpatialOutput, spatialize, spatialize_from,
         spatialize_listeners,
     };

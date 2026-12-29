@@ -85,7 +85,7 @@ Bus 输入 → 基础推子 × 动态混音增益 → 效果链 → 用户音量
 
 `Snapshot` 恢复已记录的推子、Mute/Solo、Send 和效果参数。`MixState` 存稀疏 dB 偏移。控制端按层计算 `10^(weight × dB / 20)`；Mixer 按 Bus 和层分别线性过渡，逐帧相乘后限制到 −144..24 dB。修改权重只重设该层的时长；移除时回到单位增益，最后一条 Bus 完成后才归还槽位。每引擎预留 64 个层号，含排队和退出中的层，满时返回 `CapacityExceeded`。玩家设置位于效果后，滑杆零值完全静音。静音期间效果和 Send 平滑继续推进。Delay 移动分数读头会产生变调；Biquad 在两套固定系数间交叉淡化，连续改参合并到下次过渡。
 
-父子和 Send 合成一张无环图。控制侧检查目标能否回到源，Mixer 增量维护处理顺序。创建顺序不限制 Send。当前没有反馈边、自由删除 Bus 或插件延迟补偿。第三人称场景中，Listener 决定左右和前后，`set_attenuation_position` 指定玩家的距离参考，清空后跟随 Listener。
+父子和 Send 合成一张无环图。控制侧检查目标能否回到源，Mixer 维护处理顺序。创建顺序不限制 Send。当前没有反馈边或自由删除 Bus。指定汇合 Bus 可按效果声明的固定处理延迟对齐输入和旁路，默认关闭。第三人称场景中，Listener 决定左右和前后，`set_attenuation_position` 指定玩家的距离参考，清空后跟随 Listener。
 
 Rust 开发分支支持[全局 RTPC 自动化与旁路](MIX_AUTOMATION.md)。控制端将已生效的滤波器参数和 Send 增益随 RTPC 命令一次提交。快照记录基础值，恢复时重新解析覆盖；`replace_bus_sends` 和快照都在控制侧验证最终路由图。效果旁路只改变干湿比例，持续运算。
 

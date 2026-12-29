@@ -166,6 +166,11 @@ int main(void) {
     assert(kokoro_engine_bind_bus_rtpc(managed, "depth", send, 0, 1, 0, 1, 0) == KOKORO_OK);
     assert(kokoro_engine_set_rtpc(managed, "depth", 1) == KOKORO_OK);
     assert(kokoro_engine_set_bus_effect_bypass(managed, dry, 0, true, 5) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 256) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 65537) == KOKORO_ERR_CAPACITY);
+    assert(kokoro_engine_set_resampling_quality(managed, KOKORO_RESAMPLE_HIGH) == KOKORO_OK);
+    assert(kokoro_engine_set_resampling_quality(managed, 3) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_binaural(managed, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET) == KOKORO_OK);
     KokoroSpatialListener views[2] = {0};
     views[0].forward[2] = -1; views[0].up[1] = 1; views[0].weight = 1;
     views[1] = views[0]; views[1].position[0] = 1;
@@ -175,6 +180,7 @@ int main(void) {
     assert(kokoro_engine_create_emitter(managed, &emitter) == KOKORO_OK);
     assert(kokoro_engine_set_emitter_motion(managed, emitter, 0, 0, -2, 0, 0, 1) == KOKORO_OK);
     assert(kokoro_engine_set_emitter_occlusion(managed, emitter, 0, 0, 0.5f) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_occlusion_filtered(managed, emitter, 1, 0, 0.25f, 1200.f) == KOKORO_OK);
     KokoroReverbZone room = {{0,0,0}, 2, 4, 0.5f};
     assert(kokoro_engine_set_reverb_zones(managed, wet, &room, 1) == KOKORO_OK);
     KokoroAttenuationPoint knot = {0.5f, 0.25f};
@@ -185,6 +191,15 @@ int main(void) {
     assert(kokoro_engine_post_event(managed, "Spatial", actor, emitter, NULL) != 0);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
     assert(kokoro_engine_bus_meter(managed, wet, &peak, &rms) == KOKORO_OK && rms > 0);
+    float left[] = {1.f,0.f}, right[] = {0.f,1.f};
+    KokoroHrirDirection point = {{0,0,-1}, 2, left, right};
+    assert(kokoro_engine_set_hrir(managed, 48000, &point, 1, 1) == KOKORO_ERR_CAPACITY);
+    assert(kokoro_engine_set_hrir(managed, 44100, &point, 1, 100) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_hrir(managed, 48000, &point, 1, 100) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_set_binaural(managed, false, 0) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 0) == KOKORO_OK);
+    assert(kokoro_engine_set_resampling_quality(managed, KOKORO_RESAMPLE_BALANCED) == KOKORO_OK);
     assert(kokoro_engine_clear_rtpc(managed, "depth") == KOKORO_OK);
     assert(kokoro_engine_unbind_bus_rtpc(managed, "depth", send) == KOKORO_OK);
     assert(kokoro_engine_replace_bus_sends(managed, NULL, 0) == KOKORO_OK);

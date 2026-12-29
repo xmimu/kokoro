@@ -1,7 +1,10 @@
 //! Additive control calls. All host arrays are borrowed only for the call.
 use super::*;
 use kokoro_engine::{BusRtpcBinding, BusRtpcTarget, BusSendState, MAX_REVERB_ZONES, Occlusion};
-use kokoro_spatial::{AttenuationCurve, MAX_LISTENERS, ReverbZone, SpatialListener};
+use kokoro_spatial::{
+    AttenuationCurve, BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS,
+    MAX_LISTENERS, ReverbZone, SpatialListener,
+};
 
 // The caller provides initialized elements in a single, aligned allocation.
 unsafe fn input<'a, T>(data: *const T, count: u32, limit: usize) -> Result<&'a [T], i32> {
@@ -24,6 +27,111 @@ pub struct KokoroBusRtpcTarget {
     pub kind: u32,
     pub bus: u32,
     pub index_or_target: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_bus_latency_compensation(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    max_frames: u32,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_bus_latency_compensation(BusId(bus), max_frames as usize)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_resampling_quality(
+    engine: *mut KokoroEngine,
+    quality: u32,
+) -> i32 {
+    use kokoro_engine::ResamplingQuality;
+    let mode = match quality {
+        0 => ResamplingQuality::Linear,
+        1 => ResamplingQuality::Balanced,
+        2 => ResamplingQuality::High,
+        _ => return KOKORO_ERR_INVALID,
+    };
+    submit(engine, |c| c.set_resampling_quality(mode))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_binaural(
+    engine: *mut KokoroEngine,
+    enabled: bool,
+    tap_budget: u32,
+) -> i32 {
+    let mode = if enabled {
+        BinauralMode::Parametric
+    } else {
+        BinauralMode::Off
+    };
+    submit(engine, |c| {
+        c.set_binaural_with_budget(mode, tap_budget as usize)
+    })
+}
+
+#[repr(C)]
+pub struct KokoroHrirDirection {
+    pub direction: [f32; 3],
+    pub taps: u32,
+    pub left: *const f32,
+    pub right: *const f32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_hrir(
+    engine: *mut KokoroEngine,
+    sample_rate: u32,
+    points: *const KokoroHrirDirection,
+    count: u32,
+    tap_budget: u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if sample_rate != e.control.audio_config().sample_rate {
+            return KOKORO_ERR_INVALID;
+        }
+        let points = ffi_try!(unsafe { input(points, count, MAX_HRIR_DIRECTIONS) });
+        let mut measurements = Vec::with_capacity(points.len());
+        for p in points {
+            measurements.push(HrirDirection {
+                direction: p.direction,
+                left: ffi_try!(unsafe { input(p.left, p.taps, MAX_HRIR_TAPS) }),
+                right: ffi_try!(unsafe { input(p.right, p.taps, MAX_HRIR_TAPS) }),
+            });
+        }
+        let Ok(bank) = HrirBank::new(sample_rate, &measurements) else {
+            return KOKORO_ERR_INVALID;
+        };
+        e.control
+            .set_binaural_with_budget(BinauralMode::Hrir(bank), tap_budget as usize)
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_emitter_occlusion_filtered(
+    engine: *mut KokoroEngine,
+    id: u32,
+    slot: u32,
+    sample_frame: u64,
+    amount: f32,
+    cutoff_hz: f32,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_emitter_occlusion_filtered(
+            EmitterId(id),
+            slot as usize,
+            Occlusion {
+                sample_frame,
+                amount,
+            },
+            Some(cutoff_hz),
+        )
+    })
 }
 
 impl KokoroBusRtpcTarget {
