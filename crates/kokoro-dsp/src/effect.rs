@@ -67,7 +67,9 @@ pub trait AudioEffect: Send {
         0
     }
 
-    /// Processing latency in frames.
+    /// Processing latency in frames. For bus compensation this is sampled
+    /// after `prepare` and must remain fixed across parameter changes. Do not
+    /// include audible delays such as echoes, pre-delay or interaural offsets.
     fn latency_frames(&self) -> usize {
         0
     }

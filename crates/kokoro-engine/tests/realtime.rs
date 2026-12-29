@@ -356,6 +356,60 @@ fn large_restore_sort_does_not_touch_allocator() {
     realtime(|| r.render_block(64));
 }
 
+#[path = "common/lag.rs"]
+mod lag;
+
+#[test]
+fn compensated_mix_replans_and_runtime_pitch_quality_do_not_touch_allocator() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(2)).unwrap();
+    let group = c.create_bus("group", None).unwrap();
+    c.set_bus_latency_compensation(group, 256).unwrap();
+    let slow = c.create_bus("slow", Some(group)).unwrap();
+    let fast = c.create_bus("fast", Some(group)).unwrap();
+    c.add_bus_effect(slow, lag::lag(61)).unwrap();
+    c.set_bus_send(fast, group, 0.25).unwrap();
+    c.save_snapshot("base").unwrap();
+    for (name, mode) in [
+        ("pcm", LoadMode::DecompressOnLoad),
+        ("stream", LoadMode::Streaming),
+    ] {
+        let asset = c
+            .load_asset_bytes_with_mode(
+                name,
+                include_bytes!("../../../testdata/stereo_tone.wav"),
+                Some("wav"),
+                mode,
+            )
+            .unwrap();
+        c.register_event(
+            EventDefinition::new(name, fast)
+                .with_pitch(1.333)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+        )
+        .unwrap();
+        c.play_event(name).unwrap();
+    }
+    realtime(|| r.render_block(64));
+    for quality in [
+        ResamplingQuality::High,
+        ResamplingQuality::Linear,
+        ResamplingQuality::Balanced,
+    ] {
+        c.set_resampling_quality(quality).unwrap();
+        c.set_bus_effect_bypass(slow, 0, true, 1.).unwrap();
+        c.apply_snapshot("base").unwrap();
+        realtime(|| r.render_block(128));
+        c.set_bus_effect_bypass(slow, 0, false, 2.).unwrap();
+        c.remove_bus_send(fast, group).unwrap();
+        realtime(|| r.render_block(128));
+        c.maintain();
+    }
+    c.set_bus_latency_compensation(group, 0).unwrap();
+    realtime(|| r.render_block(128));
+    assert_eq!(c.stats().stream_underruns, 0);
+    c.maintain();
+}
+
 #[test]
 fn bus_creation_snapshots_and_garbage_backpressure_never_touch_allocator() {
     let config = EngineConfig {

@@ -48,6 +48,7 @@ struct BusRecord {
 
 struct EffectRecord {
     name: String,
+    latency: usize,
     params: &'static [kokoro_dsp::ParamDesc],
 }
 
@@ -116,6 +117,8 @@ struct ControlState {
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
     bus_sends: HashMap<(BusId, BusId), f32>,
+    latency_groups: HashMap<BusId, usize>,
+    latency_budget: kokoro_mixer::LatencyBudget,
     snapshots: HashMap<String, Snapshot>,
     effect_params: HashMap<(BusId, usize, String), f32>,
     switches: HashMap<String, String>,
@@ -254,6 +257,8 @@ impl EngineControl {
             buses,
             bus_names,
             bus_sends: HashMap::new(),
+            latency_groups: HashMap::new(),
+            latency_budget: Default::default(),
             snapshots: HashMap::new(),
             effect_params: HashMap::new(),
             switches: HashMap::new(),
@@ -1449,6 +1454,7 @@ impl EngineControl {
             id,
             name: name_arc.clone(),
             parent: Some(parent),
+            routes: self.plan_for_addition(&state, routing::Addition::Bus(parent))?,
         })?;
         state.next_bus_id += 1;
         state.buses.insert(
@@ -1554,13 +1560,23 @@ impl EngineControl {
         {
             return Err(EngineError::CapacityExceeded("bus sends"));
         }
-        self.send(AudioCommand::SetBusSend {
-            bus: source,
-            target,
-            gain: state
-                .automated(BusRtpcTarget::SendGain { source, target })
-                .unwrap_or(gain),
-        })?;
+        if !state.latency_groups.is_empty() && !state.bus_sends.contains_key(&(source, target)) {
+            let mut sends = state.send_states();
+            sends.push(BusSendState {
+                source,
+                target,
+                gain,
+            });
+            self.submit_routing_plan(&state, &sends, &[], &[])?;
+        } else {
+            self.send(AudioCommand::SetBusSend {
+                bus: source,
+                target,
+                gain: state
+                    .automated(BusRtpcTarget::SendGain { source, target })
+                    .unwrap_or(gain),
+            })?;
+        }
         state.bus_sends.insert((source, target), gain);
         Ok(())
     }
@@ -1568,10 +1584,16 @@ impl EngineControl {
     /// Removes a send and releases its route slot.
     pub fn remove_bus_send(&self, source: BusId, target: BusId) -> EngineResult<()> {
         let mut state = self.lock_state();
-        self.send(AudioCommand::RemoveBusSend {
-            bus: source,
-            target,
-        })?;
+        if !state.latency_groups.is_empty() {
+            let mut sends = state.send_states();
+            sends.retain(|edge| (edge.source, edge.target) != (source, target));
+            self.submit_routing_plan(&state, &sends, &[], &[])?;
+        } else {
+            self.send(AudioCommand::RemoveBusSend {
+                bus: source,
+                target,
+            })?;
+        }
         state.bus_sends.remove(&(source, target));
         Ok(())
     }
@@ -1595,15 +1617,7 @@ impl EngineControl {
             })
             .collect();
         buses.sort_by_key(|entry| entry.bus.raw());
-        let mut sends: Vec<BusSendState> = state
-            .bus_sends
-            .iter()
-            .map(|((source, target), gain)| BusSendState {
-                source: *source,
-                target: *target,
-                gain: *gain,
-            })
-            .collect();
+        let mut sends = state.send_states();
         sends.sort_by_key(|entry| (entry.source.raw(), entry.target.raw()));
         let mut effect_params: Vec<EffectParamState> = state
             .effect_params
@@ -1698,6 +1712,7 @@ impl EngineControl {
         mut effect: Box<dyn AudioEffect>,
     ) -> EngineResult<usize> {
         effect.prepare(&self.inner.config.audio);
+        let latency = effect.latency_frames();
         let name = effect.name().to_string();
         let params = effect.params();
         if ShortName::new(&name).is_none()
@@ -1720,18 +1735,32 @@ impl EngineControl {
         let mut state = self.lock_state();
         let record = state
             .buses
-            .get_mut(&bus)
+            .get(&bus)
             .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?;
         let index = record.effects.len();
         if index >= self.inner.config.max_effects_per_bus {
             return Err(EngineError::CapacityExceeded("bus effects"));
         }
-        if let Err((error, rejected)) = self.try_send(AudioCommand::AddBusEffect { bus, effect }) {
+        let routes = self.plan_for_addition(&state, routing::Addition::Effect(bus, latency))?;
+        if let Err((error, rejected)) = self.try_send(AudioCommand::AddBusEffect {
+            bus,
+            effect,
+            routes,
+        }) {
             drop(state);
             drop(rejected);
             return Err(error);
         }
-        record.effects.push(EffectRecord { name, params });
+        state
+            .buses
+            .get_mut(&bus)
+            .unwrap()
+            .effects
+            .push(EffectRecord {
+                name,
+                params,
+                latency,
+            });
         for (param, value) in initial {
             state.effect_params.insert((bus, index, param), value);
         }
@@ -1854,6 +1883,12 @@ impl EngineControl {
     // ------------------------------------------------------------------
     // RTPC / Switch / State
     // ------------------------------------------------------------------
+
+    /// Change pitch quality for existing and new voices at the next internal
+    /// block boundary. Preserves fractional cursors and stream history.
+    pub fn set_resampling_quality(&self, quality: crate::ResamplingQuality) -> EngineResult<()> {
+        self.send(AudioCommand::SetResamplingQuality(quality.prepare()))
+    }
 
     /// Sets the active value of a global switch group.
     ///

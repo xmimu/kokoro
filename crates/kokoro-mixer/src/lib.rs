@@ -12,7 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+mod latency;
 mod routing;
+pub use latency::{LatencyBudget, MAX_GROUP_LATENCY, PreparedRouting};
 pub use routing::RoutingPlan;
 
 use std::cell::{Cell, RefCell};
@@ -178,6 +180,7 @@ pub struct Mixer {
     config: MixerConfig,
     buses: Vec<BusSlot>,
     dry: AudioBuffer,
+    latency: latency::LatencyPlan,
     route_ramps: Vec<Option<SmoothedValue>>,
     order: Vec<usize>,
     marked: Vec<bool>,
@@ -221,6 +224,7 @@ impl Mixer {
             config,
             buses,
             dry: AudioBuffer::new(config.audio.channels, config.audio.max_block_size),
+            latency: Default::default(),
             route_ramps: vec![None; max_buses],
             order,
             marked: vec![false; max_buses],
@@ -819,6 +823,13 @@ impl Mixer {
         }
         let audible = self.route_audible.borrow();
         let channels = self.config.audio.channels as usize;
+        // At this point scratch contains only the direct voice inputs. Child
+        // and send arrivals below each have their own compensation history.
+        for (slot, delays) in self.buses.iter_mut().zip(&mut self.latency.buses) {
+            if delays.direct.active() {
+                delays.direct.process(&mut slot.scratch, frames);
+            }
+        }
         for &index in self.order.iter().rev() {
             if !self.buses[index].active {
                 continue;
@@ -845,19 +856,38 @@ impl Mixer {
                 }
                 slot.layers
                     .retain(|v| !v.releasing || v.gain.is_smoothing());
-                for (effect, wet) in slot.effects.iter_mut().zip(&mut slot.wet) {
-                    if !wet.is_smoothing() {
-                        if wet.current() == 1. {
-                            effect.process(scratch, frames);
-                        } else {
-                            // Keep bypassed effects warm without modifying the dry path.
-                            self.dry.copy_prefix_from(scratch, frames);
-                            effect.process(&mut self.dry, frames);
+                for (i, (effect, wet)) in slot.effects.iter_mut().zip(&mut slot.wet).enumerate() {
+                    if let Some(delay) = self
+                        .latency
+                        .buses
+                        .get_mut(index)
+                        .and_then(|bus| bus.bypass.get_mut(i))
+                        .filter(|line| line.active())
+                    {
+                        // Always clock the dry line, including while fully wet.
+                        self.dry.copy_prefix_from(scratch, frames);
+                        delay.process(&mut self.dry, frames);
+                        effect.process(scratch, frames);
+                        if !wet.is_smoothing() {
+                            if wet.current() == 0. {
+                                scratch.copy_prefix_from(&self.dry, frames);
+                            }
+                            continue;
                         }
-                        continue;
+                    } else {
+                        if !wet.is_smoothing() {
+                            if wet.current() == 1. {
+                                effect.process(scratch, frames);
+                            } else {
+                                // Keep bypassed effects warm without modifying the dry path.
+                                self.dry.copy_prefix_from(scratch, frames);
+                                effect.process(&mut self.dry, frames);
+                            }
+                            continue;
+                        }
+                        self.dry.copy_prefix_from(scratch, frames);
+                        effect.process(scratch, frames);
                     }
-                    self.dry.copy_prefix_from(scratch, frames);
-                    effect.process(scratch, frames);
                     for frame in 0..frames {
                         let mix = wet.next();
                         for channel in 0..channels {
@@ -896,9 +926,25 @@ impl Mixer {
                         .buses
                         .get_disjoint_mut([parent_index, index])
                         .expect("validated parent edge");
-                    parent
-                        .scratch
-                        .add_prefix_from_scaled(&source.scratch, frames, 1.0);
+                    if let Some(line) = self
+                        .latency
+                        .buses
+                        .get_mut(index)
+                        .map(|bus| &mut bus.parent)
+                        .filter(|line| line.active())
+                    {
+                        for frame in 0..frames {
+                            for ch in 0..channels {
+                                *parent.scratch.sample_mut(ch, frame) +=
+                                    line.tick(ch, source.scratch.sample(ch, frame));
+                            }
+                            line.advance();
+                        }
+                    } else {
+                        parent
+                            .scratch
+                            .add_prefix_from_scaled(&source.scratch, frames, 1.0);
+                    }
                 }
                 for s in 0..self.buses[index].sends.len() {
                     let send = &self.buses[index].sends[s];
@@ -911,6 +957,25 @@ impl Mixer {
                         .get_disjoint_mut([index, target_index])
                         .expect("validated send edge");
                     let send = &mut source.sends[s];
+                    if let Some((_, line)) = self
+                        .latency
+                        .buses
+                        .get_mut(index)
+                        .and_then(|b| b.sends.get_mut(s))
+                        .filter(|(id, line)| *id == send.target && line.active())
+                    {
+                        // Gain is evaluated at the source clock, not when the
+                        // previously sent sample leaves the delay line.
+                        for frame in 0..frames {
+                            let gain = send.gain.next();
+                            for ch in 0..channels {
+                                *target.scratch.sample_mut(ch, frame) +=
+                                    line.tick(ch, source.scratch.sample(ch, frame) * gain);
+                            }
+                            line.advance();
+                        }
+                        continue;
+                    }
                     let source_stride = source.scratch.frames();
                     let source_data = source.scratch.samples();
                     let target_stride = target.scratch.frames();
