@@ -24,12 +24,10 @@ impl AudioEffect for Lag {
         self.samples.len()
     }
     fn process(&mut self, buffer: &mut AudioBuffer, frames: usize) {
+        let channels = buffer.channels() as usize;
         for frame in 0..frames {
-            for ch in 0..buffer.channels() as usize {
-                std::mem::swap(
-                    &mut self.samples[self.pos][ch],
-                    buffer.sample_mut(ch, frame),
-                );
+            for (ch, sample) in self.samples[self.pos][..channels].iter_mut().enumerate() {
+                std::mem::swap(sample, buffer.sample_mut(ch, frame));
             }
             self.pos = (self.pos + 1) % self.samples.len();
         }

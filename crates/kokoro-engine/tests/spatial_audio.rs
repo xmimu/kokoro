@@ -341,7 +341,9 @@ fn teleport_across_the_camera_changes_distance_and_pan_without_a_spike() {
         near(pcm(&mut r, 1)[1], 1.);
         c.set_emitter_positions([(id, [-10., 0., 0.])]).unwrap();
         let out = pcm(&mut r, 241);
-        for (i, frame) in out.chunks_exact(2).enumerate() {
+        let (frames, remainder) = out.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for (i, frame) in frames.iter().enumerate() {
             let t = ((i + 1) as f32 / 240.).min(1.);
             near(frame[0], 0.1 * t);
             near(frame[1], 1. - t);
