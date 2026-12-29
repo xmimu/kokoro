@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use kokoro_dsp::AudioEffect;
 use kokoro_mixer::{Mixer, MixerConfig};
-use kokoro_spatial::Listener;
+use kokoro_spatial::{ReverbZone, SpatialListener};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, VoiceHandle, ms_to_frames};
 use rtrb::{Consumer, Producer};
 
@@ -17,10 +17,10 @@ use crate::shared::{
     EngineShared, Notification, Notifications, TraceSource, VoiceEventKind, VoiceRejectReason,
     VoiceTransitionCause,
 };
+use crate::spatial::{Listeners, SpatialScene};
 use crate::stream::StreamHandle;
 use crate::voice::{
-    EmitterPositions, PolicyTrigger, SpatialPosition, VirtualAdvance, Voice, VoiceInit,
-    render_voice,
+    PolicyTrigger, SpatialPosition, VirtualAdvance, Voice, VoiceInit, render_voice,
 };
 use crate::{InstanceState, MaxWithinRadius, instance::InstanceData};
 use crate::{LatePolicy, logic};
@@ -28,6 +28,7 @@ use crate::{LatePolicy, logic};
 /// Objects that must be dropped on the control thread.
 #[allow(dead_code)]
 pub(crate) enum Garbage {
+    Zones(Box<[ReverbZone]>),
     Mix(Box<crate::control::mix::MixUpdate>),
     Poses(Box<[(EmitterId, [f32; 3])]>),
     Event(VoiceHandle, Arc<RegisteredEvent>),
@@ -255,9 +256,7 @@ pub struct EngineRenderer {
     block_meters: Vec<(f32, f64)>,
     voice_scratch: AudioBuffer,
     output_scratch: AudioBuffer,
-    listener: Listener,
-    attenuation_position: Option<[f32; 3]>,
-    emitters: EmitterPositions,
+    scene: SpatialScene,
     pitch_filters: crate::source::PitchFilters,
     rtpcs: Vec<RtpcSlot>,
     retirement_reserve: usize,
@@ -303,7 +302,7 @@ impl EngineRenderer {
         let voices = (0..total_slots)
             .map(|_| Voice::inactive(audio.sample_rate, config.max_effects_per_voice))
             .collect();
-        let emitters = EmitterPositions::new(config.max_emitters);
+        let scene = SpatialScene::new(config.max_emitters);
         let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
         let retirement_reserve = config
             .clone()
@@ -369,9 +368,7 @@ impl EngineRenderer {
             segment_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             voice_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             output_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
-            listener: Listener::default(),
-            attenuation_position: None,
-            emitters,
+            scene,
             pitch_filters: crate::source::PitchFilters::new(),
             rtpcs,
             retirement_reserve,
@@ -559,7 +556,7 @@ impl EngineRenderer {
                 }
                 for voice in &self.voices[..self.config.max_voices] {
                     if self.virtual_count > 0 || voice.virtualizing {
-                        count = voice.render_span(count, &self.rtpcs);
+                        count = voice.render_span(count, &self.rtpcs, &self.scene);
                     }
                 }
             }
@@ -762,10 +759,21 @@ impl EngineRenderer {
             self.route_version = self.route_version.wrapping_add(1);
         }
         match command {
-            AudioCommand::SetAttenuationPosition(position) => self.attenuation_position = position,
+            AudioCommand::SetAttenuationPosition(position) => {
+                self.scene.listeners.views[0].attenuation_position = position
+            }
+            AudioCommand::SetListeners(listeners) => self.scene.listeners = listeners,
+            AudioCommand::SetOcclusion(id, slot, measurement) => {
+                self.scene.set_occlusion(id, slot, measurement)
+            }
+            AudioCommand::SetReverbZones(bus, zones) => {
+                let old = std::mem::replace(&mut self.scene.zones, zones);
+                self.scene.return_bus = Some(bus);
+                self.push_garbage(Garbage::Zones(old));
+            }
             AudioCommand::EmitterBatch(updates) => {
                 for &(id, p) in updates.iter() {
-                    self.emitters.set(id, p);
+                    self.scene.set_motion(id, p, [0.; 3]);
                 }
                 self.push_garbage(Garbage::Poses(updates));
             }
@@ -878,10 +886,7 @@ impl EngineRenderer {
                     .set_effect_param_at(bus, index, param.as_str(), value);
             }
             AudioCommand::RemoveEmitter(emitter) => {
-                let position = self
-                    .emitters
-                    .remove(emitter)
-                    .unwrap_or(self.listener.position);
+                let position = self.scene.remove(emitter);
                 for voice in &mut self.voices {
                     if voice.spatial_position == SpatialPosition::Emitter(emitter) {
                         voice.spatial_position = SpatialPosition::Fixed(position);
@@ -1077,10 +1082,18 @@ impl EngineRenderer {
                 set_rtpc(&mut self.rtpcs, name, value);
             }
             AudioCommand::SetListener { listener } => {
-                self.listener = listener;
+                self.scene.listeners = Listeners::new(&[SpatialListener {
+                    camera: listener,
+                    attenuation_position: self.scene.listeners.views[0].attenuation_position,
+                    ..SpatialListener::default()
+                }]);
             }
-            AudioCommand::SetEmitterPosition { emitter, position } => {
-                self.emitters.set(emitter, position);
+            AudioCommand::SetEmitterPosition {
+                emitter,
+                position,
+                velocity,
+            } => {
+                self.scene.set_motion(emitter, position, velocity);
             }
         }
     }
@@ -1258,7 +1271,6 @@ impl EngineRenderer {
             bus,
             priority,
             spatial_enabled,
-            spatial_config: event.spatial.config,
             spatial_position,
             fade_in_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_in_ms)),
             default_fade_out_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_out_ms)),
@@ -1300,9 +1312,7 @@ impl EngineRenderer {
     fn voice_radius_position(&self, voice: &Voice) -> Option<[f32; 3]> {
         match voice.spatial_position {
             SpatialPosition::Fixed(position) => Some(position),
-            SpatialPosition::Emitter(id) => {
-                Some(self.emitters.get(id).unwrap_or(self.listener.position))
-            }
+            SpatialPosition::Emitter(id) => Some(self.scene.position(id)),
             SpatialPosition::None => None,
         }
     }
@@ -1696,9 +1706,7 @@ impl EngineRenderer {
         let gain = self.estimated_gain(&self.voices[candidate]);
         self.voices[candidate].score_gain = gain;
         if self.events.detailed {
-            let voice = &mut self.voices[candidate];
-            self.events
-                .route(voice, self.mixer.estimated_route_gain(voice.bus) == 0.);
+            self.report_route(candidate, false);
         }
         let v = &self.voices[candidate];
         let quiet =
@@ -1855,7 +1863,7 @@ impl EngineRenderer {
                             .is_ok_and(|(slot, _)| slot == index);
                     self.voices[index].virtualizing = true;
                     if needed {
-                        frames = self.voices[i].virtual_span(frames, &self.rtpcs);
+                        frames = self.voices[i].virtual_span(frames, &self.rtpcs, &self.scene);
                     }
                     !needed
                 } else {
@@ -2070,9 +2078,8 @@ impl EngineRenderer {
                 continue;
             }
             if self.events.detailed {
+                self.report_route(index, true);
                 let v = &mut self.voices[index];
-                self.events
-                    .route(v, self.mixer.estimated_route_gain(v.bus) == 0.);
                 if v.stream_restore_pending && v.stream.is_none() {
                     self.events.stream(
                         v,
@@ -2081,7 +2088,7 @@ impl EngineRenderer {
                     );
                 }
             }
-            let outcome = self.voices[index].advance_virtual_time(frames, &self.rtpcs);
+            let outcome = self.voices[index].advance_virtual_time(frames, &self.rtpcs, &self.scene);
             if let VirtualAdvance::Finished(elapsed) = outcome {
                 let start = self.events.sample_position;
                 self.events.sample_position += elapsed as u64;
@@ -2227,7 +2234,7 @@ impl EngineRenderer {
                     if self.voices[slot].active {
                         self.voices[slot].handoff_to = Some(self.voices[i].handle);
                         self.voices[i].selected = true;
-                        *frames = self.voices[i].virtual_span(*frames, &self.rtpcs);
+                        *frames = self.voices[i].virtual_span(*frames, &self.rtpcs, &self.scene);
                         break;
                     }
                 } else {
@@ -2274,9 +2281,18 @@ impl EngineRenderer {
 
     fn estimated_gain(&self, voice: &Voice) -> f32 {
         let (base, target) = self.source_gains(voice);
+        let gains = self.scene.gains(voice, false);
         base * voice.gain_ramp(target).upper_bound_after(0)
-            * self.mixer.estimated_route_gain(voice.bus)
+            * gains.direct.upper_bound_after(0)
+            * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0)
             * Self::estimated_volume(voice)
+    }
+
+    fn report_route(&mut self, index: usize, virtualized: bool) {
+        let voice = &mut self.voices[index];
+        let gains = self.scene.gains(voice, virtualized);
+        let route = gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0);
+        self.events.route(voice, route == 0.);
     }
 
     fn estimated_volume(voice: &Voice) -> f32 {
@@ -2289,7 +2305,12 @@ impl EngineRenderer {
 
     fn gain_before_volume(&self, voice: &Voice) -> f32 {
         let (base, target) = self.source_gains(voice);
-        (base * target * self.mixer.estimated_route_gain(voice.bus)).max(0.)
+        let gains = self.scene.gains(voice, true);
+        (base
+            * target
+            * gains.direct.target()
+            * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0))
+        .max(0.)
     }
 
     fn source_gains(&self, voice: &Voice) -> (f32, f32) {
@@ -2298,20 +2319,7 @@ impl EngineRenderer {
         };
         let (rtpc_gain, _, _) =
             eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs, voice.instance.as_deref());
-        let mut gain = voice.base_gain;
-        if voice.spatial_enabled {
-            let position = self
-                .voice_radius_position(voice)
-                .unwrap_or(self.listener.position);
-            gain *= kokoro_spatial::spatialize_from(
-                &self.listener,
-                self.attenuation_position.unwrap_or(self.listener.position),
-                position,
-                &event.spatial.config,
-            )
-            .gain;
-        }
-        (gain.max(0.0), rtpc_gain)
+        (voice.base_gain.max(0.0), rtpc_gain)
     }
 
     fn eligible_to_realize(&self, voice: &Voice) -> bool {
@@ -2353,13 +2361,19 @@ impl EngineRenderer {
             }
             let (base, target) = self.source_gains(v);
             let rtpc = v.gain_ramp(target);
-            let gain = base * rtpc.upper_bound_after(0) * self.mixer.estimated_route_gain(v.bus);
+            let gains = self.scene.gains(v, false);
+            let wet = self.scene.wet_bus(v);
+            let gain = base
+                * rtpc.upper_bound_after(0)
+                * gains.direct.upper_bound_after(0)
+                * gains.route(&self.mixer, v.bus, wet, 0);
             if gain * Self::estimated_volume(v) > threshold {
                 // The route estimate and max(current, target) are monotone
                 // until the next command. Search only if a crossing is due.
                 let quiet_at = |offset: usize| {
-                    let route = self.mixer.estimated_route_gain_after(v.bus, offset);
-                    if base * target * route * v.volume.target() > threshold {
+                    let route = gains.route(&self.mixer, v.bus, wet, offset);
+                    if base * target * gains.direct.target() * route * v.volume.target() > threshold
+                    {
                         return false;
                     }
                     let volume = if Self::estimated_volume(v) == v.volume.target() {
@@ -2367,7 +2381,11 @@ impl EngineRenderer {
                     } else {
                         v.volume.upper_bound_after(offset)
                     };
-                    base * rtpc.upper_bound_after(offset) * route * volume <= threshold
+                    base * rtpc.upper_bound_after(offset)
+                        * gains.direct.upper_bound_after(offset)
+                        * route
+                        * volume
+                        <= threshold
                 };
                 // No need to split if the crossing coincides with the end
                 // of the current span (including a previously found split).
@@ -2386,9 +2404,7 @@ impl EngineRenderer {
             }
             *restore_due = true;
             if self.events.detailed {
-                let v = &mut self.voices[index];
-                self.events
-                    .route(v, self.mixer.estimated_route_gain(v.bus) == 0.);
+                self.report_route(index, false);
             }
             match action {
                 VoicePolicy::Kill => self.deactivate_voice(index, false),
@@ -2444,11 +2460,8 @@ impl EngineRenderer {
                     &self.rtpcs,
                     self.voices[index].instance.as_deref(),
                 );
-                cursor = Some(
-                    elapsed as f64
-                        * (self.voices[index].base_pitch * self.voices[index].pitch_factor * pitch)
-                            .clamp(0.01, 16.0) as f64,
-                );
+                let v = &self.voices[index];
+                cursor = Some(elapsed as f64 * v.pitch_rate(pitch, self.scene.target(v).mix.pitch));
             }
         }
         let unavailable = self.voices[index].stream.as_ref().is_some_and(|s| {
@@ -2668,9 +2681,7 @@ impl EngineRenderer {
                 voice,
                 frames,
                 &self.audio,
-                &self.listener,
-                self.attenuation_position.unwrap_or(self.listener.position),
-                &self.emitters,
+                &self.scene,
                 &self.pitch_filters,
                 &self.rtpcs,
                 block_start,
@@ -2679,8 +2690,11 @@ impl EngineRenderer {
             let bus = voice.bus;
             if self.events.detailed && !voice.paused {
                 self.events.sample_position = block_start;
-                self.events
-                    .route(voice, self.mixer.estimated_route_gain(bus) == 0.);
+                let route =
+                    voice
+                        .spatial_gains
+                        .route(&self.mixer, bus, self.scene.wet_bus(voice), 0);
+                self.events.route(voice, route == 0.);
                 if voice.source_frames > 0 && voice.stream_wait.is_some() {
                     self.events
                         .stream(voice, VoiceEventKind::StreamReady, block_start);
@@ -2713,6 +2727,13 @@ impl EngineRenderer {
                 self.shared.stream_underruns.fetch_add(1, Ordering::Relaxed);
             }
             self.mixer.add_to_bus(bus, &self.voice_scratch, frames);
+            if voice.rendered_frames > 0
+                && let Some(wet) = self.scene.wet_bus(voice)
+            {
+                voice
+                    .spatial_gains
+                    .send(&mut self.voice_scratch, frames, &mut self.mixer, wet);
+            }
             if finished {
                 self.events.sample_position = block_start + u64::from(voice.rendered_frames);
                 finished_count += 1;

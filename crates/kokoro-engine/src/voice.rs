@@ -18,8 +18,8 @@ pub(crate) enum VirtualAdvance {
     Continue,
     Finished(usize),
 }
+use crate::spatial::{SpatialGains, SpatialScene};
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
-use kokoro_spatial::{Listener, SpatialConfig, spatialize_from};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 use std::sync::Arc;
 
@@ -28,39 +28,6 @@ pub(crate) enum SpatialPosition {
     None,
     Fixed([f32; 3]),
     Emitter(EmitterId),
-}
-
-/// Dense, sorted by monotonic ID. IDs can outgrow max_emitters after churn;
-/// ordinary position updates and all render lookups stay logarithmic.
-pub(crate) struct EmitterPositions(Vec<(EmitterId, [f32; 3])>);
-
-impl EmitterPositions {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
-    }
-
-    fn index(&self, id: EmitterId) -> Result<usize, usize> {
-        self.0.binary_search_by_key(&id, |entry| entry.0)
-    }
-
-    pub(crate) fn get(&self, id: EmitterId) -> Option<[f32; 3]> {
-        self.index(id).ok().map(|i| self.0[i].1)
-    }
-
-    pub(crate) fn remove(&mut self, id: EmitterId) -> Option<[f32; 3]> {
-        self.index(id).ok().map(|i| self.0.remove(i).1)
-    }
-
-    pub(crate) fn set(&mut self, id: EmitterId, position: [f32; 3]) {
-        match self.index(id) {
-            Ok(i) => self.0[i].1 = position,
-            Err(i) => {
-                // Control has validated capacity; removals precede re-use in the FIFO.
-                assert!(self.0.len() < self.0.capacity());
-                self.0.insert(i, (id, position));
-            }
-        }
-    }
 }
 
 pub(crate) struct VoiceInit {
@@ -80,7 +47,6 @@ pub(crate) struct VoiceInit {
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
     pub(crate) spatial_enabled: bool,
-    pub(crate) spatial_config: SpatialConfig,
     pub(crate) spatial_position: SpatialPosition,
     pub(crate) fade_in_frames: u32,
     pub(crate) default_fade_out_frames: u32,
@@ -120,7 +86,9 @@ pub(crate) struct Voice {
     pub(crate) paused: bool,
     pub(crate) stopping: bool,
     pub(crate) spatial_enabled: bool,
-    spatial_config: SpatialConfig,
+    pub(crate) spatial_gains: SpatialGains,
+    doppler: SmoothedValue,
+    doppler_initialized: bool,
     pub(crate) spatial_position: SpatialPosition,
     spatial_left: SmoothedValue,
     spatial_right: SmoothedValue,
@@ -277,6 +245,7 @@ impl Voice {
         // An elapsed timeline keeps its live pitch ramp across rebinds. Other
         // parameters still initialize from the current scene on the first frame.
         self.pitch_initialized = self.realize_policy() == RealizePolicy::PlayFromElapsedTime;
+        self.doppler_initialized &= self.pitch_initialized;
         self.virtual_elapsed_frames = 0;
     }
 
@@ -316,14 +285,24 @@ impl Voice {
         }
     }
 
-    fn pitch_rate(&self, rtpc_pitch: f32) -> f64 {
-        (self.base_pitch * self.pitch_factor * rtpc_pitch).clamp(0.01, 16.0) as f64
+    pub(crate) fn pitch_rate(&self, rtpc_pitch: f32, doppler: f32) -> f64 {
+        (self.base_pitch * self.pitch_factor * rtpc_pitch * doppler).clamp(0.01, 16.0) as f64
+    }
+
+    fn set_doppler(&mut self, factor: f32) {
+        if self.doppler_initialized {
+            self.doppler.set_target(factor);
+        } else {
+            self.doppler.set_immediate(factor);
+            self.doppler_initialized = true;
+        }
     }
 
     pub(crate) fn advance_virtual_time(
         &mut self,
         frames: usize,
         rtpcs: &[RtpcSlot],
+        scene: &SpatialScene,
     ) -> VirtualAdvance {
         let Some(event) = self.event.clone() else {
             return VirtualAdvance::Continue;
@@ -349,12 +328,14 @@ impl Voice {
         let (_, rtpc_pitch, _) =
             eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
         self.rtpc_pitch.set_target(rtpc_pitch);
+        self.set_doppler(scene.target(self).mix.pitch);
         let mut cursor = self.source.cursor();
-        if self.rtpc_pitch.is_smoothing() {
+        if self.rtpc_pitch.is_smoothing() || self.doppler.is_smoothing() {
             for frame in 0..frames {
-                let rate = self.pitch_rate(self.rtpc_pitch.current());
+                let rate = self.pitch_rate(self.rtpc_pitch.current(), self.doppler.current());
                 cursor += rate;
                 self.rtpc_pitch.next();
+                self.doppler.next();
                 if !self.wrap_or_finish_cursor(cursor, total) {
                     self.source.set_decoded_cursor(cursor);
                     return VirtualAdvance::Finished(frame + 1);
@@ -365,7 +346,7 @@ impl Voice {
                 }
             }
         } else {
-            let rate = self.pitch_rate(self.rtpc_pitch.current());
+            let rate = self.pitch_rate(self.rtpc_pitch.current(), self.doppler.current());
             cursor += rate * frames as f64;
             if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64 {
                 cursor = self.source.wrap(cursor, self.loop_start, self.loop_end);
@@ -392,7 +373,12 @@ impl Voice {
     }
 
     /// A virtual challenger can expire before the real owner's fade completes.
-    pub(crate) fn virtual_span(&self, mut frames: usize, rtpcs: &[RtpcSlot]) -> usize {
+    pub(crate) fn virtual_span(
+        &self,
+        mut frames: usize,
+        rtpcs: &[RtpcSlot],
+        scene: &SpatialScene,
+    ) -> usize {
         let event = self.event.as_ref().expect("active challenger");
         if let Some(ms) = event.max_virtual_ms {
             let timeout = self.timeout_frames(ms);
@@ -401,7 +387,7 @@ impl Voice {
         }
         if !self.looping && self.realize_policy() == RealizePolicy::PlayFromElapsedTime {
             let end = self.virtual_source_end();
-            frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs)));
+            frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs, scene)));
         }
         frames
     }
@@ -410,17 +396,25 @@ impl Voice {
         ((ms as f64 / 1000. * self.sample_rate as f64).ceil() as u64).max(1)
     }
 
-    fn max_rate(&self, rtpcs: &[RtpcSlot]) -> f64 {
+    fn max_rate(&self, rtpcs: &[RtpcSlot], scene: &SpatialScene) -> f64 {
         let event = self.event.as_ref().expect("active voice");
         // Only pitch changes source time. A linear ramp is bounded by its
         // faster endpoint, including an RTPC target queued this block.
         let (_, target, _) =
             eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
-        self.pitch_rate(self.rtpc_pitch.current().max(target))
+        self.pitch_rate(
+            self.rtpc_pitch.current().max(target),
+            self.doppler.current().max(scene.target(self).mix.pitch),
+        )
     }
 
     /// Conservative distance to a possible slot release while a loop waits.
-    pub(crate) fn render_span(&self, frames: usize, rtpcs: &[RtpcSlot]) -> usize {
+    pub(crate) fn render_span(
+        &self,
+        frames: usize,
+        rtpcs: &[RtpcSlot],
+        scene: &SpatialScene,
+    ) -> usize {
         if !self.active || self.paused {
             return frames;
         }
@@ -446,7 +440,7 @@ impl Voice {
             return frames;
         }
         let event = self.event.as_ref().expect("active voice");
-        let rate = self.max_rate(rtpcs);
+        let rate = self.max_rate(rtpcs, scene);
         if let Some(stream) = &self.stream {
             return frames.min(self.source.stream_span(stream, rate));
         }
@@ -494,7 +488,9 @@ impl Voice {
             paused: false,
             stopping: false,
             spatial_enabled: false,
-            spatial_config: SpatialConfig::default(),
+            spatial_gains: SpatialGains::new(sample_rate),
+            doppler: smooth(1.),
+            doppler_initialized: false,
             spatial_position: SpatialPosition::None,
             spatial_left: smooth(1.0),
             spatial_right: smooth(1.0),
@@ -560,7 +556,9 @@ impl Voice {
         self.paused = false;
         self.stopping = false;
         self.spatial_enabled = init.spatial_enabled;
-        self.spatial_config = init.spatial_config;
+        self.spatial_gains = SpatialGains::new(init.sample_rate);
+        self.doppler = smooth(1.);
+        self.doppler_initialized = false;
         self.spatial_position = init.spatial_position;
         self.spatial_left = smooth(1.0);
         self.spatial_right = smooth(1.0);
@@ -626,9 +624,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     voice: &mut Voice,
     frames: usize,
     audio: &AudioConfig,
-    listener: &Listener,
-    attenuation_position: [f32; 3],
-    emitters: &EmitterPositions,
+    scene: &SpatialScene,
     filters: &crate::source::PitchFilters,
     rtpcs: &[RtpcSlot],
     block_start: u64,
@@ -683,25 +679,15 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         return false;
     }
     let stereo = out.channels() >= 2;
-    let (left, right) = if voice.spatial_enabled {
-        let position = match voice.spatial_position {
-            SpatialPosition::Fixed(position) => position,
-            SpatialPosition::Emitter(id) => emitters.get(id).unwrap_or(listener.position),
-            SpatialPosition::None => listener.position,
-        };
-        let output = spatialize_from(
-            listener,
-            attenuation_position,
-            position,
-            &voice.spatial_config,
-        );
-        if stereo {
-            (output.left_gain, output.right_gain)
-        } else {
-            (output.gain, output.gain)
-        }
+    let target = scene.target(voice);
+    voice.set_doppler(target.mix.pitch);
+    voice.spatial_gains = voice
+        .spatial_gains
+        .retarget(target, !voice.spatial_initialized);
+    let (left, right) = if stereo {
+        (target.mix.left_gain, target.mix.right_gain)
     } else {
-        (1.0, 1.0)
+        (target.mix.gain, target.mix.gain)
     };
     if !voice.spatial_initialized {
         voice.spatial_left.set_immediate(left);
@@ -735,7 +721,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             processed = frame + 1;
             continue;
         }
-        let rate = voice.pitch_rate(voice.rtpc_pitch.current());
+        let rate = voice.pitch_rate(voice.rtpc_pitch.current(), voice.doppler.current());
         let region = voice.looping.then_some((voice.loop_start, voice.loop_end));
         if OFFLINE && let Some(stream) = &voice.stream {
             voice.source.wait_for_stream_input(stream, rate);
@@ -822,6 +808,8 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             * fade_out
             * virtual_fade;
         voice.rtpc_pitch.next();
+        voice.doppler.next();
+        voice.spatial_gains.direct.next();
         let pan = voice.rtpc_pan.next();
         let left = voice.spatial_left.next();
         let right = voice.spatial_right.next();

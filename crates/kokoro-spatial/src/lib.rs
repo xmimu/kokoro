@@ -6,7 +6,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::f32::consts::{FRAC_PI_4, PI};
+use std::f32::consts::FRAC_PI_4;
+
+mod scene;
+pub use scene::{
+    AttenuationCurve, MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, spatialize_listeners,
+};
 
 /// A 3D vector represented as a plain array, compatible with Godot and most
 /// game engines without extra conversion.
@@ -63,6 +68,8 @@ pub enum AttenuationModel {
     None,
     /// Linear roll-off between `min_distance` and `max_distance`.
     Linear,
+    /// Piecewise-linear gain over normalized distance between min and max.
+    Curve(AttenuationCurve),
     /// Inverse distance roll-off: `min / (min + rolloff * (d - min))`.
     InverseDistance {
         /// Controls how quickly the volume drops with distance.
@@ -137,7 +144,7 @@ pub fn spatialize_from(
     let distance = length(sub(emitter_position, attenuation_position));
     let gain = distance_gain(distance, config);
 
-    let pan = if camera_distance > 1e-6 {
+    let pan = if camera_distance > 1e-6 && camera_distance.is_finite() {
         let direction = scale(delta, 1.0 / camera_distance);
         let right = listener.right();
         dot(direction, right).clamp(-1.0, 1.0)
@@ -186,6 +193,12 @@ pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32 {
         }
         match config.attenuation {
             AttenuationModel::None => 1.0,
+            AttenuationModel::Curve(curve) => {
+                if max <= min {
+                    return 0.0;
+                }
+                curve.gain((distance - min) / (max - min))
+            }
             AttenuationModel::Linear => {
                 if max > min {
                     let t = (distance - min) / (max - min);
@@ -231,6 +244,9 @@ pub fn doppler_pitch(
         return 1.0;
     };
     let relative_velocity = dot(sub(emitter_velocity, listener_velocity), direction);
+    if !relative_velocity.is_finite() {
+        return 1.0;
+    }
     (speed / (speed + relative_velocity).max(1.0)).clamp(0.5, 2.0)
 }
 
@@ -268,14 +284,12 @@ fn length(v: Vec3) -> f32 {
 
 fn normalize(v: Vec3) -> Option<Vec3> {
     let len = length(v);
-    if len <= 1e-6 {
+    if len <= 1e-6 || !len.is_finite() {
         None
     } else {
         Some(scale(v, 1.0 / len))
     }
 }
-
-const _: f32 = PI;
 
 #[cfg(test)]
 mod tests {

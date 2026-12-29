@@ -1,0 +1,469 @@
+use kokoro_dsp::Reverb;
+use kokoro_engine::*;
+use kokoro_spatial::*;
+use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId};
+
+const RATE: u32 = 48_000;
+const ORIGIN: Vec3 = [0.; 3];
+const FLAT: SpatialConfig = SpatialConfig {
+    min_distance: 1.,
+    max_distance: 5000.,
+    attenuation: AttenuationModel::None,
+    gain: 1.,
+};
+const ROOM: ReverbZone = ReverbZone {
+    center: ORIGIN,
+    inner_radius: 2.,
+    outer_radius: 6.,
+    send: 0.8,
+};
+
+fn engine(block: usize, channels: u16, managed: bool) -> (EngineControl, EngineRenderer) {
+    let config = EngineConfig::new(AudioConfig {
+        sample_rate: RATE,
+        channels,
+        max_block_size: block,
+    })
+    .with_max_voices(2);
+    if managed {
+        let mut m = VoiceManagementConfig::new(4);
+        m.realize_fade_ms = 0.;
+        create_engine_with_voice_management(config, m).unwrap()
+    } else {
+        create_engine(config).unwrap()
+    }
+}
+
+fn register(c: &EngineControl, samples: Vec<f32>, spatial: SpatialConfig, mode: LoopMode) {
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, samples.len(), samples),
+            RATE,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(mode)
+            .with_on_realize(RealizePolicy::PlayFromElapsedTime)
+            .with_spatial(spatial)
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+}
+
+fn pcm(r: &mut EngineRenderer, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.; frames * r.audio_config().channels as usize];
+    r.render_interleaved(&mut out);
+    assert!(out.iter().all(|x| x.is_finite()));
+    out
+}
+
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 1e-5, "expected {b}, got {a}");
+}
+
+fn occlude(c: &EngineControl, id: EmitterId, slot: usize, amount: f32) {
+    c.set_emitter_occlusion(
+        id,
+        slot,
+        Occlusion {
+            sample_frame: c.sample_position(),
+            amount,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn camera_turn_keeps_curve_distance_and_crossfades_pan_once() {
+    let spatial = SpatialConfig {
+        min_distance: 0.,
+        max_distance: 10.,
+        attenuation: AttenuationModel::Curve(AttenuationCurve::new(&[(0.5, 0.25)]).unwrap()),
+        gain: 1.,
+    };
+    for block in [1, 64, 257] {
+        let (c, mut r) = engine(block, 2, false);
+        register(&c, vec![1.; 32], spatial, LoopMode::Loop);
+        let mut view = SpatialListener {
+            camera: Listener::at([-100., 0., 0.]),
+            attenuation_position: Some(ORIGIN),
+            ..Default::default()
+        };
+        c.set_listeners(&[view]).unwrap();
+        c.play_event_with("tone", PlayOptions::new().at_position([5., 0., 0.]))
+            .unwrap();
+        near(pcm(&mut r, 1)[1], 0.25);
+        view.camera.forward = [0., 0., 1.];
+        c.set_listeners(&[view]).unwrap();
+        let half = pcm(&mut r, 120);
+        near(half[238], 0.125);
+        near(half[239], 0.125);
+        c.set_listeners(&[view]).unwrap();
+        let end = pcm(&mut r, 120);
+        near(end[238], 0.25);
+        near(end[239], 0.);
+        c.set_listener(Listener::default()).unwrap();
+        near(pcm(&mut r, 240)[479], 0.25);
+    }
+}
+
+#[test]
+fn split_screen_uses_independent_anchors_weights_and_measurement_slots() {
+    let (c, mut r) = engine(64, 2, true);
+    register(&c, vec![1.; 64], SpatialConfig::default(), LoopMode::Loop);
+    let id = c.create_emitter().unwrap();
+    let a = SpatialListener {
+        camera: Listener::at([-5., 0., 0.]),
+        attenuation_position: Some([-1., 0., 0.]),
+        weight: 0.25,
+        ..Default::default()
+    };
+    let b = SpatialListener {
+        camera: Listener::at([10., 0., 0.]),
+        attenuation_position: Some([2., 0., 0.]),
+        weight: 0.75,
+        ..Default::default()
+    };
+    c.set_listener(Listener::default()).unwrap();
+    c.set_listeners(&[a, b]).unwrap();
+    occlude(&c, id, 1, 0.5);
+    c.set_emitter_position(id, ORIGIN).unwrap();
+    c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    let first = pcm(&mut r, 1);
+    near(first[0], 0.75_f32.sqrt() * 0.25);
+    near(first[1], 0.5);
+    occlude(&c, id, 0, 1.);
+    let end = pcm(&mut r, 240);
+    near(end[478], first[0]);
+    near(end[479], 0.);
+    assert_eq!(c.stats().virtual_voices, 0);
+    // A legacy call identical to the old pose must still leave split mode.
+    c.set_listener(Listener::default()).unwrap();
+    pcm(&mut r, 241);
+    assert_eq!(c.stats().virtual_voices, 1);
+}
+
+#[test]
+fn occlusion_discards_late_results_and_virtualizes_after_the_pcm_ramp() {
+    for block in [1, 64, 257] {
+        let (c, mut r) = engine(block, 1, true);
+        register(&c, vec![1.; 16], FLAT, LoopMode::Loop);
+        let id = c.create_emitter().unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        assert_eq!(pcm(&mut r, 37), vec![1.; 37]);
+        occlude(&c, id, 0, 1.);
+        c.set_emitter_occlusion(
+            id,
+            0,
+            Occlusion {
+                sample_frame: 36,
+                amount: 0.,
+            },
+        )
+        .unwrap();
+        let fall = pcm(&mut r, 260);
+        near(fall[119], 0.5);
+        assert!(fall[239..].iter().all(|&x| x == 0.));
+        assert_eq!(c.stats().virtual_voices, 1);
+        assert!(
+            std::iter::from_fn(|| c.poll_voice_event())
+                .any(|e| e.kind == VoiceEventKind::Virtualized && e.sample_position == 277)
+        );
+        occlude(&c, id, 0, 0.5);
+        near(pcm(&mut r, 1)[0], 0.5);
+        c.destroy_emitter(id).unwrap();
+        near(pcm(&mut r, 240)[239], 1.);
+        assert!(
+            c.set_emitter_occlusion(id, 0, Occlusion::default())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn doppler_ramps_survive_virtual_elapsed_time_and_position_only_teleports() {
+    let run = |block, park| {
+        let (c, mut r) = engine(block, 1, true);
+        register(
+            &c,
+            (0..4096).map(|x| x as f32 / 4096.).collect(),
+            FLAT,
+            LoopMode::Loop,
+        );
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_motion(id, [1., 0., 0.], [-171.5, 0., 0.])
+            .unwrap();
+        let h = c
+            .play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        let fast = pcm(&mut r, 32);
+        near(fast[20], 40. / 4096.);
+        if park {
+            c.virtualize_voice(h).unwrap();
+        }
+        c.set_emitter_position(id, [1., 0., 0.]).unwrap();
+        let ramp = pcm(&mut r, 120);
+        if park {
+            assert_eq!(c.stats().virtual_voices, 1);
+            assert!(ramp.iter().all(|&s| s == 0.));
+            c.realize_voice(h).unwrap();
+        } else {
+            near(ramp[1] - ramp[0], 2. / 4096.);
+        }
+        let mut result = pcm(&mut r, 160);
+        near(result[159] - result[158], 1. / 4096.);
+        c.set_emitter_positions([(id, [-1000., 0., 0.])]).unwrap();
+        result.extend(pcm(&mut r, 256));
+        near(result[415] - result[159], 256. / 4096.);
+        result
+    };
+    let reference = run(1, false);
+    for block in [1, 64, 257] {
+        assert_eq!(run(block, false), reference);
+        assert_eq!(run(block, true), reference);
+    }
+}
+
+#[test]
+fn listener_velocity_affects_late_catch_up_and_natural_eof() {
+    let (c, mut r) = engine(64, 1, false);
+    register(
+        &c,
+        (0..128).map(|x| x as f32 / 128.).collect(),
+        FLAT,
+        LoopMode::Once,
+    );
+    c.set_listeners(&[SpatialListener {
+        velocity: [171.5, 0., 0.],
+        ..Default::default()
+    }])
+    .unwrap();
+    pcm(&mut r, 15);
+    c.schedule_event_with_policy(
+        "tone",
+        0,
+        PlayOptions::new().at_position([1., 0., 0.]),
+        LatePolicy::CatchUp,
+    )
+    .unwrap();
+    let out = pcm(&mut r, 64);
+    near(out[0], 30. / 128.);
+    near(out[48], 126. / 128.);
+    assert!(out[49..].iter().all(|&v| v == 0.));
+    assert_eq!(c.stats().completed_voices, 1);
+}
+
+#[test]
+fn zone_send_is_per_source_and_managed_wet_only_path_tracks_boundary() {
+    for block in [1, 64, 257] {
+        let (c, mut r) = engine(block, 1, true);
+        c.set_playback_diagnostics(true);
+        let dry = c.create_bus("dry", None).unwrap();
+        let wet = c.create_bus("return", None).unwrap();
+        c.set_bus_mute(dry, true).unwrap();
+        c.set_reverb_zones(wet, &[ROOM, ROOM]).unwrap();
+        register(&c, vec![1.; 32], FLAT, LoopMode::Loop);
+        let inside = c
+            .play_event_with(
+                "tone",
+                PlayOptions::new().on_bus(dry).at_position([2., 0., 0.]),
+            )
+            .unwrap();
+        c.play_event_with(
+            "tone",
+            PlayOptions::new().on_bus(dry).at_position([7., 0., 0.]),
+        )
+        .unwrap();
+        near(pcm(&mut r, 8)[0], 0.8);
+        assert_eq!(c.stats().virtual_voices, 1);
+        c.set_voice_position(inside, [4., 0., 0.]).unwrap();
+        let shell = pcm(&mut r, 240);
+        near(shell[119], 0.6);
+        near(shell[239], 0.4);
+        c.set_voice_position(inside, [6., 0., 0.]).unwrap();
+        let outside = pcm(&mut r, 241);
+        near(outside[119], 0.2);
+        near(outside[239], 0.);
+        assert_eq!(c.stats().virtual_voices, 2);
+        let events: Vec<_> = std::iter::from_fn(|| c.poll_voice_event())
+            .filter(|e| e.handle == inside)
+            .collect();
+        for kind in [VoiceEventKind::RouteMuted, VoiceEventKind::Virtualized] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.kind == kind && e.sample_position == 488)
+            );
+        }
+        c.set_voice_position(inside, ORIGIN).unwrap();
+        near(pcm(&mut r, 1)[0], 0.8);
+        c.set_reverb_zones(wet, &[]).unwrap();
+        near(pcm(&mut r, 240)[239], 0.);
+    }
+}
+
+#[test]
+fn wet_impulse_tail_outlives_the_voice_and_region() {
+    let run = |block| {
+        let (c, mut r) = engine(block, 2, false);
+        let wet = c.create_bus("wet", None).unwrap();
+        c.add_bus_effect(wet, Box::new(Reverb::new(0.5, 0.4, 1.).with_dry(0.)))
+            .unwrap();
+        c.set_reverb_zones(wet, &[ROOM]).unwrap();
+        register(&c, vec![1.], FLAT, LoopMode::Once);
+        c.play_event_with("tone", PlayOptions::new().at_position(ORIGIN))
+            .unwrap();
+        let start = pcm(&mut r, 1);
+        near(start[0], std::f32::consts::FRAC_1_SQRT_2);
+        assert_eq!(c.stats().active_voices, 0);
+        c.set_reverb_zones(wet, &[]).unwrap();
+        let tail = pcm(&mut r, 4096);
+        assert!(tail[2000..].iter().any(|s| s.abs() > 0.001));
+        tail
+    };
+    assert_eq!(run(64), run(257));
+}
+
+#[test]
+fn teleport_across_the_camera_changes_distance_and_pan_without_a_spike() {
+    let run = |block| {
+        let (c, mut r) = engine(block, 2, true);
+        register(&c, vec![1.; 8], SpatialConfig::default(), LoopMode::Loop);
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, [1., 0., 0.]).unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        near(pcm(&mut r, 1)[1], 1.);
+        c.set_emitter_positions([(id, [-10., 0., 0.])]).unwrap();
+        let out = pcm(&mut r, 241);
+        for (i, frame) in out.chunks_exact(2).enumerate() {
+            let t = ((i + 1) as f32 / 240.).min(1.);
+            near(frame[0], 0.1 * t);
+            near(frame[1], 1. - t);
+        }
+        out
+    };
+    assert_eq!(run(1), run(257));
+}
+
+#[test]
+fn streaming_and_decoded_doppler_match_across_a_velocity_change() {
+    let run = |stream| {
+        let (c, mut r) = engine(if stream { 64 } else { 257 }, 2, false);
+        let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+        let asset = if stream {
+            c.load_asset_bytes_streaming("wave", wav, Some("wav"))
+        } else {
+            c.load_asset_bytes("wave", wav, Some("wav"))
+        }
+        .unwrap();
+        c.register_event(
+            EventDefinition::new("tone", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+                .with_spatial(FLAT),
+        )
+        .unwrap();
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_motion(id, [1., 0., 0.], [-171.5, 0., 0.])
+            .unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        r.render_planar_offline(&mut AudioBuffer::new(2, 128));
+        c.set_emitter_motion(id, [1., 0., 0.], [343., 0., 0.])
+            .unwrap();
+        let mut out = AudioBuffer::new(2, 2048);
+        r.render_planar_offline(&mut out);
+        assert_eq!(c.stats().stream_underruns, 0);
+        assert!(out.peak() > 0.01);
+        out
+    };
+    let reference = run(false);
+    let stream = run(true);
+    for (&a, &b) in reference.samples().iter().zip(stream.samples()) {
+        near(a, b);
+    }
+}
+
+#[test]
+fn queue_full_does_not_commit_velocity_or_split_mode() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_commands(1)).unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_listener(Listener::default()).unwrap();
+    assert!(matches!(
+        c.set_listeners(&[SpatialListener::default(); 2]),
+        Err(EngineError::CommandQueueFull)
+    ));
+    r.render_block(1);
+    c.set_listener(Listener::default()).unwrap();
+    assert_eq!(c.stats().pending_commands, 0);
+    c.set_emitter_position(id, ORIGIN).unwrap();
+    assert!(matches!(
+        c.set_emitter_motion(id, ORIGIN, [1.; 3]),
+        Err(EngineError::CommandQueueFull)
+    ));
+    r.render_block(1);
+    c.set_emitter_motion(id, ORIGIN, [1.; 3]).unwrap();
+    assert_eq!(c.stats().pending_commands, 1);
+}
+
+#[test]
+fn invalid_scene_inputs_fail_before_enqueue() {
+    let (c, _r) = engine(64, 1, false);
+    let bad = SpatialListener {
+        weight: 0.,
+        ..Default::default()
+    };
+    assert!(c.set_listeners(&[bad]).is_err());
+    assert!(
+        c.set_listeners(&[SpatialListener::default(); MAX_LISTENERS + 1])
+            .is_err()
+    );
+    assert!(
+        c.set_listeners(&[SpatialListener {
+            velocity: [f32::NAN; 3],
+            ..Default::default()
+        }])
+        .is_err()
+    );
+    let id = c.create_emitter().unwrap();
+    assert!(
+        c.set_emitter_motion(id, ORIGIN, [f32::INFINITY; 3])
+            .is_err()
+    );
+    for (slot, sample_frame, amount) in [
+        (MAX_LISTENERS, 0, 0.),
+        (0, 1, 0.),
+        (0, 0, f32::NAN),
+        (0, 0, 1.1),
+    ] {
+        assert!(
+            c.set_emitter_occlusion(
+                id,
+                slot,
+                Occlusion {
+                    sample_frame,
+                    amount
+                }
+            )
+            .is_err()
+        );
+    }
+    assert!(c.set_reverb_zones(BusId::MASTER, &[ROOM]).is_err());
+    assert!(c.set_reverb_zones(BusId(999), &[ROOM]).is_err());
+    assert!(
+        c.set_reverb_zones(
+            BusId::MASTER,
+            &[ReverbZone {
+                outer_radius: 1.,
+                ..ROOM
+            }]
+        )
+        .is_err()
+    );
+    assert_eq!(c.stats().pending_commands, 0);
+}
