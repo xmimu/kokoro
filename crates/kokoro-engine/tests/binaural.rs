@@ -1,0 +1,524 @@
+use kokoro_engine::*;
+use kokoro_spatial::*;
+use kokoro_types::{AudioBuffer, AudioConfig, BusId};
+
+const SR: u32 = 48_000;
+const RIGHT: Vec3 = [1., 0., 0.];
+const LEFT: Vec3 = [-1., 0., 0.];
+const FRONT: Vec3 = [0., 0., -1.];
+
+fn config(block: usize) -> EngineConfig {
+    EngineConfig::new(AudioConfig {
+        max_block_size: block,
+        ..Default::default()
+    })
+    .with_max_voices(1)
+}
+
+fn bank(left: &[f32], right: &[f32]) -> BinauralMode {
+    BinauralMode::Hrir(
+        HrirBank::new(
+            SR,
+            &[HrirDirection {
+                direction: FRONT,
+                left,
+                right,
+            }],
+        )
+        .unwrap(),
+    )
+}
+
+fn directional() -> BinauralMode {
+    BinauralMode::Hrir(
+        HrirBank::new(
+            SR,
+            &[
+                HrirDirection {
+                    direction: LEFT,
+                    left: &[1.],
+                    right: &[0.],
+                },
+                HrirDirection {
+                    direction: RIGHT,
+                    left: &[0.],
+                    right: &[1.],
+                },
+            ],
+        )
+        .unwrap(),
+    )
+}
+
+fn register(c: &EngineControl, name: &str, samples: Vec<f32>, mode: LoopMode) {
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, samples.len(), samples),
+            SR,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new(name, BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(mode)
+            .with_on_realize(RealizePolicy::PlayFromElapsedTime)
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+}
+
+fn pcm(r: &mut EngineRenderer, frames: usize) -> Vec<[f32; 2]> {
+    let mut out = vec![[0.; 2]; frames];
+    r.render_interleaved(out.as_flattened_mut());
+    assert!(out.iter().flatten().all(|s| s.is_finite()));
+    out
+}
+
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 1e-5, "expected {b}, got {a}");
+}
+
+#[test]
+fn scheduled_impulse_reproduces_both_ears_and_exact_tail_before_voice_effects() {
+    for block in [1, 64, 257] {
+        for delay in [false, true] {
+            let (c, mut r) = create_engine(config(block)).unwrap();
+            c.set_binaural(bank(&[1., 0., -0.25], &[0., 0.75, 0.5]))
+                .unwrap();
+            register(&c, "tap", vec![1.], LoopMode::Once);
+            let h = c
+                .schedule_event_with("tap", 37, PlayOptions::new().at_position(RIGHT))
+                .unwrap();
+            if delay {
+                c.add_voice_effect(
+                    h,
+                    Box::new(kokoro_dsp::Delay::with_max_delay(1., 0., 1., 1.)),
+                )
+                .unwrap();
+            }
+            let out = pcm(&mut r, 192);
+            let start = if delay { 85 } else { 37 };
+            assert!(out[..start].iter().all(|s| *s == [0.; 2]));
+            assert_eq!(
+                &out[start..start + 3],
+                &[[1., 0.], [0., 0.75], [-0.25, 0.5]]
+            );
+            assert!(out[start + 3..].iter().all(|s| *s == [0.; 2]));
+            assert_eq!(c.stats().active_voices, 0);
+            assert_eq!(c.voice_management_diagnostics().source_frames_read, 1);
+            if !delay {
+                assert!(
+                    std::iter::from_fn(|| c.poll_voice_event())
+                        .any(|e| e.kind == VoiceEventKind::Finished && e.sample_position == 40)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parametric_lateral_delay_mirrors_and_unpositioned_audio_is_unchanged() {
+    let run = |position: Option<Vec3>| {
+        let (c, mut r) = create_engine(config(7)).unwrap();
+        c.set_binaural(BinauralMode::Parametric).unwrap();
+        register(&c, "tap", vec![1.], LoopMode::Once);
+        c.play_event_with(
+            "tap",
+            PlayOptions {
+                position,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        pcm(&mut r, 64)
+    };
+    let left = run(Some(LEFT));
+    let right = run(Some(RIGHT));
+    assert!(right[0][1] > 0.9);
+    assert!(right[..30].iter().all(|s| s[0] == 0.));
+    assert!(right[30][0] > 0.1);
+    for (a, b) in left.iter().zip(right) {
+        assert_eq!(*a, [b[1], b[0]]);
+    }
+    let plain = run(None);
+    assert_eq!(plain[0], [1., 1.]);
+    assert!(plain[1..].iter().all(|s| *s == [0.; 2]));
+}
+
+#[test]
+fn direction_changes_can_retarget_mid_ramp_without_restarting_on_repeated_poses() {
+    let run = |block| {
+        let (c, mut r) = create_engine(config(block)).unwrap();
+        c.set_binaural(directional()).unwrap();
+        register(&c, "dc", vec![1.; 16], LoopMode::Loop);
+        c.play_event_with("dc", PlayOptions::new().at_position(RIGHT))
+            .unwrap();
+        assert_eq!(pcm(&mut r, 1)[0], [0., 1.]);
+        let turned = Listener {
+            forward: [0., 0., 1.],
+            ..Default::default()
+        };
+        c.set_listener(turned).unwrap();
+        let mut out = pcm(&mut r, 120);
+        near(out[119][0], 0.5);
+        c.set_listener(Listener::default()).unwrap();
+        out.extend(pcm(&mut r, 60));
+        c.set_listeners(&[SpatialListener::default()]).unwrap();
+        out.extend(pcm(&mut r, 180));
+        near(out[239][0], 0.25);
+        assert_eq!(out[359], [0., 1.]);
+        for pair in out.windows(2) {
+            assert!((pair[0][0] - pair[1][0]).abs() < 0.0042);
+        }
+        out
+    };
+    assert_eq!(run(1), run(257));
+}
+
+#[test]
+fn split_views_mix_responses_by_audible_power_and_read_one_source() {
+    let (c, mut r) = create_engine(config(64)).unwrap();
+    c.set_binaural(directional()).unwrap();
+    let view = |position, weight| SpatialListener {
+        camera: Listener::at(position),
+        weight,
+        ..Default::default()
+    };
+    c.set_listeners(&[
+        view(LEFT, 0.75),
+        view(RIGHT, 0.25),
+        view(RIGHT, 0.),
+        view(LEFT, 0.),
+    ])
+    .unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_position(id, [0.; 3]).unwrap();
+    register(&c, "dc", vec![1.; 8], LoopMode::Loop);
+    c.play_event_with("dc", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    assert_eq!(pcm(&mut r, 1)[0], [0.25, 0.75]);
+    c.set_emitter_occlusion(
+        id,
+        0,
+        Occlusion {
+            sample_frame: 1,
+            amount: 1.,
+        },
+    )
+    .unwrap();
+    let end = pcm(&mut r, 240)[239];
+    near(end[0], 0.5);
+    near(end[1], 0.);
+    assert_eq!(c.voice_management_diagnostics().source_frames_read, 241);
+}
+
+#[test]
+fn mode_switch_keeps_convolution_history_and_retires_both_pools() {
+    let (c, mut r) = create_engine(config(32)).unwrap();
+    register(&c, "dc", vec![1.; 32], LoopMode::Loop);
+    c.play_event_with("dc", PlayOptions::new().at_position(RIGHT))
+        .unwrap();
+    pcm(&mut r, 10);
+    c.set_binaural(bank(&[1.], &[0.])).unwrap();
+    let bytes = c.voice_management_diagnostics().resident_effect_bytes;
+    let enabled = pcm(&mut r, 240);
+    near(enabled[119][0], 0.5);
+    near(enabled[239][0], 1.);
+    c.set_binaural(bank(&[0., 0., 1.], &[0.; 3])).unwrap();
+    assert!(c.voice_management_diagnostics().resident_effect_bytes > bytes);
+    let changed = pcm(&mut r, 240);
+    for frame in changed {
+        near(frame[0], 1.);
+    }
+    c.maintain();
+    assert_eq!(
+        c.voice_management_diagnostics().resident_effect_bytes,
+        bytes + 16
+    );
+    assert!(matches!(
+        c.set_binaural_with_budget(directional(), 1),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    c.set_binaural(BinauralMode::Off).unwrap();
+    let disabled = pcm(&mut r, 240);
+    near(disabled[119][0], 0.5);
+    near(disabled[239][0], 0.);
+    near(disabled[239][1], 1.);
+    c.maintain();
+    assert_eq!(c.voice_management_diagnostics().resident_effect_bytes, 0);
+    c.set_binaural_with_budget(directional(), 1).unwrap();
+}
+
+#[test]
+fn rejected_bank_preserves_live_mode_and_memory_charge() {
+    let (c, mut r) = create_engine(config(16).with_max_commands(1)).unwrap();
+    c.set_binaural_with_budget(bank(&[1.], &[0.]), 1).unwrap();
+    let bytes = c.voice_management_diagnostics().resident_effect_bytes;
+    assert!(matches!(
+        c.set_binaural(directional()),
+        Err(EngineError::CommandQueueFull)
+    ));
+    r.render_block(1);
+    assert!(matches!(
+        c.set_binaural_with_budget(bank(&[0., 1.], &[1., 0.]), 1),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    let wrong_rate = HrirBank::new(
+        44100,
+        &[HrirDirection {
+            direction: FRONT,
+            left: &[1.],
+            right: &[1.],
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        c.set_binaural(BinauralMode::Hrir(wrong_rate)),
+        Err(EngineError::InvalidValue(_))
+    ));
+    assert_eq!(
+        c.voice_management_diagnostics().resident_effect_bytes,
+        bytes
+    );
+    register(&c, "dc", vec![1.; 8], LoopMode::Once);
+    c.play_event_with("dc", PlayOptions::new().at_position(RIGHT))
+        .unwrap();
+    assert_eq!(pcm(&mut r, 1), [[1., 0.]]);
+    drop(r);
+    assert_eq!(c.voice_management_diagnostics().resident_effect_bytes, 0);
+
+    let (tight, _r) =
+        create_engine(config(64).with_max_effect_memory_bytes(bytes as usize - 1)).unwrap();
+    assert!(matches!(
+        tight.set_binaural(bank(&[1.], &[0.])),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    let mut mono = config(64);
+    mono.audio.channels = 1;
+    let (single, _r) = create_engine(mono).unwrap();
+    assert!(matches!(
+        single.set_binaural(BinauralMode::Parametric),
+        Err(EngineError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn virtual_recovery_and_slot_reuse_start_with_empty_fir_and_lowpass_history() {
+    let mut management = VoiceManagementConfig::new(32);
+    management.realize_fade_ms = 0.;
+    let (c, mut r) = create_engine_with_voice_management(config(16), management).unwrap();
+    let mut delay = [0.; 16];
+    delay[0] = 0.5;
+    delay[15] = 0.5;
+    c.set_binaural_with_budget(bank(&delay, &delay), 16)
+        .unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_occlusion_filtered(id, 0, Occlusion::default(), Some(1000.))
+        .unwrap();
+    let mut tap = vec![0.; 128];
+    tap[0] = 1.;
+    register(&c, "tap", tap, LoopMode::Loop);
+    register(&c, "silence", vec![0.; 32], LoopMode::Once);
+    let opts = PlayOptions::new().on_emitter(id);
+    let h = c.play_event_with("tap", opts).unwrap();
+    assert!(pcm(&mut r, 1)[0][0] > 0.);
+    c.virtualize_voice(h).unwrap();
+    pcm(&mut r, 1);
+    assert_eq!(c.stats().virtual_voices, 1);
+    c.realize_voice(h).unwrap();
+    assert_eq!(pcm(&mut r, 32), vec![[0.; 2]; 32]);
+    assert_eq!(c.stats().virtual_voices, 0);
+    c.stop_all_with_fade(0.).unwrap();
+    c.play_event_with("tap", opts).unwrap();
+    assert!(pcm(&mut r, 1)[0][0] > 0.);
+    c.stop_all_with_fade(0.).unwrap();
+    c.play_event_with("silence", opts).unwrap();
+    assert_eq!(pcm(&mut r, 32), vec![[0.; 2]; 32]);
+}
+
+#[test]
+fn filtered_measurements_suppress_highs_ignore_old_results_and_restore_bypass() {
+    let run = |block| {
+        let (c, mut r) = create_engine(config(block)).unwrap();
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, RIGHT).unwrap();
+        register(&c, "bright", vec![1., -1.], LoopMode::Loop);
+        c.play_event_with("bright", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        pcm(&mut r, 8);
+        for cutoff in [0., 19., 24001., f32::INFINITY, f32::NAN] {
+            assert!(
+                c.set_emitter_occlusion_filtered(id, 0, Occlusion::default(), Some(cutoff))
+                    .is_err()
+            );
+        }
+        c.set_emitter_occlusion_filtered(
+            id,
+            0,
+            Occlusion {
+                sample_frame: 8,
+                amount: 0.,
+            },
+            Some(1000.),
+        )
+        .unwrap();
+        c.set_emitter_occlusion(
+            id,
+            0,
+            Occlusion {
+                sample_frame: 7,
+                amount: 0.,
+            },
+        )
+        .unwrap();
+        let mut out = pcm(&mut r, 512);
+        assert!(out[0][1] > 0.98);
+        assert!(out[511][1].abs() < 0.07);
+        c.set_emitter_occlusion(
+            id,
+            0,
+            Occlusion {
+                sample_frame: c.sample_position(),
+                amount: 0.25,
+            },
+        )
+        .unwrap();
+        out.extend(pcm(&mut r, 240));
+        near(out[751][1], -0.75);
+        out
+    };
+    assert_eq!(run(1), run(257));
+}
+
+#[test]
+fn lowpass_tail_preserves_dc_and_true_last_hrir_tap() {
+    let (c, mut r) = create_engine(config(13)).unwrap();
+    c.set_binaural(bank(&[0., 0., 1.], &[0., 0., 1.])).unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_occlusion_filtered(id, 0, Occlusion::default(), Some(1000.))
+        .unwrap();
+    register(&c, "tap", vec![1.], LoopMode::Once);
+    c.play_event_with("tap", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    let out = pcm(&mut r, 128);
+    assert_eq!(&out[..2], &[[0.; 2]; 2]);
+    assert!(out[2][0] > out[3][0] && out[3][0] > 0.);
+    near(out.iter().map(|s| s[0]).sum(), 1.);
+    assert_eq!(c.stats().active_voices, 0);
+    assert_eq!(c.voice_management_diagnostics().source_frames_read, 1);
+}
+
+#[test]
+fn initially_occluded_binaural_voice_has_one_transmission_ramp() {
+    let (c, mut r) = create_engine(config(16)).unwrap();
+    c.set_binaural(directional()).unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_position(id, RIGHT).unwrap();
+    c.set_emitter_occlusion(
+        id,
+        0,
+        Occlusion {
+            sample_frame: 0,
+            amount: 1.,
+        },
+    )
+    .unwrap();
+    register(&c, "silent", vec![1.; 64], LoopMode::Loop);
+    c.play_event_with("silent", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    assert_eq!(pcm(&mut r, 8), [[0.; 2]; 8]);
+    c.set_emitter_occlusion(
+        id,
+        0,
+        Occlusion {
+            sample_frame: 8,
+            amount: 0.,
+        },
+    )
+    .unwrap();
+    let opened = pcm(&mut r, 240);
+    near(opened[119][1], 0.5);
+    near(opened[239][1], 1.);
+}
+
+#[test]
+fn streaming_seek_clears_ear_and_filter_memory() {
+    let (c, mut r) = create_engine(config(64)).unwrap();
+    let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let id = c
+        .load_asset_bytes_streaming("tone", wav, Some("wav"))
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+    )
+    .unwrap();
+    let mut impulse = [0.; MAX_HRIR_TAPS];
+    impulse[255] = 1.;
+    c.set_binaural(bank(&impulse, &impulse)).unwrap();
+    let emitter = c.create_emitter().unwrap();
+    c.set_emitter_occlusion_filtered(emitter, 0, Occlusion::default(), Some(500.))
+        .unwrap();
+    let handle = c
+        .play_event_with("tone", PlayOptions::new().on_emitter(emitter))
+        .unwrap();
+    let mut first = AudioBuffer::new(2, 512);
+    r.render_planar_offline(&mut first);
+    assert!(first.peak() > 0.01);
+    assert!(first.channel(0)[..255].iter().all(|&x| x == 0.));
+    c.seek_voice(handle, 0.).unwrap();
+    let mut replay = AudioBuffer::new(2, 512);
+    r.render_planar_offline(&mut replay);
+    assert_eq!(replay.samples(), first.samples());
+    assert_eq!(c.stats().stream_underruns, 0);
+}
+
+#[test]
+fn paused_fir_tail_retains_its_original_response_after_replacement() {
+    let (c, mut r) = create_engine(config(32)).unwrap();
+    c.set_binaural(bank(&[0., 0., 0., 1.], &[0.; 4])).unwrap();
+    register(&c, "tap", vec![1.], LoopMode::Once);
+    let h = c
+        .play_event_with("tap", PlayOptions::new().at_position(FRONT))
+        .unwrap();
+    assert_eq!(pcm(&mut r, 1), [[0.; 2]]);
+    c.pause(h).unwrap();
+    c.set_binaural(bank(&[0.], &[1.])).unwrap();
+    assert_eq!(pcm(&mut r, 32), [[0.; 2]; 32]);
+    c.maintain();
+    c.resume(h).unwrap();
+    assert_eq!(pcm(&mut r, 3), [[0.; 2], [0.; 2], [1., 0.]]);
+    assert_eq!(c.stats().active_voices, 0);
+}
+
+#[test]
+fn split_occlusion_uses_independent_ear_powers_and_clear_restores_both() {
+    let (c, mut r) = create_engine(config(64)).unwrap();
+    let view = |position| SpatialListener {
+        camera: Listener::at(position),
+        ..Default::default()
+    };
+    c.set_listeners(&[view(RIGHT), view(LEFT)]).unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_position(id, [0.; 3]).unwrap();
+    c.set_emitter_occlusion_filtered(id, 0, Occlusion::default(), Some(500.))
+        .unwrap();
+    register(&c, "noise", vec![1., -1.], LoopMode::Loop);
+    c.play_event_with("noise", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    let filtered = pcm(&mut r, 256);
+    assert!(filtered[255][0].abs() < 0.03);
+    near(filtered[255][1], -std::f32::consts::FRAC_1_SQRT_2);
+    c.set_emitter_occlusion(
+        id,
+        0,
+        Occlusion {
+            sample_frame: 256,
+            amount: 0.,
+        },
+    )
+    .unwrap();
+    let clear = pcm(&mut r, 240);
+    near(clear[239][0], clear[239][1]);
+}

@@ -50,6 +50,92 @@ fn realtime(call: impl FnOnce()) {
 }
 
 #[test]
+fn binaural_bank_switch_filter_tail_and_rebind_never_touch_allocator() {
+    use kokoro_spatial::{
+        BinauralMode, HrirBank, HrirDirection, MAX_HRIR_TAPS, MAX_LISTENERS, SpatialListener,
+    };
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::default().with_max_voices(1),
+        VoiceManagementConfig::new(4),
+    )
+    .unwrap();
+    let mut response = [0.; MAX_HRIR_TAPS];
+    response[0] = 0.5;
+    response[MAX_HRIR_TAPS - 1] = 0.5;
+    let external = || {
+        BinauralMode::Hrir(
+            HrirBank::new(
+                48000,
+                &[
+                    HrirDirection {
+                        direction: [1., 0., 0.],
+                        left: &response,
+                        right: &response,
+                    },
+                    HrirDirection {
+                        direction: [-1., 0., 0.],
+                        left: &[0.],
+                        right: &[1.],
+                    },
+                ],
+            )
+            .unwrap(),
+        )
+    };
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 1024, vec![0.25; 1024]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("ears", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_below_threshold(VoicePolicy::Virtualize)
+            .with_over_limit(VoicePolicy::Virtualize)
+            .with_on_realize(RealizePolicy::PlayFromElapsedTime),
+    )
+    .unwrap();
+    let id = c.create_emitter().unwrap();
+    c.set_listeners(&[SpatialListener::default(); MAX_LISTENERS])
+        .unwrap();
+    c.set_emitter_position(id, [1., 0., 0.]).unwrap();
+    c.set_emitter_occlusion_filtered(id, 0, Occlusion::default(), Some(1200.))
+        .unwrap();
+    c.set_binaural(external()).unwrap();
+    let h = c
+        .play_event_with("ears", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    realtime(|| r.render_block(64));
+    c.set_emitter_position(id, [-1., 0., 0.]).unwrap();
+    realtime(|| r.render_block(64));
+    c.set_binaural(BinauralMode::Parametric).unwrap();
+    realtime(|| r.render_block(64));
+    c.virtualize_voice(h).unwrap();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().virtual_voices, 1);
+    c.set_emitter_position(id, [1., 0., 0.]).unwrap();
+    c.set_binaural(external()).unwrap();
+    c.realize_voice(h).unwrap();
+    realtime(|| {
+        for _ in 0..12 {
+            r.render_block(64);
+        }
+    });
+    assert_eq!(c.voice_management_diagnostics().draining_voices, 1);
+    realtime(|| r.render_block(512));
+    assert_eq!(c.stats().active_voices, 0);
+    c.play_event_with("ears", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    realtime(|| r.render_block(64));
+    c.set_binaural(BinauralMode::Off).unwrap();
+    realtime(|| r.render_block(256));
+    c.maintain();
+    assert_eq!(c.voice_management_diagnostics().resident_effect_bytes, 0);
+}
+
+#[test]
 fn split_screen_motion_occlusion_and_zone_replacement_do_not_touch_allocator() {
     use kokoro_spatial::{
         AttenuationCurve, AttenuationModel, MAX_LISTENERS, ReverbZone, SpatialConfig,

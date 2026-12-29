@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod binaural;
 mod command;
 mod config;
 mod control;
@@ -36,6 +37,7 @@ mod spatial;
 mod stream;
 mod voice;
 
+pub use binaural::DEFAULT_BINAURAL_TAP_BUDGET;
 pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
 pub use control::automation::{BusRtpcBinding, BusRtpcTarget};

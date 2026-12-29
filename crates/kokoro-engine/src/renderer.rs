@@ -7,6 +7,7 @@ use kokoro_spatial::{ReverbZone, SpatialListener};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, VoiceHandle, ms_to_frames};
 use rtrb::{Consumer, Producer};
 
+use crate::binaural::PreparedBinaural;
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::control::automation::BusUpdate;
@@ -29,6 +30,7 @@ use crate::{LatePolicy, logic};
 /// Objects that must be dropped on the control thread.
 #[allow(dead_code)]
 pub(crate) enum Garbage {
+    Binaural(PreparedBinaural),
     Zones(Box<[ReverbZone]>),
     Mix(Box<crate::control::mix::MixUpdate>),
     Poses(Box<[(EmitterId, [f32; 3])]>),
@@ -259,6 +261,7 @@ pub struct EngineRenderer {
     voice_scratch: AudioBuffer,
     output_scratch: AudioBuffer,
     scene: SpatialScene,
+    binaural: Option<PreparedBinaural>,
     pitch_filters: crate::source::PitchFilters,
     rtpcs: Vec<RtpcSlot>,
     retirement_reserve: usize,
@@ -371,6 +374,7 @@ impl EngineRenderer {
             voice_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             output_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             scene,
+            binaural: None,
             pitch_filters: crate::source::PitchFilters::new(),
             rtpcs,
             retirement_reserve,
@@ -610,6 +614,17 @@ impl EngineRenderer {
             }
             offset += count;
         }
+        // Disabling an active pool may take several blocks. Preserve garbage
+        // headroom for all voices even when the control consumer has stalled.
+        if self.garbage.slots() > self.retirement_reserve * 2
+            && self
+                .binaural
+                .as_ref()
+                .is_some_and(|b| b.can_retire(&self.voices))
+            && let Some(pool) = self.binaural.take()
+        {
+            self.push_garbage(Garbage::Binaural(pool));
+        }
         let peak = self.output_scratch.peak_prefix(frames);
         self.shared
             .master_peak_bits
@@ -765,8 +780,20 @@ impl EngineRenderer {
                 self.scene.listeners.views[0].attenuation_position = position
             }
             AudioCommand::SetListeners(listeners) => self.scene.listeners = listeners,
-            AudioCommand::SetOcclusion(id, slot, measurement) => {
-                self.scene.set_occlusion(id, slot, measurement)
+            AudioCommand::SetOcclusion(id, slot, measurement, pole) => {
+                self.scene.set_occlusion(id, slot, measurement, pole)
+            }
+            AudioCommand::SetBinaural(Some(mut next)) => {
+                if let Some(mut old) = self.binaural.take() {
+                    next.inherit(&mut old);
+                    self.push_garbage(Garbage::Binaural(old));
+                }
+                self.binaural = Some(next);
+            }
+            AudioCommand::SetBinaural(None) => {
+                if let Some(pool) = &mut self.binaural {
+                    pool.disabling = true;
+                }
             }
             AudioCommand::SetReverbZones(bus, zones) => {
                 let old = std::mem::replace(&mut self.scene.zones, zones);
@@ -2705,6 +2732,7 @@ impl EngineRenderer {
                 frames,
                 &self.audio,
                 &self.scene,
+                self.binaural.as_mut().map(|pool| (pool, index)),
                 &self.pitch_filters,
                 &self.rtpcs,
                 block_start,

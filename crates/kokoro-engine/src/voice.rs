@@ -1,3 +1,4 @@
+use crate::binaural::{Convolver, OcclusionFilter, PreparedBinaural};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
 use crate::source::{ReadResult, SourceReader};
 use crate::stream::StreamHandle;
@@ -93,6 +94,8 @@ pub(crate) struct Voice {
     spatial_left: SmoothedValue,
     spatial_right: SmoothedValue,
     spatial_initialized: bool,
+    reset_acoustics: bool,
+    occlusion_filter: OcclusionFilter,
     fade_in_frames: u32,
     fade_in_pos: u32,
     fade_in_from: f32,
@@ -241,6 +244,7 @@ impl Voice {
         self.fade_in_pos = 0;
         self.fade_in_from = 0.0;
         self.spatial_initialized = false;
+        self.reset_acoustics = true;
         self.has_started = false;
         // An elapsed timeline keeps its live pitch ramp across rebinds. Other
         // parameters still initialize from the current scene on the first frame.
@@ -495,6 +499,8 @@ impl Voice {
             spatial_left: smooth(1.0),
             spatial_right: smooth(1.0),
             spatial_initialized: false,
+            reset_acoustics: true,
+            occlusion_filter: OcclusionFilter::new(sample_rate),
             fade_in_frames: 0,
             fade_in_pos: 0,
             fade_in_from: 0.0,
@@ -592,14 +598,19 @@ impl Voice {
 
     pub(crate) fn reset_stream_state(&mut self) {
         self.source.reset();
+        self.reset_acoustics = true;
         self.source_finished = false;
         self.tail_remaining = 0;
         self.effects.reset();
     }
 
-    fn finish_source(&mut self) {
+    fn finish_source(&mut self, ears: Option<&Convolver>) {
         self.source_finished = true;
-        self.tail_remaining = self.effects.tail_frames();
+        self.tail_remaining = self
+            .effects
+            .tail_frames()
+            .saturating_add(ears.map_or(0, Convolver::tail_frames))
+            .saturating_add(self.occlusion_filter.tail_frames());
     }
 
     pub(crate) fn add_effect(
@@ -625,6 +636,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     frames: usize,
     audio: &AudioConfig,
     scene: &SpatialScene,
+    binaural: Option<(&mut PreparedBinaural, usize)>,
     filters: &crate::source::PitchFilters,
     rtpcs: &[RtpcSlot],
     block_start: u64,
@@ -679,6 +691,26 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         return false;
     }
     let stereo = out.channels() >= 2;
+    let paths = scene.acoustic_paths(
+        voice,
+        stereo,
+        binaural.as_ref().is_some_and(|(pool, _)| !pool.disabling),
+    );
+    let mut ears = binaural.and_then(|(pool, index)| {
+        pool.prepare(
+            index,
+            voice,
+            paths.directions,
+            voice.reset_acoustics,
+            first_frame,
+        )
+    });
+    if !voice.source_finished {
+        voice
+            .occlusion_filter
+            .prepare(paths.poles, voice.reset_acoustics);
+        voice.reset_acoustics = false;
+    }
     let target = scene.target(voice);
     voice.set_doppler(target.mix.pitch);
     voice.spatial_gains = voice
@@ -755,7 +787,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                     voice.virtualize_remaining -= elapsed as u32;
                 }
                 if voice.stopping && voice.fade_out_remaining == 0 {
-                    voice.finish_source();
+                    voice.finish_source(ears.as_deref());
                     let tail = (remaining - elapsed).min(voice.tail_remaining);
                     voice.tail_remaining -= tail;
                     processed = frame + elapsed + tail;
@@ -769,7 +801,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                 break;
             }
             ReadResult::End => {
-                voice.finish_source();
+                voice.finish_source(ears.as_deref());
                 if voice.tail_remaining == 0 {
                     break;
                 }
@@ -809,20 +841,35 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             * virtual_fade;
         voice.rtpc_pitch.next();
         voice.doppler.next();
-        voice.spatial_gains.direct.next();
+        let direct = voice.spatial_gains.direct.next();
         let pan = voice.rtpc_pan.next();
         let left = voice.spatial_left.next();
         let right = voice.spatial_right.next();
-        if stereo {
-            *out.sample_mut(0, frame) = sample[0] * gain * left * (1.0 - pan.max(0.0));
-            *out.sample_mut(1, frame) = sample[1] * gain * right * (1.0 + pan.min(0.0));
+        let dry = if stereo {
+            [sample[0] * gain * left, sample[1] * gain * right]
         } else {
-            *out.sample_mut(0, frame) = (sample[0] + sample[1]) * 0.5 * gain * left;
-        }
+            [(sample[0] + sample[1]) * 0.5 * gain * left; 2]
+        };
+        let spatial = if let Some(ears) = ears.as_deref_mut() {
+            ears.sample((sample[0] + sample[1]) * 0.5 * gain * direct, dry)
+        } else {
+            dry
+        };
+        let filtered = voice.occlusion_filter.sample(spatial);
+        write_frame(out, frame, filtered, pan);
         processed = frame + 1;
         if ended || (voice.stopping && voice.fade_out_remaining == 0) {
-            voice.finish_source();
+            voice.finish_source(ears.as_deref());
         }
+    }
+    // A decoded prefix can be followed only by zero input (EOF, a stop fade
+    // or starvation). Delayed energy must reach the voice effect chain too.
+    for frame in voice.source_frames as usize..processed {
+        let delayed = ears
+            .as_deref_mut()
+            .map_or([0.; 2], |ears| ears.sample(0., [0.; 2]));
+        let filtered = voice.occlusion_filter.sample(delayed);
+        write_frame(out, frame, filtered, voice.rtpc_pan.current());
     }
     voice.rendered_frames = processed as u32;
     if processed > 0 && !voice.effects.is_empty() {
@@ -837,4 +884,13 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         }
     }
     voice.source_finished && voice.tail_remaining == 0
+}
+
+fn write_frame(out: &mut AudioBuffer, frame: usize, sample: [f32; 2], pan: f32) {
+    if out.channels() == 2 {
+        *out.sample_mut(0, frame) = sample[0] * (1.0 - pan.max(0.0));
+        *out.sample_mut(1, frame) = sample[1] * (1.0 + pan.min(0.0));
+    } else {
+        *out.sample_mut(0, frame) = sample[0];
+    }
 }

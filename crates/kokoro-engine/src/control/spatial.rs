@@ -1,8 +1,53 @@
 use super::{AudioCommand, BusId, EmitterId, EngineControl, EngineError, EngineResult};
+use crate::binaural::{DEFAULT_BINAURAL_TAP_BUDGET, PreparedBinaural};
 use crate::spatial::{Listeners, MAX_REVERB_ZONES, Occlusion};
-use kokoro_spatial::{MAX_LISTENERS, ReverbZone, SpatialListener, Vec3};
+use kokoro_spatial::{BinauralMode, MAX_LISTENERS, ReverbZone, SpatialListener, Vec3};
 
 impl EngineControl {
+    /// Set the global headphone mode. Off by default. Only spatial voices on
+    /// stereo engines are processed; the host supplies already decoded HRIRs.
+    pub fn set_binaural(&self, mode: BinauralMode) -> EngineResult<()> {
+        self.set_binaural_with_budget(mode, DEFAULT_BINAURAL_TAP_BUDGET)
+    }
+
+    /// Reject a bank whose longest response times the real slot count exceeds
+    /// `tap_pairs_per_frame`. Paused voices can retain earlier kernels: the
+    /// high-water mark resets only after Off and reclamation. Both pools count
+    /// against the voice effect memory budget until `maintain` reclaims them.
+    pub fn set_binaural_with_budget(
+        &self,
+        mode: BinauralMode,
+        tap_pairs_per_frame: usize,
+    ) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        if matches!(mode, BinauralMode::Off) {
+            return self.send(AudioCommand::SetBinaural(None));
+        }
+        let config = self.config();
+        if config.audio.channels != 2 {
+            return Err(EngineError::InvalidValue("binaural output requires stereo"));
+        }
+        let cost = mode
+            .max_taps(config.audio.sample_rate)
+            .map_err(EngineError::InvalidValue)?
+            .max(state.binaural_max_taps);
+        if config.max_voices > tap_pairs_per_frame / cost {
+            return Err(EngineError::CapacityExceeded("binaural tap budget"));
+        }
+        let bytes = PreparedBinaural::resident_bytes(&mode, config.max_voices);
+        let total = state
+            .resident_effect_bytes
+            .checked_add(bytes)
+            .filter(|&n| n <= config.max_effect_memory_bytes)
+            .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
+        let prepared = PreparedBinaural::new(mode, config, bytes);
+        self.send(AudioCommand::SetBinaural(Some(prepared)))?;
+        state.binaural_max_taps = cost;
+        state.binaural_pools += 1;
+        state.resident_effect_bytes = total;
+        Ok(())
+    }
+
     /// Replace the full split-screen mix atomically. The indices are stable
     /// occlusion slots. `set_listener` returns to one stationary camera and
     /// keeps slot zero's independent attenuation anchor.
@@ -54,17 +99,37 @@ impl EngineControl {
         listener: usize,
         result: Occlusion,
     ) -> EngineResult<()> {
+        self.set_emitter_occlusion_filtered(emitter, listener, result, None)
+    }
+
+    /// Publish obstruction and an optional one-pole low-pass cutoff together.
+    /// `None` restores the gain-only path. Both APIs share one timestamp per slot.
+    pub fn set_emitter_occlusion_filtered(
+        &self,
+        emitter: EmitterId,
+        listener: usize,
+        result: Occlusion,
+        cutoff_hz: Option<f32>,
+    ) -> EngineResult<()> {
         if listener >= MAX_LISTENERS
             || !(0.0..=1.0).contains(&result.amount)
             || result.sample_frame > self.sample_position()
         {
             return Err(EngineError::InvalidValue("invalid occlusion measurement"));
         }
+        let rate = self.audio_config().sample_rate as f32;
+        let pole = match cutoff_hz {
+            None => 0.,
+            Some(hz) if (20.0..=rate * 0.5).contains(&hz) => {
+                (-std::f32::consts::TAU * hz / rate).exp().min(0.9999)
+            }
+            Some(_) => return Err(EngineError::InvalidValue("invalid occlusion cutoff")),
+        };
         let state = self.lock_state();
         if !state.emitters.contains(&emitter) {
             return Err(EngineError::InvalidValue("unknown emitter"));
         }
-        self.send(AudioCommand::SetOcclusion(emitter, listener, result))
+        self.send(AudioCommand::SetOcclusion(emitter, listener, result, pole))
     }
 
     /// Replace the emitter regions feeding a dedicated wet-only return bus.
