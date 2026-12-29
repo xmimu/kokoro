@@ -32,6 +32,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
+### 0.5 / 0.6 Rust 本地集成
+
+2026-12-29，Windows x64 / Rust 1.96.0。以 `cefaeec` 为起点，合并动态混音 `93937f4` 与空间音频 `3d54cf3`，补门面联动回归。工作区默认、全特性、Release 各 357 项通过。全目标全特性严格 Clippy、严格 rustdoc、rustfmt、Rust 1.94.1 全目标、无默认特性的 `kokoro` 检查和 MSVC `/W4 /WX` C 头文件程序通过。本次 C 验证覆盖既有接口。未进行本次新功能的跨平台 CI、Godot 接入、声卡听感或长测。
+
+- [混音测试](MIX_AUTOMATION.md#自动验证)：按优先级绑定、解除、快照回落、36 种进出顺序、扫频、脉冲、效果旁路、路由图替换及队列失败原子性。
+- [空间测试](SPATIAL_AUDIO.md#平滑实时约束与验证)：分屏、第三人称、瞬移、乱序遮挡、区域边界、Doppler 在虚拟时间和流式读取中的一致性。
+- [跨模块回归](../crates/kokoro/tests/spatial_mix.rs)：干声和区域返回的共同父级静音，仅区域返回的自动化 Send 通向输出。第 300 帧撤销 Send 后虚拟化，第 337 帧恢复快照后重新出声，遮挡一侧视角使功率减半，清除 RTPC 后第 818 帧再次静音。1、64、257 和 512 帧分块的 PCM 逐样本一致。用 `cargo test --locked -p kokoro --no-default-features --test spatial_mix` 复测。
+- 回调分配检测覆盖多目标更新、路由切换、四视角与八区域，另有 [Release 变速与托管声部抽检](BENCHMARKS.md)。
+
 ### 0.4.x 离线验收
 
 2026-12-29，Windows x64 / Rust 1.96.0，本地工作树：`cargo test --workspace --locked` 默认、`--all-features` 和 `--release` 各 **328 项通过，0 失败**。`cargo fmt --all -- --check`、全目标全特性严格 Clippy、严格 rustdoc、Rust 1.94.1 工作区全目标检查和 `kokoro` 无默认特性检查通过。MSVC `/W4 /WX` 编译链接 `tests/header.c`，运行当前 DLL，验证同一轮询入口的静音、去重、恢复及空指针处理。未重跑远程 CI、独立 Godot 适配器、声卡或长测。
@@ -62,11 +71,11 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 | --- | --- | ---: | --- |
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、缩放混音、时间换算、配置校验 |
 | DSP | `crates/kokoro-dsp/src/*.rs` | 18 | 平滑、内置效果器、尾音/reset、数值稳定性 |
-| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 6 | 参数平滑与限幅上限、准备前设参、驻留大小及延迟饱和 |
+| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 7 | 参数平滑、取消滤波目标保留尾音、限幅上限、准备前设参、驻留大小及延迟饱和 |
 | 解码 | `crates/kokoro-decoder/src` + `tests/testdata.rs` | 11 | WAV/OGG/FLAC、重采样、定位和分块一致性 |
 | 资源 | `crates/kokoro-assets/src/lib.rs` | 8 | 重采样、缓存模式、重复热重载、卸载保活与预算 |
-| 空间 | `crates/kokoro-spatial/src/lib.rs` | 5 | 声像、衰减、Doppler 数学 |
-| Mixer | `crates/kokoro-mixer/src/lib.rs` | 7 | Bus 路由、Mute/Solo、效果链、Send/Return |
+| 空间 | `crates/kokoro-spatial/src/lib.rs` + `tests/scene.rs` | 8 | 声像、衰减、Doppler 数学、多视角与区域边界 |
+| Mixer | `crates/kokoro-mixer/src` | 9 | Bus 路由、Mute/Solo、效果链、Send/Return 与整批规划 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 5 | 离线流式、调度、暂停/Seek、WAV 往返、跨内部块驱动与多声道错误 |
 | 引擎内部 | `crates/kokoro-engine/src` | 22 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试 |
 | 接纳 | `crates/kokoro-engine/tests/admission.rs` | 9 | 并发、抢占、保留槽、淡出与虚拟化接纳 |
@@ -74,7 +83,10 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | RTPC、Switch/State、选择、调度、效果与空间音频 |
 | 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 41 | 对象/实例、快照、Bank 多条诊断与并发收紧、独立层包络与容量、路由追踪及状态查询 |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 10 | 诊断队列溢出、PCM/流式虚拟化和恢复、加速播放、发声点回收、计划索引、混音层退出及批量更新 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 12 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角与区域更新 |
+| 动态混音 | `crates/kokoro-engine/tests/mix_automation.rs` | 9 | 滤波、Send、优先级、旁路与尾音、路由计划及背压 |
+| 空间渲染 | `crates/kokoro-engine/tests/spatial_audio.rs` | 11 | 多视角、Doppler、遮挡、虚拟化与逐 Voice 区域发送 |
+| 门面集成 | `crates/kokoro/tests/spatial_mix.rs` | 1 | 区域、RTPC Send、快照及诊断分块一致性 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、快照、尾音和逐帧一致性 |
 | Streaming | `crates/kokoro-engine/tests/streaming.rs` | 35 | 单许可交接、等待与恢复追踪、等待时限、恢复对齐、循环回滚、频谱、Seek、欠载与 EOF |
 | 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 24 | 逻辑容量、半径竞争、同块重要性、暂停持槽、溢出隔离、每组整块预算与替换顺序 |

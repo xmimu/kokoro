@@ -63,19 +63,22 @@ pub mod prelude {
         Pan, Reverb,
     };
     pub use crate::engine::{
-        AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, ClipDefinition,
-        ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl, EngineError,
-        EngineRenderer, EngineStats, EventDefinition, EventInstance, EventInstanceId,
-        EventParameters, InstanceState, LatePolicy, LoopMode, MaxWithinRadius, MixStateId,
-        PlayOptions, RealizePolicy, RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings,
-        StateRequirement, SwitchRequirement, VoiceEvent, VoiceEventKind, VoiceGroupBudget,
-        VoiceManagementConfig, VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason,
-        VoiceTrace, VoiceTransitionCause, create_engine, create_engine_with_voice_management,
+        AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusRtpcBinding, BusRtpcTarget,
+        BusSendState, ClipDefinition, ConcurrencyMode, ConcurrencySettings, EngineConfig,
+        EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition, EventInstance,
+        EventInstanceId, EventParameters, InstanceState, LatePolicy, LoopMode, MAX_REVERB_ZONES,
+        MaxWithinRadius, MixStateId, Occlusion, PlayOptions, RealizePolicy, RtpcBinding,
+        RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
+        VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
+        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTrace,
+        VoiceTransitionCause, create_engine, create_engine_with_voice_management,
         default_engine_config,
     };
-    pub use crate::mixer::BusMeter;
+    pub use crate::mixer::{BusMeter, RoutingPlan};
     pub use crate::spatial::{
-        AttenuationModel, Listener, SpatialConfig, SpatialOutput, spatialize, spatialize_from,
+        AttenuationCurve, AttenuationModel, Listener, MAX_LISTENERS, ReverbZone, SpatialConfig,
+        SpatialListener, SpatialMix, SpatialOutput, spatialize, spatialize_from,
+        spatialize_listeners,
     };
     pub use crate::types::{
         AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle,

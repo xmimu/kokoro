@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.4.0 及工作树中尚未发布的 0.4.x 检查与诊断接口。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
+本文档汇总 Kokoro 0.4.0 及后续开发接口。0.4.x 的诊断已接入 Rust、C 与 Godot；[0.5 混音](MIX_AUTOMATION.md) 和 [0.6 空间音频](SPATIAL_AUDIO.md) 的新接口目前仅在 Rust 开发分支提供。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -419,6 +419,8 @@ while let Some(row) = control.poll_voice_trace() {
 | `remove_bus_send(source, target) -> Result<(), EngineError>` | 删除 Send 并释放路由槽位 |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；禁止环路、Master 作为源、自 Send；gain 0..16 |
+| `replace_bus_sends(&[BusSendState])` | 控制端检查最终图及容量，块边界整批替换，保留相同边的增益平滑。空切片移除全部普通 Send，保留空间区域发送 |
+| `set_bus_effect_bypass(bus, index, bypass, fade_ms)` | 按效果索引在干湿信号间过渡。旁路不冻结效果历史或尾音；不做路径延迟补偿 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
 | `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子命令，在 Block 边界恢复已记录的参数；已有增益沿用 5 ms 平滑。快照外的 Send 被删除并释放槽位；保存后追加的效果器及其参数保持当前值 |
@@ -430,17 +432,28 @@ while let Some(row) = control.poll_voice_trace() {
 | 方法 | 说明 |
 | --- | --- |
 | `set_rtpc(name, value) -> Result<(), EngineError>` | 设置全局连续参数（名称 1..=32 字节，值需有限；事件通过 `RtpcBinding` 映射到 Gain/Pitch/Pan） |
+| `bind_bus_rtpc(BusRtpcBinding)` | 映射全局 RTPC 到 `BusRtpcTarget::FilterFrequency`、`FilterQ` 或 `SendGain`。按优先级、绑定先后决定生效项。对象和实例覆盖只影响 Voice |
+| `unbind_bus_rtpc(name, target)` | 移除指定绑定，回落到下一个有效绑定或最新基础值。手动设参与快照修改基础值 |
+| `clear_rtpc(name)` | 释放全局值槽，保留绑定。没有局部覆盖的 Voice 读到 0，Bus 按优先级回落。显式写入 0 仍参与优先级比较 |
 | `set_switch(group, switch_value) -> Result<(), EngineError>` | 设置全局 Switch 组当前值（Play 时选择满足条件的 Clip） |
 | `set_state(group, state) -> Result<(), EngineError>` | 设置全局 State 组当前值（Play 时选择满足条件的 Clip） |
+
+同一次 `set_rtpc` 的 Voice 和 Bus 更新共用一条命令。快照不保存绑定和旁路。删除普通 Send 后，绑定休眠，重建时使用当前值。范围、示例和队列语义见[动态混音](MIX_AUTOMATION.md)。
 
 #### 空间
 
 | 方法 | 说明 |
 | --- | --- |
-| `set_listener(Listener) -> Result<(), EngineError>` | 设置听者位姿 |
+| `set_listener(Listener) -> Result<(), EngineError>` | 恢复单视角，速度清零，保留槽 0 距离参考点 |
+| `set_listeners(&[SpatialListener])` | 同时设置 1–4 组摄像机、距离参考点、速度和功率权重，合为一份输出 |
 | `set_listener_pose(pos, forward, up) -> Result<(), EngineError>` | 便捷设置 |
 | `create_emitter() -> Result<EmitterId, EngineError>` | 分配 Emitter ID（受 `max_emitters` 限制） |
-| `set_emitter_position(emitter, [x,y,z]) -> Result<(), EngineError>` | 更新 Emitter 位置 |
+| `set_emitter_position(emitter, [x,y,z]) -> Result<(), EngineError>` | 更新位置并清零速度，批量位置更新同理 |
+| `set_emitter_motion(emitter, position, velocity)` | 一起提交位置（米）与速度（米/秒）；Doppler 参与真实及虚拟播放速率 |
+| `set_emitter_occlusion(emitter, slot, Occlusion { sample_frame, amount })` | 按发声点与视角槽 0..3 记录遮挡。拒绝未来测量帧，忽略旧帧，遮挡量 0..1 |
+| `set_reverb_zones(return_bus, &[ReverbZone])` | 最多 8 个球形区域，重叠取最大值。逐 Voice 发送到同一非 Master 返回 Bus。空数组淡出 |
+
+区域发送在 Voice 效果链后、干声 Bus 前分出。要统一控制两路音量或静音，应使用共同父 Bus。参见[分屏与区域接入示例](SPATIAL_AUDIO.md)。
 
 #### 播放
 
@@ -680,6 +693,7 @@ impl Listener {
 pub enum AttenuationModel {
     None,
     Linear,
+    Curve(AttenuationCurve), // 最多 6 个内部节点，归一化距离与增益
     InverseDistance { rolloff: f32 },
     Exponential { rolloff: f32 },
 }
@@ -701,6 +715,7 @@ pub struct SpatialOutput {
 }
 
 pub fn spatialize(listener: &Listener, emitter_position: Vec3, config: &SpatialConfig) -> SpatialOutput;
+pub fn spatialize_listeners(listeners: &[SpatialListener], position: Vec3, velocity: Vec3, occlusion: &[f32], config: &SpatialConfig) -> SpatialMix;
 pub fn constant_power_pan(pan: f32) -> (f32, f32);
 pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32;
 pub fn doppler_pitch(listener_position: Vec3, listener_velocity: Vec3, emitter_position: Vec3, emitter_velocity: Vec3, speed_of_sound: f32) -> f32;
@@ -730,6 +745,9 @@ impl Mixer {
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError>;
     pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError>;
     pub fn send_gain(&self, bus: BusId, target: BusId) -> Option<f32>;
+    pub fn set_send_gain(&mut self, bus: BusId, target: BusId, gain: f32) -> bool;
+    pub fn set_effect_bypass(&mut self, bus: BusId, index: usize, bypass: bool, fade_ms: f32) -> bool;
+    pub fn apply_routing_plan(&mut self, plan: &RoutingPlan) -> bool;
     pub fn send_count(&self, bus: BusId) -> usize;
     pub fn bus_volume(&self, bus: BusId) -> Option<f32>;
     pub fn set_bus_mute(&mut self, bus: BusId, muted: bool) -> Result<(), MixerError>;

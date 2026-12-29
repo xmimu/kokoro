@@ -245,6 +245,21 @@ layer slots including pending commands and releases. Failed submissions return
 their slot. A popped layer retires only after its last bus reaches unity.
 Managed voices track falling RTPC gain through its ramp before threshold action.
 
+In the Rust development branch, a global RTPC write carries resolved bus
+filter and send updates in the same command. Local overrides affect voices
+only. Snapshot recall restores base values under active bindings. Whole-graph
+send replacement and recall validate the final topology on the control side;
+the renderer keeps ramps by destination and returns the plan for reclamation.
+Effect bypass preserves processing and tails. See [mix automation](MIX_AUTOMATION.md).
+
+Up to four listeners share one source clock. Occlusion is ordered by measurement
+frame per emitter and listener slot, without automatic expiry. Position-only
+updates reset emitter velocity; use `set_emitter_motion` to submit both. Up to
+eight zones share one pre-bus, post-voice return. A dry bus mute need not silence
+the wet signal. Use a common parent to gate both paths. Voice scoring and route
+notifications include the return and its downstream sends. The renderer retires
+replaced zone storage through the garbage queue. See [spatial audio](SPATIAL_AUDIO.md).
+
 ## Asset loading and budget scope
 
 Cache hits must match the requested loading mode. Conflicts return

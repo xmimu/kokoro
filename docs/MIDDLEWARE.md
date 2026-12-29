@@ -87,6 +87,10 @@ Bus 输入 → 基础推子 × 动态混音增益 → 效果链 → 用户音量
 
 父子和 Send 合成一张无环图。控制侧检查目标能否回到源，Mixer 增量维护处理顺序。创建顺序不限制 Send。当前没有反馈边、自由删除 Bus 或插件延迟补偿。第三人称场景中，Listener 决定左右和前后，`set_attenuation_position` 指定玩家的距离参考，清空后跟随 Listener。
 
+Rust 开发分支支持[全局 RTPC 自动化与旁路](MIX_AUTOMATION.md)。控制端将已生效的滤波器参数和 Send 增益随 RTPC 命令一次提交。快照记录基础值，恢复时重新解析覆盖；`replace_bus_sends` 和快照都在控制侧验证最终路由图。效果旁路只改变干湿比例，持续运算。
+
+[分屏、Doppler 和遮挡](SPATIAL_AUDIO.md) 在 Voice 侧合成为一个空间目标。区域混响从 Voice 效果链后分出，普通 Send 从 Bus 推子后分出。两者可以串联；要让玩家音量控制所有路径，把干声和各返回 Bus 放到同一父级。真实槽估算和路由诊断会考虑这两条路径。
+
 ## 7. 设计依据与可复现实验
 
 参考 *Game Audio Programming: Principles and Practices* 五卷，页码为印刷页。表中取舍、容量和验收条件属于 Kokoro。可运行 [中间件回归](../crates/kokoro-engine/tests/middleware.rs) 与 [实时分配检测](../crates/kokoro-engine/tests/realtime.rs)。

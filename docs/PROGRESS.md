@@ -6,15 +6,21 @@
 >
 > 已处理[五卷复查](MIDDLEWARE_REVIEW_0_4.md)中的并发收紧、循环校验、等待超时、流带宽、集中起播、空间组隔离、增益过渡和混叠。Godot 适配由独立仓库维护。
 >
-> **工作树**：0.4.x-A/B，未发布。67 个 Rust 源文件（含测试与示例）。
+> **工作树**：0.5 / 0.6 Rust 核心本地集成，未发布。77 个 Rust 源文件（含测试与示例）。
 >
-> **Windows x64 自动化验证**：工作树默认、全特性和 Release 各 `328 passed / 0 failed`。fmt、严格 Clippy、严格 rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。相对 0.4.0，`KokoroVoiceEvent` 布局不变；Rust 穷举匹配需处理六个新增通知。具体范围见[测试记录](TESTING.md#04x-离线验收)。
+> **Windows x64 自动化验证**：工作树默认、全特性和 Release 各 `357 passed / 0 failed`。fmt、严格 Clippy、严格 rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。相对 0.4.0，`KokoroVoiceEvent` 布局不变；Rust 穷举匹配需处理六个新增通知和 `AttenuationModel::Curve`。具体范围见[测试记录](TESTING.md)。
 
-**2026-12-29 · 0.4.x 工作树**：
+**2026-12-29 · 0.5 / 0.6 Rust 核心集成**：
+
+- [0.5 动态混音](MIX_AUTOMATION.md)：全局 RTPC 控制指定 Bus 滤波器和 Send，绑定按优先级回落。补齐旁路淡化和整批路由图切换。水下、战斗、对白全部 36 种进出顺序通过。
+- [0.6 空间音频](SPATIAL_AUDIO.md)：最多四视角、可配置距离曲线、Doppler、宿主遮挡和八个球形区域。区域发送先于干声 Bus，可单独路由。门面集成测试覆盖快照恢复、Send 自动化、单视角遮挡和虚拟化。[变速抽测](BENCHMARKS.md)中，32 路空间 PCM 在 1.25 倍速时每块平均耗时为原速的约 6.5 倍。
+- 仅本地 Rust 核心验证。延迟补偿、重采样质量档、HRTF、C 和 Godot 新接口、跨平台与真机长测仍待推进。
+
+**2026-12-29 · 0.4.x 开发里程碑（不单独发布）**：
 
 - A：`diagnose_bank_update` 收集字段错误和并发收紧警告；`audio_check --batch` 读取轻量 JSON，离线解码、检查条件样例和预计并发流负载。坏清单输出 14 条错误、1 条警告，退出 1。失败保留运行注册表、ID、预算与顺序选片进度。
 - B：`VoiceTrace::write_json_line` 在宿主导出记录，Rust/C 可开启流和路由通知。`footstep_trace` 同帧脚步通过条件、并发、虚拟化、流等待和路由静音五种验收。停止轮询后，音频持续推进，终态和回收可独立完成。
-- 本轮在 Windows 无设备验证，未重跑跨平台 CI、Godot 集成、真机听感或长测。下方 0.4.0 发布记录仅对应已发布版本。
+- [核心 `cefaeec`](https://github.com/xmimu/kokoro/actions/runs/52460990130) 与 [Godot `c1fdd23`](https://github.com/xmimu/kokoro-godot/actions/runs/52461131618) 均通过三平台 CI。Windows Godot 4.8 按构建脚本预写扩展清单，Dummy / WASAPI 通过。以上结果只覆盖 0.4.x。
 
 **0.4.0 发布验收**：核心 `7e55d82` 已通过[三平台 CI 与 MSRV](https://github.com/xmimu/kokoro/actions/runs/52282323391)。[kokoro-godot `13c607f`](https://github.com/xmimu/kokoro-godot/commit/13c607fb9838f8eb58c2c37d7e7d13a8b151d227) 锁定该核心提交，Windows Godot 4.8 的工作区 Demo 和干净工程均通过 Dummy / WASAPI。CPAL 实际声卡运行 600 秒，欠载与后端错误均为 0。三个实时模拟负载各运行 600 秒，合计 337,500 块、零欠载、3 次渲染超时；另完成 60 分钟音频的离线 DSP 测试。[验收范围](TESTING.md)与[耗时、内存](BENCHMARKS.md)已记录。
 
@@ -271,10 +277,10 @@
 
 ## 7. 下一步（建议顺序）
 
-1. **0.4.x：宿主验证**。在独立适配器复核 `VoiceEventKind` 的匹配与诊断开关，按[测试记录](TESTING.md)补跨平台回归。版本发布单独安排。
+1. **0.5：混音与 DSP**。在高并发、分数变速下评估质量档及成本，评估路径延迟补偿，补齐 C 和 Godot 接口。
 2. **设备验证**。补充人工听感、设备热插拔和 macOS CoreAudio 实机复测，记录目标设备的恢复延迟。
-3. **0.5：动态混音与 DSP 自动化**。独立层包络、滤波器 RTPC 和 Send 优先，随后推进路由计划、尾音策略、延迟补偿和重采样质量档。独立逻辑线程按宿主实测决定。
-4. **后续**：0.6 空间，0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。验收条件见[路线图](ROADMAP.md)。
+3. **0.6：空间音频**。补宿主监听视角、测量帧和区域控制，评估可选 HRTF 的数据许可、卷积预算与耳机听感。
+4. **后续**：0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。验收条件见[路线图](ROADMAP.md)。
 
 ## 8. 维护约定
 

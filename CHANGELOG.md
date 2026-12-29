@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Rust bus automation: global RTPC bindings for filter frequency, Q and send gain,
+  priority and fallback, per-effect bypass and atomic send graph replacement.
+  See [mix automation](docs/MIX_AUTOMATION.md).
+- Rust spatial audio: up to four listener views, Doppler on real and virtual
+  timelines, timestamped host occlusion and per-voice reverb zone sends.
+  Exhaustive matches on `AttenuationModel` must handle the new `Curve` variant.
+  See [spatial audio](docs/SPATIAL_AUDIO.md). C and Godot bindings for these
+  two feature sets are pending.
 - `EngineControl::diagnose_bank_update` collects field-level errors and warns
   about tighter concurrency caps. `audio_check --batch` checks a JSON manifest,
   including selection probes, asset payloads and simultaneous stream demand.
