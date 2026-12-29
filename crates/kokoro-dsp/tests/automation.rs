@@ -94,6 +94,28 @@ fn prepare_preserves_targets_set_before_insertion() {
 }
 
 #[test]
+fn cancelled_filter_targets_preserve_the_existing_impulse_tail() {
+    fn render(cancel: bool) -> Vec<f32> {
+        let mut filter = Biquad::low_pass(200., 5.);
+        filter.prepare(&AudioConfig::default());
+        let mut impulse = AudioBuffer::from_planar(1, 1, vec![1.]);
+        filter.process(&mut impulse, 1);
+        if cancel {
+            filter.set_frequency(8000.);
+            filter.set_q(0.1);
+            filter.set_frequency(200.);
+            filter.set_q(5.);
+        }
+        let mut tail = AudioBuffer::new(1, 512);
+        filter.process(&mut tail, 512);
+        tail.samples().to_vec()
+    }
+    let expected = render(false);
+    assert!(expected[300].abs() > 1e-4);
+    assert_eq!(expected, render(true));
+}
+
+#[test]
 fn filter_retargets_are_finite_and_independent_of_block_size() {
     fn run(block: usize) -> Vec<f32> {
         let mut filter = Biquad::low_pass(600., 0.7);

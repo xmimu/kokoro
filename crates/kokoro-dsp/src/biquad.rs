@@ -73,7 +73,8 @@ pub struct Biquad {
     previous: Option<FilterState>,
     transition: usize,
     remaining: usize,
-    dirty: bool,
+    // Parameters of the current coefficients, distinct from queued targets.
+    applied: (f32, f32),
 }
 
 struct FilterState {
@@ -112,7 +113,7 @@ impl Biquad {
             previous: None,
             transition: 0,
             remaining: 0,
-            dirty: false,
+            applied: (0., 0.),
         }
     }
 
@@ -139,15 +140,17 @@ impl Biquad {
         } else {
             frequency
         };
-        self.dirty |= self.prepared && frequency != self.frequency;
         self.frequency = frequency;
     }
 
     /// Sets the quality factor, clamped to `[0.1, 20.0]`.
     pub fn set_q(&mut self, q: f32) {
         let q = crate::finite_or(q, self.q).clamp(0.1, 20.0);
-        self.dirty |= self.prepared && q != self.q;
         self.q = q;
+    }
+
+    fn needs_update(&self) -> bool {
+        self.prepared && self.applied != (self.frequency, self.q)
     }
 
     fn update_coefficients(&mut self) {
@@ -156,6 +159,7 @@ impl Biquad {
         self.frequency = self
             .frequency
             .clamp(20.0_f32.min(max_frequency), max_frequency);
+        self.applied = (self.frequency, self.q);
         let frequency = self.frequency;
         let w0 = 2.0 * PI * frequency / sample_rate;
         let cos_w0 = w0.cos();
@@ -217,10 +221,11 @@ impl AudioEffect for Biquad {
         }
         let channels = channels.min(2);
         let data = buffer.samples_mut();
+        let mut dirty = self.needs_update();
         for frame in 0..frames {
             // Crossfade two fixed, stable filters. Rapid parameter updates are
             // coalesced until the current transition finishes, even mid-block.
-            if self.dirty && self.remaining == 0 {
+            if dirty && self.remaining == 0 {
                 self.previous = Some(FilterState {
                     coeff: [self.b0, self.b1, self.b2, self.a1, self.a2],
                     z1: self.z1,
@@ -229,7 +234,7 @@ impl AudioEffect for Biquad {
                 self.z1 = [0.; 2];
                 self.z2 = [0.; 2];
                 self.update_coefficients();
-                self.dirty = false;
+                dirty = false;
                 self.remaining = self.transition;
             }
             for channel in 0..channels {
@@ -258,10 +263,9 @@ impl AudioEffect for Biquad {
     }
 
     fn reset(&mut self) {
-        if self.dirty {
+        if self.needs_update() {
             self.update_coefficients();
         }
-        self.dirty = false;
         self.previous = None;
         self.remaining = 0;
         self.z1 = [0.0; 2];

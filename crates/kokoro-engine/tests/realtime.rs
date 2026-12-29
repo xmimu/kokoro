@@ -342,6 +342,66 @@ fn bus_creation_snapshots_and_garbage_backpressure_never_touch_allocator() {
 }
 
 #[test]
+fn bus_automation_and_route_swaps_retire_off_thread_under_pressure() {
+    use BusRtpcTarget::*;
+    use kokoro_dsp::Biquad;
+    let (c, mut r) = create_engine(
+        EngineConfig::default()
+            .with_max_voices(1)
+            .with_max_commands(16),
+    )
+    .unwrap();
+    let bus = c.create_bus("dry", None).unwrap();
+    let target = c.create_bus("wet", None).unwrap();
+    c.add_bus_effect(bus, Box::new(Biquad::low_pass(8000., 0.7)))
+        .unwrap();
+    c.add_bus_effect(bus, Box::new(Biquad::high_pass(100., 1.)))
+        .unwrap();
+    c.set_bus_send(bus, target, 0.).unwrap();
+    c.save_snapshot("base").unwrap();
+    let edge = SendGain {
+        source: bus,
+        target,
+    };
+    for (dest, end) in [
+        (FilterFrequency { bus, index: 0 }, 800.),
+        (FilterQ { bus, index: 0 }, 2.),
+        (FilterFrequency { bus, index: 1 }, 20.),
+        (FilterQ { bus, index: 1 }, 0.5),
+        (edge, 0.75),
+    ] {
+        c.bind_bus_rtpc(BusRtpcBinding::new("depth", dest, 0., 1., end, end * 2.))
+            .unwrap();
+    }
+    c.set_rtpc("depth", 1.).unwrap();
+    c.set_bus_effect_bypass(bus, 0, true, 2.).unwrap();
+    realtime(|| r.render_block(111));
+    c.set_bus_effect_bypass(bus, 0, false, 1.).unwrap();
+    let mut stalled = false;
+    for i in 0..100 {
+        if c.set_rtpc("depth", (i % 2) as f32).is_err() || c.apply_snapshot("base").is_err() {
+            stalled = true;
+            break;
+        }
+        realtime(|| r.render_block(17));
+    }
+    assert!(stalled);
+    c.maintain();
+    realtime(|| r.render_block(64));
+    assert_eq!(c.stats().pending_commands, 0);
+    c.clear_rtpc("depth").unwrap();
+    c.replace_bus_sends(&[BusSendState {
+        source: target,
+        target: bus,
+        gain: 1.,
+    }])
+    .unwrap();
+    c.unbind_bus_rtpc("depth", edge).unwrap();
+    realtime(|| r.render_block(257));
+    c.maintain();
+}
+
+#[test]
 fn batched_poses_mix_and_scheduled_instances_retire_off_thread() {
     let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
     let actor = c.create_audio_object().unwrap();

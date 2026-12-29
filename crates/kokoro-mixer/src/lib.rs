@@ -12,6 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+mod routing;
+pub use routing::RoutingPlan;
+
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -121,6 +124,7 @@ struct BusSlot {
     muted: bool,
     solo: bool,
     effects: EffectChain,
+    wet: Vec<SmoothedValue>,
     sends: Vec<SendSlot>,
     scratch: AudioBuffer,
 }
@@ -162,6 +166,7 @@ impl BusSlot {
             muted: false,
             solo: false,
             effects: EffectChain::new(max_effects),
+            wet: vec![SmoothedValue::new(1., audio.sample_rate, 0.); max_effects],
             sends,
             scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
         }
@@ -172,6 +177,8 @@ impl BusSlot {
 pub struct Mixer {
     config: MixerConfig,
     buses: Vec<BusSlot>,
+    dry: AudioBuffer,
+    route_ramps: Vec<Option<SmoothedValue>>,
     order: Vec<usize>,
     marked: Vec<bool>,
     route_audible: RefCell<Vec<bool>>,
@@ -213,6 +220,8 @@ impl Mixer {
         Self {
             config,
             buses,
+            dry: AudioBuffer::new(config.audio.channels, config.audio.max_block_size),
+            route_ramps: vec![None; max_buses],
             order,
             marked: vec![false; max_buses],
             route_audible: RefCell::new(vec![false; max_buses]),
@@ -487,6 +496,23 @@ impl Mixer {
         Ok(())
     }
 
+    /// Retarget an existing send without changing the graph.
+    pub fn set_send_gain(&mut self, bus: BusId, target: BusId, gain: f32) -> bool {
+        let Ok(slot) = self.slot_mut(bus) else {
+            return false;
+        };
+        let Some(send) = slot
+            .sends
+            .iter_mut()
+            .find(|s| s.active && s.target == target)
+        else {
+            return false;
+        };
+        send.gain.set_target(gain.clamp(0., 16.));
+        self.invalidate_route_cache();
+        true
+    }
+
     /// Returns the current gain of a send route, if configured.
     pub fn send_gain(&self, bus: BusId, target: BusId) -> Option<f32> {
         self.find_index(bus).and_then(|index| {
@@ -562,6 +588,28 @@ impl Mixer {
         self.find_index(bus)
             .map(|index| self.buses[index].effects.len())
             .unwrap_or(0)
+    }
+
+    /// Crossfade one effect to/from dry. Even at zero wet, the effect keeps
+    /// processing input, advancing its history, tails and parameter ramps.
+    pub fn set_effect_bypass(
+        &mut self,
+        bus: BusId,
+        index: usize,
+        bypass: bool,
+        fade_ms: f32,
+    ) -> bool {
+        let Ok(slot) = self.slot_mut(bus) else {
+            return false;
+        };
+        if index >= slot.effects.len() || !fade_ms.is_finite() || fade_ms < 0. {
+            return false;
+        }
+        let target = if bypass { 0. } else { 1. };
+        if slot.wet[index].target() != target || fade_ms == 0. {
+            slot.wet[index].ramp_to(target, fade_ms);
+        }
+        true
     }
 
     /// Sets a parameter on an effect of a bus by effect name.
@@ -797,7 +845,27 @@ impl Mixer {
                 }
                 slot.layers
                     .retain(|v| !v.releasing || v.gain.is_smoothing());
-                slot.effects.process(scratch, frames);
+                for (effect, wet) in slot.effects.iter_mut().zip(&mut slot.wet) {
+                    if !wet.is_smoothing() {
+                        if wet.current() == 1. {
+                            effect.process(scratch, frames);
+                        } else {
+                            // Keep bypassed effects warm without modifying the dry path.
+                            self.dry.copy_prefix_from(scratch, frames);
+                            effect.process(&mut self.dry, frames);
+                        }
+                        continue;
+                    }
+                    self.dry.copy_prefix_from(scratch, frames);
+                    effect.process(scratch, frames);
+                    for frame in 0..frames {
+                        let mix = wet.next();
+                        for channel in 0..channels {
+                            let sample = scratch.sample_mut(channel, frame);
+                            *sample = *sample * mix + self.dry.sample(channel, frame) * (1. - mix);
+                        }
+                    }
+                }
                 // Mute/Solo gate post-FX output. The chain and all ramps keep
                 // advancing so time-dependent effects never replay stale audio.
                 let mut peak = 0.0_f32;

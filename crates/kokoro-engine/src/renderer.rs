@@ -9,6 +9,7 @@ use rtrb::{Consumer, Producer};
 
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
+use crate::control::automation::BusUpdate;
 use crate::event::{LoopMode, RegisteredEvent, VoicePolicy};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
 use crate::plan::LogicPlanMailbox;
@@ -44,7 +45,8 @@ pub(crate) enum Garbage {
         generation: u64,
         target_frame: Option<u64>,
     },
-    Snapshot(Box<crate::Snapshot>),
+    MixPlan(Box<crate::control::routing::MixPlan>),
+    BusUpdates(Vec<BusUpdate>),
 }
 
 const NONE_ENTRY: u32 = u32::MAX;
@@ -840,32 +842,37 @@ impl EngineRenderer {
                     ctx.update(name, value, true);
                 }
             }
-            AudioCommand::ApplySnapshot(snapshot) => {
-                for entry in &snapshot.buses {
-                    let _ = self.mixer.set_bus_volume(entry.bus, entry.volume);
-                    let _ = self.mixer.set_bus_mute(entry.bus, entry.muted);
-                    let _ = self.mixer.set_bus_solo(entry.bus, entry.solo);
+            AudioCommand::ApplyMixPlan(plan) => {
+                // The control lock and FIFO preserve the validated bus layout.
+                if self.mixer.apply_routing_plan(&plan.routes) {
+                    for entry in &plan.buses {
+                        let _ = self.mixer.set_bus_volume(entry.bus, entry.volume);
+                        let _ = self.mixer.set_bus_mute(entry.bus, entry.muted);
+                        let _ = self.mixer.set_bus_solo(entry.bus, entry.solo);
+                    }
+                    for entry in &plan.params {
+                        self.mixer.set_effect_param_at(
+                            entry.bus,
+                            entry.index,
+                            &entry.param,
+                            entry.value,
+                        );
+                    }
                 }
-                self.mixer.retain_sends(|source, target| {
-                    snapshot
-                        .sends
-                        .iter()
-                        .any(|send| send.source == source && send.target == target)
-                });
-                for entry in &snapshot.sends {
-                    let _ = self
-                        .mixer
-                        .set_bus_send(entry.source, entry.target, entry.gain);
+                self.push_garbage(Garbage::MixPlan(plan));
+            }
+            AudioCommand::SetBusAutomation(update) => {
+                if let Some(update) = update {
+                    update.apply(&mut self.mixer);
                 }
-                for entry in &snapshot.effect_params {
-                    self.mixer.set_effect_param_at(
-                        entry.bus,
-                        entry.index,
-                        &entry.param,
-                        entry.value,
-                    );
-                }
-                self.push_garbage(Garbage::Snapshot(snapshot));
+            }
+            AudioCommand::SetBusEffectBypass {
+                bus,
+                index,
+                bypass,
+                fade_ms,
+            } => {
+                self.mixer.set_effect_bypass(bus, index, bypass, fade_ms);
             }
             AudioCommand::RemoveBusSend { bus, target } => self.mixer.remove_bus_send(bus, target),
             AudioCommand::SetBusEffectParamAt {
@@ -1073,8 +1080,24 @@ impl EngineRenderer {
                     self.push_garbage(Garbage::Stream(stream));
                 }
             }
-            AudioCommand::SetRtpc { name, value } => {
-                set_rtpc(&mut self.rtpcs, name, value);
+            AudioCommand::SetRtpc {
+                name,
+                value,
+                updates,
+            } => {
+                if let Some(value) = value {
+                    set_rtpc(&mut self.rtpcs, name, value);
+                } else if let Some(slot) =
+                    self.rtpcs.iter_mut().find(|s| s.active && s.name == name)
+                {
+                    slot.active = false;
+                }
+                if !updates.is_empty() {
+                    let extra = updates.apply(&mut self.mixer);
+                    if !extra.is_empty() {
+                        self.push_garbage(Garbage::BusUpdates(extra));
+                    }
+                }
             }
             AudioCommand::SetListener { listener } => {
                 self.listener = listener;

@@ -4,6 +4,7 @@ use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
 use kokoro_types::{BusId, EmitterId, VoiceHandle};
 
+use crate::control::automation::{BusUpdate, BusUpdates};
 use crate::parameters::ShortName;
 use crate::stream::StreamHandle;
 use crate::{AudioObjectId, EventInstanceId, event::RegisteredEvent, instance::InstanceData};
@@ -120,7 +121,14 @@ pub(crate) enum AudioCommand {
     ObjectImportance(AudioObjectId, i16),
     ObjectRtpc(AudioObjectId, ShortName, Option<f32>),
     InstanceRtpc(EventInstanceId, ShortName, Option<f32>),
-    ApplySnapshot(Box<crate::Snapshot>),
+    ApplyMixPlan(Box<crate::control::routing::MixPlan>),
+    SetBusAutomation(Option<BusUpdate>),
+    SetBusEffectBypass {
+        bus: BusId,
+        index: usize,
+        bypass: bool,
+        fade_ms: f32,
+    },
     RemoveEmitter(EmitterId),
     RemoveBusSend {
         bus: BusId,
@@ -212,7 +220,8 @@ pub(crate) enum AudioCommand {
     },
     SetRtpc {
         name: ShortName,
-        value: f32,
+        value: Option<f32>,
+        updates: BusUpdates,
     },
     SetListener {
         listener: Listener,
@@ -258,7 +267,9 @@ impl AudioCommand {
                 | Self::SetBusSend { .. }
                 | Self::RemoveBusSend { .. }
                 | Self::SetBusEffectParamAt { .. }
-                | Self::ApplySnapshot(_)
-        )
+                | Self::ApplyMixPlan(_)
+                | Self::SetBusAutomation(_)
+                | Self::SetBusEffectBypass { .. }
+        ) || matches!(self, Self::SetRtpc { updates, .. } if !updates.is_empty())
     }
 }

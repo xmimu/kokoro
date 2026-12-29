@@ -37,6 +37,7 @@ mod voice;
 
 pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
+pub use control::automation::{BusRtpcBinding, BusRtpcTarget};
 pub use control::{AssetLoadHandle, BankDiagnostic, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{

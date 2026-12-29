@@ -1,0 +1,511 @@
+use kokoro_dsp::{Biquad, Delay, Gain, Reverb};
+use kokoro_engine::BusRtpcTarget::*;
+use kokoro_engine::*;
+use kokoro_types::{AudioBuffer, AudioConfig, BusId};
+
+fn config() -> EngineConfig {
+    EngineConfig::new(AudioConfig {
+        channels: 1,
+        ..Default::default()
+    })
+    .with_max_voices(4)
+    .with_max_buses(8)
+}
+
+fn signal(c: &EngineControl, name: &str, bus: BusId, pcm: Vec<f32>) {
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, pcm.len(), pcm), 48_000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new(name, bus)
+            .with_loop_mode(LoopMode::Loop)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+    )
+    .unwrap();
+    c.play_event(name).unwrap();
+}
+
+fn render(r: &mut EngineRenderer, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.; frames];
+    r.render_interleaved(&mut out);
+    out
+}
+
+fn settled(r: &mut EngineRenderer, expected: f32) {
+    let actual = render(r, 256)[255];
+    assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+}
+
+fn send(source: BusId, target: BusId, gain: f32) -> BusSendState {
+    BusSendState {
+        source,
+        target,
+        gain,
+    }
+}
+
+#[test]
+fn send_priority_ties_clear_unbind_and_dormant_routes_restore_the_latest_base() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let source = c.create_bus("source", None).unwrap();
+    let target = c.create_bus("wet", None).unwrap();
+    let edge = SendGain { source, target };
+    c.save_snapshot("dry").unwrap();
+    c.set_bus_send(source, target, 0.25).unwrap();
+    c.save_snapshot("base").unwrap();
+    signal(&c, "loop", source, vec![0.5; 8]);
+    c.set_rtpc("a", 0.5).unwrap();
+    for (name, priority) in [("a", 0), ("b", 10), ("c", 0)] {
+        c.bind_bus_rtpc(BusRtpcBinding::new(name, edge, 0., 1., 0., 1.).with_priority(priority))
+            .unwrap();
+    }
+    settled(&mut r, 0.75); // unset bindings do not mask a
+    c.set_rtpc("c", 4.).unwrap();
+    c.set_rtpc("a", 0.75).unwrap();
+    settled(&mut r, 1.); // newest bind, not newest value
+    c.set_rtpc("b", -2.).unwrap();
+    c.set_bus_send(source, target, 0.125).unwrap();
+    c.save_snapshot("edited").unwrap();
+    assert_eq!(c.snapshot("edited").unwrap().sends[0].gain, 0.125);
+    settled(&mut r, 0.5);
+    c.clear_rtpc("b").unwrap();
+    let ramp = render(&mut r, 240);
+    assert!((ramp[119] - 0.75).abs() < 1e-5);
+    assert_eq!(ramp[239], 1.);
+    c.unbind_bus_rtpc("c", edge).unwrap();
+    settled(&mut r, 0.875);
+    c.apply_snapshot("dry").unwrap();
+    c.set_rtpc("a", 0.5).unwrap();
+    settled(&mut r, 0.5); // absent send stays absent
+    c.apply_snapshot("base").unwrap();
+    assert_eq!(render(&mut r, 1), [0.75]);
+    c.unbind_bus_rtpc("a", edge).unwrap();
+    settled(&mut r, 0.625);
+    c.set_rtpc("b", 0.5).unwrap();
+    c.set_bus_send(source, target, 0.125).unwrap();
+    settled(&mut r, 0.75);
+    c.unbind_bus_rtpc("b", edge).unwrap();
+    settled(&mut r, 0.5625);
+}
+
+#[test]
+fn sweep_matches_manual_filter_instances_and_send_at_every_sample() {
+    fn run(block: usize, automated: bool) -> Vec<f32> {
+        let mut cfg = config();
+        cfg.audio.max_block_size = block;
+        let (c, mut r) = create_engine(cfg).unwrap();
+        let bus = c.create_bus("sfx", None).unwrap();
+        let wet = c.create_bus("wet", None).unwrap();
+        c.set_bus_send(bus, wet, 0.25).unwrap();
+        c.add_bus_effect(bus, Box::new(Biquad::low_pass(16_000., 0.7)))
+            .unwrap();
+        let lp = c
+            .add_bus_effect_with_id(bus, Box::new(Biquad::low_pass(12_000., 0.75)))
+            .unwrap();
+        let hp = c
+            .add_bus_effect_with_id(bus, Box::new(Biquad::high_pass(100., 1.)))
+            .unwrap();
+        c.save_snapshot("initial").unwrap();
+        signal(
+            &c,
+            "sweep",
+            bus,
+            (0..8192)
+                .map(|i| (0.00014 * (i as f32).powi(2)).sin() * 0.1)
+                .collect(),
+        );
+        let filters = [
+            (lp, "frequency", 20_000., 20.),
+            (lp, "q", 0.5, 20.),
+            (hp, "frequency", 20., 8000.),
+            (hp, "q", 8., 0.5),
+        ];
+        if automated {
+            for (index, param, start, end) in filters {
+                let target = if param == "q" {
+                    FilterQ { bus, index }
+                } else {
+                    FilterFrequency { bus, index }
+                };
+                c.bind_bus_rtpc(BusRtpcBinding::new(
+                    "depth",
+                    target,
+                    -f32::MAX,
+                    f32::MAX,
+                    start,
+                    end,
+                ))
+                .unwrap();
+            }
+            c.bind_bus_rtpc(BusRtpcBinding::new(
+                "depth",
+                SendGain {
+                    source: bus,
+                    target: wet,
+                },
+                -f32::MAX,
+                f32::MAX,
+                0.,
+                1.,
+            ))
+            .unwrap();
+        }
+        let mut pcm = Vec::new();
+        for step in 0..150 {
+            let v = [-f32::MAX, 0., f32::MAX][step % 3];
+            if automated {
+                c.set_rtpc("depth", v).unwrap();
+            } else {
+                let t = (step % 3) as f32 / 2.;
+                for (index, param, start, end) in filters {
+                    c.set_bus_effect_param_at(bus, index, param, start * (1. - t) + end * t)
+                        .unwrap();
+                }
+                c.set_bus_send(bus, wet, t).unwrap();
+            }
+            if step == 23 || step == 75 {
+                c.set_bus_effect_bypass(bus, lp, step == 23, 3.).unwrap();
+            }
+            if automated && step == 44 {
+                c.set_bus_effect_param_at(bus, hp, "q", 3.).unwrap();
+                c.save_snapshot("masked").unwrap();
+                assert!(
+                    c.snapshot("masked")
+                        .unwrap()
+                        .effect_params
+                        .iter()
+                        .any(|p| p.index == hp && p.param == "q" && p.value == 3.)
+                );
+                c.apply_snapshot("initial").unwrap();
+            }
+            pcm.extend(render(&mut r, 37));
+            c.maintain();
+        }
+        if automated {
+            c.clear_rtpc("depth").unwrap();
+        } else {
+            c.apply_snapshot("initial").unwrap();
+        }
+        pcm.extend(render(&mut r, 2048));
+        pcm
+    }
+    let expected = run(512, false);
+    assert!(expected.iter().all(|s| s.is_finite()));
+    assert!(expected.iter().any(|s| s.abs() > 0.01));
+    for block in [1, 64, 257, 512] {
+        let actual = run(block, true);
+        for (frame, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "block {block}, frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn water_combat_dialogue_enter_and_leave_in_all_orders_with_user_settings() {
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for enter in orders {
+        for leave in orders {
+            let (c, mut r) = create_engine(config()).unwrap();
+            let bus = c.create_bus("music", None).unwrap();
+            let wet = c.create_bus("water", None).unwrap();
+            c.add_bus_effect(bus, Box::new(Biquad::low_pass(16_000., 0.707)))
+                .unwrap();
+            c.add_bus_effect(wet, Box::new(Reverb::new(0.5, 0.5, 1.).with_dry(0.)))
+                .unwrap();
+            c.set_bus_send(bus, wet, 0.).unwrap();
+            c.save_snapshot("base").unwrap();
+            c.set_user_volume(bus, 0.5).unwrap();
+            c.bind_bus_rtpc(BusRtpcBinding::new(
+                "water",
+                FilterFrequency { bus, index: 0 },
+                0.,
+                1.,
+                16_000.,
+                800.,
+            ))
+            .unwrap();
+            c.bind_bus_rtpc(BusRtpcBinding::new(
+                "water",
+                SendGain {
+                    source: bus,
+                    target: wet,
+                },
+                0.,
+                1.,
+                0.,
+                0.75,
+            ))
+            .unwrap();
+            signal(&c, "music", bus, vec![0.5, 0., -0.5, 0.]);
+            let mut active = [false; 3];
+            let mut ids = [None; 3];
+            for (step, scene) in enter.into_iter().chain(leave).enumerate() {
+                let on = step < 3;
+                active[scene] = on;
+                match (scene, on) {
+                    (0, true) => c.set_rtpc("water", 1.).unwrap(),
+                    (0, false) => c.clear_rtpc("water").unwrap(),
+                    (_, true) => {
+                        ids[scene] = Some(
+                            c.push_mix_state(
+                                &[(bus, if scene == 1 { 6. } else { -12. })],
+                                if scene == 1 { 2. } else { 7. },
+                            )
+                            .unwrap(),
+                        )
+                    }
+                    (_, false) => c.pop_mix_state(ids[scene].take().unwrap(), 4.).unwrap(),
+                }
+                c.apply_snapshot("base").unwrap();
+                assert!(render(&mut r, 2048).iter().all(|s| s.is_finite()));
+                let db = if active[1] { 6. } else { 0. } + if active[2] { -12. } else { 0. };
+                let rms = c.bus_meter(bus).unwrap().rms / 10f32.powf(db / 20.);
+                if active[0] {
+                    assert!((0.0004..0.0006).contains(&rms), "water rms {rms}");
+                    assert!(c.bus_meter(wet).unwrap().peak > 0.);
+                } else {
+                    assert!((0.166..0.17).contains(&rms), "dry rms {rms}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bypass_mute_solo_and_send_removal_advance_echoes_without_freezing() {
+    for mode in ["bypass", "mute", "solo", "remove"] {
+        let (c, mut r) = create_engine(config()).unwrap();
+        let source = c.create_bus("sfx", None).unwrap();
+        let wet = c.create_bus("wet", None).unwrap();
+        let other = c.create_bus("other", None).unwrap();
+        c.set_bus_send(source, wet, 1.).unwrap();
+        c.add_bus_effect(wet, Box::new(Delay::new(2., 0.5, 1.)))
+            .unwrap();
+        let mut impulse = vec![0.; 512];
+        impulse[0] = 1.;
+        signal(&c, "impulse", source, impulse);
+        assert_eq!(render(&mut r, 1), [1.]);
+        let toggle = |on| match mode {
+            "bypass" => c.set_bus_effect_bypass(wet, 0, on, 0.),
+            "mute" => c.set_bus_mute(wet, on),
+            "solo" => c.set_bus_solo(other, on),
+            _ => c.replace_bus_sends(&[]),
+        };
+        toggle(true).unwrap();
+        assert_eq!(
+            render(&mut r, 100)[95],
+            if mode == "remove" { 1. } else { 0. }
+        );
+        toggle(false).unwrap();
+        let echo = render(&mut r, 128);
+        assert_eq!(echo[91], 0.5);
+        assert_eq!(echo.iter().filter(|&&v| v != 0.).count(), 1);
+    }
+}
+
+#[test]
+fn routing_reverses_full_slots_atomically_and_rejects_bad_plans() {
+    let mut cfg = config().with_max_commands(1);
+    cfg.max_sends_per_bus = 1;
+    let (c, mut r) = create_engine(cfg).unwrap();
+    let a = c.create_bus("a", None).unwrap();
+    r.render_block(1);
+    let b = c.create_bus("b", None).unwrap();
+    r.render_block(1);
+    let d = c.create_bus("d", Some(a)).unwrap();
+    r.render_block(1);
+    signal(&c, "a", a, vec![0.25; 8]);
+    r.render_block(1);
+    signal(&c, "b", b, vec![0.5; 8]);
+    r.render_block(1);
+    c.replace_bus_sends(&[send(a, b, 1.), send(b, BusId::MASTER, 0.5)])
+        .unwrap();
+    c.save_snapshot("first").unwrap();
+    let reversed = [send(b, a, 1.), send(a, BusId::MASTER, 1.)];
+    assert!(matches!(
+        c.replace_bus_sends(&reversed),
+        Err(EngineError::CommandQueueFull)
+    ));
+    for bad in [
+        vec![send(a, b, 1.), send(b, a, 1.)],
+        vec![send(a, d, 1.)],
+        vec![send(a, b, 1.), send(a, b, 2.)],
+        vec![send(a, BusId(99), 1.)],
+        vec![send(a, b, f32::NAN)],
+        vec![send(BusId::MASTER, b, 1.)],
+    ] {
+        assert!(c.replace_bus_sends(&bad).is_err());
+    }
+    c.save_snapshot("mirror").unwrap();
+    assert_eq!(
+        c.snapshot("first").unwrap().sends,
+        c.snapshot("mirror").unwrap().sends
+    );
+    assert_eq!(render(&mut r, 1), [1.375]);
+    c.replace_bus_sends(&reversed).unwrap();
+    assert_eq!(render(&mut r, 1), [2.]);
+    c.replace_bus_sends(&[send(b, a, 0.), send(a, BusId::MASTER, 1.)])
+        .unwrap();
+    let ramp = render(&mut r, 240);
+    assert!((ramp[119] - 1.5).abs() < 1e-5);
+    assert_eq!(ramp[239], 1.);
+    c.apply_snapshot("first").unwrap();
+    assert_eq!(render(&mut r, 1), [1.375]);
+}
+
+#[test]
+fn queue_failure_keeps_bindings_global_slots_and_base_in_sync() {
+    let mut cfg = config().with_max_commands(1);
+    cfg.max_rtpcs = 1;
+    let (c, mut r) = create_engine(cfg).unwrap();
+    let source = c.create_bus("source", None).unwrap();
+    let target = BusId::MASTER;
+    let edge = SendGain { source, target };
+    let binding = BusRtpcBinding::new("depth", edge, 0., 1., 0., 1.);
+    r.render_block(1);
+    c.set_bus_send(source, target, 0.25).unwrap();
+    assert!(matches!(
+        c.bind_bus_rtpc(binding.clone()),
+        Err(EngineError::CommandQueueFull)
+    ));
+    r.render_block(1);
+    c.set_rtpc("depth", 1.).unwrap();
+    r.render_block(1);
+    signal(&c, "loop", source, vec![0.5; 8]);
+    settled(&mut r, 0.625);
+    c.bind_bus_rtpc(binding).unwrap();
+    assert!(matches!(
+        c.unbind_bus_rtpc("depth", edge),
+        Err(EngineError::CommandQueueFull)
+    ));
+    assert!(matches!(
+        c.set_rtpc("depth", 0.),
+        Err(EngineError::CommandQueueFull)
+    ));
+    assert!(matches!(
+        c.set_bus_send(source, target, 0.),
+        Err(EngineError::CommandQueueFull)
+    ));
+    assert!(matches!(
+        c.clear_rtpc("depth"),
+        Err(EngineError::CommandQueueFull)
+    ));
+    settled(&mut r, 1.);
+    assert!(matches!(
+        c.set_rtpc("other", 0.),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    c.set_rtpc("depth", 0.).unwrap();
+    settled(&mut r, 0.5);
+    c.clear_rtpc("depth").unwrap();
+    settled(&mut r, 0.625);
+    c.set_rtpc("other", 1.).unwrap();
+    settled(&mut r, 0.625);
+}
+
+#[test]
+fn bypass_crossfades_only_the_selected_instance_and_survives_snapshots() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let m = BusId::MASTER;
+    c.add_bus_effect(m, Box::new(Gain::new(0.5))).unwrap();
+    c.add_bus_effect(m, Box::new(Gain::new(0.25))).unwrap();
+    signal(&c, "loop", m, vec![1.; 8]);
+    c.save_snapshot("base").unwrap();
+    settled(&mut r, 0.125);
+    c.set_bus_effect_bypass(m, 1, true, 5.).unwrap();
+    assert!((render(&mut r, 120)[119] - 0.3125).abs() < 1e-5);
+    c.set_bus_effect_bypass(m, 1, true, 5.).unwrap();
+    c.apply_snapshot("base").unwrap();
+    assert_eq!(render(&mut r, 120)[119], 0.5);
+    c.set_bus_effect_param_at(m, 1, "gain", 0.75).unwrap();
+    settled(&mut r, 0.5);
+    c.set_bus_effect_bypass(m, 1, false, 0.).unwrap();
+    assert_eq!(render(&mut r, 1), [0.375]);
+}
+
+#[test]
+fn global_value_reaches_send_and_voice_together_without_local_bus_overrides() {
+    let (c, mut r) = create_engine(config().with_max_commands(1)).unwrap();
+    let bus = c.create_bus("source", None).unwrap();
+    r.render_block(1);
+    let target = BusId::MASTER;
+    c.set_bus_send(bus, target, 0.25).unwrap();
+    r.render_block(1);
+    c.bind_bus_rtpc(BusRtpcBinding::new(
+        "p",
+        SendGain {
+            source: bus,
+            target,
+        },
+        0.,
+        1.,
+        0.,
+        1.,
+    ))
+    .unwrap();
+    r.render_block(1);
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 8, vec![0.5; 8]), 48_000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("loop", bus)
+            .with_loop_mode(LoopMode::Loop)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_rtpc_binding(RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.post_event("loop", actor, Default::default()).unwrap();
+    settled(&mut r, 0.);
+    c.set_rtpc("p", 0.5).unwrap();
+    assert_eq!(c.stats().pending_commands, 1);
+    settled(&mut r, 0.375);
+    c.set_object_rtpc(actor, "p", 1.).unwrap();
+    settled(&mut r, 0.75);
+    c.clear_rtpc("p").unwrap();
+    settled(&mut r, 0.625);
+    c.clear_object_rtpc(actor, "p").unwrap();
+    settled(&mut r, 0.);
+}
+
+#[test]
+fn invalid_targets_ranges_and_fades_never_queue() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let bus = BusId::MASTER;
+    c.add_bus_effect(bus, Box::new(Gain::new(1.))).unwrap();
+    c.add_bus_effect(bus, Box::new(Biquad::high_pass(20., 0.7)))
+        .unwrap();
+    r.render_block(1);
+    let q = FilterQ { bus, index: 1 };
+    for binding in [
+        BusRtpcBinding::new("a", FilterQ { bus, index: 0 }, 0., 1., 1., 2.),
+        BusRtpcBinding::new("a", FilterFrequency { bus, index: 2 }, 0., 1., 20., 200.),
+        BusRtpcBinding::new(
+            "a",
+            SendGain {
+                source: BusId(1),
+                target: bus,
+            },
+            0.,
+            1.,
+            0.,
+            1.,
+        ),
+        BusRtpcBinding::new("", q, 0., 1., 1., 2.),
+        BusRtpcBinding::new("a", q, 1., 1., 1., 2.),
+        BusRtpcBinding::new("a", q, 0., 1., 0., 2.),
+        BusRtpcBinding::new("a", q, 0., 1., 1., f32::INFINITY),
+    ] {
+        assert!(c.bind_bus_rtpc(binding).is_err());
+    }
+    assert!(c.set_bus_effect_bypass(bus, 1, true, f32::NAN).is_err());
+    assert!(c.set_bus_effect_bypass(bus, 2, true, 1.).is_err());
+    assert_eq!(c.stats().pending_commands, 0);
+}

@@ -20,9 +20,11 @@ use crate::{
     AudioObjectId, EventInstance, EventInstanceId, EventParameters, VoiceManagementConfig,
     instance::{AudioObject, InstanceData},
 };
+pub(crate) mod automation;
 mod bank;
 pub(crate) mod mix;
 mod objects;
+pub(crate) mod routing;
 use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
@@ -30,6 +32,7 @@ use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats, VoiceManagementDiagnostics};
 use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 use crate::stream::{StreamControl, StreamHandle, StreamManager};
+use automation::BusRtpcTarget;
 pub use bank::{BankDiagnostic, BankUpdate};
 
 #[allow(dead_code)]
@@ -116,7 +119,8 @@ struct ControlState {
     effect_params: HashMap<(BusId, usize, String), f32>,
     switches: HashMap<String, String>,
     states: HashMap<String, String>,
-    rtpcs: HashSet<String>,
+    rtpcs: HashMap<String, f32>,
+    bindings: automation::Bindings,
     selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
     restores: VecDeque<Restore>,
@@ -253,7 +257,8 @@ impl EngineControl {
             effect_params: HashMap::new(),
             switches: HashMap::new(),
             states: HashMap::new(),
-            rtpcs: HashSet::new(),
+            rtpcs: HashMap::new(),
+            bindings: Default::default(),
             selection_states: HashMap::new(),
             streams: HashMap::new(),
             restores: VecDeque::new(),
@@ -1551,7 +1556,9 @@ impl EngineControl {
         self.send(AudioCommand::SetBusSend {
             bus: source,
             target,
-            gain,
+            gain: state
+                .automated(BusRtpcTarget::SendGain { source, target })
+                .unwrap_or(gain),
         })?;
         state.bus_sends.insert((source, target), gain);
         Ok(())
@@ -1631,7 +1638,12 @@ impl EngineControl {
         let Some(snapshot) = state.snapshots.get(name).cloned() else {
             return Err(EngineError::SnapshotNotFound(name.to_string()));
         };
-        self.send(AudioCommand::ApplySnapshot(Box::new(snapshot.clone())))?;
+        self.submit_routing_plan(
+            &state,
+            &snapshot.sends,
+            &snapshot.buses,
+            &snapshot.effect_params,
+        )?;
         for entry in &snapshot.buses {
             if let Some(record) = state.buses.get_mut(&entry.bus) {
                 record.volume = entry.volume;
@@ -1783,7 +1795,7 @@ impl EngineControl {
             bus,
             index,
             param: short,
-            value,
+            value: state.effect_value(bus, index, param, value),
         })?;
         state
             .effect_params
@@ -1841,27 +1853,6 @@ impl EngineControl {
     // ------------------------------------------------------------------
     // RTPC / Switch / State
     // ------------------------------------------------------------------
-
-    /// Sets a global RTPC (real-time parameter) value.
-    ///
-    /// RTPC values are clamped by each event's [`crate::RtpcBinding`] input range.
-    /// Parameter names are limited to 32 bytes.
-    pub fn set_rtpc(&self, name: &str, value: f32) -> EngineResult<()> {
-        if !value.is_finite() {
-            return Err(EngineError::InvalidValue("RTPC value must be finite"));
-        }
-        let Some(name) = ShortName::new(name) else {
-            return Err(EngineError::InvalidValue("RTPC name must be 1..=32 bytes"));
-        };
-        let mut state = self.lock_state();
-        if !state.rtpcs.contains(name.as_str()) && state.rtpcs.len() >= self.inner.config.max_rtpcs
-        {
-            return Err(EngineError::CapacityExceeded("RTPC parameters"));
-        }
-        self.send(AudioCommand::SetRtpc { name, value })?;
-        state.rtpcs.insert(name.as_str().to_string());
-        Ok(())
-    }
 
     /// Sets the active value of a global switch group.
     ///
