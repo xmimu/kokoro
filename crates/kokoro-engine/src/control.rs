@@ -129,6 +129,8 @@ struct ControlState {
     streams: HashMap<u64, StreamControl>,
     restores: VecDeque<Restore>,
     resident_effect_bytes: usize,
+    binaural_pools: usize,
+    binaural_max_taps: usize,
     voice_streams: HashMap<VoiceHandle, VoiceStream>,
     async_loads: HashMap<u64, AsyncLoadEntry>,
     loader: Option<AssetLoader>,
@@ -269,6 +271,8 @@ impl EngineControl {
             streams: HashMap::new(),
             restores: VecDeque::new(),
             resident_effect_bytes: 0,
+            binaural_pools: 0,
+            binaural_max_taps: 0,
             voice_streams: HashMap::new(),
             async_loads: HashMap::new(),
             loader: None,
@@ -403,6 +407,8 @@ impl EngineControl {
             state.restores.clear();
             // Queued and active effects are dropped directly during shutdown.
             state.resident_effect_bytes = 0;
+            state.binaural_pools = 0;
+            state.binaural_max_taps = 0;
         } else if self.inner.shared.management.is_some()
             && let Some(manager) = self.inner.stream_manager.get()
         {
@@ -538,6 +544,14 @@ impl EngineControl {
                 Garbage::Event(handle, _) if self.inner.shared.management.is_some() => {
                     state.voice_streams.remove(handle);
                     state.restores.retain(|r| r.handle != *handle);
+                }
+                Garbage::Binaural(prepared) => {
+                    state.binaural_pools = state.binaural_pools.saturating_sub(1);
+                    if state.binaural_pools == 0 {
+                        state.binaural_max_taps = 0;
+                    }
+                    state.resident_effect_bytes =
+                        state.resident_effect_bytes.saturating_sub(prepared.bytes);
                 }
                 Garbage::VoiceEffect { bytes, .. } => {
                     state.resident_effect_bytes =

@@ -2,7 +2,7 @@
 
 第三人称游戏可用摄像机决定左右声像，用玩家位置决定距离和 Doppler。分屏时，最多四个视角合成一份单声道或立体声输出。每个 Voice 仍只读一次音源，共用一个播放游标。
 
-未配置时沿用原来的单 Listener、零速度、无遮挡、无区域发送。`PlayOptions::at_position` 或 `on_emitter` 启用空间化；无位置的声音不经过这些区域。默认朝向为 −Z，向上为 +Y，右侧为 +X，位置用米、速度用米/秒。
+未配置时沿用原来的单 Listener、等功率声像、零速度、无遮挡、无区域发送。`PlayOptions::at_position` 或 `on_emitter` 启用空间化；无位置的声音不经过双耳处理和区域发送。默认朝向为 −Z，向上为 +Y，右侧为 +X，位置用米、速度用米/秒。
 
 ## 接入示例
 
@@ -53,9 +53,52 @@ Bus、效果器、区域和 Emitter 通常只需初始化一次。宿主定期�
 - 沿用 `doppler_pitch` 的径向相对速度近似，声速 343 m/s，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 RTPC 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
 - 自定义曲线：`AttenuationModel::Curve(AttenuationCurve::new(&[(0.25, 0.6), (0.75, 0.1)]).unwrap())`，赋给 `SpatialConfig.attenuation` 再传入 `EventDefinition::with_spatial`。横坐标是 `min_distance` 到 `max_distance` 的归一化距离，纵坐标是 `[0,1]` 线性增益。隐含端点 `(0,1)` 和 `(1,0)`，最多六个严格递增的内部点，分段线性插值；非法点返回 `None`。旧模型继续可用。Rust 对 `AttenuationModel` 的穷举匹配需补 `Curve` 分支。
 
+## 可选双耳空间化（HRTF）
+
+双声道引擎可在运行中调用 `EngineControl::set_binaural`。默认 `BinauralMode::Off` 保留原来的声像和左右源声道。启用后，定位声音以 `(L + R) / 2` 作为点声源输入，适合单声道素材。相位相反的立体声内容可能抵消；需要保留声场的音乐和环境声可继续无位置播放。单声道引擎拒绝开启双耳模式，仍可独立使用低通遮挡。
+
+| 模式 | 方向响应 |
+| --- | --- |
+| `BinauralMode::Parametric` | 内置合成模型：根据方位产生左右耳电平差、远耳的分数采样延迟（最大 630 μs）和高频衰减；根据仰角和后方分量加入短反射。以 48 kHz 为例，最侧向远耳在第 30 帧开始响应。 |
+| `BinauralMode::Hrir(bank)` | 宿主提供以听者为中心的左右耳脉冲响应。选择与当前方向夹角最小的一组，同角度按输入顺序选取，使用直接 FIR 卷积。 |
+| `BinauralMode::Off` | 已在播放的声音平滑切回普通声像，新声音直接使用普通声像。 |
+
+以下是**自制合成脉冲**接线示例。实测数据的格式解析、坐标转换、重采样、时间对齐及许可由宿主负责。核心不包含第三方 HRIR 数据，也不在回调中打开文件。
+
+```rust
+use kokoro_engine::{EngineControl, EngineError};
+use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
+
+fn use_custom_ears(c: &EngineControl) -> Result<(), EngineError> {
+    let points = [
+        HrirDirection {
+            direction: [-1., 0., 0.],
+            left: &[1., 0., 0.], right: &[0., 0.3, 0.1],
+        },
+        HrirDirection {
+            direction: [1., 0., 0.],
+            left: &[0., 0.3, 0.1], right: &[1., 0., 0.],
+        },
+    ];
+    let bank = HrirBank::new(c.audio_config().sample_rate, &points)
+        .map_err(EngineError::InvalidValue)?;
+    c.set_binaural(BinauralMode::Hrir(bank))
+}
+```
+
+`HrirBank::new` 在控制侧验证并复制借用切片。`direction` 从头部指向声源，使用相机局部坐标（+X 右、+Y 上、−Z 前），可用 `Listener::local_direction` 查看。方向需有限、可归一化且不重复（单位向量点积 ≥ `1 - 1e-6` 视为重复）。支持 1–2048 个方向（`MAX_HRIR_DIRECTIONS`），每个方向左右等长、各 1–256 抽头（`MAX_HRIR_TAPS`），不同方向允许不同长度。每耳系数绝对值之和至多 16，两耳不能同时全零。保留负系数和前导零。采样率必须与引擎匹配；超长、非有限、错误采样率或超预算的输入会被拒绝。`sample_rate()`、`max_taps()`、`directions()`、`resident_bytes()` 和 `nearest(direction)` 可供宿主自检。
+
+**方向与分屏。** 双耳输入使用原有声像前增益。最多四个视角按 `weight × (距离增益 × 透射增益)²` 的相对占比线性合成脉冲响应，每个真实 Voice 只读一次音源、执行一次双耳卷积。零权重或完全遮挡的视角不参与合成。多个方向的延时、相位可能互相干涉，输出仍是一份立体声。首次发声直接用目标响应；转头、切换数据集时按样本在 5 ms 内插值 FIR 系数，中途改向从当前系数继续，相同目标不重启。动态开启或关闭时在普通声像与双耳输出间过渡 5 ms。
+
+**预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。需求为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
+
+每个真实槽预留固定长度的输入历史、当前核和目标核。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
+
 ## 遮挡与区域边界
 
-`EngineControl::set_emitter_occlusion(id, slot, Occlusion { sample_frame, amount })` 仅消费宿主测量结果。每个 Emitter 的 0–3 号 Listener 槽各自记录最新采样帧。帧号取检测开始时的 `sample_position()`；未来帧拒绝入队，更早的结果在渲染侧忽略，同帧按命令顺序覆盖。时间戳用于排序，命令仍在内部块边界生效。`amount` 在 `[0,1]`，线性透射增益为 `1 - amount`，同时影响干声和区域发送。没有自动过期；恢复通视、换人复用槽位、瞬移后需要提交新测量或显式清零。销毁 Emitter 后 Voice 停在最后位置，解除速度和遮挡跟踪。引擎不做射线检测、频率相关吸收、绕射或传播延迟。
+`EngineControl::set_emitter_occlusion(id, slot, Occlusion { sample_frame, amount })` 仅消费宿主测量结果。每个 Emitter 的 0–3 号 Listener 槽各自记录最新采样帧。帧号取检测开始时的 `sample_position()`；未来帧拒绝入队，更早的结果在渲染侧忽略，同帧按命令顺序覆盖。时间戳用于排序，命令仍在内部块边界生效。`amount` 在 `[0,1]`，线性透射增益为 `1 - amount`，同时影响干声和区域发送。没有自动过期；恢复通视、换人复用槽位、瞬移后需要提交新测量或显式清零。销毁 Emitter 后 Voice 停在最后位置，解除速度和遮挡跟踪。引擎不做射线检测、绕射或世界空间传播延迟。
+
+频率相关遮挡使用 `c.set_emitter_occlusion_filtered(id, slot, Occlusion { sample_frame, amount }, Some(1200.))`。一次命令同时发布透射量和低通截止频率，范围为 20 Hz 到采样率的一半。传 `None` 或使用原增益接口可清除低通，两种接口共用同一时间戳。即使 `amount = 0`，仍可单独衰减高频。使用一阶低通 `y = (1 - p) × x + p × y_prev`，`p = min(exp(-2π f / sample_rate), 0.9999)`；系数变化平滑 5 ms，尾音按约 −100 dB 估算。普通立体声按各视角在该耳的可听功率加权极点；单声道与双耳模式按声像前可听功率加权。多视角共用滤波状态，适用于一份合成输出。
 
 `set_reverb_zones(return_bus, zones)` 整组替换最多 `kokoro_engine::MAX_REVERB_ZONES`（8）个球形区域。每个 Voice 用自己的**发声点**计算 `ReverbZone::send_at`，同一干声 Bus 下的角色可以分别处于室内外。要求 `0 ≤ inner_radius < outer_radius`、`send ∈ [0,1]`。内圈全量，外圈为零，过渡带使用三次 smoothstep，两端斜率为零；重叠时取最大值。向同一返回 Bus 提交空数组可平滑撤销发送，已有混响尾音由返回 Bus 继续处理。
 
@@ -75,6 +118,7 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 
 - `kokoro-spatial/tests/scene.rs`：曲线节点与距离、分屏功率和音高、球壳边界。
 - `kokoro-engine/tests/spatial_audio.rs`：48 kHz，1/64/257 帧分块，转镜头、分屏、瞬移、乱序遮挡、虚拟时钟和恢复、迟到起播、湿声独立路由与尾音、内存和流式变速 PCM 对照、参数校验及队列背压。第 37 帧全遮挡时，零交接淡化的循环在第 277 帧虚拟化。
-- `kokoro-engine/tests/realtime.rs`：跟踪分配、扩容和释放，覆盖四视角、八区域、变速、遮挡虚拟化/恢复、区域数组替换、效果处理及销毁发声点。
+- `kokoro-spatial/tests/binaural.rs`、`kokoro-engine/tests/binaural.rs`：自制脉冲、内置头影与时差、方向和模式中途切换、滤波与尾音、最长抽头、分屏、暂停/恢复、虚拟与复用、流式 Seek、队列与预算失败。
+- `kokoro-engine/tests/realtime.rs`：跟踪分配、扩容和释放，覆盖四视角、八区域、变速、遮挡虚拟化/恢复、区域数组替换、双耳数据集替换、效果处理及销毁发声点。
 
-暂未接入 HRTF。当前实现支持等功率立体声；双耳卷积需要来源与许可明确的 HRIR 数据、按真实槽预算的滤波历史、方向切换和尾音测试，并需实测设备延迟与耳机听感。此次未验证独立多设备输出、真实声卡、人工听音、长时间压力、跨平台或 C/Godot 接口。
+内置模型是参数近似；自动测试使用合成响应，未评价第三方实测数据的定位质量或个体适配。分屏不提供独立多设备输出。此次核心测试未验证真实声卡、耳机听感、长时间压力、跨平台或 C/Godot 接口。

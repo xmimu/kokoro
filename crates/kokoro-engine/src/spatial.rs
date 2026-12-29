@@ -2,7 +2,8 @@ use crate::voice::{SpatialPosition, Voice};
 use kokoro_dsp::SmoothedValue;
 use kokoro_mixer::Mixer;
 use kokoro_spatial::{
-    MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, Vec3, spatialize_listeners,
+    MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, Vec3, spatialize_from,
+    spatialize_listeners,
 };
 use kokoro_types::{AudioBuffer, BusId, EmitterId};
 
@@ -39,6 +40,19 @@ struct Emitter {
     position: Option<Vec3>,
     velocity: Vec3,
     occlusion: [Occlusion; MAX_LISTENERS],
+    poles: [f32; MAX_LISTENERS],
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Direction {
+    pub local: Vec3,
+    pub weight: f32,
+}
+
+#[derive(Default)]
+pub(crate) struct AcousticPaths {
+    pub directions: [Direction; MAX_LISTENERS],
+    pub poles: [f32; 2],
 }
 
 pub(crate) struct SpatialScene {
@@ -79,11 +93,80 @@ impl SpatialScene {
         emitter.velocity = velocity;
     }
 
-    pub fn set_occlusion(&mut self, id: EmitterId, listener: usize, result: Occlusion) {
-        let current = &mut self.emitter_mut(id).occlusion[listener];
+    pub fn set_occlusion(&mut self, id: EmitterId, listener: usize, result: Occlusion, pole: f32) {
+        let emitter = self.emitter_mut(id);
+        let current = &mut emitter.occlusion[listener];
         if result.sample_frame >= current.sample_frame {
             *current = result;
+            emitter.poles[listener] = pole;
         }
+    }
+
+    /// Resolve directional cues only for real rendering, never during scoring
+    /// or virtual clock advancement. The source gain is already in SpatialMix.
+    pub fn acoustic_paths(&self, voice: &Voice, stereo: bool, binaural: bool) -> AcousticPaths {
+        let mut paths = AcousticPaths::default();
+        let (position, emitter) = match voice.spatial_position {
+            SpatialPosition::None => return paths,
+            SpatialPosition::Fixed(p) => (p, None),
+            SpatialPosition::Emitter(id) => {
+                let e = self.emitter(id);
+                (
+                    e.and_then(|e| e.position)
+                        .unwrap_or(self.listeners.views[0].camera.position),
+                    e,
+                )
+            }
+        };
+        if !binaural && emitter.is_none_or(|e| e.poles == [0.; MAX_LISTENERS]) {
+            return paths;
+        }
+        let config = &voice.event.as_ref().expect("active voice").spatial.config;
+        let mut powers = [0f64; MAX_LISTENERS];
+        let mut total = 0.;
+        let mut energy = [0.; 2];
+        let mut filtered = [0.; 2];
+        for (i, view) in self.listeners.views[..self.listeners.count]
+            .iter()
+            .enumerate()
+        {
+            if view.weight == 0. {
+                continue;
+            }
+            let anchor = view.attenuation_position.unwrap_or(view.camera.position);
+            let output = spatialize_from(&view.camera, anchor, position, config);
+            let transmission = 1. - emitter.map_or(0., |e| e.occlusion[i].amount);
+            let w = f64::from(view.weight) * f64::from(transmission).powi(2);
+            powers[i] = w * f64::from(output.gain).powi(2);
+            total += powers[i];
+            if binaural {
+                paths.directions[i].local = view.camera.local_direction(position);
+            }
+            let pole = emitter.map_or(0., |e| e.poles[i]);
+            // Both binaural ears hear the same mono input. Equal-power pan
+            // cannot predict the far-ear energy of an arbitrary measured HRIR.
+            let gains = if stereo && !binaural {
+                [output.left_gain, output.right_gain]
+            } else {
+                [output.gain; 2]
+            };
+            for ch in 0..2 {
+                let power = w * f64::from(gains[ch]).powi(2);
+                energy[ch] += power;
+                filtered[ch] += power * f64::from(pole);
+            }
+        }
+        if total > 0. {
+            for (path, p) in paths.directions.iter_mut().zip(powers) {
+                path.weight = (p / total) as f32;
+            }
+        }
+        for ch in 0..2 {
+            if energy[ch] > 0. {
+                paths.poles[ch] = (filtered[ch] / energy[ch]) as f32;
+            }
+        }
+        paths
     }
 
     pub fn remove(&mut self, id: EmitterId) -> Vec3 {

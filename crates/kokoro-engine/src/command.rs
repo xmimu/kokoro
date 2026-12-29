@@ -114,7 +114,8 @@ impl PlayOptions {
 pub(crate) enum AudioCommand {
     SetListeners(crate::spatial::Listeners),
     SetReverbZones(BusId, Box<[ReverbZone]>),
-    SetOcclusion(EmitterId, usize, crate::Occlusion),
+    SetOcclusion(EmitterId, usize, crate::Occlusion, f32),
+    SetBinaural(Option<crate::binaural::PreparedBinaural>),
     SetAttenuationPosition(Option<[f32; 3]>),
     EmitterBatch(Box<[(EmitterId, [f32; 3])]>),
     SetUserGain(BusId, f32),

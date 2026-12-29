@@ -1,14 +1,16 @@
 //! Spatial audio math for Kokoro.
 //!
-//! This crate contains pure functions and small value types used by the audio
-//! thread to compute distance attenuation, stereo panning and optionally
-//! Doppler pitch. It has no engine or game-engine dependency.
+//! Distance attenuation, stereo panning, Doppler pitch and binaural responses.
+//! Prepare [`HrirBank`] on a host thread; directional lookups and response
+//! synthesis allocate nothing. No engine or game-engine dependency.
 
 #![forbid(unsafe_code)]
 
 use std::f32::consts::FRAC_PI_4;
 
+mod binaural;
 mod scene;
+pub use binaural::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS};
 pub use scene::{
     AttenuationCurve, MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, spatialize_listeners,
 };
@@ -39,6 +41,24 @@ impl Default for Listener {
 }
 
 impl Listener {
+    /// Unit vector in camera space (+X right, +Y up, −Z front). A coincident
+    /// source uses the front response. The independent distance anchor does
+    /// not affect head orientation.
+    pub fn local_direction(&self, position: Vec3) -> Vec3 {
+        let front = [0., 0., -1.];
+        let Some(direction) = normalize(sub(position, self.position)) else {
+            return front;
+        };
+        let right = self.right();
+        let forward = self.forward_normalized();
+        normalize([
+            dot(direction, right),
+            dot(direction, cross(right, forward)),
+            -dot(direction, forward),
+        ])
+        .unwrap_or(front)
+    }
+
     /// Creates a listener at `position` facing `-Z`.
     pub fn at(position: Vec3) -> Self {
         Self {
