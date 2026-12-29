@@ -5,9 +5,9 @@ use std::collections::BinaryHeap;
 /// Complete, validated post-fader send graph for dense, append-only bus IDs.
 /// Compile on the control thread, apply and retire at a render boundary.
 pub struct RoutingPlan {
-    parents: Vec<Option<BusId>>,
-    sends: Vec<Vec<(BusId, f32)>>,
-    order: Vec<usize>,
+    pub(super) parents: Vec<Option<BusId>>,
+    pub(super) sends: Vec<Vec<(BusId, f32)>>,
+    pub(super) order: Vec<usize>,
 }
 
 impl RoutingPlan {
@@ -96,6 +96,10 @@ impl Mixer {
     /// Install an entire send graph without sorting or allocating. On a bus
     /// layout or capacity mismatch, leave the existing graph untouched.
     pub fn apply_routing_plan(&mut self, plan: &RoutingPlan) -> bool {
+        self.latency.buses.is_empty() && self.install_routes(plan)
+    }
+
+    pub(super) fn install_routes(&mut self, plan: &RoutingPlan) -> bool {
         if self.order.len() != plan.order.len()
             || plan.parents.iter().enumerate().any(|(i, &parent)| {
                 let slot = &self.buses[i];

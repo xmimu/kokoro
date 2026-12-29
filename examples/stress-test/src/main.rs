@@ -6,6 +6,7 @@ use std::hint::black_box;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use kokoro::engine::ResamplingQuality;
 use kokoro::prelude::*;
 
 thread_local! {
@@ -88,6 +89,7 @@ struct Options {
     max_within_radius: usize,
     warmup_seconds: f64,
     pitch: Option<f32>,
+    quality: Option<ResamplingQuality>,
     spatial: bool,
     effects: bool,
     extended_features: bool,
@@ -116,6 +118,7 @@ impl Default for Options {
             max_within_radius: 2,
             warmup_seconds: 0.25,
             pitch: None,
+            quality: None,
             spatial: false,
             effects: false,
             extended_features: false,
@@ -202,6 +205,7 @@ Options:
   --max-within-radius <n>            Same-group neighbors allowed within radius (default: 2; 0 disables)
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
   --pitch <rate>                     Steady PCM playback rate (0.01..16, default: 1)
+  --quality <linear|balanced|high>   Steady PCM pitch quality (default: balanced)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
   --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
@@ -370,6 +374,14 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                 }
                 options.max_rss_growth_mb = value;
             }
+            "--quality" => {
+                options.quality = Some(match next_value(&mut iter, "--quality")?.as_str() {
+                    "linear" => ResamplingQuality::Linear,
+                    "balanced" => ResamplingQuality::Balanced,
+                    "high" => ResamplingQuality::High,
+                    _ => return Err("--quality requires linear, balanced or high".into()),
+                });
+            }
             "--pitch" => {
                 let raw = next_value(&mut iter, "--pitch")?;
                 let rate = raw
@@ -390,6 +402,9 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
     }
     if options.pitch.is_some() && options.mode != Mode::Steady {
         return Err("--pitch requires --mode steady".into());
+    }
+    if options.quality.is_some() && options.mode != Mode::Steady {
+        return Err("--quality requires --mode steady".into());
     }
     Ok(options)
 }
@@ -2130,6 +2145,11 @@ fn print_managed_summary(options: &Options, managed: &mut ManagedSummary) {
 
 fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let (control, mut renderer) = setup_engine(options, options.voices)?;
+    if let Some(quality) = options.quality {
+        control
+            .set_resampling_quality(quality)
+            .map_err(|e| e.to_string())?;
+    }
     let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
     let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
     let warmup_blocks = blocks_for_seconds(
@@ -2904,12 +2924,13 @@ fn print_common_checks(summary: &RunSummary, options: &Options) {
 fn print_steady_summary(options: &Options, summary: &mut RunSummary, label: &str) {
     println!();
     println!(
-        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, pitch={}, spatial={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
+        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, pitch={}, quality={:?}, spatial={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
         options.sample_rate,
         options.block_size,
         options.budget_us(),
         options.voices,
         options.pitch.unwrap_or(1.),
+        options.quality.unwrap_or_default(),
         options.spatial,
         options.effects,
         summary.audio_seconds,
@@ -3352,6 +3373,22 @@ mod tests {
         assert_eq!(defaults.mode, Mode::Steady);
         assert_eq!(defaults.voices, 256);
         assert_eq!(defaults.resolved_seconds(), 5.0);
+        assert_eq!(
+            parse_args_from(vec!["--quality".into(), "high".into()])
+                .unwrap()
+                .quality,
+            Some(ResamplingQuality::High)
+        );
+        assert!(parse_args_from(vec!["--quality".into(), "invalid".into()]).is_err());
+        assert!(
+            parse_args_from(vec![
+                "--quality".into(),
+                "linear".into(),
+                "--mode".into(),
+                "stream".into()
+            ])
+            .is_err()
+        );
         assert_eq!(
             parse_args_from(vec!["--pitch".into(), "1.25".into()])
                 .unwrap()

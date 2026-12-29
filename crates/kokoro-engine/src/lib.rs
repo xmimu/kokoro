@@ -55,6 +55,7 @@ pub use shared::{
     VoiceTrace, VoiceTransitionCause,
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
+pub use source::ResamplingQuality;
 pub use spatial::{MAX_REVERB_ZONES, Occlusion};
 
 use std::sync::{Arc, Mutex};

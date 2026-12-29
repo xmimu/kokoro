@@ -118,6 +118,7 @@ pub(crate) enum AudioCommand {
     SetAttenuationPosition(Option<[f32; 3]>),
     EmitterBatch(Box<[(EmitterId, [f32; 3])]>),
     SetUserGain(BusId, f32),
+    SetResamplingQuality(crate::source::PreparedQuality),
     SetMix(Box<crate::control::mix::MixUpdate>),
     DestroyObject(AudioObjectId),
     StopInstance(EventInstanceId),
@@ -184,6 +185,7 @@ pub(crate) enum AudioCommand {
         id: BusId,
         name: Arc<str>,
         parent: Option<BusId>,
+        routes: Option<Box<kokoro_mixer::PreparedRouting>>,
     },
     SetBusVolume {
         bus: BusId,
@@ -200,6 +202,7 @@ pub(crate) enum AudioCommand {
     AddBusEffect {
         bus: BusId,
         effect: Box<dyn AudioEffect>,
+        routes: Option<Box<kokoro_mixer::PreparedRouting>>,
     },
     SetBusSend {
         bus: BusId,

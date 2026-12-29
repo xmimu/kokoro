@@ -34,12 +34,16 @@ pub(crate) enum Garbage {
     Poses(Box<[(EmitterId, [f32; 3])]>),
     Event(VoiceHandle, Arc<RegisteredEvent>),
     Instance(Box<InstanceData>),
-    Effect(Box<dyn AudioEffect>),
+    Effect(
+        Box<dyn AudioEffect>,
+        Option<Box<kokoro_mixer::PreparedRouting>>,
+    ),
     VoiceEffect {
         effect: Box<dyn AudioEffect>,
         bytes: usize,
     },
-    Name(Arc<str>),
+    Name(Arc<str>, Option<Box<kokoro_mixer::PreparedRouting>>),
+    Routes(Box<kokoro_mixer::PreparedRouting>),
     Stream(StreamHandle),
     RestoreStream {
         handle: VoiceHandle,
@@ -779,6 +783,7 @@ impl EngineRenderer {
                 }
                 self.push_garbage(Garbage::Poses(updates));
             }
+            AudioCommand::SetResamplingQuality(quality) => self.pitch_filters.quality = quality,
             AudioCommand::SetUserGain(bus, gain) => {
                 let _ = self.mixer.set_user_gain(bus, gain);
             }
@@ -850,9 +855,9 @@ impl EngineRenderer {
                     ctx.update(name, value, true);
                 }
             }
-            AudioCommand::ApplyMixPlan(plan) => {
+            AudioCommand::ApplyMixPlan(mut plan) => {
                 // The control lock and FIFO preserve the validated bus layout.
-                if self.mixer.apply_routing_plan(&plan.routes) {
+                if self.mixer.apply_prepared_routing(&mut plan.routes) {
                     for entry in &plan.buses {
                         let _ = self.mixer.set_bus_volume(entry.bus, entry.volume);
                         let _ = self.mixer.set_bus_mute(entry.bus, entry.muted);
@@ -985,7 +990,12 @@ impl EngineRenderer {
                     }
                 }
             }
-            AudioCommand::AddBus { id, name, parent } => {
+            AudioCommand::AddBus {
+                id,
+                name,
+                parent,
+                routes,
+            } => {
                 let parent = parent.unwrap_or(BusId::MASTER);
                 let can_add = id != BusId::MASTER
                     && !self.mixer.contains_bus(id)
@@ -993,8 +1003,12 @@ impl EngineRenderer {
                     && self.mixer.active_bus_count() < self.mixer.capacity();
                 if can_add {
                     let _ = self.mixer.add_bus(id, name, Some(parent));
+                    if let Some(mut routes) = routes {
+                        self.mixer.apply_prepared_routing(&mut routes);
+                        self.push_garbage(Garbage::Routes(routes));
+                    }
                 } else {
-                    self.push_garbage(Garbage::Name(name));
+                    self.push_garbage(Garbage::Name(name, routes));
                 }
             }
             AudioCommand::SetBusVolume { bus, volume } => {
@@ -1006,9 +1020,16 @@ impl EngineRenderer {
             AudioCommand::SetBusSolo { bus, solo } => {
                 let _ = self.mixer.set_bus_solo(bus, solo);
             }
-            AudioCommand::AddBusEffect { bus, effect } => {
+            AudioCommand::AddBusEffect {
+                bus,
+                effect,
+                routes,
+            } => {
                 if let Err(effect) = self.mixer.push_effect(bus, effect) {
-                    self.push_garbage(Garbage::Effect(effect));
+                    self.push_garbage(Garbage::Effect(effect, routes));
+                } else if let Some(mut routes) = routes {
+                    self.mixer.apply_prepared_routing(&mut routes);
+                    self.push_garbage(Garbage::Routes(routes));
                 }
             }
             AudioCommand::SetBusSend { bus, target, gain } => {
