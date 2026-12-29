@@ -6,9 +6,15 @@
 >
 > 已处理[五卷复查](MIDDLEWARE_REVIEW_0_4.md)中的并发收紧、循环校验、等待超时、流带宽、集中起播、空间组隔离、增益过渡和混叠。Godot 适配由独立仓库维护。
 >
-> **代码规模**：65 个 Rust 源文件（含测试与示例）。
+> **工作树**：0.4.x-A/B，未发布。67 个 Rust 源文件（含测试与示例）。
 >
-> **Windows x64 自动化验证**：默认、全特性和 Release 各 `321 passed / 0 failed`。fmt、严格 Clippy、rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。`KokoroVoiceEvent` 已扩展，旧宿主须重新编译。具体范围见[测试记录](TESTING.md)。
+> **Windows x64 自动化验证**：工作树默认、全特性和 Release 各 `328 passed / 0 failed`。fmt、严格 Clippy、严格 rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。相对 0.4.0，`KokoroVoiceEvent` 布局不变；Rust 穷举匹配需处理六个新增通知。具体范围见[测试记录](TESTING.md#04x-离线验收)。
+
+**2026-12-29 · 0.4.x 工作树**：
+
+- A：`diagnose_bank_update` 收集字段错误和并发收紧警告；`audio_check --batch` 读取轻量 JSON，离线解码、检查条件样例和预计并发流负载。坏清单输出 14 条错误、1 条警告，退出 1。失败保留运行注册表、ID、预算与顺序选片进度。
+- B：`VoiceTrace::write_json_line` 在宿主导出记录，Rust/C 可开启流和路由通知。`footstep_trace` 同帧脚步通过条件、并发、虚拟化、流等待和路由静音五种验收。停止轮询后，音频持续推进，终态和回收可独立完成。
+- 本轮在 Windows 无设备验证，未重跑跨平台 CI、Godot 集成、真机听感或长测。下方 0.4.0 发布记录仅对应已发布版本。
 
 **0.4.0 发布验收**：核心 `7e55d82` 已通过[三平台 CI 与 MSRV](https://github.com/xmimu/kokoro/actions/runs/52282323391)。[kokoro-godot `13c607f`](https://github.com/xmimu/kokoro-godot/commit/13c607fb9838f8eb58c2c37d7e7d13a8b151d227) 锁定该核心提交，Windows Godot 4.8 的工作区 Demo 和干净工程均通过 Dummy / WASAPI。CPAL 实际声卡运行 600 秒，欠载与后端错误均为 0。三个实时模拟负载各运行 600 秒，合计 337,500 块、零欠载、3 次渲染超时；另完成 60 分钟音频的离线 DSP 测试。[验收范围](TESTING.md)与[耗时、内存](BENCHMARKS.md)已记录。
 
@@ -265,7 +271,7 @@
 
 ## 7. 下一步（建议顺序）
 
-1. **0.4.x：内容校验和播放诊断**。把 [Authoring 规划](AUTHORING.md) 中可脱离编辑器的检查、实例追踪和宿主诊断提前；复用运行时规则。
+1. **0.4.x：宿主验证**。在独立适配器复核 `VoiceEventKind` 的匹配与诊断开关，按[测试记录](TESTING.md)补跨平台回归。版本发布单独安排。
 2. **设备验证**。补充人工听感、设备热插拔和 macOS CoreAudio 实机复测，记录目标设备的恢复延迟。
 3. **0.5：动态混音与 DSP 自动化**。独立层包络、滤波器 RTPC 和 Send 优先，随后推进路由计划、尾音策略、延迟补偿和重采样质量档。独立逻辑线程按宿主实测决定。
 4. **后续**：0.6 空间，0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。验收条件见[路线图](ROADMAP.md)。

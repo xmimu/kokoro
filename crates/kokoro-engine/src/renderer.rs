@@ -349,6 +349,7 @@ impl EngineRenderer {
             submission,
             events: Notifications {
                 sample_position: 0,
+                detailed: false,
                 notifications,
                 shared: shared.clone(),
             },
@@ -460,6 +461,14 @@ impl EngineRenderer {
         }
 
         self.events.sample_position = self.shared.sample_position.load(Ordering::Relaxed);
+        let detailed = self.shared.playback_diagnostics.load(Ordering::Relaxed);
+        if self.events.detailed != detailed {
+            self.events.detailed = detailed;
+            for voice in &mut self.voices {
+                voice.route_muted = false;
+                voice.stream_wait = None;
+            }
+        }
         if self.has_radius_limits {
             self.radius_remaining
                 .fill(self.shared.management.as_ref().unwrap().max_radius_checks);
@@ -504,6 +513,7 @@ impl EngineRenderer {
                 block_start,
                 block_start + frames as u64,
                 &mut self.starts,
+                &mut self.events,
             );
             if missed != 0 {
                 self.shared.late_plays.fetch_add(missed, Ordering::Relaxed);
@@ -1685,6 +1695,11 @@ impl EngineRenderer {
         self.refresh_scores();
         let gain = self.estimated_gain(&self.voices[candidate]);
         self.voices[candidate].score_gain = gain;
+        if self.events.detailed {
+            let voice = &mut self.voices[candidate];
+            self.events
+                .route(voice, self.mixer.estimated_route_gain(voice.bus) == 0.);
+        }
         let v = &self.voices[candidate];
         let quiet =
             gain <= 10f32.powf(self.shared.management.as_ref().unwrap().virtualize_below_db / 20.0);
@@ -1973,6 +1988,11 @@ impl EngineRenderer {
 
     fn detach_stream(&mut self, index: usize) {
         let v = &mut self.voices[index];
+        self.events.stream(
+            v,
+            VoiceEventKind::StreamWaitCancelled,
+            self.events.sample_position,
+        );
         if v.stream_restore_pending {
             v.stream_restore_pending = false;
             let cancel = Garbage::RestoreStream {
@@ -2009,6 +2029,13 @@ impl EngineRenderer {
         v.prepare_stream_restore();
         v.stream_generation = v.stream_generation.wrapping_add(1);
         v.stream_restore_pending = true;
+        if index < self.staging_start {
+            self.events.stream(
+                v,
+                VoiceEventKind::StreamWaiting,
+                self.events.sample_position,
+            );
+        }
         let request = Garbage::RestoreStream {
             handle: v.handle,
             generation: v.stream_generation,
@@ -2031,6 +2058,8 @@ impl EngineRenderer {
         stream.set_paused(v.paused);
         v.resume_stream();
         v.explicit_seek = false;
+        self.events
+            .stream(v, VoiceEventKind::StreamReady, self.events.sample_position);
         true
     }
 
@@ -2039,6 +2068,18 @@ impl EngineRenderer {
         for index in real..self.staging_start {
             if !self.voices[index].active || self.voices[index].paused {
                 continue;
+            }
+            if self.events.detailed {
+                let v = &mut self.voices[index];
+                self.events
+                    .route(v, self.mixer.estimated_route_gain(v.bus) == 0.);
+                if v.stream_restore_pending && v.stream.is_none() {
+                    self.events.stream(
+                        v,
+                        VoiceEventKind::StreamWaiting,
+                        self.events.sample_position,
+                    );
+                }
             }
             let outcome = self.voices[index].advance_virtual_time(frames, &self.rtpcs);
             if let VirtualAdvance::Finished(elapsed) = outcome {
@@ -2344,6 +2385,11 @@ impl EngineRenderer {
                 continue;
             }
             *restore_due = true;
+            if self.events.detailed {
+                let v = &mut self.voices[index];
+                self.events
+                    .route(v, self.mixer.estimated_route_gain(v.bus) == 0.);
+            }
             match action {
                 VoicePolicy::Kill => self.deactivate_voice(index, false),
                 VoicePolicy::Virtualize => {
@@ -2409,17 +2455,25 @@ impl EngineRenderer {
             s.failed.load(Ordering::Acquire)
                 || (s.finished.load(Ordering::Acquire) && s.consumer.slots() == 0)
         });
+        // Skip rechecks readiness at admission. Prefill may have completed
+        // since the pending-start scan, especially for a late segment.
+        let skip_unready = !unavailable
+            && self.voices[index].late == Some(LatePolicy::Skip)
+            && self.voices[index]
+                .stream
+                .as_ref()
+                .map_or_else(|| self.voices[index].streaming(), StreamHandle::preparing);
+        if skip_unready {
+            self.events
+                .stream(&mut self.voices[index], VoiceEventKind::StreamWaiting, now);
+        }
         let missed = !unavailable
             && (cursor.is_some_and(|pos| {
                 event.loop_mode == LoopMode::Once
                     && pos >= event.clips[self.voices[index].clip_index].asset.frames() as f64
             }) || self.voices[index].late == Some(LatePolicy::Skip)
-                && (now > self.voices[index].start_sample
-                    || (self.voices[index].streaming() && self.voices[index].stream.is_none())
-                    || self.voices[index]
-                        .stream
-                        .as_ref()
-                        .is_some_and(StreamHandle::preparing)));
+                && now > self.voices[index].start_sample
+                || skip_unready);
         let admission = if unavailable {
             Err(VoiceRejectReason::SourceUnavailable)
         } else if missed {
@@ -2623,6 +2677,25 @@ impl EngineRenderer {
                 &mut self.voice_scratch,
             );
             let bus = voice.bus;
+            if self.events.detailed && !voice.paused {
+                self.events.sample_position = block_start;
+                self.events
+                    .route(voice, self.mixer.estimated_route_gain(bus) == 0.);
+                if voice.source_frames > 0 && voice.stream_wait.is_some() {
+                    self.events
+                        .stream(voice, VoiceEventKind::StreamReady, block_start);
+                }
+                if voice.underrun {
+                    self.events.stream(
+                        voice,
+                        VoiceEventKind::StreamStarved,
+                        block_start + u64::from(voice.source_frames),
+                    );
+                } else if voice.stream.is_none() && voice.streaming() {
+                    self.events
+                        .stream(voice, VoiceEventKind::StreamWaiting, block_start);
+                }
+            }
             if voice.rendered_frames > 0 {
                 self.shared
                     .source_frames_read
@@ -2804,6 +2877,7 @@ mod tests {
         use crate::stream::StreamFrame;
         use std::sync::atomic::AtomicBool;
         let (control, mut renderer) = crate::create_engine(EngineConfig::default()).unwrap();
+        control.set_playback_diagnostics(true);
         let id = control
             .load_asset_bytes_streaming(
                 "tone",
@@ -2846,6 +2920,11 @@ mod tests {
         renderer.render_block(1);
         assert_eq!(control.stats().active_voices, 0);
         assert_eq!(control.stats().stream_underruns, 2);
+        let waits: Vec<_> = std::iter::from_fn(|| control.poll_voice_trace())
+            .filter(|row| row.event.kind == VoiceEventKind::StreamStarved)
+            .map(|row| row.event.sample_position)
+            .collect();
+        assert_eq!(waits, [1]);
     }
 
     struct RequeueEffect(Producer<AudioCommand>);

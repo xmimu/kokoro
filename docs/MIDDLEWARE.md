@@ -62,6 +62,8 @@ Renderer 每块处理命令后尝试一次原子交换；与发布冲突时保�
 
 Rust 的 `poll_voice_trace()` 与两种简化轮询方法消费同一个通知环。每条记录携带原预约帧、通知发生帧、对象、实例、事件、Bus、素材 ID 及 revision，不依赖仍能查到同名定义。选片失败时素材为空；直接播放没有对象、实例。C 侧使用 `kokoro_engine_schedule_instance` 预约并保留实例 ID，使用 `kokoro_engine_poll_voice_event` 取出相同信息。
 
+启用 `set_playback_diagnostics(true)` 后，Renderer 在到期、交接和渲染时报告流等待、欠载、恢复和零增益路由的变化。同一状态持续多个块只报一次。JSONL 写入在宿主取出记录后进行，示例见 [footstep_trace](../crates/kokoro/examples/footstep_trace.rs)。
+
 ## 5. 资源和流式预算（已实现）
 
 流管理器每引擎至多两个工作线程，每次最多产出 1024 帧。先处理取消，再补充可用 PCM 最少的流，水位相同时按上次调度顺序轮转。为避免长跳帧一直抢走实时流的带宽，顺序跳帧时将调度水位下限设为半个预填充量。独立 SPSC 环容量 `clamp(sample_rate / 4, 2048, 65536)` 帧，每帧两个 f32。预填充 2048 帧或到 EOF；同步开流超时 5 秒，实例接口异步预读。默认会话上限 `max_voices + 1`，首次开流前可用 `configure_streams(n)` 或 `configure_streams_with_bandwidth(n, frames_per_second)` 调整。默认帧率预算为采样率乘会话数。`stream_usage()` 给出许可和 PCM 环负载字节，独立于素材预算。
@@ -70,7 +72,7 @@ Rust 的 `poll_voice_trace()` 与两种简化轮询方法消费同一个通知�
 
 `load_*` 复用同键缓存。`reload_asset_bytes` 仅替换缓存版本；已有 Event 内的引用保持原样。同步更新素材和播放规则时，使用 `begin_bank_update` → `load_bytes` → `add_event` → 可选 `validate_bank_update(&update)` → `commit_bank_update(update)`。同一批同键同模式只构建一次，首份内容为准。预检与提交共用所属引擎、版本、引用、配置和预算检查；提交在持锁期间重新核对，全部通过才发布，失败保留旧事件、选片状态与 ID。新旧素材重叠负载计入预算；暂存工作区、并行副本与流环独立计费或另行监测。
 
-循环区间使用引擎采样率下的半开帧范围。已知长度时要求 `0 ≤ start < end ≤ frames`，流式与 PCM 一致；实际 EOF 早于显式终点、或跳过前奏后无数据可读时报告失败。相同 Switch 或 State 组内的矛盾要求在注册阶段拒绝。单文件校验与诊断示例见 [audio_check](../crates/kokoro/examples/audio_check.rs)。
+循环区间使用引擎采样率下的半开帧范围。已知长度时要求 `0 ≤ start < end ≤ frames`，流式与 PCM 一致；实际 EOF 早于显式终点、或跳过前奏后无数据可读时报告失败。相同 Switch 或 State 组内的矛盾要求在注册阶段拒绝。批量定位用 `diagnose_bank_update` 和 [audio_check](../crates/kokoro/examples/audio_check.rs) 的 `--batch`。
 
 Godot 的 `reload_events()` 重读导出的 `events` / `banks`，整批发布，未列出的旧注册不会被删除。`max_event_states` 按整批提交后的注册集合校验，与定义添加次序无关。按需创建 Bus 是独立操作，批次失败时新建的空 Bus 可能保留。后续编译管线需将 `.tres`、版本化的 `CompiledBank`、运行期注册状态分离（规划见 [AUTHORING.md](AUTHORING.md)）；当前 `RegisteredEvent` 已将共享冷却历史移出公开定义。
 

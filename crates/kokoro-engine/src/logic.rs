@@ -1,4 +1,5 @@
-//! Pure admission decisions. No destructive action is taken until all checks pass.
+//! Admission decisions and pending-start observations. No destructive action
+//! is taken until all checks pass.
 use crate::{ConcurrencyMode, VoiceRejectReason, event::RegisteredEvent, voice::Voice};
 use kokoro_types::ms_to_frames;
 use std::sync::atomic::Ordering;
@@ -51,6 +52,7 @@ pub(crate) fn collect_starts(
     now: u64,
     end: u64,
     starts: &mut Vec<(u64, kokoro_types::VoiceHandle, usize)>,
+    events: &mut crate::shared::Notifications,
 ) -> u64 {
     debug_assert!(starts.is_empty() && starts.capacity() >= pending.len());
     let mut missed_grids = 0;
@@ -58,11 +60,22 @@ pub(crate) fn collect_starts(
         if !v.active || v.paused || v.start_sample >= end {
             continue;
         }
-        if (v.stream.as_ref().is_some_and(|s| s.preparing())
-            || (v.stream.is_none() && v.streaming()))
-            && v.late != Some(crate::LatePolicy::Skip)
+        if v.stream.as_ref().is_some_and(|s| s.preparing()) || (v.stream.is_none() && v.streaming())
         {
-            continue;
+            if v.late != Some(crate::LatePolicy::Skip) {
+                events.stream(
+                    v,
+                    crate::VoiceEventKind::StreamWaiting,
+                    v.start_sample.max(now),
+                );
+                continue;
+            }
+        } else if v.stream_wait.is_some()
+            && v.stream
+                .as_ref()
+                .is_some_and(|s| !s.failed.load(Ordering::Acquire) && s.consumer.slots() > 0)
+        {
+            events.stream(v, crate::VoiceEventKind::StreamReady, now);
         }
         if let Some(crate::LatePolicy::NextGrid(q)) = v.late
             && v.start_sample < now

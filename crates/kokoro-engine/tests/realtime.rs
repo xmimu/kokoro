@@ -50,6 +50,44 @@ fn realtime(call: impl FnOnce()) {
 }
 
 #[test]
+fn stalled_diagnostics_consumer_does_not_delay_pcm_terminal_state_or_reclamation() {
+    let (c, mut r) = create_engine(
+        EngineConfig::default()
+            .with_max_voices(1)
+            .with_max_commands(4),
+    )
+    .unwrap();
+    c.set_playback_diagnostics(true);
+    let actor = c.create_audio_object().unwrap();
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 32, vec![0.25; 32]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("step", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+    )
+    .unwrap();
+    for i in 0..80 {
+        c.set_bus_mute(BusId::MASTER, i % 2 == 0).unwrap();
+        let ticket = c.post_event("step", actor, Default::default()).unwrap();
+        let mut pcm = [0.; 128];
+        realtime(|| {
+            r.render_interleaved(&mut pcm);
+        });
+        assert_eq!(pcm[0], if i % 2 == 0 { 0. } else { 0.25 });
+        assert_eq!(ticket.state(), InstanceState::Finished);
+        assert_eq!(c.instance_state(ticket.id), Some(InstanceState::Finished));
+        c.maintain();
+    }
+    assert!(c.stats().dropped_notifications > 0);
+    assert_eq!(c.stats().active_voices, 0);
+    assert_eq!(c.sample_position(), 80 * 64);
+    assert!(c.unregister_event("step"));
+    drop(c.unload_asset(id));
+    assert_eq!(c.memory_usage_bytes(), 0);
+}
+
+#[test]
 fn managed_stream_restore_seek_and_cancellation_do_not_touch_allocator() {
     use std::time::{Duration, Instant};
     let (c, mut r) = create_engine_with_voice_management(
@@ -58,6 +96,7 @@ fn managed_stream_restore_seek_and_cancellation_do_not_touch_allocator() {
     )
     .unwrap();
     c.configure_streams_with_bandwidth(1, 4_800_000).unwrap();
+    c.set_playback_diagnostics(true);
     let id = c
         .load_asset_bytes_streaming(
             "tone",
@@ -100,6 +139,23 @@ fn managed_stream_restore_seek_and_cancellation_do_not_touch_allocator() {
         }
     }
     assert_eq!(c.stats().active_voices, 0);
+    let edges: Vec<_> = std::iter::from_fn(|| c.poll_voice_trace())
+        .map(|t| t.event.kind)
+        .filter(|k| {
+            matches!(
+                k,
+                VoiceEventKind::StreamWaiting | VoiceEventKind::StreamReady
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            VoiceEventKind::StreamWaiting,
+            VoiceEventKind::StreamReady,
+            VoiceEventKind::StreamWaiting
+        ]
+    );
     c.maintain();
 }
 

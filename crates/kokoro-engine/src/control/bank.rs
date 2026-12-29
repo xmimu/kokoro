@@ -2,6 +2,67 @@
 //! control mutex. On conflict or validation failure nothing is published.
 use super::*;
 
+/// A control-side preflight finding. Clip indices are zero based. A warning
+/// describes a valid replacement that may affect admission of future plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankDiagnostic {
+    pub warning: bool,
+    pub event: Option<String>,
+    pub clip: Option<usize>,
+    pub asset: Option<String>,
+    pub field: &'static str,
+    pub reason: String,
+    pub suggestion: &'static str,
+}
+
+impl BankDiagnostic {
+    fn error(
+        event: Option<&EventDefinition>,
+        clip: Option<usize>,
+        field: &'static str,
+        error: EngineError,
+        suggestion: &'static str,
+    ) -> Self {
+        let source = clip.and_then(|i| event.map(|e| &e.clips[i].asset));
+        let mut reason = error.to_string();
+        if let Some(asset) = source
+            && field.starts_with("loop_")
+        {
+            reason.push_str(&format!(" (engine frames: {})", asset.frames()));
+        }
+        Self {
+            warning: false,
+            event: event.map(|e| e.name.clone()),
+            clip,
+            asset: source.map(|a| {
+                a.name
+                    .as_deref()
+                    .map_or_else(|| format!("#{}", a.id.0), str::to_owned)
+            }),
+            field,
+            reason,
+            suggestion,
+        }
+    }
+
+    /// Compare with a known previous cap, including unlimited (zero).
+    pub fn concurrency_change(event: &EventDefinition, previous: u32) -> Option<Self> {
+        let next = event.concurrency.max_instances;
+        (next != 0 && (previous == 0 || next < previous)).then(|| Self {
+            warning: true,
+            event: Some(event.name.clone()),
+            clip: None,
+            asset: None,
+            field: "max_instances",
+            reason: format!(
+                "concurrency tightened from {previous} to {next} (0 = unlimited); \
+                existing voices above the cap block new admissions"
+            ),
+            suggestion: "Let old voices finish or stop excess loops before triggering again",
+        })
+    }
+}
+
 pub struct BankUpdate {
     owner: std::sync::Weak<ControlInner>,
     base: AssetManager,
@@ -83,6 +144,7 @@ impl EngineControl {
         &self,
         state: &ControlState,
         update: &BankUpdate,
+        mut diagnostics: Option<&mut Vec<BankDiagnostic>>,
     ) -> EngineResult<Vec<RealizePolicy>> {
         if !update.owner.ptr_eq(&Arc::downgrade(&self.inner))
             || !state.assets.same_registry(&update.base)
@@ -91,32 +153,58 @@ impl EngineControl {
                 "asset registry changed during bank build",
             ));
         }
+        let mut policies = Vec::with_capacity(update.definitions.len());
         for event in &update.definitions {
             let old = update.original_events.get(&event.name);
             let current = state
                 .event_names
                 .get(&event.name)
                 .and_then(|id| state.events.get(id));
-            if old.map(Arc::as_ptr) != current.map(Arc::as_ptr) {
-                return Err(EngineError::InvalidValue("event changed during bank build"));
+            if let (Some(rows), Some(old)) = (diagnostics.as_deref_mut(), old) {
+                rows.extend(BankDiagnostic::concurrency_change(
+                    event,
+                    old.concurrency.max_instances,
+                ));
             }
-            if event.clips.iter().any(|clip| {
-                !update
+            let mut report = |clip, field, error, suggestion| {
+                let Some(rows) = diagnostics.as_deref_mut() else {
+                    return Err(error);
+                };
+                rows.push(BankDiagnostic::error(
+                    Some(event),
+                    clip,
+                    field,
+                    error,
+                    suggestion,
+                ));
+                Ok(())
+            };
+            if old.map(Arc::as_ptr) != current.map(Arc::as_ptr) {
+                report(
+                    None,
+                    "name",
+                    EngineError::InvalidValue("event changed during bank build"),
+                    "Rebuild against the current event registry",
+                )?;
+            }
+            for (index, clip) in event.clips.iter().enumerate() {
+                if !update
                     .staged
                     .get(clip.asset.id)
                     .is_some_and(|a| Arc::ptr_eq(&a, &clip.asset))
-            }) {
-                return Err(EngineError::InvalidValue(
-                    "event references stale or foreign asset",
-                ));
+                {
+                    report(
+                        Some(index),
+                        "asset",
+                        EngineError::InvalidValue("event references stale or foreign asset"),
+                        "Use the asset returned by this BankUpdate",
+                    )?;
+                }
             }
+            policies.push(self.validate_definition(state, event, true, report)?);
         }
         self.check_event_capacity(state, &update.definitions)?;
-        update
-            .definitions
-            .iter()
-            .map(|e| self.validate_definition(state, e, true))
-            .collect()
+        Ok(policies)
     }
 
     fn check_payload(current: &AssetManager, staged: &AssetManager) -> Result<(), AssetError> {
@@ -137,14 +225,45 @@ impl EngineControl {
     /// selection or consuming IDs. A subsequent commit always rechecks its inputs.
     pub fn validate_bank_update(&self, update: &BankUpdate) -> EngineResult<()> {
         let mut state = self.lock_state();
-        self.check_bank(&state, update)?;
+        self.check_bank(&state, update, None)?;
         state.with_assets(|assets| Self::check_payload(assets, &update.staged))?;
         Ok(())
     }
 
+    /// Collect field-level errors and concurrency warnings without publishing.
+    /// A stale asset registry invalidates the entire snapshot; rebuild it first.
+    pub fn diagnose_bank_update(&self, update: &BankUpdate) -> Vec<BankDiagnostic> {
+        let mut state = self.lock_state();
+        let mut rows = Vec::new();
+        if let Err(error) = self.check_bank(&state, update, Some(&mut rows)) {
+            let (field, fix) = match error {
+                EngineError::CapacityExceeded(_) => (
+                    "max_event_states",
+                    "Reduce stateful events or raise max_event_states",
+                ),
+                _ => (
+                    "assets",
+                    "Rebuild the bank against this engine's current registry",
+                ),
+            };
+            rows.push(BankDiagnostic::error(None, None, field, error, fix));
+        }
+        if let Err(error) = state.with_assets(|assets| Self::check_payload(assets, &update.staged))
+        {
+            rows.push(BankDiagnostic::error(
+                None,
+                None,
+                "memory_bytes",
+                error.into(),
+                "Allow space for both old and new payloads or reduce asset size",
+            ));
+        }
+        rows
+    }
+
     pub fn commit_bank_update(&self, update: BankUpdate) -> EngineResult<Vec<EventId>> {
         let mut state = self.lock_state();
-        let policies = self.check_bank(&state, &update)?;
+        let policies = self.check_bank(&state, &update, None)?;
         // Finish all fallible checks (including pending loader reservations)
         // before touching either registry. The same lock protects both updates.
         state.with_assets(|assets| {

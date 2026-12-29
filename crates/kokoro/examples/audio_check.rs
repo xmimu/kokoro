@@ -1,9 +1,11 @@
-//! Single-asset preflight and offline playback trace. No device is opened.
+//! Single-asset or batch preflight and offline playback trace. No device is opened.
+#[path = "audio_check/batch.rs"]
+mod batch;
 use kokoro::prelude::*;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "audio_check FILE [--stream] [--loop START END] [--pitch RATE] [--bandwidth FRAMES_PER_SECOND] [--trace]";
+const USAGE: &str = "audio_check FILE [--stream] [--loop START END] [--pitch RATE] [--bandwidth FRAMES_PER_SECOND] [--trace | --trace-jsonl FILE]\naudio_check --batch MANIFEST.json";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -14,6 +16,15 @@ fn main() -> ExitCode {
     if path == "--help" {
         println!("{USAGE}\nLoop coordinates use 48 kHz output frames, end exclusive.");
         return ExitCode::SUCCESS;
+    }
+    if path == "--batch" {
+        if let Some(file) = args.next()
+            && args.next().is_none()
+        {
+            return batch::run(Path::new(&file));
+        }
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
     }
     match check(Path::new(&path), args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -33,6 +44,7 @@ fn check(
     let mut pitch = 1.0_f32;
     let mut bandwidth = None;
     let mut trace = false;
+    let mut export = None;
     while let Some(option) = args.next() {
         match option.as_str() {
             "--stream" => mode = LoadMode::Streaming,
@@ -45,6 +57,10 @@ fn check(
             "--pitch" => pitch = args.next().ok_or(USAGE)?.parse()?,
             "--bandwidth" => bandwidth = Some(args.next().ok_or(USAGE)?.parse::<u64>()?),
             "--trace" => trace = true,
+            "--trace-jsonl" => {
+                trace = true;
+                export = Some(args.next().ok_or(USAGE)?);
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -68,7 +84,7 @@ fn check(
         if mode != LoadMode::Streaming {
             return Err("--bandwidth requires --stream".into());
         }
-        let demand = (f64::from(rate) * f64::from(pitch.clamp(0.01, 16.))).ceil() as u64;
+        let demand = stream_rate(rate, pitch);
         if cap < demand {
             return Err(format!(
                 "bandwidth={cap}: allow at least {demand} frames/s for one stream at this pitch"
@@ -82,24 +98,35 @@ fn check(
         path.display()
     );
     if trace {
+        let mut out = export.map(std::fs::File::create_new).transpose()?;
+        c.set_playback_diagnostics(true);
         c.commit_bank_update(bank)?;
         let actor = c.create_audio_object()?;
         let ticket =
             c.schedule_instance("Inspect", actor, Default::default(), 37, LatePolicy::Skip)?;
         let audio = kokoro::backend::render_offline_with_logic(&c, &mut r, 1024);
         while let Some(row) = c.poll_voice_trace() {
-            println!("{row:?}");
+            if let Some(file) = &mut out {
+                row.write_json_line(file)?;
+            } else {
+                println!("{row:?}");
+            }
         }
         println!(
-            "state={:?} peak={} master={:?} stream_usage={:?}",
+            "state={:?} peak={} master={:?} stream_usage={:?} dropped_notifications={}",
             ticket.state(),
             audio.peak(),
             c.bus_meter(BusId::MASTER),
-            c.stream_usage()
+            c.stream_usage(),
+            c.stats().dropped_notifications
         );
         if ticket.state() == InstanceState::Rejected {
             return Err(format!("playback rejected: {:?}", ticket.reject_reason()).into());
         }
     }
     Ok(())
+}
+
+fn stream_rate(rate: u32, pitch: f32) -> u64 {
+    (f64::from(rate) * f64::from(pitch.clamp(0.01, 16.))).ceil() as u64
 }

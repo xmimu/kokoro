@@ -29,6 +29,45 @@ fn output(r: &mut EngineRenderer, count: usize) -> Vec<f32> {
 }
 
 #[test]
+fn route_edges_follow_audible_sends_solo_and_diagnostic_toggle() {
+    let (c, mut r) = engine(1);
+    let parent = c.create_bus("parent", None).unwrap();
+    let child = c.create_bus("steps", Some(parent)).unwrap();
+    let wet = c.create_bus("return", None).unwrap();
+    let other = c.create_bus("other", None).unwrap();
+    c.set_bus_mute(parent, true).unwrap();
+    c.register_event(EventDefinition::new("step", child).with_clip(clip(&c, 0.5, 4096)))
+        .unwrap();
+    let h = c.play_event("step").unwrap();
+    let edges = || {
+        std::iter::from_fn(|| c.poll_voice_trace())
+            .map(|t| {
+                assert_eq!(t.event.handle, h);
+                assert_eq!(t.bus, Some(child));
+                (t.event.kind, t.event.sample_position)
+            })
+            .collect::<Vec<_>>()
+    };
+    use VoiceEventKind::*;
+    assert_eq!(output(&mut r, 1), [0.]);
+    assert_eq!(edges(), [(Started, 0)]);
+    c.set_playback_diagnostics(true);
+    r.render_block(64);
+    r.render_block(64);
+    assert_eq!(edges(), [(RouteMuted, 1)]);
+    c.set_bus_send(child, wet, 1.).unwrap();
+    assert!(output(&mut r, 256)[255] > 0.);
+    assert_eq!(edges(), [(RouteRestored, 129)]);
+    c.set_bus_solo(other, true).unwrap();
+    assert_eq!(output(&mut r, 1), [0.]);
+    assert_eq!(edges(), [(RouteMuted, 385)]);
+    c.set_playback_diagnostics(false);
+    c.set_bus_solo(other, false).unwrap();
+    assert!(output(&mut r, 1)[0] > 0.);
+    assert!(edges().is_empty());
+}
+
+#[test]
 fn trace_correlates_queued_late_and_rejected_instances_without_a_registry_lookup() {
     let (c, mut r) = engine(2);
     let actor = c.create_audio_object().unwrap();
@@ -301,6 +340,11 @@ fn shrinking_a_limit_does_not_renew_excess_voices() {
             if bank {
                 let mut update = c.begin_bank_update();
                 update.add_event(new).unwrap();
+                let warnings = c.diagnose_bank_update(&update);
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].warning);
+                assert_eq!(warnings[0].field, "max_instances");
+                c.validate_bank_update(&update).unwrap();
                 assert_eq!(c.commit_bank_update(update).unwrap(), [id]);
             } else {
                 assert_eq!(c.replace_event(new).unwrap(), id);
@@ -1086,6 +1130,65 @@ fn reload_publishes_asset_and_definition_together_and_rolls_back_on_error() {
             .is_err()
     );
     assert_eq!(c.asset(id).unwrap().revision, 2);
+}
+
+#[test]
+fn batch_diagnostics_preserve_identity_sequence_and_live_budget() {
+    let (c, mut r) = engine(2);
+    let a = clip(&c, 0.25, 1);
+    let b = clip(&c, 0.5, 1);
+    let id = c
+        .register_event(
+            EventDefinition::new("step", BusId::MASTER)
+                .with_selection(SelectionMode::Sequential)
+                .with_clip(a.clone())
+                .with_clip(b),
+        )
+        .unwrap();
+    c.play_event("step").unwrap();
+    assert_eq!(output(&mut r, 1), [0.25]);
+    let original = c.event(id).unwrap();
+    let bytes = c.memory_usage_bytes();
+    let mut update = c.begin_bank_update();
+    let staged = update
+        .load_bytes("new", &wav(42), Some("wav"), LoadMode::Streaming)
+        .unwrap();
+    update
+        .add_event(
+            EventDefinition::new("step", BusId::MASTER)
+                .with_concurrency(1, ConcurrencyMode::StealOldest)
+                .with_clip(ClipDefinition::new(staged).with_loop_region(99999, None)),
+        )
+        .unwrap();
+    let (foreign, _r) = engine(1);
+    update
+        .add_event(EventDefinition::new("other", BusId::MASTER).with_clip(clip(&foreign, 1., 1)))
+        .unwrap();
+    c.set_memory_budget(Some(bytes));
+    let rows = c.diagnose_bank_update(&update);
+    assert!(rows.iter().any(|d| d.warning && d.field == "max_instances"));
+    assert!(
+        rows.iter()
+            .any(|d| d.field == "asset" && d.event.as_deref() == Some("other"))
+    );
+    assert!(
+        rows.iter()
+            .any(|d| d.field == "loop_start_frames" && d.asset.as_deref() == Some("new"))
+    );
+    assert!(rows.iter().any(|d| d.field == "memory_bytes"));
+    assert!(c.validate_bank_update(&update).is_err());
+    assert!(c.commit_bank_update(update).is_err());
+    assert!(std::sync::Arc::ptr_eq(&original, &c.event(id).unwrap()));
+    assert_eq!(c.asset_id("new"), None);
+    assert_eq!(c.memory_usage_bytes(), bytes);
+    assert_eq!(
+        c.register_event(EventDefinition::new("other", BusId::MASTER).with_clip(a))
+            .unwrap()
+            .0,
+        id.0 + 1
+    );
+    c.play_event("step").unwrap();
+    assert_eq!(output(&mut r, 1), [0.5]);
 }
 
 #[test]

@@ -37,7 +37,7 @@ mod voice;
 
 pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
-pub use control::{AssetLoadHandle, BankUpdate, EngineControl};
+pub use control::{AssetLoadHandle, BankDiagnostic, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{
     ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RealizePolicy,

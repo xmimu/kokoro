@@ -52,7 +52,7 @@
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
-| 内容校验与诊断 | 0.4.x 优先，已提供 `validate_bank_update`、`audio_check` 示例、`poll_voice_trace` 和 C `KokoroVoiceEvent` 播放追踪 |
+| 内容校验与诊断 | 0.4.x 工作树（未发布）：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
 | 动态混音与 DSP | 已支持独立混音层过渡，0.5 优先扩展滤波与 Send 自动化 |
 | 高级空间 / 音乐容器 / Bank 编译 | 分别规划在 0.6 / 0.7 / 0.8 |
 
@@ -197,6 +197,12 @@ cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8
 
 # 无声卡检查音频、循环区和带宽，打印预约与起播的实际帧
 cargo run -p kokoro --no-default-features --example audio_check -- testdata/tone_440_1s.wav --stream --loop 36000 48000 --bandwidth 48000 --trace
+
+# 批量检查；换成 audio_check_invalid.json 可查看逐条错误（退出 1）
+cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check.json
+
+# 同帧脚步，第二人等待预读；也可选 conditions、reject、virtual、mute
+cargo run --locked -p kokoro --no-default-features --example footstep_trace -- stream > steps.jsonl
 ```
 
 完整基线数据与分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。

@@ -97,6 +97,8 @@ pub(crate) struct Voice {
     pub(crate) requested_sample: Option<u64>,
     pub(crate) has_started: bool,
     pub(crate) underrun: bool,
+    pub(crate) route_muted: bool,
+    pub(crate) stream_wait: Option<crate::VoiceEventKind>,
     pub(crate) active: bool,
     pub(crate) handle: VoiceHandle,
     pub(crate) event: Option<Arc<RegisteredEvent>>,
@@ -466,6 +468,8 @@ impl Voice {
         let smooth = |value| SmoothedValue::new(value, sample_rate, 5.0);
         Self {
             underrun: false,
+            route_muted: false,
+            stream_wait: None,
             late: None,
             requested_sample: None,
             has_started: false,
@@ -533,6 +537,8 @@ impl Voice {
     pub(crate) fn activate(&mut self, init: VoiceInit) {
         let smooth = |value| SmoothedValue::new(value, init.sample_rate, 5.0);
         self.active = true;
+        self.route_muted = false;
+        self.stream_wait = None;
         self.has_started = false;
         self.handle = init.handle;
         self.event_id = init.event.id;

@@ -30,7 +30,7 @@ use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats, VoiceManagementDiagnostics};
 use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 use crate::stream::{StreamControl, StreamHandle, StreamManager};
-pub use bank::BankUpdate;
+pub use bank::{BankDiagnostic, BankUpdate};
 
 #[allow(dead_code)]
 struct BusRecord {
@@ -462,6 +462,15 @@ impl EngineControl {
         }
     }
 
+    /// Enable stream and route transitions in the existing notification ring.
+    /// Off by default; sampled at the beginning of each internal block.
+    pub fn set_playback_diagnostics(&self, enabled: bool) {
+        self.inner
+            .shared
+            .playback_diagnostics
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Polls an execution result produced by the audio thread.
     /// Monitor `EngineStats::dropped_notifications` if notifications are not polled regularly.
     pub fn poll_voice_event(&self) -> Option<crate::VoiceEvent> {
@@ -562,6 +571,17 @@ impl EngineControl {
         limit: usize,
         bandwidth_frames_per_second: u64,
     ) -> EngineResult<()> {
+        self.validate_stream_budget(limit, bandwidth_frames_per_second)?;
+        self.init_stream_manager(Some((limit, bandwidth_frames_per_second)))
+            .map(|_| ())
+    }
+
+    /// Check configuration bounds without initializing workers or acquiring permits.
+    pub fn validate_stream_budget(
+        &self,
+        limit: usize,
+        bandwidth_frames_per_second: u64,
+    ) -> EngineResult<()> {
         if limit == 0 || bandwidth_frames_per_second == 0 {
             return Err(EngineError::InvalidValue(
                 "stream session and bandwidth limits must be greater than zero",
@@ -572,8 +592,7 @@ impl EngineControl {
                 "stream budget exceeds handle capacity",
             ));
         }
-        self.init_stream_manager(Some((limit, bandwidth_frames_per_second)))
-            .map(|_| ())
+        Ok(())
     }
 
     /// Number of reserved sessions and their PCM ring payload bytes.
@@ -1012,7 +1031,8 @@ impl EngineControl {
     ) -> EngineResult<EventId> {
         let mut state = self.lock_state();
         self.check_event_capacity(&state, std::slice::from_ref(&event))?;
-        event.on_realize = self.validate_definition(&state, &event, replace)?;
+        event.on_realize =
+            self.validate_definition(&state, &event, replace, |_, _, err, _| Err(err))?;
         Ok(Self::publish_definition(&mut state, event))
     }
 
@@ -1043,54 +1063,90 @@ impl EngineControl {
         state: &ControlState,
         event: &EventDefinition,
         replace: bool,
+        mut report: impl FnMut(
+            Option<usize>,
+            &'static str,
+            EngineError,
+            &'static str,
+        ) -> EngineResult<()>,
     ) -> EngineResult<RealizePolicy> {
+        // Registration and publication stop at the first error. An offline
+        // inspection can instead collect independent issues in source order.
         if event.name.trim().is_empty() {
-            return Err(EngineError::InvalidValue("event name must not be empty"));
+            report(
+                None,
+                "name",
+                EngineError::InvalidValue("event name must not be empty"),
+                "Give the event a unique name",
+            )?;
         }
         if event.clips.is_empty() {
-            return Err(EngineError::EmptyEvent(event.name.clone()));
+            report(
+                None,
+                "clips",
+                EngineError::EmptyEvent(event.name.clone()),
+                "Add at least one playable clip",
+            )?;
         }
+        let mut invalid =
+            |field, message, fix| report(None, field, EngineError::InvalidValue(message), fix);
         if !event.volume.is_finite() || event.volume < 0.0 {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "volume",
                 "event volume must be finite and >= 0",
-            ));
+                "Use a nonnegative gain",
+            )?;
         }
         if !event.pitch.is_finite() || event.pitch <= 0.0 {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "pitch",
                 "event pitch must be finite and > 0",
-            ));
+                "Use a positive rate, e.g. 1",
+            )?;
         }
         if !event.fade_in_ms.is_finite() || event.fade_in_ms < 0.0 {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "fade_in_ms",
                 "fade_in_ms must be finite and >= 0",
-            ));
+                "Use a nonnegative duration",
+            )?;
         }
         if !event.fade_out_ms.is_finite() || event.fade_out_ms < 0.0 {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "fade_out_ms",
                 "fade_out_ms must be finite and >= 0",
-            ));
+                "Use a nonnegative duration",
+            )?;
         }
         if !event.volume_randomization.is_finite()
             || event.volume_randomization < 0.0
             || event.volume_randomization > 1.0
         {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "volume_randomization",
                 "volume_randomization must be in [0, 1]",
-            ));
+                "Use a fraction between 0 and 1",
+            )?;
         }
         if !event.pitch_randomization.is_finite() || event.pitch_randomization < 0.0 {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "pitch_randomization",
                 "pitch_randomization must be >= 0",
-            ));
+                "Use a nonnegative semitone range",
+            )?;
         }
         if !event.cooldown_ms.is_finite() || event.cooldown_ms < 0.0 {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "cooldown_ms",
                 "cooldown_ms must be finite and >= 0",
-            ));
+                "Use a nonnegative duration",
+            )?;
         }
         let mut on_realize = event.on_realize;
-        if on_realize == RealizePolicy::Auto {
-            let streaming = event.clips[0].asset.is_streaming();
+        if on_realize == RealizePolicy::Auto
+            && let Some(first) = event.clips.first()
+        {
+            let streaming = first.asset.is_streaming();
             on_realize = if event.loop_mode == crate::event::LoopMode::Loop {
                 if event
                     .clips
@@ -1109,133 +1165,163 @@ impl EngineControl {
             };
         }
         if event.over_limit == VoicePolicy::ContinueToPlay {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "over_limit",
                 "over_limit policy cannot be ContinueToPlay",
-            ));
+                "Choose Kill or Virtualize",
+            )?;
         }
         if let Some(ms) = event.max_virtual_ms
             && (!ms.is_finite() || ms <= 0.0)
         {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "max_virtual_ms",
                 "max_virtual_ms must be finite and > 0",
-            ));
+                "Specify a positive timeout",
+            )?;
         }
         let finite_virtualizes = event.loop_mode != crate::event::LoopMode::Loop
             && (self.inner.shared.management.is_some()
                 || event.below_threshold.resolve(false) == VoicePolicy::Virtualize
                 || event.over_limit.resolve(false) == VoicePolicy::Virtualize);
         if finite_virtualizes
+            && !event.clips.is_empty()
             && on_realize != RealizePolicy::PlayFromElapsedTime
             && event.max_virtual_ms.is_none()
         {
-            return Err(EngineError::InvalidValue(
+            invalid(
+                "max_virtual_ms",
                 "finite Restart/Resume virtualization requires max_virtual_ms",
-            ));
+                "Specify a positive timeout",
+            )?;
         }
-        for clip in &event.clips {
+        for (index, clip) in event.clips.iter().enumerate() {
+            let mut invalid = |field, message, fix| {
+                report(Some(index), field, EngineError::InvalidValue(message), fix)
+            };
             if clip.switch_requirements.iter().enumerate().any(|(i, r)| {
                 clip.switch_requirements[..i]
                     .iter()
                     .any(|p| p.group == r.group && p.switch != r.switch)
-            }) || clip.state_requirements.iter().enumerate().any(|(i, r)| {
+            }) {
+                invalid(
+                    "switches",
+                    "contradictory clip switch/state requirements",
+                    "Keep one value per switch group",
+                )?;
+            }
+            if clip.state_requirements.iter().enumerate().any(|(i, r)| {
                 clip.state_requirements[..i]
                     .iter()
                     .any(|p| p.group == r.group && p.state != r.state)
             }) {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "states",
                     "contradictory clip switch/state requirements",
-                ));
+                    "Keep one value per state group",
+                )?;
             }
             if !clip.weight.is_finite() || clip.weight < 0.0 {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "weight",
                     "clip weight must be finite and >= 0",
-                ));
+                    "Use a nonnegative weight",
+                )?;
             }
             if !clip.volume.is_finite() || clip.volume < 0.0 {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "volume",
                     "clip volume must be finite and >= 0",
-                ));
+                    "Use a nonnegative gain",
+                )?;
             }
             if !clip.pitch.is_finite() || clip.pitch <= 0.0 {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "pitch",
                     "clip pitch must be finite and > 0",
-                ));
+                    "Use a positive rate, e.g. 1",
+                )?;
             }
             for requirement in &clip.switch_requirements {
                 if ShortName::new(&requirement.group).is_none() {
-                    return Err(EngineError::InvalidValue(
+                    invalid(
+                        "switches",
                         "switch group must be 1..=32 bytes",
-                    ));
+                        "Use a short nonempty group name",
+                    )?;
                 }
                 if ShortName::new(&requirement.switch).is_none() {
-                    return Err(EngineError::InvalidValue(
+                    invalid(
+                        "switches",
                         "switch value must be 1..=32 bytes",
-                    ));
+                        "Use a short nonempty switch value",
+                    )?;
                 }
             }
             for requirement in &clip.state_requirements {
                 if ShortName::new(&requirement.group).is_none() {
-                    return Err(EngineError::InvalidValue(
+                    invalid(
+                        "states",
                         "state group must be 1..=32 bytes",
-                    ));
+                        "Use a short nonempty group name",
+                    )?;
                 }
                 if ShortName::new(&requirement.state).is_none() {
-                    return Err(EngineError::InvalidValue(
+                    invalid(
+                        "states",
                         "state value must be 1..=32 bytes",
-                    ));
+                        "Use a short nonempty state value",
+                    )?;
                 }
-            }
-            if let Some(end) = clip.loop_end_frames
-                && clip.loop_start_frames >= end
-            {
-                return Err(EngineError::InvalidValue(
-                    "clip loop_start_frames must be < loop_end_frames",
-                ));
             }
             // Both modes use engine-rate frame coordinates. A streaming source
             // with no reported duration is checked by the worker at EOF.
-            if clip.asset.frames() > 0 {
-                let total = clip.asset.frames() as u64;
-                if clip.loop_start_frames >= total {
-                    return Err(EngineError::InvalidValue(
-                        "clip loop_start_frames is outside the asset",
-                    ));
-                }
-                if let Some(end) = clip.loop_end_frames
-                    && end > total
-                {
-                    return Err(EngineError::InvalidValue(
-                        "clip loop_end_frames is outside the asset",
-                    ));
-                }
+            let frames = clip.asset.frames() as u64;
+            if let Err((field, reason)) = clip.validate_loop_region((frames > 0).then_some(frames))
+            {
+                invalid(
+                    field,
+                    reason,
+                    "Use engine frames with 0 <= start < end <= duration",
+                )?;
             }
         }
+        let mut invalid =
+            |field, message, fix| report(None, field, EngineError::InvalidValue(message), fix);
         for binding in &event.rtpc_bindings {
             if ShortName::new(&binding.parameter).is_none() {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "rtpc_bindings.parameter",
                     "RTPC parameter name must be 1..=32 bytes",
-                ));
+                    "Use a short nonempty parameter name",
+                )?;
             }
             if !binding.input_min.is_finite()
                 || !binding.input_max.is_finite()
                 || (binding.input_max - binding.input_min).abs() <= f32::EPSILON
             {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "rtpc_bindings.input",
                     "RTPC input range must be finite and non-empty",
-                ));
+                    "Specify distinct finite boundaries",
+                )?;
             }
             if !binding.output_min.is_finite() || !binding.output_max.is_finite() {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "rtpc_bindings.output",
                     "RTPC output range must be finite",
-                ));
+                    "Specify finite boundaries",
+                )?;
             }
         }
-        if matches!(event.selection, SelectionMode::WeightedRandom) {
+        if matches!(event.selection, SelectionMode::WeightedRandom) && !event.clips.is_empty() {
             let total: f32 = event.clips.iter().map(|clip| clip.weight).sum();
             if !total.is_finite() || total <= 0.0 {
-                return Err(EngineError::InvalidValue(
+                invalid(
+                    "selection",
                     "weighted random event needs positive total weight",
-                ));
+                    "Give at least one clip positive weight and keep the sum finite",
+                )?;
             }
         }
 
@@ -1243,7 +1329,12 @@ impl EngineControl {
             return Err(EngineError::DuplicateEvent(event.name.clone()));
         }
         if !state.buses.contains_key(&event.bus) {
-            return Err(EngineError::BusNotFound(format!("{:?}", event.bus)));
+            report(
+                None,
+                "bus",
+                EngineError::BusNotFound(format!("{:?}", event.bus)),
+                "Register the destination bus first",
+            )?;
         }
         let spatial = event.spatial.config;
         let rolloff = match spatial.attenuation {
@@ -1261,7 +1352,12 @@ impl EngineControl {
         .all(|value| value.is_finite() && *value >= 0.0)
             || spatial.max_distance < spatial.min_distance
         {
-            return Err(EngineError::InvalidValue("invalid spatial configuration"));
+            report(
+                None,
+                "spatial",
+                EngineError::InvalidValue("invalid spatial configuration"),
+                "Use nonnegative values and min_distance <= max_distance",
+            )?;
         }
         Ok(on_realize)
     }
@@ -2271,16 +2367,16 @@ impl EngineControl {
                 })
                 .transpose()?;
             let matches = |clip: &crate::ClipDefinition| {
-                clip.switch_requirements.iter().all(|req| {
-                    scope
-                        .and_then(|(_, p)| p.switches.get(&req.group))
-                        .or_else(|| object.and_then(|o| o.switches.get(&req.group)))
-                        .or_else(|| state.switches.get(&req.group))
-                        == Some(&req.switch)
-                }) && clip
-                    .state_requirements
-                    .iter()
-                    .all(|req| state.states.get(&req.group) == Some(&req.state))
+                clip.matches_conditions(
+                    |group| {
+                        scope
+                            .and_then(|(_, p)| p.switches.get(group))
+                            .or_else(|| object.and_then(|o| o.switches.get(group)))
+                            .or_else(|| state.switches.get(group))
+                            .map(String::as_str)
+                    },
+                    |group| state.states.get(group).map(String::as_str),
+                )
             };
             let index = Self::select_clip_for_play(&event, &mut rng, &mut selection, matches);
             let source = index.and_then(|i| event.clips[i].asset.streaming_source());

@@ -130,7 +130,9 @@ EventDesc
 
 ## 6. 运行时接入
 
-当前可先用 `begin_bank_update` → `BankUpdate::load_bytes` → `add_event` → `validate_bank_update(&update)` 做无发布预检；`commit_bank_update(update)` 会再次校验。命令行示例 [audio_check](../crates/kokoro/examples/audio_check.rs) 处理单个音频文件，检查循环范围和指定带宽，`--trace` 输出一次离线预约的记录。宿主可通过 Rust `poll_voice_trace` 或 C `kokoro_engine_poll_voice_event` 获取播放记录。完整项目格式、依赖图、批量 CLI 和编辑器仍按下表推进。见 [API](API.md) 与 [STABILITY](STABILITY.md)。
+当前用 `begin_bank_update` → `BankUpdate::load_bytes` → `add_event` 组装批次。`validate_bank_update(&update)` 返回首错，`diagnose_bank_update(&update)` 收集多条诊断和并发收紧警告；两者都不发布。`commit_bank_update(update)` 会再次校验。`load_bytes` 和 `add_event` 的失败在组装时处理。
+
+0.4.x 工作树的 [audio_check](../crates/kokoro/examples/audio_check.rs) 支持单文件检查和 `--batch`。检查清单只描述本次检查需要的素材、事件、条件样例与负载。清单中的名称在单次检查内解析，暂不承诺稳定 ID、版本迁移或产物兼容性。正式工程、依赖图和 `kokoro-bankc` 仍在 0.8。宿主通过 Rust `poll_voice_trace` 或 C `kokoro_engine_poll_voice_event` 读取播放记录；用例见 [API](API.md#离线检查示例) 和 [测试记录](TESTING.md#04x-离线验收)。
 
 接入约定：
 
@@ -165,8 +167,8 @@ EventDesc
 
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
-| 0.4.x-A | 复用运行时校验的离线检查，输出事件、素材、字段及错误原因 | CI 可定位越界循环、失效引用、选片和预算问题；检查失败不修改线上注册表 |
-| 0.4.x-B | 可导出的播放记录、统一的宿主通知与实例预约 | 无需编辑器即可关联实例、Voice、时间和拒绝或虚拟化原因；采集端停顿不阻塞渲染 |
+| 0.4.x-A（未发布） | `diagnose_bank_update` 和 `audio_check --batch` | 已覆盖越界循环、失效引用、选片、并发收紧与预算；预检保留注册表、ID 和选片进度 |
+| 0.4.x-B（未发布） | JSONL 导出、统一的宿主通知与实例预约 | 已覆盖同帧脚步的五种原因，消费者停顿时可继续渲染、读取终态和回收 |
 | 0.8-A | `kokoro-authoring` 源 schema、稳定 ID、校验器与诊断 | 合法项目通过；重复名称、缺失引用、循环范围、模式冲突、路由环、预算超限均有可定位诊断；`kokoro-bankc validate` 可在 CI 运行 |
 | 0.8-B | `kokoro-bank` 确定性编译与加载、`CompiledBank` 版本与迁移 | 同一源项目两次编译字节一致；无 Godot 环境可加载；旧 schema 可迁移；不兼容版本明确报错 |
 | 0.8-C | 增量构建、删除规则、热更新接入 `BankUpdate` | 仅变化部分重建；损坏、过期、超预算或引用失效时回滚；旧实例完成且新触发使用新定义；资源和路由共同提交 |

@@ -1051,6 +1051,47 @@ mod managed {
     }
 
     #[test]
+    fn trace_distinguishes_a_future_schedule_from_due_stream_wait_and_recovery() {
+        let (c, mut r) = setup();
+        c.set_playback_diagnostics(true);
+        let actor = c.create_audio_object().unwrap();
+        let ticket = c
+            .schedule_instance(
+                "music",
+                actor,
+                Default::default(),
+                37,
+                kokoro_engine::LatePolicy::PlayImmediately,
+            )
+            .unwrap();
+        c.seek_voice(ticket.voice, 0.08).unwrap();
+        r.render_block(32);
+        assert_eq!(events(&c, ticket.voice), [Scheduled]);
+        // Deliberately defer maintain() so no ready reply can race the wait.
+        r.render_block(32);
+        r.render_block(32);
+        let wait = c.poll_voice_trace().unwrap();
+        assert_eq!(
+            (wait.event.kind, wait.event.sample_position),
+            (StreamWaiting, 37)
+        );
+        assert_eq!(wait.instance, Some(ticket.id));
+        assert!(c.poll_voice_trace().is_none());
+        ready(&c);
+        r.render_block(32);
+        for kind in [StreamReady, Started] {
+            let row = c.poll_voice_trace().unwrap();
+            assert_eq!(row.event.kind, kind);
+            assert_eq!(row.requested_sample, Some(37));
+            assert_eq!(row.event.sample_position, 96);
+            assert_eq!(row.object, Some(actor));
+        }
+        c.stop_immediately(ticket.voice).unwrap();
+        r.render_block(1);
+        closed(&c);
+    }
+
+    #[test]
     fn scheduled_stream_seek_prefills_and_starts_at_target() {
         let (c, mut r) = setup();
         let h = c.schedule_event("music", 512).unwrap();

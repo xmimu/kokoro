@@ -70,6 +70,20 @@ int main(void) {
     assert(second_state == KOKORO_INSTANCE_REJECTED && second_reason == 3);
     float peak, rms;
     assert(kokoro_engine_bus_meter(engine, 0, &peak, &rms) == KOKORO_OK && peak >= rms && rms > 0.0f);
+    assert(kokoro_engine_set_playback_diagnostics(NULL, true) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_set_playback_diagnostics(engine, true) == KOKORO_OK);
+    while (kokoro_engine_poll_voice_event(engine, &trace) == 1) {}
+    assert(kokoro_engine_set_bus_mute(engine, 0, true) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(engine, pcm, 256) == 256);
+    assert(kokoro_engine_poll_voice_event(engine, &trace) == 1);
+    assert(trace.kind == KOKORO_VOICE_ROUTE_MUTED && trace.instance_id == instance);
+    assert(trace.object_id == object && trace.handle == voice && trace.sample_position == 768);
+    assert(kokoro_engine_render_interleaved(engine, pcm, 256) == 256);
+    assert(kokoro_engine_poll_voice_event(engine, &trace) == 0);
+    assert(kokoro_engine_set_bus_mute(engine, 0, false) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(engine, pcm, 256) == 256);
+    assert(kokoro_engine_poll_voice_event(engine, &trace) == 1);
+    assert(trace.kind == KOKORO_VOICE_ROUTE_RESTORED && trace.sample_position == 1280);
     KokoroBlockStats block;
     assert(kokoro_engine_block_stats(engine, &block) == KOKORO_OK);
     assert(block.block_number > 0 && block.stats.active_voices >= block.scheduled_voices);

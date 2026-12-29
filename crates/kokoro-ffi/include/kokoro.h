@@ -63,12 +63,20 @@ typedef struct KokoroEngine KokoroEngine;
 #define KOKORO_TRANSITION_RECOVERED 5u
 #define KOKORO_TRANSITION_RADIUS_BUDGET 6u
 
+/* Extra kind values when playback diagnostics are enabled. */
+#define KOKORO_VOICE_STREAM_WAITING 11u
+#define KOKORO_VOICE_STREAM_STARVED 12u
+#define KOKORO_VOICE_STREAM_READY 13u
+#define KOKORO_VOICE_STREAM_WAIT_CANCELLED 14u
+#define KOKORO_VOICE_ROUTE_MUTED 15u
+#define KOKORO_VOICE_ROUTE_RESTORED 16u
+
 /* Enlarged in 0.4. Rebuild all callers with this header before polling. */
 typedef struct KokoroVoiceEvent {
     uint64_t handle;
     /* 0 started, 1 rejected, 2 finished, 3 stolen, 4 effect added,
        5 effect rejected, 6 stream failed, 7 scheduled, 8 cancelled before admission,
-       9 virtualized, 10 realized. */
+       9 virtualized, 10 realized, 11..16 see KOKORO_VOICE_* above. */
     uint32_t kind;
     /* 0 none, 1 conditions, 2 cooldown, 3 concurrency, 4 priority,
        5 source unavailable, 6 unknown voice, 7 effect capacity,
@@ -347,6 +355,8 @@ int kokoro_engine_stats(KokoroEngine* engine, KokoroStats* out_stats);
 /* Poll: 1 = event, 0 = empty, negative = error. Only writes on success.
    out_event must point to writable storage for the full KokoroVoiceEvent. */
 int kokoro_engine_poll_voice_event(KokoroEngine* engine, KokoroVoiceEvent* out_event);
+/* Off by default. Adds stream and route transitions to the same bounded queue. */
+int kokoro_engine_set_playback_diagnostics(KokoroEngine* engine, bool enabled);
 int kokoro_engine_diagnostics(KokoroEngine* engine, KokoroDiagnostics* out_diagnostics);
 void kokoro_engine_maintain(KokoroEngine* engine);
 double kokoro_engine_audio_time_seconds(KokoroEngine* engine);

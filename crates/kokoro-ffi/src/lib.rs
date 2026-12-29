@@ -131,6 +131,12 @@ impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
             Cancelled => 8,
             Virtualized => 9,
             Realized => 10,
+            StreamWaiting => 11,
+            StreamStarved => 12,
+            StreamReady => 13,
+            StreamWaitCancelled => 14,
+            RouteMuted => 15,
+            RouteRestored => 16,
         };
         let transition = match event.transition {
             None => 0,
@@ -1300,6 +1306,24 @@ pub unsafe extern "C" fn kokoro_engine_audio_time_seconds(engine: *mut KokoroEng
         None => 0.0,
     }))
     .unwrap_or(0.0)
+}
+
+/// Enable additional stream and route edges on the existing polling interface.
+///
+/// # Safety
+/// `engine` must be a live engine or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_playback_diagnostics(
+    engine: *mut KokoroEngine,
+    enabled: bool,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        engine.control.set_playback_diagnostics(enabled);
+        KOKORO_OK
+    })
 }
 
 /// Returns 1 for a notification, 0 when empty, or a negative error code.

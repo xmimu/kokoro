@@ -31,6 +31,25 @@ even when the corresponding notification was lost. Rust exhaustive matches
 must account for `RadiusBudget` in
 `VoiceRejectReason` and `VoiceTransitionCause`.
 
+In the unreleased 0.4.x worktree, `set_playback_diagnostics(true)` (C:
+`kokoro_engine_set_playback_diagnostics`) opts into six new `VoiceEventKind`
+values, C kinds 11–16, without changing the 0.4.0 C event layout. Update Rust
+exhaustive matches. The renderer samples the flag once per internal block and
+tracks changes in preallocated voice slots. A due stream waiting for prefill or
+a restore reports `StreamWaiting`; starvation during mixing reports
+`StreamStarved`. `StreamReady`, `StreamWaitCancelled` or termination end a wait.
+`RouteMuted` / `RouteRestored` follow the estimated gain through parent and send
+paths at admission or render boundaries. Positive gain cannot prove audible PCM.
+The switch does not flush queued records. A new observation period may report
+an existing mute or wait again.
+
+The same `Q + L + 16` notification slots serve every polling method. A full
+ring drops the new record and increments `dropped_notifications`; there is no
+retry or replay. Records for different voices need not be timestamp ordered.
+Call `VoiceTrace::write_json_line` on a host thread after polling. File writes,
+formatting and slow consumers stay outside rendering. Keep servicing `maintain()`
+independently of trace export.
+
 Rust `post_event` and `schedule_instance` return a cloneable ticket with an
 atomic `state()`. Its terminal state survives notification loss. Dropping the
 ticket does not stop playback. Object destruction cancels pending plays and
@@ -241,6 +260,16 @@ peak RSS before publication. Godot can create empty buses outside this transacti
 Commit rechecks under the registry lock. Contradictory Switch or State conditions
 on one clip and loop ranges outside a known asset length are rejected. If the
 actual stream ends before the loop is reachable, the worker reports failure.
+
+`diagnose_bank_update` collects field-level findings from the same checks;
+a tighter concurrency cap is advisory. Staging errors still come directly from
+`load_bytes` and `add_event`. An outdated asset snapshot must be rebuilt.
+Neither inspection advances clip selection, consumes registry IDs nor publishes
+content. The offline `audio_check --batch` example additionally decodes streams
+to EOF, tests explicit condition probes and estimates aggregate session and
+decoded-frame demand. These workload assumptions do not change admission or
+reserve resources. `validate_stream_budget` checks configuration bounds without
+starting workers.
 
 Async cache hits return immediately pollable handles without a decoder job or
 payload reservation. A hit consumes a handle until cancellation or polling.

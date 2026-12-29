@@ -57,6 +57,18 @@ pub enum VoiceEventKind {
     Cancelled,
     Virtualized,
     Realized,
+    /// A due start or managed restore is waiting for a decoder or prefill.
+    StreamWaiting,
+    /// A real voice ran out of input during rendering.
+    StreamStarved,
+    /// A pending reader became ready or source samples resumed.
+    StreamReady,
+    /// A pending restore was withdrawn, e.g. after losing a slot.
+    StreamWaitCancelled,
+    /// All estimated routes from this voice to the output have zero gain.
+    RouteMuted,
+    /// A previously silent route has positive estimated gain again.
+    RouteRestored,
 }
 
 /// Shared statistics and clock between control thread and audio thread.
@@ -67,6 +79,7 @@ pub(crate) struct EngineShared {
     pub(crate) management: Option<VoiceManagementConfig>,
     pub(crate) meters: Vec<AtomicU64>,
     pub(crate) renderer_alive: AtomicBool,
+    pub(crate) playback_diagnostics: AtomicBool,
     pub(crate) dropped_notifications: AtomicU64,
     pub(crate) stream_underruns: AtomicU64,
     pub(crate) active_voices: AtomicU32,
@@ -195,6 +208,7 @@ impl EngineShared {
             meters: (0..max_buses).map(|_| AtomicU64::new(0)).collect(),
             renderer_alive: AtomicBool::new(true),
             dropped_notifications: AtomicU64::new(0),
+            playback_diagnostics: AtomicBool::new(false),
             stream_underruns: AtomicU64::new(0),
             active_voices: AtomicU32::new(0),
             scheduled_voices: AtomicU32::new(0),
@@ -273,6 +287,41 @@ pub struct VoiceTrace {
     pub requested_sample: Option<u64>,
 }
 
+impl VoiceTrace {
+    /// Export one JSON Lines record from a host thread. Only integer IDs,
+    /// fixed enum names and nulls are written; no registry lookup is needed.
+    pub fn write_json_line(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        let id = |value: Option<u64>| value.map_or_else(|| "null".into(), |n| n.to_string());
+        let e = self.event;
+        let reason = e
+            .reason
+            .map_or_else(|| "null".into(), |r| format!("\"{r:?}\""));
+        let cause = e
+            .transition
+            .map_or_else(|| "null".into(), |t| format!("\"{t:?}\""));
+        writeln!(
+            out,
+            concat!(
+                "{{\"kind\":\"{:?}\",\"reason\":{},\"transition\":{},\"handle\":{},",
+                "\"instance_id\":{},\"object_id\":{},\"event_id\":{},\"bus_id\":{},",
+                "\"asset_id\":{},\"asset_revision\":{},\"requested_sample\":{},\"sample_position\":{}}}"
+            ),
+            e.kind,
+            reason,
+            cause,
+            e.handle.raw(),
+            id(self.instance.map(|v| v.0)),
+            id(self.object.map(|v| v.0)),
+            id(self.event_id.map(|v| v.0)),
+            id(self.bus.map(|v| u64::from(v.0))),
+            id(self.asset_id.map(|v| v.0)),
+            self.asset_revision,
+            id(self.requested_sample),
+            e.sample_position
+        )
+    }
+}
+
 pub(crate) type Notification = VoiceTrace;
 
 #[derive(Clone, Copy)]
@@ -284,11 +333,43 @@ pub(crate) struct TraceSource {
 
 pub(crate) struct Notifications {
     pub(crate) sample_position: u64,
+    pub(crate) detailed: bool,
     pub(crate) notifications: Producer<Notification>,
     pub(crate) shared: Arc<EngineShared>,
 }
 
 impl Notifications {
+    pub(crate) fn route(&mut self, voice: &mut crate::voice::Voice, muted: bool) {
+        if voice.route_muted != muted {
+            voice.route_muted = muted;
+            self.notify(
+                voice,
+                if muted {
+                    VoiceEventKind::RouteMuted
+                } else {
+                    VoiceEventKind::RouteRestored
+                },
+            );
+        }
+    }
+
+    pub(crate) fn stream(
+        &mut self,
+        voice: &mut crate::voice::Voice,
+        kind: VoiceEventKind,
+        at: u64,
+    ) {
+        use VoiceEventKind::*;
+        let wait = matches!(kind, StreamWaiting | StreamStarved).then_some(kind);
+        if self.detailed && voice.stream_wait != wait {
+            voice.stream_wait = wait;
+            let saved = self.sample_position;
+            self.sample_position = at;
+            self.notify(voice, kind);
+            self.sample_position = saved;
+        }
+    }
+
     pub(crate) fn notify(&mut self, voice: &crate::voice::Voice, kind: VoiceEventKind) {
         self.notify_voice(voice, kind, None, None);
     }

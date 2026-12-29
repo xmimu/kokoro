@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.4.0 的 Rust API 与 C ABI。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
+本文档汇总 Kokoro 0.4.0 及工作树中尚未发布的 0.4.x 检查与诊断接口。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -276,6 +276,7 @@ impl EventDefinition {
 | `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
 | `poll_voice_event_with_instance() -> Option<(VoiceEvent, Option<EventInstanceId>)>` | 从同一队列取出一条通知，附带已知的实例 ID。旧播放接口无实例 ID |
 | `poll_voice_trace() -> Option<VoiceTrace>` | 同一通知队列的完整记录：`event`、`instance`、`object`、`event_id`、`bus`、`asset_id`、`asset_revision`、`requested_sample`。原始目标帧与 `event.sample_position` 可以不同，热重载后保留原素材版本 |
+| `set_playback_diagnostics(enabled: bool)` | 0.4.x：下个内部块采样开关，默认关闭。开启后，同一通知环额外报告流和路由状态变化，见[播放诊断](#播放诊断) |
 | `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()`。`pending_commands` 实时计入生产者已预留、消费者尚未领取的命令，受物理队列容量限制；C `KokoroStats` 布局不变 |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
@@ -318,6 +319,8 @@ control.destroy_audio_object(actor)?;
 | `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
 | `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 | `validate_bank_update(&update) -> Result<(), EngineError>` | 仅预检，复用提交时的引用、版本、定义和预算检查，不修改注册表或选片状态。之后仍须提交，提交时重新检查 |
+| `diagnose_bank_update(&update) -> Vec<BankDiagnostic>` | 0.4.x：按定义顺序收集诊断，`warning` 为真表示并发上限收紧，仍允许提交。`event`、`clip`（从 0 开始）、`asset` 按适用范围填写；另有 `field`、`reason`、`suggestion`。整个资产快照失效时先重建批次 |
+| `validate_stream_budget(limit, frames_per_second)` | 0.4.x：只检查配置范围，与 `configure_streams_with_bandwidth` 共用规则，不启动 worker、不占许可 |
 
 #### 离线检查示例
 
@@ -325,7 +328,47 @@ control.destroy_audio_object(actor)?;
 cargo run --locked -p kokoro --no-default-features --example audio_check -- testdata/tone_440_1s.wav --stream --loop 36000 48000 --bandwidth 48000 --trace
 ```
 
-示例每次检查单个文件，帧数以 48 kHz 表示。`--bandwidth` 比较单流和 `--pitch` 下的最低输出帧需求，不预测磁盘延迟或多路峰值。`--trace` 在第 37 帧预约，离线渲染 1024 帧并打印通知、峰值和流许可。校验失败时退出码为 1。完整源项目和依赖图检查见 [Authoring 规划](AUTHORING.md)。
+单文件模式以 48 kHz 引擎帧检查循环和 `--pitch` 下的单流带宽。`--trace` 在第 37 帧预约，离线渲染 1024 帧并打印通知、峰值和流许可。改用 `--trace-jsonl trace.jsonl` 将通知写到新文件，目标已存在时拒绝覆盖。
+
+**批量检查（0.4.x 工作树）**：以下两条命令分别预期退出 0 和 1。示例和测试使用的 Serde 依赖仅在开发时引入。
+
+```bash
+cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check.json
+cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check_invalid.json
+```
+
+按[合法清单](../testdata/audio_check.json)填写 JSON；未知字段或类型错误会终止解析。解析通过后，一次运行收集多条诊断，stdout 每行一个 JSON 对象：`source`、`code`（范围和字段）、`severity`、`event`、`clip`、`asset`、`field`、`reason`、`suggestion`。不适用的位置为 `null`；引用失败不会让后续 Clip 的索引前移。仅有警告时退出 0，无问题时 stdout 为空。详见[坏清单](../testdata/audio_check_invalid.json)。
+
+- `assets` 和 `events` 必填。每个素材给出唯一 `key` 和相对清单位置解析的 `path`。`stream` 默认 false。每个 key 暂存一次；流式文件还会分块解码到 EOF，以发现空流、提前结束和无长度元数据时的循环越界。检查依赖当前解码器对坏包的处理，不提供文件完整性校验。`memory_bytes` 可选，统计暂存 PCM 和流式编码字节；检查进程的峰值内存可能更高。
+- `buses` 可列出 Master 的子 Bus。事件含 `name`、`clips`、可选 `bus`（默认 Master）、`selection`（`single/random/weighted/sequential/shuffle`，默认 random）、`pitch`、`max_instances`（默认 0，不限）。可给 `previous_max_instances` 对比旧上限；从不限改为有限或下调时给出警告。`BankDiagnostic::concurrency_change` 可在宿主用已知旧上限做同样比较。
+- Clip 引用 `asset`，可给 `weight`、`pitch`、`loop_start_frames`、`loop_end_frames`。任一 Clip 指定循环边界时按循环事件检查，范围按 48 kHz 的 `[start,end)` 表示，省略起点为 0，省略终点到 EOF。`ClipDefinition::validate_loop_region(Some(frames))` 可用实测引擎帧数复查；`None` 只检查顺序。
+- Clip 的 `switches` 和 `states` 是 `[组, 值]` 对的数组。同一组不同值互斥。事件可给 `probes` 数组，每项用 `switches` / `states` 对象给出一组已解析的条件。`ClipDefinition::matches_conditions` 和播放共用匹配规则；每个样例至少要能命中一片。未提供样例时不假定默认 Switch/State。加权事件总权重须为有限正数；单次命中的子集若全零，沿用播放时取首个匹配项的规则。
+- `voices` 表示本次预计同时播放数，默认 1，超过该事件的非零上限视为错误。`stream_sessions` 和 `bandwidth` 可分别指定，省略的维度不比较。按事件取最快的流式候选，每路需求为 `ceil(48000 × clamp(事件 pitch × Clip pitch, 0.01, 16))` 帧/秒，乘 `voices` 后跨事件累加。即使共享文件，每路仍占一个会话；同一事件的多个备选 Clip 只算一次。保守估算包含条件互斥的候选，不预测 RTPC、预读突发、Seek、编解码器耗时或磁盘延迟。
+
+检查使用独立引擎，不提交 Bank。正式源项目和依赖图见 [Authoring 规划](AUTHORING.md)。
+
+#### 播放诊断
+
+```rust
+control.set_playback_diagnostics(true);
+// 在宿主线程定期执行；多种 poll 方法共享同一队列。
+control.maintain();
+while let Some(row) = control.poll_voice_trace() {
+    row.write_json_line(&mut writer)?;
+}
+```
+
+`VoiceTrace::write_json_line` 接受 `std::io::Write`，仅在回调外调用。记录含 `object_id`、`instance_id`、`handle`、`event_id`、`asset_id`、`asset_revision`、`bus_id`、`requested_sample`、`sample_position`、`kind`、`reason`、`transition`。可选值缺失为 `null`，预约 0 帧会保留数字 0。按实例或 Voice 关联，跨 Voice 不保证按时间排序。`Started` 表示已接纳；同帧仍可能虚拟化、被抢占或没有可听路由。
+
+| 排查方向 | 通知与判断 |
+| --- | --- |
+| 条件未命中 | `Rejected` + `Conditions`；没有选中素材，可早于预约帧返回 |
+| 拒播 | 如 `Rejected` + `Concurrency`、`Cooldown`、`Priority` 或 `MissedStart`；入队前的失败直接检查提交结果 |
+| 虚拟化 | `Virtualized` 携带 `transition`，如 `OverLimit`；`Realized` 表示恢复真实槽 |
+| 流等待 | `StreamWaiting` 表示已到期仍未就绪或正在恢复流；`StreamStarved` 表示渲染时遇到欠载。`StreamReady` 表示等到数据，`StreamWaitCancelled` 表示撤回等待。终态也会结束等待。未来预约仅有 `Scheduled` 时不能推断流未就绪 |
+| 路由静音 | `RouteMuted` 表示父级和 Send 等全部输出路径估算增益为零，`RouteRestored` 表示重新有正增益。按渲染分段或接纳时的估算判断，考虑 Mute、Solo 和平滑增益，不检测素材静音、效果器输出或设备音量。可能同时触发阈值策略 |
+
+后两类为可选通知。Rust 对 `VoiceEventKind` 的穷举匹配须补齐六个新值。通知满时检查 `stats().dropped_notifications`，用实例票据或 `instance_state` / `instance_reject_reason` 核对终态；丢失的过程记录无法重放。[脚步示例](../crates/kokoro/examples/footstep_trace.rs) 可直接运行五种情形。
 
 #### 资源
 
@@ -830,6 +873,8 @@ typedef struct KokoroEventDesc {
 `play_event`、`play_event_at`、`schedule_event` 和异步加载提交返回 0 时，用 **`kokoro_last_handle_error()`** 读取当前线程最近一次此类提交的状态。提交成功清零。渲染输出应是独占、对齐、容量足够的可写内存，允许尚未初始化。并发渲染返回 `BUSY`，不改写第二个缓冲区。
 
 **预约和追踪**：`kokoro_engine_schedule_instance(engine, name, object, emitter, at, policy, grid, out_voice)` 沿用迟到策略编号，返回可查询的实例 ID；`emitter=0` 表示无发声点，`out_voice` 可为空。`kokoro_engine_poll_voice_event(engine, &trace)` 成功返回 1 并写入一条 `KokoroVoiceEvent`，空队列返回 0，出错返回负值。直接读取 `trace.handle`、`trace.kind`、`trace.reason`、实例和对象、事件与素材 ID、素材版本、Bus、原始预约帧和实际通知帧。`transition` 使用 `KOKORO_TRANSITION_*` 原因码；`has_requested_sample` 区分第 0 帧预约和即时请求；未知 Bus 为 `UINT32_MAX`。通知仍可能丢失，实例终态查 `kokoro_engine_instance_status`。
+
+0.4.x 新增 `kokoro_engine_set_playback_diagnostics(engine, true)`，成功返回 `KOKORO_OK`。`KokoroVoiceEvent` 保持 0.4.0 布局，原有 kind 0–10 不变。新 kind 11–16 依次为 `KOKORO_VOICE_STREAM_WAITING`、`STREAM_STARVED`、`STREAM_READY`、`STREAM_WAIT_CANCELLED`、`ROUTE_MUTED`、`ROUTE_RESTORED`（均带 `KOKORO_VOICE_` 前缀）。关闭后已入队的记录仍可读。
 
 C 侧典型流程：
 

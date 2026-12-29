@@ -1,0 +1,18 @@
+{
+  "stream_sessions": 2,
+  "bandwidth": 96000,
+  "buses": ["SFX"],
+  "assets": [
+    {"key":"stone", "path":"tone_440_1s.wav"},
+    {"key":"wood", "path":"tone_440_1s.flac", "stream":true}
+  ],
+  "events": [{
+    "name":"Footstep", "bus":"SFX", "selection":"weighted",
+    "max_instances":2, "voices":2,
+    "clips":[
+      {"asset":"stone", "switches":[["floor","stone"]]},
+      {"asset":"wood", "switches":[["floor","wood"]]}
+    ],
+    "probes":[{"switches":{"floor":"stone"}}, {"switches":{"floor":"wood"}}]
+  }]
+}

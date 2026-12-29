@@ -222,6 +222,53 @@ pub struct ClipDefinition {
 }
 
 impl ClipDefinition {
+    /// Check the half-open loop against a measured engine-rate duration.
+    /// `None` leaves the upper bound to the decoder at EOF.
+    pub fn validate_loop_region(
+        &self,
+        frames: Option<u64>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if self
+            .loop_end_frames
+            .is_some_and(|end| self.loop_start_frames >= end)
+        {
+            return Err((
+                "loop_start_frames",
+                "clip loop_start_frames must be < loop_end_frames",
+            ));
+        }
+        if let Some(total) = frames {
+            if self.loop_start_frames >= total {
+                return Err((
+                    "loop_start_frames",
+                    "clip loop_start_frames is outside the asset",
+                ));
+            }
+            if self.loop_end_frames.is_some_and(|end| end > total) {
+                return Err((
+                    "loop_end_frames",
+                    "clip loop_end_frames is outside the asset",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a resolved Switch/State context without advancing selection.
+    pub fn matches_conditions<'a>(
+        &self,
+        switch: impl Fn(&str) -> Option<&'a str>,
+        state: impl Fn(&str) -> Option<&'a str>,
+    ) -> bool {
+        self.switch_requirements
+            .iter()
+            .all(|r| switch(&r.group) == Some(r.switch.as_str()))
+            && self
+                .state_requirements
+                .iter()
+                .all(|r| state(&r.group) == Some(r.state.as_str()))
+    }
+
     /// Creates a clip with weight `1.0`, volume `1.0` and pitch `1.0`.
     pub fn new(asset: Arc<AudioAsset>) -> Self {
         Self {

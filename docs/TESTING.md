@@ -32,7 +32,25 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-28 五卷复查修订后，Windows x64 / Rust 1.96.0：`cargo test --workspace --locked` 默认配置、`--all-features`、`--release` 各 **321 项通过，0 失败，0 忽略**（含文档测试）。严格 Clippy、rustfmt、严格 rustdoc、Rust 1.94.1 全工作区全目标检查和 `kokoro` 无默认特性检查通过。使用当前头文件编译的 C 程序已链接并运行当前 DLL，头文件和 DLL 的 104 个函数名一致。`KokoroVoiceEvent` 扩大后不再支持用旧头文件调用轮询。10 个库均在本地离线打包并通过包内编译验证。核心 `7e55d82` 的 [Windows、Linux、macOS 和 MSRV CI](https://github.com/xmimu/kokoro/actions/runs/52282323391) 全部通过。次日的声卡、长测与 Godot 验收见第 4 节。
+### 0.4.x 离线验收
+
+2026-12-29，Windows x64 / Rust 1.96.0，本地工作树：`cargo test --workspace --locked` 默认、`--all-features` 和 `--release` 各 **328 项通过，0 失败**。`cargo fmt --all -- --check`、全目标全特性严格 Clippy、严格 rustdoc、Rust 1.94.1 工作区全目标检查和 `kokoro` 无默认特性检查通过。MSVC `/W4 /WX` 编译链接 `tests/header.c`，运行当前 DLL，验证同一轮询入口的静音、去重、恢复及空指针处理。未重跑远程 CI、独立 Godot 适配器、声卡或长测。
+
+```bash
+cargo test --locked -p kokoro --no-default-features --examples
+cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check.json
+# 预期状态 1；CI 验证失败样本时应断言该退出码
+cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check_invalid.json
+cargo run --locked -p kokoro --no-default-features --example footstep_trace -- mute
+```
+
+- 合法清单退出 0；坏清单的 JSONL 含 14 条错误、1 条警告。`Footstep` 的第 0 片引用失效，第 1 片 `loop_end_frames=48001` 超过 48000。另测加权选片、条件冲突、未命中样例、重名、无效 Bus、坏文件、并发上限和流式/内存预算边界。`middleware.rs` 验证失败后原定义身份、顺序选片、预算和 ID 不变，收紧并发的警告不阻止合法更新。
+- `footstep_trace` 在第 37 帧预约同一事件的两个实例，验证此前 PCM 为零、此后左右声道只含一份 0.25，解析每条 JSONL 核对对象、实例、Voice、素材和时间。参数 `conditions` 在命令处理帧 0 报 `Rejected(Conditions)`；`reject`、`virtual`、`stream`、`mute` 分别在帧 37 报 `Rejected(Concurrency)`、`Virtualized(OverLimit)`、`StreamWaiting`、`RouteMuted`。`stream` 使用极低带宽和非阻塞渲染入口；离线等待预读会掩盖该情形。
+- `streaming.rs` 用托管 Seek 控制等待，帧 37 到期，帧 96 `StreamReady` 并 `Started`。`middleware.rs` 验证 Send 绕过静音父级、Solo 和开关切换。`realtime.rs` 检测开启诊断后的托管流恢复，以及 80 次触发均不轮询通知、持续 `maintain()` 的情形：溢出可见，PCM、时钟、实例终态、资产回收正确，回调内分配、扩容和释放均为零。
+
+### 既往版本
+
+2026-12-28 五卷复查修订后，Windows x64 / Rust 1.96.0：`cargo test --workspace --locked` 默认配置、`--all-features`、`--release` 各 **321 项通过，0 失败，0 忽略**（含文档测试）。严格 Clippy、rustfmt、严格 rustdoc、Rust 1.94.1 全工作区全目标检查和 `kokoro` 无默认特性检查通过。当时头文件和 DLL 的 104 个函数名一致，C 程序链接运行通过。`KokoroVoiceEvent` 扩大后不再支持用旧头文件调用轮询。10 个库均在本地离线打包并通过包内编译验证。核心 `7e55d82` 的 [Windows、Linux、macOS 和 MSRV CI](https://github.com/xmimu/kokoro/actions/runs/52282323391) 全部通过。次日的声卡、长测与 Godot 验收见第 4 节。
 
 2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 历史验证：**268 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc、`kokoro` 无默认特性检查和 C 头文件链接测试通过。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
@@ -54,17 +72,18 @@ cargo doc --workspace --no-deps --open
 | 接纳 | `crates/kokoro-engine/tests/admission.rs` | 9 | 并发、抢占、保留槽、淡出与虚拟化接纳 |
 | 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、缓存命中、预算、重采样一致性 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | RTPC、Switch/State、选择、调度、效果与空间音频 |
-| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 39 | 对象/实例、快照、Bank 预检与并发收紧、独立层包络与容量、追踪及状态查询 |
+| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 41 | 对象/实例、快照、Bank 多条诊断与并发收紧、独立层包络与容量、路由追踪及状态查询 |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 9 | PCM/流式虚拟化和恢复、加速播放、发声点回收、计划索引、混音层退出及批量更新 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 10 | 诊断队列溢出、PCM/流式虚拟化和恢复、加速播放、发声点回收、计划索引、混音层退出及批量更新 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、快照、尾音和逐帧一致性 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 34 | 单许可交接、等待时限、恢复对齐、循环回滚、频谱、Seek、欠载与 EOF |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 35 | 单许可交接、等待与恢复追踪、等待时限、恢复对齐、循环回滚、频谱、Seek、欠载与 EOF |
 | 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 24 | 逻辑容量、半径竞争、同块重要性、暂停持槽、溢出隔离、每组整块预算与替换顺序 |
 | Voice envelope | `crates/kokoro-engine/tests/voice_envelope.rs` | 5 | 虚拟化/停止淡化与欠载时钟 |
 | Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 16 | 有限音超时、源帧与尾音、关闭后计费、满队列时 Bus/Voice 析构重入 |
 | Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 15 | 交接取消、候补提前结束、变速循环滤波、RTPC 平滑越阈与四种路由的跨块一致性 |
 | FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 13 | C ABI、并发渲染、必填字符串错误、有限音超时、Voice 管理与诊断 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
+| 检查与追踪示例 | `crates/kokoro/examples` | 3 | 好坏清单、预算边界、双角色脚步的五种原因与 JSONL 导出 |
 | 压力测试工具 | `examples/stress-test/src/main.rs` | 9 | TimingStats、CLI 参数、RSS 采样、回调超时门槛与模式解析 |
 
 ### `kokoro-engine/tests/engine.rs` 28 个集成测试覆盖

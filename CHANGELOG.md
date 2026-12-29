@@ -7,6 +7,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+- `EngineControl::diagnose_bank_update` collects field-level errors and warns
+  about tighter concurrency caps. `audio_check --batch` checks a JSON manifest,
+  including selection probes, asset payloads and simultaneous stream demand.
+- `VoiceTrace::write_json_line`, `audio_check --trace-jsonl` and `footstep_trace`
+  export playback records on the host. `set_playback_diagnostics` enables stream
+  and route transitions in the existing Rust/C queue. The C event layout is
+  unchanged since 0.4.0. Rust exhaustive matches on `VoiceEventKind` need to
+  handle `StreamWaiting`, `StreamStarved`, `StreamReady`, `StreamWaitCancelled`,
+  `RouteMuted` and `RouteRestored` even when the extra notifications are off.
+
 ## [0.4.0] — 2026-12-29
 
 ### Upgrade notes
