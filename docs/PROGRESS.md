@@ -2,14 +2,15 @@
 
 > **快照时间**：2026-12-29
 >
-> **最新发布版本**：`0.3.0`（Audio Object、Event Instance、参数作用域与 Audio Logic；`0.2.1` 稳定性修订；`0.1.0` 基线保留）  
-> **当前工作树**：`0.4.0`（尚未创建 release tag）。已处理[五卷复查](MIDDLEWARE_REVIEW_0_4.md)中的并发收紧、循环校验、等待超时、流带宽、集中起播、空间组隔离、增益过渡和混叠。Godot 适配由独立仓库维护。
+> **最新发布版本**：[v0.4.0](https://github.com/xmimu/kokoro/releases/tag/v0.4.0)（Voice 管理、虚拟化与流式预算）。10 个核心库版本统一为 `0.4.0`，27 个内部依赖约束均为 `^0.4.0`。C ABI 和 Rust 迁移要点见[变更记录](../CHANGELOG.md)。
+>
+> 已处理[五卷复查](MIDDLEWARE_REVIEW_0_4.md)中的并发收紧、循环校验、等待超时、流带宽、集中起播、空间组隔离、增益过渡和混叠。Godot 适配由独立仓库维护。
 >
 > **代码规模**：65 个 Rust 源文件（含测试与示例）。
 >
 > **Windows x64 自动化验证**：默认、全特性和 Release 各 `321 passed / 0 failed`。fmt、严格 Clippy、rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。`KokoroVoiceEvent` 已扩展，旧宿主须重新编译。具体范围见[测试记录](TESTING.md)。
 
-**0.4.0 发布候选**：核心 `7e55d82` 已通过[三平台 CI 与 MSRV](https://github.com/xmimu/kokoro/actions/runs/52282323391)。`kokoro-godot` `13c607f` 锁定该核心提交，Windows Godot 4.8 的工作区 Demo 和干净工程均通过 Dummy / WASAPI。CPAL 实际声卡运行 600 秒，欠载与后端错误均为 0。三个实时模拟负载各运行 600 秒，合计 337,500 块、零欠载、3 次渲染超时；另完成 60 分钟音频的离线 DSP 测试。[验收范围](TESTING.md)与[耗时、内存](BENCHMARKS.md)已记录。
+**0.4.0 发布验收**：核心 `7e55d82` 已通过[三平台 CI 与 MSRV](https://github.com/xmimu/kokoro/actions/runs/52282323391)。[kokoro-godot `13c607f`](https://github.com/xmimu/kokoro-godot/commit/13c607fb9838f8eb58c2c37d7e7d13a8b151d227) 锁定该核心提交，Windows Godot 4.8 的工作区 Demo 和干净工程均通过 Dummy / WASAPI。CPAL 实际声卡运行 600 秒，欠载与后端错误均为 0。三个实时模拟负载各运行 600 秒，合计 337,500 块、零欠载、3 次渲染超时；另完成 60 分钟音频的离线 DSP 测试。[验收范围](TESTING.md)与[耗时、内存](BENCHMARKS.md)已记录。
 
 **复查后进展**：
 
@@ -264,8 +265,8 @@
 
 ## 7. 下一步（建议顺序）
 
-1. **0.4.0 待发布确认**。10 个核心库版本统一为 `0.4.0`，27 个内部依赖约束均为 `^0.4.0`。[变更记录](../CHANGELOG.md)列出 C ABI 和 Rust 迁移要点。确认发布后再更新发布日期和版本状态、创建 `v0.4.0` 标签及 GitHub Release。适配器独立维护版本。人工听感、设备热插拔和本轮 macOS CoreAudio 实机复测尚未执行。
-2. **0.4.x：内容校验和播放诊断**。把 [Authoring 规划](AUTHORING.md) 中可脱离编辑器的检查、实例追踪和宿主诊断提前；复用运行时规则。
+1. **0.4.x：内容校验和播放诊断**。把 [Authoring 规划](AUTHORING.md) 中可脱离编辑器的检查、实例追踪和宿主诊断提前；复用运行时规则。
+2. **设备验证**。补充人工听感、设备热插拔和 macOS CoreAudio 实机复测，记录目标设备的恢复延迟。
 3. **0.5：动态混音与 DSP 自动化**。独立层包络、滤波器 RTPC 和 Send 优先，随后推进路由计划、尾音策略、延迟补偿和重采样质量档。独立逻辑线程按宿主实测决定。
 4. **后续**：0.6 空间，0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。验收条件见[路线图](ROADMAP.md)。
 

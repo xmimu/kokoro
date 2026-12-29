@@ -8,7 +8,7 @@
 | 0.2 | Streaming、RTPC、Switch/State、Send、Snapshot、Scheduler、Voice DSP | 已发布（2026-12-25，`0.2.0`）；10 分钟实时流式验收见 `TESTING.md` |
 | 0.2.1 | 调度、静音、背压、重载和可观测性修复 | 已发布（2026-12-25） |
 | 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 已发布（2026-12-25，`0.3.0`）：对象、实例、参数作用域、带版本低频策略 `tick_logic`、跨宿主实例状态/拒绝原因查询、离线驱动与密集更新/集中预约基准（见 `BENCHMARKS.md`）；验收项覆盖见 `TESTING.md` |
-| 0.4 | 运行时稳定性、Voice 管理和流式预算 | 运行时长测、三平台 CI 与 Windows Godot 4.8 Dummy / WASAPI [验收通过](TESTING.md)，待发布确认 |
+| 0.4 | 运行时稳定性、Voice 管理和流式预算 | 已发布（2026-12-29，`0.4.0`），运行时长测、三平台 CI 与 Windows Godot 4.8 Dummy / WASAPI [验收通过](TESTING.md) |
 | 0.4.x | 内容校验、播放诊断与宿主接口 | 已接入 Bank 预检、单文件检查和 Rust/C 追踪。下一步补工程级检查和宿主诊断视图 |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 已接入独立层过渡、降采样及加速抗混叠；随后推进滤波与 Send 自动化、质量档和变速成本评估 |
 | 0.6 | 高级空间音频 | 距离参考点已独立；多监听和遮挡待做 |
