@@ -213,7 +213,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 | 5. 半径限制 | 同组邻域计算、空间分桶、工作量上限 | **已完成**：A–B–C、重叠簇、半径边界、组隔离、移动重评、密集桶溢出、预算上限以及与全对参考算法一致性见 `tests/virtualization.rs::radius` |
 | 6. 宿主与性能 | Rust/C 配置、诊断、文档、CI | 长测、36 组矩阵与 `L=1024,R=128` 动态移动/批量恢复结果见 `TESTING.md` 与 `BENCHMARKS.md`。Godot 另行验收 |
 
-2026-12-26 核心仓库验证范围见 [TESTING.md](TESTING.md)：包括引擎、Mixer 和 C 头文件程序。Godot 4.7.2 Dummy/CoreAudio 属于历史宿主测试记录，拆分后本轮未重跑。
+2026-12-29，核心 `7e55d82` 与适配器 `13c607f` 已通过 Windows Godot 4.8 Dummy 和 WASAPI 集成验收，见 [TESTING.md](TESTING.md)。Godot 4.7.2 Dummy/CoreAudio 属于历史宿主测试记录，本轮未重跑。
 
 每阶段保留关闭新模式的回退路径。最终门槛：无资源超额、重复终止、过期回复绑定或回调分配；沿用 [基准](BENCHMARKS.md) 的超时率门槛（≤ 1%）。比较性能时用相同素材和处理链，区分连续 PCM 快速路径、空间化、Streaming 和每 Voice DSP。
 

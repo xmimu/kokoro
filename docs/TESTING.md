@@ -32,7 +32,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
-2026-12-28 五卷复查修订后，Windows x64 / Rust 1.96.0：`cargo test --workspace --locked` 默认配置、`--all-features`、`--release` 各 **321 项通过，0 失败，0 忽略**（含文档测试）。严格 Clippy、rustfmt、严格 rustdoc、Rust 1.94.1 全工作区全目标检查和 `kokoro` 无默认特性检查通过。使用当前头文件编译的 C 程序已链接并运行当前 DLL，头文件和 DLL 的 104 个函数名一致。`KokoroVoiceEvent` 扩大后不再支持用旧头文件调用轮询。10 个库均在本地离线打包并通过包内编译验证。未重跑 Godot、声卡和其他平台的验收。
+2026-12-28 五卷复查修订后，Windows x64 / Rust 1.96.0：`cargo test --workspace --locked` 默认配置、`--all-features`、`--release` 各 **321 项通过，0 失败，0 忽略**（含文档测试）。严格 Clippy、rustfmt、严格 rustdoc、Rust 1.94.1 全工作区全目标检查和 `kokoro` 无默认特性检查通过。使用当前头文件编译的 C 程序已链接并运行当前 DLL，头文件和 DLL 的 104 个函数名一致。`KokoroVoiceEvent` 扩大后不再支持用旧头文件调用轮询。10 个库均在本地离线打包并通过包内编译验证。核心 `7e55d82` 的 [Windows、Linux、macOS 和 MSRV CI](https://github.com/xmimu/kokoro/actions/runs/52282323391) 全部通过。次日的声卡、长测与 Godot 验收见第 4 节。
 
 2026-12-26 macOS arm64 / Apple M5 Pro / Rust 1.98 历史验证：**268 个 Rust 测试通过，0 失败**（含文档测试）。严格 Clippy、rustfmt、rustdoc、`kokoro` 无默认特性检查和 C 头文件链接测试通过。覆盖契约见 [STABILITY.md](STABILITY.md)。
 
@@ -152,6 +152,40 @@ cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8
 ---
 
 ## 4. 手动验收清单
+
+### 0.4 发布候选验收（2026-12-29）
+
+Windows 11 x64 26100，i7-14700KF，Rust 1.96.0，Release。核心 `7e55d8229e6109036a9cc03b681cecc22c9a2423`；独立 `kokoro-godot` 适配器 `13c607fb9838f8eb58c2c37d7e7d13a8b151d227`，其 9 个核心依赖均锁定到上述提交。以下分开记录实际声卡、模拟回调和离线输出。
+
+**实际声卡：CPAL / WASAPI。** Windows 默认设备 RME Babyface Pro，44.1 kHz 双声道。按第 4.2 节 `--soak-seconds 600` 的逻辑运行，临时测试程序将 `Soak.Stream` 的 `PlayOptions` 音量设为 `0.0001`（−80 dB）并增加抽样计数。未更改系统音量或示例默认输出。48 kHz OGG/Vorbis 连续播放 600 秒，输出时间线循环区间 `[0.1 s, 0.5 s)`。停止清理后时钟为 26,462,734 帧（600.062 秒）。
+
+- 一次起播、一次完成。5,978 次主总线抽样均检测到信号，峰值 0.00003564，最大抽样间隔 112.53 ms。后端错误、流欠载、命令和通知丢失、拒播、抢占均为 0。停止后活跃实例、流会话和环缓冲全部归零。
+- 抽样无法排除间隔中的短促异常。本轮未做硬件回环录音、人工听音、热插拔或默认设备切换。第 4.2 节的原始命令会按示例默认音量播放测试音。
+
+**Godot 4.8.stable.official.6b1d9928d。** 适配器的 rustfmt、严格 Clippy、Release 单元测试（1 项）和插件构建通过。先在工作区 Demo 导入并测试，再将 Windows 本地插件 ZIP 解包到无导入缓存的 Demo 副本，按构建脚本写入扩展清单后复测。两次导入均成功，四次冒烟均输出 `[SMOKE] RESULT: PASS` 并退出 0，未见泄漏警告。测试时将 Godot 输出总线设为 −60 dB，Kokoro Master 表头在此之前读取。
+
+| 驱动 | 主工程 / 干净工程关停前采样帧 | 驱动验证 |
+|---|---:|---|
+| Dummy | 143,360 / 143,360 | `AudioServer.get_driver_name()` 为 `Dummy`，44.1 kHz |
+| WASAPI | 147,968 / 147,456 | `WASAPI`，`IAudioClient3` 已激活，44.1 kHz 双声道，周期 441 帧 |
+
+每次均接纳 10 次播放，出现预期的 2 次并发拒播和 1 次抢占。检查了流式音乐、Seek、效果、半径限制、虚拟化与恢复、热重载、对象实例、混音层和电平；关闭前丢命令、丢通知和欠载均为 0。故意以 Dummy 运行并要求 WASAPI，测试按预期退出 1，证明驱动回退会被识别。复测时在适配器目录运行：
+
+```powershell
+./tools/build.ps1 -Release
+godot --headless --path demo --import
+godot --display-driver headless --audio-driver Dummy --path demo --max-fps 60 --quit-after 600 -- --smoke-test --expect-audio-driver=Dummy
+godot --display-driver headless --audio-driver WASAPI --verbose --path demo --max-fps 60 --quit-after 600 -- --smoke-test --expect-audio-driver=WASAPI
+```
+
+**按系统时钟模拟回调。** 32 路 WAV、32 逻辑 / 8 真实的默认带宽和紧带宽虚拟化各运行 600 秒。共 337,500 块，3 次渲染超时、零欠载，停止后资源归零。完整计时、带宽、恢复延迟和一小时离线 DSP 负载见[性能基准](BENCHMARKS.md)。
+
+**离线与专项回归。** 以下两个额外测试程序独立于工作区 Rust 测试计数：
+
+- 两个引擎分别以整段解码和流式方式渲染，每组 600 秒，循环素材最后四分之一。WAV 48 kHz 原速和 2 倍速、立体声 WAV 48 kHz、FLAC 24 kHz、OGG 44.1 kHz 原速和 48 kHz 1.5 倍速，共比较 312,120,000 个声道样本。绝对误差超过 `1e-5` 的样本、非有限值、静音块和欠载均为 0。允许离线等待解码。
+- C 程序使用当前头文件和 Release DLL，在 600 秒音频时间内完成 30,000 轮预约、起播、虚拟、恢复和停止，逐条验证 150,000 条 `KokoroVoiceEvent` 的来源、ID、采样帧和转换原因，并检查缓冲区两侧哨兵、静音段与终态。命令和通知均未丢失。
+
+`offline-render` 生成的 5 秒立体声 WAV 峰值为 0.949982，无削波。唯一超过 20 ms 的连续双声道静音位于 4.30–4.40 秒，与 4 秒时停止、300 ms 淡出和 4.4 秒再次触发的编排一致。另以 Release 单线程复跑 `realtime`、`streaming`、`virtualization`、`voice_envelope`、`voice_policy`、`voice_timeline`，103 项全部通过。
 
 ### 4.0 历史验收状态（2026-12-25，最新核心测试见第 1 节）
 

@@ -9,101 +9,96 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.4.0] — Unreleased
 
-### Middleware review follow-up
+### Upgrade notes
+
+- **Breaking C ABI change:** `kokoro_engine_poll_voice_event` writes an enlarged
+  `KokoroVoiceEvent`. Recompile callers with the [matching header](crates/kokoro-ffi/include/kokoro.h)
+  and update foreign-language bindings before loading the new library. A 0.3
+  event buffer is too small. The single polling entry point now reports the
+  instance, object, asset revision, event, bus, requested frame, actual frame
+  and transition cause alongside `handle`, `kind` and `reason`.
+- **Rust:** update struct literals for `EventDefinition`, `VoiceEvent` and
+  `EngineStats`. Handle `Virtualized` and `Realized` events and the new
+  `LogicalCapacity`, `BelowThreshold` and `RadiusBudget` rejection reasons in
+  exhaustive matches. `create_engine` keeps the existing admission mode;
+  use `create_engine_with_voice_management` to opt in to virtualization.
+- **Godot:** the GDExtension, demo and build scripts moved to
+  [kokoro-godot](https://github.com/xmimu/kokoro-godot). The adapter uses the
+  Rust facade and has an independent release cycle.
+
+### Added
+
+- Add separate logical and real voice limits, group budgets and reservations,
+  audibility thresholds with hysteresis, priority and gain ordering, and
+  explicit virtualization and recovery in Rust and C. Add versioned C
+  configuration, event policies and voice management statistics.
+- Add the `ContinueToPlay`, `Kill`, `Virtualize` and `KillIfFiniteElseVirtual`
+  policies, the `Restart`, `Resume` and `PlayFromElapsedTime` clocks, source-aware
+  `Auto` selection and finite virtual timeouts. Support asynchronous stream
+  handoff, stopping virtual voices, and effect memory budgets and reset rules.
+- Add Max Within Radius with preallocated spatial buckets. Each group shares
+  its `max_radius_checks` allowance across an internal block. Group decisions
+  are independent; paused owners count, and replacement tries the weakest
+  eligible neighbor first. `RadiusBudget` identifies exhausted work budgets.
+- Add `validate_bank_update` and the [audio_check](crates/kokoro/examples/audio_check.rs)
+  offline example. Add Rust `poll_voice_trace` and C
+  `kokoro_engine_schedule_instance` to correlate scheduled starts and results.
+
+### Changed
+
+- Give each mix layer an independent gain ramp and release. The 64-layer
+  limit per engine includes queued layers and pending releases. Apply a low-pass
+  filter before downsampling and accelerated playback when the filter window
+  is available. `resample_linear` remains available for unfiltered conversion.
+- Use packet seeks for supported single-track WAV, FLAC and OGG/Vorbis streams,
+  with sequential fallback. Charge the shared budget for actual decoded output
+  frames and prioritize the least buffered ready streams.
+- Index emitter positions and voice handles for plan updates, cache mixer
+  route gains, and reuse unchanged scores for starts on the same sample.
+  Limit render-side plan exchange to one attempt per block.
+- Smooth reverb and compressor controls and increases to the limiter ceiling.
+  Lower ceilings apply immediately. Clamp Gain to 0–4 and limiter release to
+  1–2000 ms. Include boxed effects and buffer capacities in memory accounting
+  and saturate effect-chain latency sums.
+
+### Fixed
 
 - Reject additional plays while the surviving instances of a reloaded event
   exceed its new cap. Validate loop bounds and contradictory clip requirements
-  before publishing a bank. Add `validate_bank_update` and the `audio_check`
-  offline example.
+  before publishing a bank. Preserve the previous registry on failure.
 - Keep finite virtual timeouts and elapsed-time EOF running during stream
-  handoffs. Align prefilled readers to the live cursor. Seek in single-track
-  WAV, FLAC and OGG/Vorbis when supported, with sequential fallback, and favor
-  the emptiest stream rings under a shared bandwidth budget.
-- Index emitter positions and scoped plan handles, reuse same-frame scores,
-  and measure cold and synchronized starts in `stress-test --mode managed`.
-  Re-evaluate radius groups independently, account for paused owners and try
-  the weakest valid replacement first. `max_radius_checks` now limits each
-  group across a whole internal block. Handle the new `RadiusBudget` cause
-  and rejection reason in exhaustive Rust matches.
-- Smooth each mix layer independently, including its release. A maximum of
-  64 layers per engine includes queued layers and pending releases. Honor RTPC
-  gain ramps before virtualization. Low-pass downsampling and accelerated
-  playback; retain `resample_linear` as an explicit unfiltered option.
-- **Breaking C ABI change:** `kokoro_engine_poll_voice_event` now writes the
-  full playback trace into an enlarged `KokoroVoiceEvent`. Rebuild callers
-  with the matching header. Older buffers are too small. Add Rust
-  `poll_voice_trace` and C `kokoro_engine_schedule_instance`.
-
-### Runtime and host fixes
-
+  handoffs. Align prefilled readers to the live cursor and restore the five-second
+  total timeout for synchronous prefill. Ready PCM can play during handoff.
+- Reject below-threshold `Kill` requests before stealing a slot or triggering
+  cooldown. Correct group admission and reserved-slot handling, recheck
+  audibility on explicit recovery and restore lowest-priority victim selection
+  in the default engine. Count short-lived virtual voices in peak statistics.
 - Release rejected Bus and Voice effects outside control locks, clear shutdown
-  charges, and keep the live command count within queue capacity. Limit the
-  render-side plan exchange to one attempt per block.
+  charges, respect effect reset declarations and keep the live command count
+  within queue capacity.
 - Batch finite PCM and streaming voices using pitch and available input, keep
   elapsed-time pitch ramps across recovery, and cancel obsolete handoffs before
-  the old reader is detached. Predict threshold crossings through Bus, player,
-  mix-layer and Send ramps. Exclude tails and underrun silence from source counts.
+  the old reader is detached. Predict threshold crossings through RTPC, Bus,
+  player, mix-layer and Send ramps. Exclude tails and underrun silence from
+  source counts.
 - Resolve mixed-loop `Auto` per selected clip. Managed finite `Restart`/`Resume`
   now require a positive timeout even for host-only virtualization. Normalize
   loop seeks before reopening and run offline logic once per internal block.
-- Smooth reverb and compressor controls and upward limiter threshold changes.
-  Lower limiter ceilings take effect immediately. Clamp Gain to 0–4 and limiter
-  release to 1–2000 ms. Account for boxed effects and buffer capacities and
-  saturate effect-chain latency sums.
-- Distinguish null required strings from malformed UTF-8 in C status APIs.
-  Report unsupported default channel counts with `UnsupportedChannelCount`.
-  Strengthen device soak checks and add `managed --features` mixed RTPC runs.
-- Add strict rustdoc and workspace packaging checks to CI. Supply version
-  requirements and repository metadata for local library dependencies.
+- Validate C slice lengths and event and RTPC enum values. Distinguish null
+  required strings from malformed UTF-8. Report unsupported default output
+  channel counts with `UnsupportedChannelCount`.
 
-### Voice management and virtualization
+### Verification
 
-- Complete opt-in 0.4 Voice management: PCM and streaming loop
-  virtualization, asynchronous streaming session handoff, virtual-stop
-  semantics, gain hysteresis, priority/gain ordering and per-group real-slot
-  budgets.
-- Add Max Within Radius group limits with preallocated spatial hash buckets,
-  bounded neighbor checks, deterministic movement re-evaluation and overflow
-  diagnostics; unsafe work budgets defer candidates instead of exceeding hard
-  limits.
-- Expose Rust `VoiceManagementConfig` diagnostics and explicit
-  virtualization/realization controls, additive versioned C configuration,
-  stats and control entry points. Godot Manager properties and demo keys live
-  in the separate adapter repository.
-- Add per-event Voice policies (`ContinueToPlay`, `Kill`, `Virtualize`,
-  `KillIfFiniteElseVirtual`), `Restart`/`Resume`/`PlayFromElapsedTime` virtual
-  clock realization, finite virtual timeouts, `reserved_real` group guarantees,
-  mixer route-gain aware audibility, and per-voice effect resident memory
-  budgets with handoff reset declarations.
-- Add `RealizePolicy::Auto` for source-aware defaults while preserving explicit
-  Rust/C policy choices; reject below-threshold `Kill` requests before they can
-  steal a slot or trigger cooldown. Correct managed group/reservation admission,
-  stream seek handoff and virtual fade transitions, and restore lowest-priority
-  victims in the legacy engine.
-- Cache mixer route-gain estimates and settle streaming decode bandwidth by
-  actual decoded frames. Strengthen realtime, admission, timeline and host ABI
-  regression coverage.
-- Add `stress-test --mode virtual` real-time streaming virtualization soak and
-  `--mode managed` dynamic movement/batch-recovery benchmark modes, including
-  callback allocation detection.
-- Validate C ABI slice lengths before constructing Rust slices and reject
-  unknown event and RTPC enum values with `KOKORO_ERR_INVALID`.
-- Keep rejected effect destructors outside the control lock and restore the
-  five-second total timeout for synchronous stream prefill. Let ready PCM use
-  render slots during stream handoff and respect effect reset declarations.
-- Recheck audibility on explicit realization, split at user-volume threshold
-  crossings, and include short-lived virtual voices in peak counts. Preserve
-  paused slots and honor priority during radius conflicts; validate bucket
-  sizes and count deferred candidates on overflow.
-- Enforce callback deadlines and RSS limits in both streaming stress modes.
-
-### Repository split
-
-- Move the Godot 4 GDExtension adapter, demo project, and Godot documentation
-  to the separate `kokoro-godot` repository.
-- Remove the `godot` workspace dependency and Godot build steps from the core
-  repository; the core remains host-independent and keeps the C ABI.
-- Update core documentation and links to reference the new repository.
+- Add `stress-test --mode virtual` and `--mode managed`, including allocation
+  tracking, synchronized starts, movement, recovery and RTPC workloads. Enforce
+  callback deadline and RSS limits in both streaming modes. Add strict rustdoc
+  and workspace packaging to CI, and version local library dependencies.
+- The [Windows soak and Godot tests](docs/TESTING.md) include ten minutes of
+  CPAL playback and Godot 4.8 Dummy and WASAPI smoke tests. Three ten-minute
+  paced workloads had zero underruns and three deadline misses across 337,500
+  renders. See [benchmarks](docs/BENCHMARKS.md) for recovery latency at both
+  bandwidth limits and the one-hour offline DSP run.
 
 ---
 

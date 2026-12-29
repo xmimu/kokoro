@@ -1,10 +1,57 @@
 # Kokoro 性能基准（0.4.0）
 
-> 最新复测：2026-12-28，Windows x64
-> 工具：`examples/stress-test`（离线渲染，无音频设备参与）  
+> 最新复测：2026-12-29，Windows x64
+> 工具：`examples/stress-test`（按系统时钟模拟回调或离线渲染）。真实声卡与 Godot 的结果见[测试记录](TESTING.md)。
 > 记录：`docs/BENCHMARKS.md`
 >
 > 以下按平台和日期保留历史测量。不同平台、声源组合及工具链的耗时不能直接比较。
+
+## 0.4 长时间测试（2026-12-29）
+
+核心 `7e55d8229e6109036a9cc03b681cecc22c9a2423`，Windows 11 x64 26100，Intel Core i7-14700KF，Rust 1.96.0，Release。多个进程并行运行，部分时间与编译重叠。下表记录混合负载下的耗时，不能与单进程计时直接比较。每次渲染调用超过块时长记一次超时。验收要求超时率 ≤1%、RSS 增长 ≤32 MiB；实时流式另要求欠载为零且停止后归还全部会话和 PCM 环。
+
+### 流式实时模拟
+
+每组实际运行 600 秒，48 kHz 双声道，每块 256 帧，预算 5.333 ms。3 组共 337,500 块，**零欠载，3 次渲染超时**。停止后活跃数、流会话、环缓冲负载全部归零。
+
+| 场景 | 解码上限（帧/秒） | 超时 / 块 | 最慢渲染 | RSS 变化 | 恢复平均 / p95 / 最大（ms） |
+|---|---:|---:|---:|---:|---:|
+| 32 路 WAV 持续播放 | 1,536,000 | 2 / 112,500 | 6.443 ms | −3.0 MiB | 无交接 |
+| 32 逻辑 / 8 真实，默认带宽 | 1,536,000 | 0 / 112,500 | 4.379 ms | +1.2 MiB | 10.94 / 11.12 / 21.46 |
+| 32 逻辑 / 8 真实，紧带宽 | 384,000 | 1 / 112,500 | 6.154 ms | +1.1 MiB | 62.09 / 79.81 / 96.18 |
+
+两组虚拟化各完成 100 个六秒周期：批量降级、虚拟时停止和替换、恢复、Seek。每组虚拟化 924 次、恢复 800 次，命令错误、降级遗漏和回调分配操作均为零。恢复时间从发出批量恢复命令算到真实槽与流会话全部到位。紧带宽正好等于 8 路原速消费量，恢复 p95 比默认带宽多 68.69 ms。需要快速恢复的场景应预留解码余量。32 路同相 WAV 叠加的浮点峰值为 15.9985，仅用于内存吞吐测试，未送往声卡。
+
+```bash
+cargo run --release --locked -p stress-test -- --mode stream --voices 32 --sample-rate 48000 --block-size 256 --seconds 600
+cargo run --release --locked -p stress-test -- --mode virtual --voices 32 --real-voices 8 --sample-rate 48000 --block-size 256 --seconds 600 --cycle-seconds 6
+cargo run --release --locked -p stress-test -- --mode virtual --voices 32 --real-voices 8 --sample-rate 48000 --block-size 256 --seconds 600 --cycle-seconds 6 --stream-bandwidth 384000
+```
+
+### 离线持续负载
+
+除特别注明外，以下每项渲染 10 分钟音频，48 kHz、256 帧。全部通过工具断言。超时反映耗时尖峰，是否会造成可闻断音还取决于设备缓冲和调度。
+
+| 负载 | 超时 / 块 | 观测 |
+|---|---:|---|
+| `long` 256 路空间、DSP、路由与参数变化，**60 分钟音频** | 52 / 675,000 | 墙钟 386.34 秒，平均 572 µs，最大 14.77 ms。替换 3,590 次，3,846 次播放全部完成；RSS +0.7 MiB，后半段均值 +0.3 MiB |
+| `long` 256 路，48 kHz 三轮 | 1、40、0 / 各 112,500 | 第二轮与 Release 编译重叠，较低负载下复测零超时。每轮替换 598 次，RSS +0.3 MiB |
+| `long` 256 路，44.1 / 96 kHz | 0 / 103,360；0 / 225,000 | 各增长 0.3 MiB，停止后清空 |
+| `steady` 512 路空间和效果，128 帧 | 8 / 225,000 | p99 1.152 ms，预算 2.667 ms，最大 3.964 ms |
+| `steady` 512 路，192 kHz，64 帧 | 124 / 1,800,000 | p99 59.4 µs，预算 333.3 µs，最大 3.348 ms。RSS +13.8 MiB；工具保留的 180 万个 `u64` 耗时样本占 13.73 MiB |
+| `churn` 每 128 帧发起 8 次 | 0 / 225,000 | 180 万次播放全部完成，无拒播、抢占或丢命令 |
+| `logic` 64 个对象，每块 64 次预约 | 0 / 112,500 | 720 万次预约，命令积压峰值 192，丢命令 0，停播后活跃数 0 |
+| `managed` 1,024 逻辑 / 128 真实 | 0 / 112,500 | p99 498.1 µs，4,106,888 次半径检查，恢复遗漏、溢出和回调分配均为 0。1,024 路同帧预约起播 p50 1.222 ms，0/15 超时 |
+| `managed --features` 组上限 127 / 126，各关闭、开启 Gain RTPC | 0、0、1、1 / 各 112,500 | 四组逐样本检查通过，回调分配为 0 |
+
+`matrix --seconds 10` 的 44.1 / 48 / 192 kHz × 64 / 128 / 256 / 512 帧 × 100 / 256 / 512 路共 36 组全部通过。最高平均单核负载为 13.2%（192 kHz、64 帧、512 路）。
+
+```bash
+cargo run --release --locked -p stress-test -- --mode long --voices 256 --minutes 60 --features --effects --spatial
+cargo run --release --locked -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 600 --features --schedule-burst 256
+cargo run --release --locked -p stress-test -- --mode steady --voices 512 --block-size 128 --seconds 600 --spatial --effects --features
+cargo run --release --locked -p stress-test -- --mode steady --voices 512 --sample-rate 192000 --block-size 64 --seconds 600
+```
 
 ## 五卷复查后的对照实验（2026-12-28）
 
