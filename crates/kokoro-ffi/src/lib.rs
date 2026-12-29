@@ -11,9 +11,6 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-mod middleware;
-pub use middleware::*;
-
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -82,6 +79,9 @@ macro_rules! ffi_try {
         }
     };
 }
+
+mod middleware;
+pub use middleware::*;
 
 // `from_raw_parts` requires the complete slice layout to fit in `isize::MAX` bytes.
 fn valid_slice_len<T>(len: usize) -> bool {
@@ -581,7 +581,7 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, false, None, None) }
+    unsafe { register_event(engine, desc, out_event_id, false, None, None, None) }
 }
 
 /// Registers or replaces a definition, retaining its logical ID and cooldown.
@@ -591,7 +591,7 @@ pub unsafe extern "C" fn kokoro_engine_replace_event(
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, true, None, None) }
+    unsafe { register_event(engine, desc, out_event_id, true, None, None, None) }
 }
 
 pub(crate) unsafe fn register_event(
@@ -606,6 +606,7 @@ pub(crate) unsafe fn register_event(
         Option<kokoro_engine::RealizePolicy>,
         Option<f32>,
     )>,
+    spatial: Option<SpatialConfig>,
 ) -> i32 {
     guard(|| {
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
@@ -734,7 +735,9 @@ pub(crate) unsafe fn register_event(
             max_instances: desc.max_instances,
             mode: concurrency_mode,
         };
-        if desc.spatial_enabled != 0 {
+        if let Some(config) = spatial {
+            event = event.with_spatial(config);
+        } else if desc.spatial_enabled != 0 {
             event.spatial = kokoro_engine::SpatialSettings {
                 enabled: true,
                 config: SpatialConfig {

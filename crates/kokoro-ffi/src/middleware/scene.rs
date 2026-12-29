@@ -1,0 +1,298 @@
+//! Additive control calls. All host arrays are borrowed only for the call.
+use super::*;
+use kokoro_engine::{BusRtpcBinding, BusRtpcTarget, BusSendState, MAX_REVERB_ZONES, Occlusion};
+use kokoro_spatial::{AttenuationCurve, MAX_LISTENERS, ReverbZone, SpatialListener};
+
+// The caller provides initialized elements in a single, aligned allocation.
+unsafe fn input<'a, T>(data: *const T, count: u32, limit: usize) -> Result<&'a [T], i32> {
+    let n = count as usize;
+    if n == 0 {
+        return Ok(&[]);
+    }
+    if n > limit || !valid_slice_len::<T>(n) || !data.is_aligned() {
+        return Err(KOKORO_ERR_INVALID);
+    }
+    if data.is_null() {
+        return Err(KOKORO_ERR_NULL);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(data, n) })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KokoroBusRtpcTarget {
+    pub kind: u32,
+    pub bus: u32,
+    pub index_or_target: u32,
+}
+
+impl KokoroBusRtpcTarget {
+    fn parse(self) -> Result<BusRtpcTarget, i32> {
+        let bus = BusId(self.bus);
+        let index = self.index_or_target as usize;
+        match self.kind {
+            0 => Ok(BusRtpcTarget::FilterFrequency { bus, index }),
+            1 => Ok(BusRtpcTarget::FilterQ { bus, index }),
+            2 => Ok(BusRtpcTarget::SendGain {
+                source: bus,
+                target: BusId(self.index_or_target),
+            }),
+            _ => Err(KOKORO_ERR_INVALID),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpc(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    target: KokoroBusRtpcTarget,
+    input_min: f32,
+    input_max: f32,
+    output_min: f32,
+    output_max: f32,
+    priority: i16,
+) -> i32 {
+    let name = ffi_try!(unsafe { required_str(name) });
+    let target = ffi_try!(target.parse());
+    submit(engine, |c| {
+        c.bind_bus_rtpc(
+            BusRtpcBinding::new(name, target, input_min, input_max, output_min, output_max)
+                .with_priority(priority),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_unbind_bus_rtpc(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    target: KokoroBusRtpcTarget,
+) -> i32 {
+    let name = ffi_try!(unsafe { required_str(name) });
+    let target = ffi_try!(target.parse());
+    submit(engine, |c| c.unbind_bus_rtpc(name, target))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_clear_rtpc(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+) -> i32 {
+    let name = ffi_try!(unsafe { required_str(name) });
+    submit(engine, |c| c.clear_rtpc(name))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_bus_effect_bypass(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    index: u32,
+    bypass: bool,
+    fade_ms: f32,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_bus_effect_bypass(BusId(bus), index as usize, bypass, fade_ms)
+    })
+}
+
+#[repr(C)]
+pub struct KokoroBusSend {
+    pub source: u32,
+    pub target: u32,
+    pub gain: f32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_replace_bus_sends(
+    engine: *mut KokoroEngine,
+    sends: *const KokoroBusSend,
+    count: u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let cfg = e.control.config();
+        let limit = (cfg.max_buses - 1).saturating_mul(cfg.max_sends_per_bus);
+        let sends = ffi_try!(unsafe { input(sends, count, limit) });
+        let edges: Vec<_> = sends
+            .iter()
+            .map(|s| BusSendState {
+                source: BusId(s.source),
+                target: BusId(s.target),
+                gain: s.gain,
+            })
+            .collect();
+        e.control
+            .replace_bus_sends(&edges)
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
+    })
+}
+
+#[repr(C)]
+pub struct KokoroSpatialListener {
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    pub velocity: [f32; 3],
+    pub weight: f32,
+    pub has_anchor: u32,
+    pub anchor: [f32; 3],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_listeners(
+    engine: *mut KokoroEngine,
+    views: *const KokoroSpatialListener,
+    count: u32,
+) -> i32 {
+    let views = ffi_try!(unsafe { input(views, count, MAX_LISTENERS) });
+    let mut listeners = [SpatialListener::default(); MAX_LISTENERS];
+    for (dst, v) in listeners.iter_mut().zip(views) {
+        if v.has_anchor > 1 {
+            return KOKORO_ERR_INVALID;
+        }
+        *dst = SpatialListener {
+            camera: Listener {
+                position: v.position,
+                forward: v.forward,
+                up: v.up,
+            },
+            velocity: v.velocity,
+            weight: v.weight,
+            attenuation_position: (v.has_anchor != 0).then_some(v.anchor),
+        };
+    }
+    submit(engine, |c| c.set_listeners(&listeners[..views.len()]))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_emitter_motion(
+    engine: *mut KokoroEngine,
+    id: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_emitter_motion(EmitterId(id), [x, y, z], [vx, vy, vz])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_emitter_occlusion(
+    engine: *mut KokoroEngine,
+    id: u32,
+    slot: u32,
+    sample_frame: u64,
+    amount: f32,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_emitter_occlusion(
+            EmitterId(id),
+            slot as usize,
+            Occlusion {
+                sample_frame,
+                amount,
+            },
+        )
+    })
+}
+
+#[repr(C)]
+pub struct KokoroReverbZone {
+    pub center: [f32; 3],
+    pub inner_radius: f32,
+    pub outer_radius: f32,
+    pub send: f32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_reverb_zones(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    zones: *const KokoroReverbZone,
+    count: u32,
+) -> i32 {
+    let zones = ffi_try!(unsafe { input(zones, count, MAX_REVERB_ZONES) });
+    submit(engine, |c| {
+        let zones: Vec<_> = zones
+            .iter()
+            .map(|z| ReverbZone {
+                center: z.center,
+                inner_radius: z.inner_radius,
+                outer_radius: z.outer_radius,
+                send: z.send,
+            })
+            .collect();
+        c.set_reverb_zones(BusId(bus), &zones)
+    })
+}
+
+#[repr(C)]
+pub struct KokoroAttenuationPoint {
+    pub distance: f32,
+    pub gain: f32,
+}
+
+#[repr(C)]
+pub struct KokoroSpatialEvent {
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub gain: f32,
+    pub point_count: u32,
+    pub points: *const KokoroAttenuationPoint,
+    pub has_voice_group: u32,
+    pub voice_group: u32,
+    pub policy: *const KokoroEventVoicePolicy,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_register_spatial_event(
+    engine: *mut KokoroEngine,
+    desc: *const KokoroEventDesc,
+    spatial: *const KokoroSpatialEvent,
+    replace: bool,
+    out_event_id: *mut u64,
+) -> i32 {
+    let Some(s) = (unsafe { spatial.as_ref() }) else {
+        return KOKORO_ERR_NULL;
+    };
+    if s.has_voice_group > 1 {
+        return KOKORO_ERR_INVALID;
+    }
+    let points = ffi_try!(unsafe { input(s.points, s.point_count, 6) });
+    let mut knots = [(0., 0.); 6];
+    for (k, p) in knots.iter_mut().zip(points) {
+        *k = (p.distance, p.gain);
+    }
+    let Some(curve) = AttenuationCurve::new(&knots[..points.len()]) else {
+        return KOKORO_ERR_INVALID;
+    };
+    let config = SpatialConfig {
+        min_distance: s.min_distance,
+        max_distance: s.max_distance,
+        gain: s.gain,
+        attenuation: AttenuationModel::Curve(curve),
+    };
+    let policy = ffi_try!(
+        unsafe { s.policy.as_ref() }
+            .map(parse_event_voice_policy)
+            .transpose()
+    );
+    unsafe {
+        register_event(
+            engine,
+            desc,
+            out_event_id,
+            replace,
+            (s.has_voice_group != 0).then_some(s.voice_group),
+            policy,
+            Some(config),
+        )
+    }
+}

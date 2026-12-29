@@ -1,9 +1,11 @@
 //! Additive C entry points. Preserve the layout of all legacy config and stats types.
 use super::*;
+mod scene;
 use kokoro_engine::{
     AudioObjectId, EventInstanceId, EventParameters, LatePolicy, LoadMode, MixStateId,
     VoiceManagementConfig,
 };
+pub use scene::*;
 
 #[repr(C)]
 pub struct KokoroBlockStats {
@@ -709,6 +711,7 @@ pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group(
             false,
             has_voice_group.then_some(voice_group),
             None,
+            None,
         )
     }
 }
@@ -859,6 +862,7 @@ unsafe fn register_event_with_policy(
             replace,
             voice_group,
             Some(parsed),
+            None,
         )
     }
 }

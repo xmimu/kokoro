@@ -445,6 +445,52 @@ int kokoro_engine_replace_event_with_voice_group_and_policy(
     uint32_t voice_group, bool has_voice_group,
     const KokoroEventVoicePolicy* policy, uint64_t* out_event_id);
 
+/* Control-thread calls. Arrays must contain count initialized elements and
+   remain readable through the call. NULL is allowed for empty arrays. */
+#define KOKORO_BUS_FILTER_FREQUENCY 0u
+#define KOKORO_BUS_FILTER_Q 1u
+#define KOKORO_BUS_SEND_GAIN 2u
+typedef struct KokoroBusRtpcTarget {
+    uint32_t kind, bus, index_or_target; /* effect index or destination bus ID */
+} KokoroBusRtpcTarget;
+typedef struct KokoroBusSend {
+    uint32_t source, target;
+    float gain;
+} KokoroBusSend;
+int kokoro_engine_bind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target,
+    float input_min, float input_max, float output_min, float output_max, int16_t priority);
+int kokoro_engine_unbind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target);
+int kokoro_engine_clear_rtpc(KokoroEngine* engine, const char* name);
+int kokoro_engine_set_bus_effect_bypass(KokoroEngine* engine, uint32_t bus, uint32_t index, bool bypass, float fade_ms);
+/* Atomically replace the full set of post-fader sends; count=0 clears all. */
+int kokoro_engine_replace_bus_sends(KokoroEngine* engine, const KokoroBusSend* sends, uint32_t count);
+
+typedef struct KokoroSpatialListener {
+    float position[3], forward[3], up[3], velocity[3], weight;
+    uint32_t has_anchor; /* 0: camera position, 1: independent attenuation anchor */
+    float anchor[3];
+} KokoroSpatialListener;
+typedef struct KokoroReverbZone {
+    float center[3], inner_radius, outer_radius, send;
+} KokoroReverbZone;
+/* 1..4 listeners, meters and meters/second. One shared output. */
+int kokoro_engine_set_listeners(KokoroEngine* engine, const KokoroSpatialListener* views, uint32_t count);
+int kokoro_engine_set_emitter_motion(KokoroEngine* engine, uint32_t id, float x, float y, float z, float vx, float vy, float vz);
+int kokoro_engine_set_emitter_occlusion(KokoroEngine* engine, uint32_t id, uint32_t slot, uint64_t sample_frame, float amount);
+/* 0..8 zones, one pre-bus return. Empty array fades out sends. */
+int kokoro_engine_set_reverb_zones(KokoroEngine* engine, uint32_t bus, const KokoroReverbZone* zones, uint32_t count);
+typedef struct KokoroAttenuationPoint { float distance, gain; } KokoroAttenuationPoint;
+typedef struct KokoroSpatialEvent {
+    float min_distance, max_distance, gain;
+    uint32_t point_count; /* 0..6 normalized interior points; endpoints (0,1), (1,0) implicit */
+    const KokoroAttenuationPoint* points;
+    uint32_t has_voice_group, voice_group;
+    const KokoroEventVoicePolicy* policy; /* NULL selects default policy */
+} KokoroSpatialEvent;
+/* Applies the curve in place of desc->spatial_enabled's default model. */
+int kokoro_engine_register_spatial_event(KokoroEngine* engine, const KokoroEventDesc* desc,
+    const KokoroSpatialEvent* spatial, bool replace, uint64_t* out_event_id);
+
 #ifdef __cplusplus
 }
 #endif
