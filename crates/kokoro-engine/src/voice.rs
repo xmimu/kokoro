@@ -669,6 +669,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     rtpcs: &[RtpcSlot],
     block_start: u64,
     out: &mut AudioBuffer,
+    mut room: Option<&mut [f32]>,
 ) -> bool {
     let frames = frames.min(audio.max_block_size).min(out.frames());
     out.clear_prefix(frames);
@@ -821,6 +822,18 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                 let left = &buffer.channel(0)[from..end];
                 let right = &buffer.channel(usize::from(buffer.channels() > 1))[from..end];
                 let gain = voice.base_gain * voice.volume.current();
+                if let Some(stem) = room.as_deref_mut() {
+                    let ramp = &mut voice.spatial_gains.reflection;
+                    let n = count.min(ramp.frames_remaining() as usize);
+                    let dst = &mut stem[offset..offset + count];
+                    for i in 0..n {
+                        dst[i] += (left[i] + right[i]) * 0.5 * gain * ramp.next();
+                    }
+                    let scale = 0.5 * gain * ramp.current();
+                    for ((v, l), r) in dst[n..].iter_mut().zip(&left[n..]).zip(&right[n..]) {
+                        *v += (l + r) * scale;
+                    }
+                }
                 let direct = &mut voice.spatial_gains.direct;
                 if let Some(fir) = ears.as_deref_mut() {
                     fir.remember_pan(left, right, gain, direct);
@@ -955,6 +968,10 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             * virtual_fade;
         voice.rtpc_pitch.next();
         voice.doppler.next();
+        if let Some(stem) = room.as_deref_mut() {
+            stem[start + frame] +=
+                (sample[0] + sample[1]) * 0.5 * gain * voice.spatial_gains.reflection.next();
+        }
         let direct = voice.spatial_gains.direct.next();
         let pan = voice.rtpc_pan.next();
         let left = voice.spatial_left.next();

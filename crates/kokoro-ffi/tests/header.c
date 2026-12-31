@@ -277,6 +277,10 @@ int main(void) {
     assert(kokoro_engine_set_reverb_zones(managed, wet, NULL, 0) == KOKORO_OK);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
     assert(kokoro_engine_add_lookahead_limiter(managed, 0, 0.9f, 96) == KOKORO_OK);
+    KokoroEnvironmentZone hall = {wet,{0,0,0},{3,2,4},1,0.4f,2};
+    assert(kokoro_engine_set_environments(managed, &hall, 1) == KOKORO_OK);
+    assert(kokoro_engine_add_room_reverb(managed, wet, 8, 1.5f, 0.4f, 0.5f, 0.6f) == KOKORO_OK);
+    assert(kokoro_engine_set_environments(managed, NULL, 0) == KOKORO_OK);
     kokoro_engine_destroy(managed);
 
     managed_group.reserved_real_voices = 3;

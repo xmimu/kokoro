@@ -78,3 +78,5 @@ mod tests {
 }
 mod meter;
 pub use meter::MasterMeter;
+mod room;
+pub use room::RoomReverb;

@@ -122,6 +122,7 @@ impl PlayOptions {
 /// queue never allocates and is safe to use across the thread boundary.
 pub(crate) enum AudioCommand {
     SetListeners(crate::spatial::Listeners),
+    Environments(Box<[crate::EnvironmentZone]>),
     SetReverbZones(BusId, Box<[ReverbZone]>),
     SetDirectivity(EmitterId, Option<crate::spatial::Cone>),
     SetAirAbsorption(EmitterId, [f32; 3]),
@@ -289,6 +290,7 @@ impl AudioCommand {
         matches!(
             self,
             Self::AddBus { .. }
+                | Self::Environments(..)
                 | Self::SetReverbZones(..)
                 | Self::SetUserGain(..)
                 | Self::SetMix(_)

@@ -1151,3 +1151,46 @@ fn weighted_layers_and_delayed_bypass_retire_off_thread() {
     c.set_bus_effect_bypass(m, 0, true, 3.).unwrap();
     realtime(|| r.render_block(512));
 }
+
+#[test]
+fn room_plan_replacement_and_fdn_use_no_callback_heap() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let bus = c.create_bus("room", None).unwrap();
+    c.add_bus_effect(
+        bus,
+        Box::new(kokoro_dsp::RoomReverb::new(7., 1.5, 0.6, 0.8, 0.5).unwrap()),
+    )
+    .unwrap();
+    let zone = kokoro_engine::EnvironmentZone {
+        bus,
+        center: [0.; 3],
+        extent: [2.; 3],
+        priority: 0,
+        blend: 1.,
+        send: 1.,
+    };
+    let asset = c
+        .register_asset_buffer(
+            None,
+            kokoro_types::AudioBuffer::from_planar(1, 64, vec![0.25; 64]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("x", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    c.play_event_with("x", PlayOptions::new().at_position([0., 0., -1.]))
+        .unwrap();
+    for i in 0..24 {
+        if i % 2 == 0 {
+            c.set_environments(&[zone; 8]).unwrap();
+        } else {
+            c.set_environments(&[]).unwrap();
+        }
+        realtime(|| r.render_block(256));
+        c.maintain();
+    }
+}

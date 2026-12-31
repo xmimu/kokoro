@@ -133,16 +133,18 @@ pub(crate) struct SpatialScene {
     pub listeners: Listeners,
     // Dense and sorted: IDs are monotonic but can outgrow capacity after churn.
     emitters: Vec<(EmitterId, Emitter)>,
+    pub environment: crate::environment::Environment,
     pub zones: Box<[ReverbZone]>,
     pub return_bus: Option<BusId>,
     next_expiry: u64,
 }
 
 impl SpatialScene {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, rate: u32, buses: usize) -> Self {
         Self {
             listeners: Listeners::new(&[SpatialListener::default()]),
             emitters: Vec::with_capacity(capacity),
+            environment: crate::environment::Environment::new(rate, buses),
             zones: Box::default(),
             return_bus: None,
             next_expiry: u64::MAX,
@@ -361,7 +363,25 @@ impl SpatialScene {
             .iter()
             .map(|z| z.send_at(position))
             .fold(0., f32::max);
-        SpatialTarget { mix, wet }
+        let reflection = if !self.environment.active {
+            0.
+        } else if transmission == [1.; MAX_LISTENERS] {
+            mix.gain
+        } else {
+            spatialize_transmitted(
+                &self.listeners.views[..self.listeners.count],
+                position,
+                velocity,
+                &[1.; MAX_LISTENERS],
+                &voice.event.as_ref().unwrap().spatial.config,
+            )
+            .gain
+        };
+        SpatialTarget {
+            mix,
+            wet,
+            reflection,
+        }
     }
 
     pub fn wet_bus(&self, voice: &Voice) -> Option<BusId> {
@@ -379,6 +399,7 @@ impl SpatialScene {
 #[derive(Clone, Copy)]
 pub(crate) struct SpatialTarget {
     pub mix: SpatialMix,
+    reflection: f32,
     wet: f32,
 }
 
@@ -390,6 +411,7 @@ impl SpatialTarget {
             right_gain: 1.,
             pitch: 1.,
         },
+        reflection: 0.,
         wet: 0.,
     };
 }
@@ -398,6 +420,7 @@ impl SpatialTarget {
 /// The wet send is post-voice, so both routes share that attenuation.
 #[derive(Clone, Copy)]
 pub(crate) struct SpatialGains {
+    pub reflection: SmoothedValue,
     pub direct: SmoothedValue,
     wet: SmoothedValue,
 }
@@ -405,6 +428,7 @@ pub(crate) struct SpatialGains {
 impl SpatialGains {
     pub fn new(rate: u32) -> Self {
         Self {
+            reflection: SmoothedValue::new(0., rate, 5.),
             direct: SmoothedValue::new(1., rate, 5.),
             wet: SmoothedValue::new(0., rate, 5.),
         }
@@ -412,15 +436,25 @@ impl SpatialGains {
 
     pub fn retarget(mut self, target: SpatialTarget, immediate: bool) -> Self {
         if immediate {
+            self.reflection.set_immediate(target.reflection);
             self.direct.set_immediate(target.mix.gain);
             self.wet.set_immediate(target.wet);
         } else {
+            self.reflection.set_target(target.reflection);
             self.direct.set_target(target.mix.gain);
             self.wet.set_target(target.wet);
         }
         self
     }
 
+    pub fn reflected(&self, scene: &SpatialScene, mixer: &Mixer, after: usize) -> f32 {
+        let reflection = self.reflection.upper_bound_after(after);
+        if reflection > 0. {
+            reflection * scene.environment.route(mixer, after)
+        } else {
+            0.
+        }
+    }
     pub fn route(&self, mixer: &Mixer, dry: BusId, wet: Option<BusId>, after: usize) -> f32 {
         let dry = mixer.estimated_route_gain_after(dry, after);
         let send = self.wet.upper_bound_after(after);

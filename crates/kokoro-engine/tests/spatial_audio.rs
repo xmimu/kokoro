@@ -706,3 +706,84 @@ fn air_is_band_specific_and_multiplies_material_before_normalization() {
             && (gains[2] - 0.25).abs() < 0.03
     );
 }
+
+fn hall(bus: BusId) -> EnvironmentZone {
+    EnvironmentZone {
+        bus,
+        center: ORIGIN,
+        extent: [2., 2., 2.],
+        blend: 2.,
+        priority: 1,
+        send: 1.,
+    }
+}
+
+#[test]
+fn blocked_direct_still_reflects_and_tail_outlives_voice() {
+    for block in [1, 37, 512] {
+        let (c, mut r) = engine(block, 2, false);
+        let bus = c.create_bus("hall", None).unwrap();
+        c.add_bus_effect(
+            bus,
+            Box::new(kokoro_dsp::RoomReverb::new(5., 0.4, 0.4, 1., 1.).unwrap()),
+        )
+        .unwrap();
+        c.set_environments(&[hall(bus)]).unwrap();
+        register(&c, vec![1.; 1], FLAT, LoopMode::Once);
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, [1., 0., 0.]).unwrap();
+        occlude(&c, id, 0, 1.);
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        let x = pcm(&mut r, 241);
+        assert!(x[..480].iter().all(|v| *v == 0.));
+        near(x[480], 0.65);
+        near(x[481], 0.65 * 0.23);
+        c.set_environments(&[]).unwrap();
+        let tail = pcm(&mut r, 48000);
+        assert!(tail[4000..8000].iter().any(|x| x.abs() > 0.0001));
+        assert!(tail[90000..].iter().all(|x| *x == 0.));
+    }
+}
+
+#[test]
+fn listener_regions_share_coverage_by_priority_and_ramp_independently() {
+    let (c, mut r) = engine(64, 1, true);
+    let a = c.create_bus("A", None).unwrap();
+    let b = c.create_bus("B", None).unwrap();
+    let low = EnvironmentZone {
+        extent: [10., 0., 0.],
+        priority: 0,
+        ..hall(b)
+    };
+    c.set_environments(&[low, hall(a)]).unwrap();
+    assert!(
+        c.set_environments(&[EnvironmentZone {
+            blend: f32::NAN,
+            ..low
+        }])
+        .is_err()
+    );
+    register(&c, vec![1.; 64], FLAT, LoopMode::Loop);
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_position(id, ORIGIN).unwrap();
+    occlude(&c, id, 0, 1.);
+    c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    near(pcm(&mut r, 256)[255], 1.);
+    near(c.bus_meter(a).unwrap().peak, 1.);
+    near(c.bus_meter(b).unwrap().peak, 0.);
+    c.set_listener(Listener::at([3., 0., 0.])).unwrap();
+    assert!(pcm(&mut r, 3200).iter().all(|x| (x - 1.).abs() < 0.0001));
+    near(c.bus_meter(a).unwrap().peak, 0.5);
+    near(c.bus_meter(b).unwrap().peak, 0.5);
+    c.set_environments(&[low, EnvironmentZone { bus: a, ..low }])
+        .unwrap();
+    pcm(&mut r, 3200);
+    near(c.bus_meter(a).unwrap().peak, 0.5);
+    near(c.bus_meter(b).unwrap().peak, 0.5);
+    c.set_environments(&[]).unwrap();
+    let x = pcm(&mut r, 3250);
+    assert!(x.windows(2).all(|p| (p[1] - p[0]).abs() < 0.0004));
+    near(x[3249], 0.);
+}

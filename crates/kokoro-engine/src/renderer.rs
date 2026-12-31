@@ -32,6 +32,7 @@ use crate::{LatePolicy, logic};
 pub(crate) enum Garbage {
     Parameters(Box<crate::instance::ParameterBatch>),
     Binaural(PreparedBinaural),
+    Environments(Box<[crate::EnvironmentZone]>),
     Zones(Box<[ReverbZone]>),
     Mix(Box<crate::control::mix::MixUpdate>),
     Poses(Box<[(EmitterId, [f32; 3])]>),
@@ -261,6 +262,7 @@ pub struct EngineRenderer {
     virtual_count: usize,
     pending_count: usize,
     starts: Vec<(u64, VoiceHandle, usize)>,
+    room: Vec<f32>,
     segment_scratch: AudioBuffer,
     // (peak, sum of segment mean squares weighted by segment duration)
     block_meters: Vec<(f32, f64)>,
@@ -313,7 +315,7 @@ impl EngineRenderer {
         let voices = (0..total_slots)
             .map(|_| Voice::inactive(audio.sample_rate, config.max_effects_per_voice))
             .collect();
-        let scene = SpatialScene::new(config.max_emitters);
+        let scene = SpatialScene::new(config.max_emitters, audio.sample_rate, config.max_buses);
         let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
         let retirement_reserve = config
             .clone()
@@ -377,6 +379,7 @@ impl EngineRenderer {
             scores_valid: false,
             next_evaluation: 0,
             pending_count: 0,
+            room: vec![0.; audio.max_block_size],
             segment_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             voice_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             output_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
@@ -490,6 +493,7 @@ impl EngineRenderer {
                 .fill(self.shared.management.as_ref().unwrap().max_radius_checks);
         }
         self.process_commands::<OFFLINE>();
+        self.scene.environment.update(&self.scene.listeners);
         if self.has_radius_limits {
             self.enforce_radius_limits();
         }
@@ -585,7 +589,17 @@ impl EngineRenderer {
                 self.advance_virtual_voices(count);
             }
             self.mixer.begin_block(count);
+            if self.scene.environment.active {
+                self.room[..count].fill(0.);
+            }
             restore_due |= self.render_voices::<OFFLINE>(count, now, virtual_at_start);
+            if self.scene.environment.active {
+                self.scene.environment.distribute(
+                    &self.room[..count],
+                    &mut self.voice_scratch,
+                    &mut self.mixer,
+                );
+            }
             self.scores_valid = false;
             self.events.sample_position = now + count as u64;
             let before = self.virtual_count;
@@ -824,6 +838,10 @@ impl EngineRenderer {
                 if let Some(pool) = &mut self.binaural {
                     pool.disabling = true;
                 }
+            }
+            AudioCommand::Environments(plan) => {
+                let old = std::mem::replace(&mut self.scene.environment.zones, plan);
+                self.push_garbage(Garbage::Environments(old));
             }
             AudioCommand::SetReverbZones(bus, zones) => {
                 let old = std::mem::replace(&mut self.scene.zones, zones);
@@ -2425,8 +2443,9 @@ impl EngineRenderer {
         let (base, target) = self.source_gains(voice);
         let gains = self.scene.gains(voice, false);
         base * voice.gain_ramp(target).upper_bound_after(0)
-            * gains.direct.upper_bound_after(0)
-            * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0)
+            * (gains.direct.upper_bound_after(0)
+                * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0)
+                + gains.reflected(&self.scene, &self.mixer, 0))
             * Self::estimated_volume(voice)
     }
 
@@ -2434,7 +2453,10 @@ impl EngineRenderer {
         let voice = &mut self.voices[index];
         let gains = self.scene.gains(voice, virtualized);
         let route = gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0);
-        self.events.route(voice, route == 0.);
+        self.events.route(
+            voice,
+            route == 0. && gains.reflected(&self.scene, &self.mixer, 0) == 0.,
+        );
     }
 
     fn estimated_volume(voice: &Voice) -> f32 {
@@ -2450,8 +2472,9 @@ impl EngineRenderer {
         let gains = self.scene.gains(voice, true);
         (base
             * target.0
-            * gains.direct.target()
-            * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0))
+            * (gains.direct.target()
+                * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0)
+                + gains.reflected(&self.scene, &self.mixer, 0)))
         .max(0.)
     }
 
@@ -2504,15 +2527,28 @@ impl EngineRenderer {
             let (base, target) = self.source_gains(v);
             let rtpc = v.gain_ramp(target);
             let gains = self.scene.gains(v, false);
+            // Finish the last send ramp before reclaiming a reflected-only loop.
+            if self.scene.environment.fading_out()
+                && gains.reflected(&self.scene, &self.mixer, 0) > 0.
+            {
+                continue;
+            }
             let wet = self.scene.wet_bus(v);
             let route = gains.route(&self.mixer, v.bus, wet, 0);
-            let gain = base * rtpc.upper_bound_after(0) * gains.direct.upper_bound_after(0) * route;
+            let gain = base
+                * rtpc.upper_bound_after(0)
+                * (gains.direct.upper_bound_after(0) * route
+                    + gains.reflected(&self.scene, &self.mixer, 0));
             if gain * Self::estimated_volume(v) > threshold {
                 // The route estimate and max(current, target) are monotone
                 // until the next command. Search only if a crossing is due.
                 let quiet_at = |offset: usize| {
                     let route = gains.route(&self.mixer, v.bus, wet, offset);
-                    if base * target.0 * gains.direct.target() * route * v.volume.target()
+                    if base
+                        * target.0
+                        * (gains.direct.target() * route
+                            + gains.reflected(&self.scene, &self.mixer, offset))
+                        * v.volume.target()
                         > threshold
                     {
                         return false;
@@ -2523,8 +2559,8 @@ impl EngineRenderer {
                         v.volume.upper_bound_after(offset)
                     };
                     base * rtpc.upper_bound_after(offset)
-                        * gains.direct.upper_bound_after(offset)
-                        * route
+                        * (gains.direct.upper_bound_after(offset) * route
+                            + gains.reflected(&self.scene, &self.mixer, offset))
                         * volume
                         <= threshold
                 };
@@ -2836,6 +2872,7 @@ impl EngineRenderer {
                 continue;
             }
             real_used += 1;
+            let reflect = self.scene.environment.active && voice.spatial_enabled;
             let finished = render_voice::<OFFLINE>(
                 voice,
                 frames,
@@ -2846,6 +2883,7 @@ impl EngineRenderer {
                 &self.rtpcs,
                 block_start,
                 &mut self.voice_scratch,
+                reflect.then_some(&mut self.room[..frames]),
             );
             let bus = voice.bus;
             if self.events.detailed && !voice.paused {
@@ -2854,7 +2892,10 @@ impl EngineRenderer {
                     voice
                         .spatial_gains
                         .route(&self.mixer, bus, self.scene.wet_bus(voice), 0);
-                self.events.route(voice, route == 0.);
+                self.events.route(
+                    voice,
+                    route == 0. && voice.spatial_gains.reflected(&self.scene, &self.mixer, 0) == 0.,
+                );
                 if voice.source_frames > 0 && voice.stream_wait.is_some() {
                     self.events
                         .stream(voice, VoiceEventKind::StreamReady, block_start);

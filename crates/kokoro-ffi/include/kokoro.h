@@ -562,6 +562,15 @@ typedef struct KokoroSpatialListener {
     uint32_t has_anchor; /* 0: camera position, 1: independent attenuation anchor */
     float anchor[3];
 } KokoroSpatialListener;
+/* Listener regions. Box half extents or {radius,0,0}, blend in metres. */
+typedef struct KokoroEnvironmentZone {
+    uint32_t bus;
+    float center[3], extent[3], blend, send;
+    int32_t priority;
+} KokoroEnvironmentZone;
+int32_t kokoro_engine_set_environments(KokoroEngine* engine, const KokoroEnvironmentZone* zones, uint32_t count);
+int32_t kokoro_engine_add_room_reverb(KokoroEngine* engine, uint32_t bus, float first_ms, float rt60, float damping, float early, float late);
+
 typedef struct KokoroReverbZone {
     float center[3], inner_radius, outer_radius, send;
 } KokoroReverbZone;

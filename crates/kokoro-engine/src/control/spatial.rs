@@ -4,6 +4,21 @@ use crate::spatial::{Listeners, MAX_REVERB_ZONES, Occlusion};
 use kokoro_spatial::{BinauralMode, MAX_LISTENERS, ReverbZone, SpatialListener, Vec3};
 
 impl EngineControl {
+    /// Replace listener regions. Empty disables sends while reverb tails decay.
+    pub fn set_environments(&self, zones: &[crate::EnvironmentZone]) -> EngineResult<()> {
+        let state = self.lock_state();
+        if zones.len() > MAX_REVERB_ZONES
+            || zones
+                .iter()
+                .any(|z| !z.valid() || z.bus == BusId::MASTER || !state.buses.contains_key(&z.bus))
+        {
+            return Err(EngineError::InvalidValue("invalid listener environment"));
+        }
+        let mut plan = zones.to_vec();
+        plan.sort_by_key(|z| std::cmp::Reverse(z.priority));
+        self.send(AudioCommand::Environments(plan.into_boxed_slice()))
+    }
+
     /// Change a playing, scheduled or virtual voice. None restores its original
     /// event definition. As for position commands, a stale handle has no effect.
     pub fn set_voice_spatial_profile(

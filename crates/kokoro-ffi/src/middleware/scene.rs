@@ -876,3 +876,50 @@ pub unsafe extern "C" fn kokoro_engine_set_emitter_air_absorption(
         c.set_emitter_air_absorption(EmitterId(id), [low, mid, high])
     })
 }
+
+#[repr(C)]
+pub struct KokoroEnvironmentZone {
+    pub bus: u32,
+    pub center: [f32; 3],
+    pub extent: [f32; 3],
+    pub blend: f32,
+    pub send: f32,
+    pub priority: i32,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_environments(
+    engine: *mut KokoroEngine,
+    zones: *const KokoroEnvironmentZone,
+    count: u32,
+) -> i32 {
+    let zones = ffi_try!(unsafe { input(zones, count, MAX_REVERB_ZONES) });
+    submit(engine, |c| {
+        let plan: Vec<_> = zones
+            .iter()
+            .map(|z| kokoro_engine::EnvironmentZone {
+                bus: BusId(z.bus),
+                center: z.center,
+                extent: z.extent,
+                blend: z.blend,
+                send: z.send,
+                priority: z.priority,
+            })
+            .collect();
+        c.set_environments(&plan)
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_room_reverb(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    first_ms: f32,
+    rt60: f32,
+    damping: f32,
+    early: f32,
+    late: f32,
+) -> i32 {
+    let Some(room) = kokoro_dsp::RoomReverb::new(first_ms, rt60, damping, early, late) else {
+        return KOKORO_ERR_INVALID;
+    };
+    add_bus_effect(engine, bus, || Box::new(room))
+}
