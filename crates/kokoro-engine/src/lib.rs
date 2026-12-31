@@ -26,6 +26,8 @@ mod error;
 mod event;
 mod instance;
 mod loader;
+mod motion;
+pub use motion::{MotionSample, SpatialReason};
 mod logic;
 mod parameters;
 mod plan;

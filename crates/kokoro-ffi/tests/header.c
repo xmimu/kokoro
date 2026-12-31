@@ -3,6 +3,21 @@
 #include <string.h>
 
 int main(void) {
+    const float programme[] = {1.0f, 1.0f};
+    KokoroProgrammeMeter levels;
+    assert(kokoro_analyze_programme(programme,2,48000,1,&levels)==KOKORO_OK);
+    assert(levels.windows==0 && levels.true_peak_dbtp>2.0f);
+    assert(kokoro_analyze_programme(programme,1,48000,2,&levels)==KOKORO_ERR_INVALID);
+    assert(levels.windows==0 && levels.true_peak_dbtp>2.0f);
+    KokoroPortal door = {{0,1},{0,0,0},{1,2,0},1};
+    KokoroPortalPath path;
+    float ear[3] = {4,0,2}, src[3] = {0,0,-2};
+    assert(kokoro_portal_path(&door,1,0,ear,1,src,&path)==KOKORO_OK);
+    assert(path.hops==1 && path.bands[0]>path.bands[2]);
+    KokoroRoomBake bake = {{6,3,4},{2,1,2},{1,1,2},{0.5f,0,0,0,0,0},1,48000};
+    float ir_room[1024];
+    int n_room = kokoro_bake_room(&bake,NULL,0);
+    assert(n_room>0 && kokoro_bake_room(&bake,ir_room,1024)==n_room);
     KokoroEngineConfig config = kokoro_engine_config_default();
     assert(config.channels == 2 && config.sample_rate == 48000);
     KokoroEngine* engine = kokoro_engine_create_with_effect_limits(&config, 1, 2);
@@ -255,6 +270,11 @@ int main(void) {
     uint64_t positioned = kokoro_engine_play_event_at_with_profile(
         managed, "Spatial", 0, 0, -1, KOKORO_SPATIAL_PAN);
     assert(positioned != 0);
+    KokoroMotionSample motion;
+    assert(kokoro_engine_set_motion_config(managed, 343.f, 0.5f, 2) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_motion_config(managed, 343.f, 0.5f, 1) == KOKORO_OK);
+    assert(kokoro_engine_motion_sample(managed, &motion) == 0);
+    assert(kokoro_engine_probe_motion(managed, positioned) == KOKORO_OK);
     assert(kokoro_engine_set_voice_spatial_profile(managed, positioned, KOKORO_SPATIAL_AUTO) == KOKORO_OK);
     assert(kokoro_engine_set_voice_spatial_profile(managed, positioned, KOKORO_SPATIAL_INHERIT) == KOKORO_OK);
     float left[] = {1.f,0.f}, right[] = {0.f,1.f};
@@ -268,6 +288,9 @@ int main(void) {
     assert(kokoro_engine_set_hrtf_bank_ex(managed, truncated, sizeof(truncated), 100,
         KOKORO_HRTF_BILINEAR) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_motion_sample(managed, &motion) == 1);
+    assert(motion.voice == positioned && motion.selected == KOKORO_SPATIAL_HRTF_MEDIUM);
+    assert(kokoro_engine_probe_motion(managed, 0) == KOKORO_OK);
     assert(kokoro_engine_set_binaural(managed, false, 0) == KOKORO_OK);
     assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 0) == KOKORO_OK);
     assert(kokoro_engine_set_resampling_quality(managed, KOKORO_RESAMPLE_BALANCED) == KOKORO_OK);
@@ -282,6 +305,19 @@ int main(void) {
     assert(kokoro_engine_add_room_reverb(managed, wet, 8, 1.5f, 0.4f, 0.5f, 0.6f) == KOKORO_OK);
     assert(kokoro_engine_set_environments(managed, NULL, 0) == KOKORO_OK);
     kokoro_engine_destroy(managed);
+
+    KokoroEngine* ir_engine = kokoro_engine_create(NULL);
+    assert(ir_engine != NULL);
+    float ir[] = {0.5f, 0.25f, 0.1f, -0.1f};
+    uint32_t ir_slot = UINT32_MAX;
+    assert(kokoro_engine_set_bus_latency_compensation(ir_engine, 0, KOKORO_CONVOLUTION_LATENCY) == KOKORO_OK);
+    assert(kokoro_engine_add_convolution_reverb(ir_engine, 0, ir, 3, 2, 48000, &ir_slot) == KOKORO_ERR_INVALID);
+    assert(ir_slot == UINT32_MAX);
+    assert(kokoro_engine_add_convolution_reverb(ir_engine, 0, ir, 4, 2, 48000, &ir_slot) == KOKORO_OK);
+    assert(ir_slot == 0);
+    assert(kokoro_engine_set_bus_effect_bypass(ir_engine, 0, ir_slot, true, 5.0f) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(ir_engine, pcm, 256) == 256);
+    kokoro_engine_destroy(ir_engine);
 
     managed_group.reserved_real_voices = 3;
     assert(kokoro_engine_create_with_voice_management(&managed_config, &management) == NULL);

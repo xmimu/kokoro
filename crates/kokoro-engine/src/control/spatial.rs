@@ -4,6 +4,25 @@ use crate::spatial::{Listeners, MAX_REVERB_ZONES, Occlusion};
 use kokoro_spatial::{BinauralMode, MAX_LISTENERS, ReverbZone, SpatialListener, Vec3};
 
 impl EngineControl {
+    /// Change Doppler policy at the next internal block. Pitch retargets over 5 ms.
+    pub fn set_motion_config(&self, config: kokoro_spatial::MotionConfig) -> EngineResult<()> {
+        if !config.is_valid() {
+            return Err(EngineError::InvalidValue("invalid motion config"));
+        }
+        self.send(AudioCommand::SetMotionConfig(config))
+    }
+    /// Track one positioned voice. None disables timing and clears the probe.
+    pub fn probe_motion(&self, voice: Option<kokoro_types::VoiceHandle>) -> EngineResult<()> {
+        if voice.is_some_and(|v| v.0 == 0) {
+            return Err(EngineError::InvalidValue("invalid probe voice"));
+        }
+        self.send(AudioCommand::ProbeMotion(voice))
+    }
+    /// Latest rendered span, or None if paused, virtual, inactive or being updated.
+    pub fn motion_sample(&self) -> Option<crate::MotionSample> {
+        self.inner.shared.motion.read()
+    }
+
     /// Replace listener regions. Empty disables sends while reverb tails decay.
     pub fn set_environments(&self, zones: &[crate::EnvironmentZone]) -> EngineResult<()> {
         let state = self.lock_state();
@@ -48,8 +67,9 @@ impl EngineControl {
     }
 
     /// Limit simultaneous binaural sources. Overflow retains stereo panning,
-    /// playback position and effects. Higher priorities win, then physical slot
-    /// order. The full tap and memory budgets still apply during transitions.
+    /// playback position and effects. Existing owners win ties. A one-point
+    /// advantage needs 50 ms to displace them, larger differences act immediately.
+    /// Otherwise ties use physical slot order. Transitions still pay full budgets.
     pub fn set_binaural_with_voice_limit(
         &self,
         mode: BinauralMode,

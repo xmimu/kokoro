@@ -372,7 +372,7 @@ Game Thread                                   Audio Thread
 
 - **播放速率**：`rate = (base_pitch * pitch_factor * rtpc_pitch_smoothed).clamp(0.01, 16.0)`。
   - 因为 Asset 已重采样到 Engine 采样率，`rate = 1.0` 即原速。
-  - `Balanced` 默认在 `rate > 1` 且有完整窗口时以 33 抽头低通 FIR 过滤相邻采样再插值。`High` 用 64 抽头窗函数 sinc；`Linear` 只用线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘或预读不足时回退到线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
+  - `Balanced` 默认在 `rate > 1` 且有完整窗口时以 33–257 抽头低通 FIR 过滤相邻采样再插值。`High` 用 64–512 抽头窗函数 sinc；`Linear` 只用线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘或预读不足时回退到线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
 - **声道映射**：
   - 源 mono → 输出 stereo：左右相同。
   - 源 stereo → 输出 stereo：L/R 独立。
@@ -549,7 +549,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 - `seek_voice(handle, seconds)` 在控制侧按循环区间归一化目标，worker 和逻辑游标使用同一帧。默认模式锁外同步开流，新旧会话重叠计费；复核 `stream_id` 后才替换，失败保留旧会话。管理模式通过 `maintain()` 异步先关后开，可在单许可下工作。
 - 异步加载：使用按需启动的 2 个工作线程、最多 16 个未轮询完成的句柄。分块解码支持协作取消；完成结果在 `poll_asset_load` 时注册，保留原始采样率。
 - 内存预算：统计已注册/仍被引用的资产 payload 与异步加载暂存 payload。`unload` 只移除映射，仍被资产/Event/Voice 引用保活的资产继续计费。此预算不等同进程 RSS，详细范围见稳定性说明。
-- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载。10 分钟实时流式验收通过 `standalone-player --soak-seconds 600` 执行，结果见 `docs/TESTING.md`。
+- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载（含每个会话 2 KiB 变速历史）。10 分钟实时流式验收通过 `standalone-player --soak-seconds 600` 执行，结果见 `docs/TESTING.md`。
 - `AssetManager`：
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。

@@ -250,6 +250,7 @@ pub struct EngineRenderer {
     garbage: Producer<Garbage>,
     events: Notifications,
     mixer: Mixer,
+    motion_voice: Option<VoiceHandle>,
     meter: kokoro_dsp::MasterMeter,
     releasing_layers: u64,
     voices: Vec<Voice>,
@@ -372,6 +373,7 @@ impl EngineRenderer {
             route_version: 0,
             garbage,
             mixer,
+            motion_voice: None,
             meter: kokoro_dsp::MasterMeter::new(audio.sample_rate, audio.channels as usize),
             releasing_layers: 0,
             voices,
@@ -492,7 +494,11 @@ impl EngineRenderer {
             self.radius_remaining
                 .fill(self.shared.management.as_ref().unwrap().max_radius_checks);
         }
+        self.scene.moved = 0;
         self.process_commands::<OFFLINE>();
+        if !OFFLINE && let Some(policy) = self.binaural.as_mut().and_then(|b| b.adaptive.as_mut()) {
+            policy.poses(self.scene.moved, frames, self.audio.sample_rate);
+        }
         self.scene.environment.update(&self.scene.listeners);
         if self.has_radius_limits {
             self.enforce_radius_limits();
@@ -1048,6 +1054,10 @@ impl EngineRenderer {
             AudioCommand::SetVoicePosition { handle, position } => {
                 if let Some(index) = self.find_voice(handle) {
                     let voice = &mut self.voices[index];
+                    if matches!(voice.spatial_position, SpatialPosition::Fixed(p) if p != position)
+                    {
+                        self.scene.moved += 1;
+                    }
                     voice.spatial_position = SpatialPosition::Fixed(position);
                     voice.spatial_enabled = true;
                 }
@@ -1239,9 +1249,15 @@ impl EngineRenderer {
                     }
                 }
             }
-            AudioCommand::SetListener { listener } => {
+            AudioCommand::SetMotionConfig(config) => self.scene.motion = config,
+            AudioCommand::ProbeMotion(voice) => {
+                self.motion_voice = voice;
+                self.shared.motion.publish(None);
+            }
+            AudioCommand::SetListener { listener, velocity } => {
                 self.scene.listeners = Listeners::new(&[SpatialListener {
                     camera: listener,
+                    velocity,
                     attenuation_position: self.scene.listeners.views[0].attenuation_position,
                     ..SpatialListener::default()
                 }]);
@@ -2863,8 +2879,9 @@ impl EngineRenderer {
 
         let mut finished_count = (virtual_at_start - self.virtual_count) as u32;
         if let Some(pool) = &mut self.binaural {
-            pool.select(&self.voices);
+            pool.select(&self.voices, frames, !OFFLINE);
         }
+        let mut motion_sample = None;
         let mut real_used = 0u32;
         for index in 0..self.config.max_voices {
             let voice = &mut self.voices[index];
@@ -2873,6 +2890,8 @@ impl EngineRenderer {
             }
             real_used += 1;
             let reflect = self.scene.environment.active && voice.spatial_enabled;
+            let probe = (self.motion_voice == Some(voice.handle) && voice.spatial_enabled)
+                .then(std::time::Instant::now);
             let finished = render_voice::<OFFLINE>(
                 voice,
                 frames,
@@ -2885,6 +2904,19 @@ impl EngineRenderer {
                 &mut self.voice_scratch,
                 reflect.then_some(&mut self.room[..frames]),
             );
+            if let Some(start) = probe
+                && voice.source_frames > 0
+            {
+                let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                motion_sample = Some(crate::MotionSample::capture(
+                    voice,
+                    &self.scene,
+                    self.binaural.as_ref(),
+                    index,
+                    block_start,
+                    ns,
+                ));
+            }
             let bus = voice.bus;
             if self.events.detailed && !voice.paused {
                 self.events.sample_position = block_start;
@@ -2942,6 +2974,9 @@ impl EngineRenderer {
             } else {
                 active_count += 1;
             }
+        }
+        if self.motion_voice.is_some() {
+            self.shared.motion.publish(motion_sample);
         }
         self.shared
             .active_voices
@@ -3002,6 +3037,36 @@ impl Drop for EngineRenderer {
 mod tests {
     use super::*;
     use crate::parameters::ShortName;
+
+    #[test]
+    fn both_pose_commands_count_only_changes_in_this_block() {
+        let (c, mut r) = crate::create_engine(EngineConfig::default()).unwrap();
+        let id = c
+            .load_asset_bytes(
+                "tone",
+                include_bytes!("../../../testdata/tone_440_1s.wav"),
+                Some("wav"),
+            )
+            .unwrap();
+        c.register_event(
+            crate::EventDefinition::new("tone", BusId::MASTER)
+                .with_clip(crate::ClipDefinition::new(c.asset(id).unwrap())),
+        )
+        .unwrap();
+        let first = [1., 0., 0.];
+        let h = c
+            .play_event_with("tone", crate::PlayOptions::new().at_position(first))
+            .unwrap();
+        let emitter = c.create_emitter().unwrap();
+        c.set_emitter_position(emitter, first).unwrap();
+        r.render_block(1);
+        for (position, expected) in [(first, 0), ([0., 0., 1.], 2), ([0., 0., 1.], 0)] {
+            c.set_voice_position(h, position).unwrap();
+            c.set_emitter_position(emitter, position).unwrap();
+            r.render_block(1);
+            assert_eq!(r.scene.moved, expected);
+        }
+    }
 
     #[test]
     fn resume_refills_a_parked_decoder_before_the_next_callback() {
@@ -3120,6 +3185,7 @@ mod tests {
                 .unwrap();
         }
         let stream = StreamHandle {
+            history: Box::new([[0.; 2]; crate::source::HISTORY]),
             id: 1,
             consumer,
             flags: Default::default(),

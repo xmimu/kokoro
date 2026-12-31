@@ -69,6 +69,7 @@ impl PreparedBinaural {
         for slot in &mut self.slots {
             slot.paths = None;
             slot.overflow = false;
+            slot.admission = Admission::default();
         }
     }
 
@@ -114,7 +115,7 @@ impl PreparedBinaural {
     }
 
     // One bounded histogram per render span. No sorting or heap allocation.
-    pub fn select(&mut self, voices: &[Voice]) {
+    pub fn select(&mut self, voices: &[Voice], frames: usize, realtime: bool) {
         if self.disabling || (self.adaptive.is_none() && self.limit >= self.slots.len()) {
             return;
         }
@@ -128,24 +129,67 @@ impl PreparedBinaural {
                 && !v.is_draining()
                 && v.ready_to_render()
         };
-        let mut counts = [0usize; 256];
-        for v in voices.iter().filter(|v| eligible(v)) {
-            counts[v.priority as usize] += 1;
+        // Twice the priority leaves an odd rank for incumbents. One extra
+        // point needs 50 ms of sustained advantage, two win immediately.
+        let threshold = self.rate.div_ceil(20);
+        let mut counts = [0usize; 514];
+        let mut demand = 0;
+        for (slot, v) in self.slots.iter_mut().zip(voices) {
+            let state = &mut slot.admission;
+            if !eligible(v) {
+                *state = Admission::default();
+                continue;
+            }
+            if state.handle != Some(v.handle) {
+                *state = Admission {
+                    handle: Some(v.handle),
+                    ..Default::default()
+                };
+            }
+            let bonus = if state.retained {
+                3
+            } else if state.waited >= threshold {
+                2
+            } else {
+                0
+            };
+            state.rank = 2 * usize::from(v.priority) + bonus;
+            counts[state.rank] += 1;
+            demand += 1;
         }
         if let Some(policy) = &mut self.adaptive {
-            policy.demand(counts.iter().sum(), &mut self.limit);
+            if realtime {
+                policy.demand(demand, &mut self.limit);
+            } else {
+                // Resolve Auto at full quality before rendering even the first
+                // offline span after a live pressure event.
+                self.limit = policy.ceiling;
+            }
         }
         let mut remaining = self.limit;
-        for n in counts.iter_mut().rev() {
+        let mut cutoff = 0;
+        for (rank, n) in counts.iter_mut().enumerate().rev() {
             *n = (*n).min(remaining);
             remaining -= *n;
-        }
-        for (slot, v) in self.slots.iter_mut().zip(voices) {
-            if eligible(v) {
-                let quota = &mut counts[v.priority as usize];
-                slot.overflow = *quota == 0;
-                *quota = quota.saturating_sub(1);
+            if *n != 0 {
+                cutoff = rank;
             }
+        }
+        for slot in &mut self.slots {
+            let state = &mut slot.admission;
+            if state.handle.is_none() {
+                continue;
+            }
+            let quota = &mut counts[state.rank];
+            slot.overflow = *quota == 0;
+            *quota = quota.saturating_sub(1);
+            state.retained = !slot.overflow;
+            state.waited = if slot.overflow && state.rank + 1 == cutoff && state.waited < threshold
+            {
+                state.waited.saturating_add(frames as u32)
+            } else {
+                0
+            };
         }
     }
 
@@ -153,6 +197,32 @@ impl PreparedBinaural {
         !self.disabling && profile.uses_slot(self.parametric_allowed) && !self.slots[index].overflow
     }
 
+    pub(crate) fn selection(
+        &self,
+        index: usize,
+        requested: SpatialProfile,
+    ) -> (SpatialProfile, crate::SpatialReason) {
+        use crate::SpatialReason::*;
+        use SpatialProfile::*;
+        if self.disabling {
+            return (Pan, Disabled);
+        }
+        if !requested.uses_slot(self.parametric_allowed) {
+            return (Pan, TapBudget);
+        }
+        if self.slots[index].overflow {
+            return (Pan, VoiceBudget);
+        }
+        let selected = self.resolve(requested);
+        let reason = if selected == Parametric && requested != Parametric {
+            ParametricBank
+        } else if requested == Auto && selected != HrtfHigh {
+            Adaptive
+        } else {
+            Requested
+        };
+        (selected, reason)
+    }
     fn resolve(&self, profile: SpatialProfile) -> SpatialProfile {
         if matches!(self.mode, BinauralMode::Parametric) {
             return SpatialProfile::Parametric;
@@ -246,7 +316,16 @@ impl PreparedBinaural {
     }
 }
 
+#[derive(Default)]
+struct Admission {
+    handle: Option<VoiceHandle>,
+    rank: usize,
+    waited: u32,
+    retained: bool,
+}
+
 pub(crate) struct Convolver {
+    admission: Admission,
     owner: VoiceHandle,
     overflow: bool,
     profile: SpatialProfile,
@@ -266,6 +345,7 @@ pub(crate) struct Convolver {
 impl Convolver {
     fn new(rate: u32) -> Self {
         Self {
+            admission: Admission::default(),
             owner: VoiceHandle(0),
             overflow: false,
             profile: SpatialProfile::Auto,
@@ -554,6 +634,52 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn one_point_challenge_requires_continuous_audio_time_and_the_same_voice() {
+        let config = EngineConfig::new(AudioConfig::stereo_48k()).with_max_voices(2);
+        let mut pool = PreparedBinaural::new(BinauralMode::Parametric, &config, 0, 1, true);
+        let mut voices = [Voice::inactive(48000, 0), Voice::inactive(48000, 0)];
+        for (i, v) in voices.iter_mut().enumerate() {
+            v.active = true;
+            v.spatial_enabled = true;
+            v.handle = VoiceHandle(i as u64 + 1);
+            v.priority = 254;
+        }
+        let mut check = |voices: &[Voice], frames, winner: usize| {
+            pool.select(voices, frames, true);
+            for (i, v) in voices.iter().enumerate() {
+                assert_eq!(
+                    v.active && pool.enabled(i, SpatialProfile::Auto),
+                    i == winner
+                );
+            }
+        };
+        check(&voices, 1, 0);
+        for _ in 0..10 {
+            voices[1].priority = 255;
+            check(&voices, 2399, 0);
+            voices[1].priority = 254;
+            check(&voices, 1, 0);
+        }
+        voices[1].priority = 255;
+        check(&voices, 2400, 0);
+        voices[1].handle = VoiceHandle(3);
+        for _ in 0..2399 {
+            check(&voices, 1, 0);
+        }
+        check(&voices, 1, 0);
+        check(&voices, 1, 1);
+        voices[1].priority = 254;
+        check(&voices, 1, 1);
+        voices[1].priority = 252;
+        check(&voices, 1, 0);
+        voices[0].active = false;
+        check(&voices, 1, 1);
+        voices[0].priority = 253;
+        voices[0].active = true;
+        check(&voices, 1, 1);
+    }
+
+    #[test]
     fn adaptive_recovery_clears_overflow_and_fades_over_five_ms() {
         let config = EngineConfig::new(AudioConfig::default()).with_max_voices(2);
         let front = [0., 0., -1.];
@@ -590,13 +716,13 @@ mod tests {
             [(2, 0.008, false, dry), (50, 0.002, true, [1., 0.])]
         {
             for _ in 0..windows {
-                pool.select(&voices);
+                pool.select(&voices, 480, true);
                 pool.adaptive
                     .as_mut()
                     .unwrap()
                     .observe(480, 48000, seconds, &mut pool.limit);
             }
-            pool.select(&voices);
+            pool.select(&voices, 480, true);
             assert!(pool.enabled(1, SpatialProfile::Auto));
             assert_eq!(pool.enabled(0, SpatialProfile::Auto), enabled);
             let slot = pool.prepare(0, &voices[0], paths, false, false, 0).unwrap();
@@ -638,7 +764,7 @@ mod tests {
             ),
             playback_state: None,
         }));
-        pool.select(&voices);
+        pool.select(&voices, 480, true);
         assert!(pool.enabled(0, SpatialProfile::Auto));
         assert_eq!(pool.adaptive.as_ref().unwrap().peak_demand, 1);
     }

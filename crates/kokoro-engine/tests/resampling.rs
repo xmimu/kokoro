@@ -269,3 +269,41 @@ fn seek_preserves_short_loop_filter_boundaries() {
         );
     }
 }
+
+#[test]
+fn high_speed_passband_and_alias_rejection_scale_through_sixteen_x() {
+    // At 16x, 1125 Hz reaches 75% of output Nyquist, while 1875 Hz
+    // folds back onto the very same bin. Sweep each separately.
+    for (q, min_pass, max_alias) in [
+        (ResamplingQuality::High, 0.248, 0.0003),
+        (ResamplingQuality::Balanced, 0.22, 0.004),
+    ] {
+        for rate in [2., 4., 8., 16.] {
+            for (frequency, pass) in [(18_000., true), (30_000., false)] {
+                let wave = wav(frequency / f64::from(rate), rate as usize * 2048);
+                let pcm = run(
+                    &wave,
+                    LoadMode::DecompressOnLoad,
+                    257,
+                    rate,
+                    &[(Some(q), 2048)],
+                );
+                let stream = run(&wave, LoadMode::Streaming, 37, rate, &[(Some(q), 2048)]);
+                for ch in 0..2 {
+                    for (&a, &b) in pcm[ch].iter().zip(&stream[ch]) {
+                        assert!((a - b).abs() < 1e-6, "{q:?} {rate} {ch}: {a} {b}");
+                    }
+                }
+                let level = amplitude(&pcm[0][256..1792], 18_000.);
+                assert!(
+                    if pass {
+                        level > min_pass
+                    } else {
+                        level < max_alias
+                    },
+                    "{q:?} rate={rate} frequency={frequency} measured={level}"
+                );
+            }
+        }
+    }
+}

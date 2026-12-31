@@ -9,11 +9,14 @@
 use std::f32::consts::FRAC_PI_4;
 
 mod binaural;
+mod motion;
+pub mod rooms;
 mod scene;
 pub use binaural::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS};
+pub use motion::{MOTION_CLIPPED, MOTION_NEAR, MOTION_OUTLIER, MotionConfig, doppler_pitch};
 pub use scene::{
-    AttenuationCurve, MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, spatialize_listeners,
-    spatialize_transmitted,
+    AttenuationCurve, MAX_LISTENERS, MotionMix, ReverbZone, SpatialListener, SpatialMix,
+    spatialize_listeners, spatialize_motion, spatialize_transmitted,
 };
 
 /// A 3D vector represented as a plain array, compatible with Godot and most
@@ -245,30 +248,6 @@ pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32 {
         }
     };
     (base * config.gain).clamp(0.0, 16.0)
-}
-
-/// Computes a Doppler pitch factor given listener/emitter positions and
-/// velocities.
-///
-/// A source moving toward the listener yields a factor above `1.0`. The result
-/// is clamped to `[0.5, 2.0]` to keep resampling stable.
-pub fn doppler_pitch(
-    listener_position: Vec3,
-    listener_velocity: Vec3,
-    emitter_position: Vec3,
-    emitter_velocity: Vec3,
-    speed_of_sound: f32,
-) -> f32 {
-    let speed = speed_of_sound.max(1.0);
-    let delta = sub(emitter_position, listener_position);
-    let Some(direction) = normalize(delta) else {
-        return 1.0;
-    };
-    let relative_velocity = dot(sub(emitter_velocity, listener_velocity), direction);
-    if !relative_velocity.is_finite() {
-        return 1.0;
-    }
-    (speed / (speed + relative_velocity).max(1.0)).clamp(0.5, 2.0)
 }
 
 /// Computes a simple 2D pan position from an emitter offset on the X axis.

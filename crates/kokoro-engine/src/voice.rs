@@ -795,7 +795,6 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         && event.rtpc_bindings.is_empty()
         && voice.effects.is_empty()
         && voice.occlusion_filter.bypassed()
-        && ears.as_deref().is_none_or(Convolver::fully_panned)
         && let kokoro_assets::AssetSource::Decoded(buffer) = &clip.asset.source
         && voice.source.cursor().fract() == 0.
     {
@@ -835,6 +834,27 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                     }
                 }
                 let direct = &mut voice.spatial_gains.direct;
+                // Both ears read the same contiguous source span. Clock the
+                // dry ramps even during full FIR playback for later pan fades.
+                if let Some(fir) = ears.as_deref_mut().filter(|f| !f.fully_panned()) {
+                    let stride = out.frames();
+                    let (a, b) = out.samples_mut().split_at_mut(stride);
+                    let (a, b) = (
+                        &mut a[offset..offset + count],
+                        &mut b[offset..offset + count],
+                    );
+                    for i in 0..count {
+                        let dry = [
+                            left[i] * gain * voice.spatial_left.next(),
+                            right[i] * gain * voice.spatial_right.next(),
+                        ];
+                        let mono = (left[i] + right[i]) * 0.5 * gain * direct.next();
+                        [a[i], b[i]] = fir.sample(mono, dry);
+                    }
+                    voice.source.set_decoded_cursor(end as f64);
+                    offset += count;
+                    continue;
+                }
                 if let Some(fir) = ears.as_deref_mut() {
                     fir.remember_pan(left, right, gain, direct);
                 } else {

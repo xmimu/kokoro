@@ -1194,3 +1194,62 @@ fn room_plan_replacement_and_fdn_use_no_callback_heap() {
         c.maintain();
     }
 }
+
+#[test]
+fn convolution_partitions_and_bypass_do_not_touch_allocator() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    c.set_bus_latency_compensation(BusId::MASTER, kokoro_dsp::CONVOLUTION_LATENCY)
+        .unwrap();
+    let slot = c
+        .add_convolution_reverb(BusId::MASTER, &vec![0.001; 12002], 2, 48000)
+        .unwrap();
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 1, vec![1.]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("tap", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+    )
+    .unwrap();
+    c.play_event("tap").unwrap();
+    for i in 0..60 {
+        if i == 1 || i == 8 {
+            c.set_bus_effect_bypass(BusId::MASTER, slot, i == 1, 5.)
+                .unwrap();
+        }
+        realtime(|| r.render_block(127));
+    }
+}
+
+#[test]
+fn motion_tracking_does_not_allocate_in_the_callback() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 256, vec![0.25; 256]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("probe", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let h = c
+        .play_event_with("probe", PlayOptions::new().at_position([1., 0., 0.]))
+        .unwrap();
+    c.probe_motion(Some(h)).unwrap();
+    for i in 0..16 {
+        c.set_listener_motion(
+            kokoro_spatial::Listener::at([i as f32 * 0.1, 0., 0.]),
+            [10., 0., 0.],
+        )
+        .unwrap();
+        realtime(|| r.render_block(128));
+        assert_eq!(c.motion_sample().unwrap().voice, h);
+    }
+    c.probe_motion(None).unwrap();
+    realtime(|| r.render_block(128));
+}

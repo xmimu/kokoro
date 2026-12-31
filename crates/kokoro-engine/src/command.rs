@@ -121,6 +121,8 @@ impl PlayOptions {
 /// Every variant is fixed-size or carries `Arc`/`Box` ownership, so the command
 /// queue never allocates and is safe to use across the thread boundary.
 pub(crate) enum AudioCommand {
+    SetMotionConfig(kokoro_spatial::MotionConfig),
+    ProbeMotion(Option<VoiceHandle>),
     SetListeners(crate::spatial::Listeners),
     Environments(Box<[crate::EnvironmentZone]>),
     SetReverbZones(BusId, Box<[ReverbZone]>),
@@ -258,6 +260,7 @@ pub(crate) enum AudioCommand {
     },
     SetListener {
         listener: Listener,
+        velocity: [f32; 3],
     },
     SetEmitterPosition {
         emitter: EmitterId,

@@ -243,7 +243,7 @@ fn listener_velocity_affects_late_catch_up_and_natural_eof() {
         ..Default::default()
     }])
     .unwrap();
-    pcm(&mut r, 15);
+    pcm(&mut r, 16);
     c.schedule_event_with_policy(
         "tone",
         0,
@@ -251,10 +251,10 @@ fn listener_velocity_affects_late_catch_up_and_natural_eof() {
         LatePolicy::CatchUp,
     )
     .unwrap();
-    let out = pcm(&mut r, 64);
-    near(out[0], 30. / 128.);
-    near(out[48], 126. / 128.);
-    assert!(out[49..].iter().all(|&v| v == 0.));
+    let out = pcm(&mut r, 80);
+    near(out[0], 24. / 128.);
+    near(out[68], 126. / 128.);
+    assert!(out[70..].iter().all(|&v| v == 0.));
     assert_eq!(c.stats().completed_voices, 1);
 }
 

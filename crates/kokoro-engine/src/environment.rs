@@ -8,7 +8,7 @@ use kokoro_types::{AudioBuffer, BusId};
 pub struct EnvironmentZone {
     pub bus: BusId,
     pub center: [f32; 3],
-    /// Box half extents in metres. A sphere uses [radius,0,0].
+    /// Box half extents in metres. A sphere uses `[radius,0,0]`.
     pub extent: [f32; 3],
     /// Fade distance outside the shape, in metres.
     pub blend: f32,

@@ -1,10 +1,14 @@
 //! Additive C entry points. Preserve the layout of all legacy config and stats types.
 use super::*;
+mod convolution;
+pub use convolution::*;
+mod motion;
 mod scene;
 use kokoro_engine::{
     AudioObjectId, EventInstanceId, EventParameters, LatePolicy, LoadMode, MixStateId,
     VoiceManagementConfig,
 };
+pub use motion::*;
 pub use scene::*;
 
 #[repr(C)]

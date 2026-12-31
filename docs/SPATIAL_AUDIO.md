@@ -50,7 +50,7 @@ Bus、效果器、区域和 Emitter 通常只需初始化一次。宿主定期�
 - `EngineControl::set_listeners(&[SpatialListener])` 用一条命令替换全部视角。数组长度为 1 到 `kokoro_spatial::MAX_LISTENERS`（4），`weight` 在 `[0,1]`，至少一项大于零。`camera` 决定声像和前后；`attenuation_position: None` 跟随摄像机，`Some` 使用独立参考点。旧的 `set_attenuation_position` 只改第 0 个参考点；`set_listener` 恢复单视角、将监听速度归零并保留第 0 个参考点。
 - `spatialize_from` 可查每个视角的 `distance`、`pan` 和 `behind`。`spatialize_listeners` 返回合成后的 `SpatialMix`。每声道增益为 `sqrt(sum(weight * gain²) / sum(weight))`，其中每个 `gain` 已计入距离、遮挡和该声道的等功率声像。单声道使用声像前的增益。两个完全相同的视角不会使响度翻倍；远处或被挡住的视角仍计入权重分母。零权重表示停用该槽位。
 - `set_emitter_motion(id, position, velocity)` 同步设置位置和速度。`SpatialListener.velocity` 对应距离参考点。只更新位置的 `set_emitter_position`、批量 `set_emitter_positions` 都会清零对应速度，即使位置未变。瞬移时给零速度；引擎不会从两次位置差推断速度，也不会用速度外推位置。
-- 沿用 `doppler_pitch` 的径向相对速度近似，声速 343 m/s，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 RTPC 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
+- [运动与诊断](MOTION.md)分别投影声源和监听者速度。默认声速 343 m/s，近场半径 0.5 m，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 RTPC 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
 - 自定义曲线：`AttenuationModel::Curve(AttenuationCurve::new(&[(0.25, 0.6), (0.75, 0.1)]).unwrap())`，赋给 `SpatialConfig.attenuation` 再传入 `EventDefinition::with_spatial`。横坐标是 `min_distance` 到 `max_distance` 的归一化距离，纵坐标是 `[0,1]` 线性增益。隐含端点 `(0,1)` 和 `(1,0)`，最多六个严格递增的内部点，分段线性插值；非法点返回 `None`。旧模型继续可用。Rust 对 `AttenuationModel` 的穷举匹配需补 `Curve` 分支。
 
 ## 可选双耳空间化（HRTF）
@@ -202,8 +202,21 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 
 调用 `set_environments` 原子替换最多 8 个监听区域。每个 `EnvironmentZone` 指定独立的非 Master 返回 Bus。`extent` 为轴对齐盒半尺寸，球用 [半径, 0, 0]。内部覆盖率为 1，向外按欧氏距离在 blend 米内线性降至 0。优先级从高到低分配剩余覆盖率，同级合计超过 1 时按比例归一。各相机按监听权重混合，不跟随距离锚点。首次配置立即生效，之后每个返回独立平滑 65 ms，传空数组淡出输入，已经送进延迟线的声音继续衰减。区域替换按 BusId 保留淡变。旧的 set_reverb_zones 是按发声位置选择的后效果发送，两者可独立使用。
 
-所有定位声部在音量、RTPC、淡变和距离衰减后，直达声的遮挡、指向、空气吸收、声像、HRTF 和 Voice 效果前汇成单声道。声音只读取一次，按监听位置送到各返回。控制玩家音量或静音时请使用直达和返回共用的父总线（例如 Master）。孤立静音直达总线不会切断反射。环境声部共享房间响应，分屏共享混合后的空间场，尚未计算逐声源镜像、门洞绕射或跨房间传播。
+所有定位声部在音量、RTPC、淡变和距离衰减后，直达声的遮挡、指向、空气吸收、声像、HRTF 和 Voice 效果前汇成单声道。声音只读取一次，按监听位置送到各返回。控制玩家音量或静音时请使用直达和返回共用的父总线（例如 Master）。孤立静音直达总线不会切断反射。环境声部共享房间响应，分屏共享混合后的空间场，运行时不会自动为每个声源求镜像。门户路由和镜像烘焙由宿主在控制端调用，见下文。
 
 给返回安装 `kokoro_dsp::RoomReverb::new(first_ms, rt60, damping, early, late)`，成功返回纯湿效果。四个左右交错反射抽头的首达时间 1–80 ms，独立的八线 Householder FDN 用各线长度计算反馈，低频 RT60 为 0.1–12 秒。阻尼和早晚反射电平为 0–1，任一路为零就不分配该路延迟线。固定最大尾长为最长延迟加两倍 RT60，静音后按写入年龄隔离旧样本。反射是声学延时，无需延迟补偿。C 接口为 `kokoro_engine_set_environments` 和 `kokoro_engine_add_room_reverb`。
 
 运行 `cargo run --release -p kokoro-engine --example room_walk`。48 kHz 双声道，每组 3000 个 256 帧块，从室外进大厅、走廊、小室再返回。只计渲染，含启动与尾音，不含设备、Godot、双耳卷积。Apple M5 Pro 本机三轮交错运行，按三轮 p95 中位数比较。将发送中稳定增益的样本分开批量累加，空闲网络跳过静音块后，1 / 32 / 128 路早反射加 FDN 从 19.3 / 52.1 / 152.3 微秒降至 18.9 / 48.0 / 137.1 微秒。128 路优化后三轮 p99 为 149.2 / 150.2 / 162.5 微秒，最大 185.7 微秒。
+
+## 房间门户与离线响应
+
+控制端使用 `kokoro_spatial::rooms::PortalPath::find` 或 `kokoro_portal_path`。宿主确定声源和耳朵所属的凸房间 ID。最多 32 个双向矩形开孔，半尺寸仅一个轴为零。开度表示透过功率，零会断开连接。路径搜索先按门心间距与开度代价选择通路，再将折点约束到开口内。返回路径米数、额外秒数、首段方向上的虚拟声源和三带振幅。绕射按 250、1000、4000 Hz 与额外路程估算。该函数只提供控制值，未向干声插入传播延迟。多条路径不相干叠加、曲面和动态网格反射均未建模。
+
+`RoomBake::bake` 与 `kokoro_bake_room` 在控制端生成浮点交错立体声湿响应。位置相对于房间最小角，以米为单位，面反射振幅顺序为 −X、+X、−Y、+Y、−Z、+Z。镜像总阶数 1–12，听者朝 −Z。直达声到达时为时间零，响应不含直达声。烘焙结果只对指定听音点和声源有效。C 先传 NULL 和 0 查询样本数，再用对应容量写入。卷积接入和分区延迟见[卷积混响](CONVOLUTION.md)。
+
+```sh
+cargo run -p kokoro-engine --example bake_room -- booth.wav
+cargo run -p kokoro-engine --example bake_room -- hall.wav 48000 6 12 4.6 6 3 1 2 6 1.55 4 0.6 0.6 0.4 0.5 0.7 0.5
+```
+
+第二条命令依次指定采样率、阶数、尺寸、声源、耳朵和六个面。输出使用新文件，已有路径会被拒绝。

@@ -77,6 +77,8 @@ mod tests {
     }
 }
 mod meter;
-pub use meter::MasterMeter;
+pub use meter::{MasterMeter, ProgrammeMeter, analyze_programme};
 mod room;
 pub use room::RoomReverb;
+mod convolution;
+pub use convolution::{CONVOLUTION_LATENCY, ConvolutionReverb, MAX_CONVOLUTION_FRAMES};

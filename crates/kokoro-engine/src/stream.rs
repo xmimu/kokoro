@@ -30,6 +30,7 @@ pub(crate) struct StreamFrame {
 }
 
 pub(crate) struct StreamHandle {
+    pub history: Box<[[f32; 2]; crate::source::HISTORY]>,
     pub id: u64,
     pub consumer: Consumer<StreamFrame>,
     pub flags: Arc<Flags>,
@@ -474,7 +475,9 @@ impl StreamManager {
         let count = self.scheduler.used.load(Ordering::Acquire);
         (
             count,
-            count * self.scheduler.capacity * std::mem::size_of::<StreamFrame>(),
+            count
+                * (self.scheduler.capacity + crate::source::HISTORY)
+                * std::mem::size_of::<StreamFrame>(),
         )
     }
     pub fn open(
@@ -525,6 +528,7 @@ impl StreamManager {
         }
         Ok((
             StreamHandle {
+                history: Box::new([[0.; 2]; crate::source::HISTORY]),
                 id,
                 consumer,
                 flags,

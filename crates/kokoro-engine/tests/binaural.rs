@@ -752,6 +752,46 @@ fn adaptive_binaural_is_explicit_and_offline_rendering_does_not_use_the_clock() 
     assert_eq!(c.binaural_stats(), BinauralStats::default());
 }
 
+#[test]
+fn offline_after_realtime_pressure_uses_the_configured_ceiling_and_quality() {
+    let (c, mut r) = create_engine(config(64).with_max_voices(64)).unwrap();
+    c.set_adaptive_binaural(directional(), 64, 8, 48, 25)
+        .unwrap();
+    register(&c, "moving", vec![0.001; 64], LoopMode::Loop);
+    let mut handles = Vec::new();
+    for i in 0..64 {
+        handles.push(
+            c.play_event_with(
+                "moving",
+                PlayOptions::new().at_position(RIGHT).with_priority(100 - i),
+            )
+            .unwrap(),
+        );
+    }
+    c.probe_motion(Some(handles[40])).unwrap();
+    let mut output = AudioBuffer::new(2, 64);
+    r.render_block(64);
+    assert_eq!(c.binaural_stats().voice_limit, 30);
+    assert_eq!(c.motion_sample().unwrap().selected, SpatialProfile::Pan);
+    r.render_planar_offline(&mut output);
+    assert_eq!(c.binaural_stats().voice_limit, 48);
+    assert_eq!(c.binaural_stats().render_permille, 0);
+    assert_eq!(
+        c.motion_sample().unwrap().selected,
+        SpatialProfile::HrtfHigh
+    );
+    c.probe_motion(Some(handles[48])).unwrap();
+    r.render_planar_offline(&mut output);
+    assert_eq!(c.motion_sample().unwrap().selected, SpatialProfile::Pan);
+    // Returning to live starts a fresh demand window.
+    r.render_block(64);
+    assert_eq!(c.binaural_stats().voice_limit, 30);
+    c.set_binaural_with_voice_limit(directional(), 64, 12)
+        .unwrap();
+    r.render_planar_offline(&mut output);
+    assert_eq!(c.binaural_stats().voice_limit, 12);
+}
+
 fn near_pair(actual: [f32; 2], expected: [f32; 2]) {
     near(actual[0], expected[0]);
     near(actual[1], expected[1]);
@@ -1057,4 +1097,34 @@ fn panned_pcm_span_matches_scalar_through_wrap_filter_and_reentry() {
             assert_eq!(run(block, false, channels), run(block, true, channels));
         }
     }
+}
+
+#[test]
+fn contiguous_headphone_spans_match_the_scalar_voice_path() {
+    fn run(scalar: bool) -> Vec<[f32; 2]> {
+        let (c, mut r) = create_engine(config(113)).unwrap();
+        c.set_binaural(directional()).unwrap();
+        let src = (0..67).map(|i| (i as f32 * 0.127).sin() * 0.32).collect();
+        register(&c, "loop", src, LoopMode::Loop);
+        let h = c
+            .play_event_with("loop", PlayOptions::new().at_position(LEFT))
+            .unwrap();
+        if scalar {
+            c.add_voice_effect(h, Box::new(kokoro_dsp::Gain::new(1.)))
+                .unwrap();
+        }
+        let mut out = pcm(&mut r, 420);
+        for (n, pos, profile) in [
+            (41, RIGHT, SpatialProfile::HrtfHigh),
+            (77, LEFT, SpatialProfile::Pan),
+            (401, RIGHT, SpatialProfile::Pan),
+            (313, LEFT, SpatialProfile::HrtfLow),
+        ] {
+            c.set_voice_position(h, pos).unwrap();
+            c.set_voice_spatial_profile(h, Some(profile)).unwrap();
+            out.extend(pcm(&mut r, n));
+        }
+        out
+    }
+    assert_eq!(run(false), run(true));
 }

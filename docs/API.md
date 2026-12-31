@@ -318,7 +318,7 @@ control.destroy_audio_object(actor)?;
 | `push_mix_state(&[(bus, db)], fade_ms)` | 新增权重 1 的层，返回 `MixStateId`。每 Bus 一项，偏移 −144..24 dB。每引擎 `kokoro_mixer::MAX_MIX_LAYERS`（64）个在用层，含队列和淡出，满时返回 `CapacityExceeded("mix layers")` |
 | `set_mix_weight(id, weight, fade_ms)` / `pop_mix_state(id, fade_ms)` | 权重 0..1。每层独立做线性增益过渡，0ms 立即生效；同层更新可改时长。层增益相乘后限至 −144..24 dB。Pop 后 ID 立即失效，相关 Bus 全部淡出完成才归还容量 |
 | `bus_meter(bus) -> Option<BusMeter>` | 最近内部块的门控后 `peak` / `rms`，含全部起播子段 |
-| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限（`1..=2R+Q`，默认 `R+1`）和正的聚合解码帧率（默认采样率乘会话上限）。查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。仅默认模式 Seek 需要额外许可 |
+| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限（`1..=2R+Q`，默认 `R+1`）和正的聚合解码帧率（默认采样率乘会话上限）。查询 `(已占许可数, PCM 环及 256 帧历史缓冲字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。仅默认模式 Seek 需要额外许可 |
 | `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
 | `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 | `validate_bank_update(&update) -> Result<(), EngineError>` | 仅预检，复用提交时的引用、版本、定义和预算检查，不修改注册表或选片状态。之后仍须提交，提交时重新检查 |
@@ -425,7 +425,7 @@ while let Some(row) = control.poll_voice_trace() {
 | `replace_bus_sends(&[BusSendState])` | 控制端检查最终图及容量，块边界整批替换，保留相同边的增益平滑。空切片移除全部普通 Send，保留空间区域发送 |
 | `set_bus_effect_bypass(bus, index, bypass, fade_ms)` | 按效果索引过渡，旁路继续处理效果历史和尾音。选定补偿组内的干声延迟与效果声明匹配 |
 | `set_bus_latency_compensation(bus, max_frames)` | 默认关闭。1–65536 帧为组内路径处理延迟上限，0 撤销该组请求。对齐直达、子 Bus 和 Send 输入，保留创作回声与耳间时差；超预算保留原图 |
-| `set_resampling_quality(ResamplingQuality)` | `Linear` / `Balanced`（默认）/ `High`。下个内部块同时切换 PCM 和流式变速，保留游标。首次 High 在控制端构造约 1.94 MiB 系数表 |
+| `set_resampling_quality(ResamplingQuality)` | `Linear` / `Balanced`（默认）/ `High`。下个内部块同时切换 PCM 和流式变速，保留游标。首次 High 在控制端构造约 2.24 MiB [系数表](RESAMPLING_VALIDATION.md) |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
 | `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子命令，在 Block 边界恢复已记录的参数；已有增益沿用 5 ms 平滑。快照外的 Send 被删除并释放槽位；保存后追加的效果器及其参数保持当前值 |

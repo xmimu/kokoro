@@ -130,23 +130,27 @@ pub(crate) struct AcousticPaths {
 }
 
 pub(crate) struct SpatialScene {
+    pub motion: kokoro_spatial::MotionConfig,
     pub listeners: Listeners,
     // Dense and sorted: IDs are monotonic but can outgrow capacity after churn.
     emitters: Vec<(EmitterId, Emitter)>,
     pub environment: crate::environment::Environment,
     pub zones: Box<[ReverbZone]>,
     pub return_bus: Option<BusId>,
+    pub moved: usize,
     next_expiry: u64,
 }
 
 impl SpatialScene {
     pub fn new(capacity: usize, rate: u32, buses: usize) -> Self {
         Self {
+            motion: Default::default(),
             listeners: Listeners::new(&[SpatialListener::default()]),
             emitters: Vec::with_capacity(capacity),
             environment: crate::environment::Environment::new(rate, buses),
             zones: Box::default(),
             return_bus: None,
+            moved: 0,
             next_expiry: u64::MAX,
         }
     }
@@ -187,11 +191,13 @@ impl SpatialScene {
 
     pub fn set_motion(&mut self, id: EmitterId, position: Vec3, velocity: Vec3) {
         let (emitter, listeners) = self.emitter_mut(id);
+        let different = emitter.position.is_some_and(|p| p != position);
         emitter.position = Some(position);
         emitter.velocity = velocity;
         if emitter.emission.active() {
             emitter.refresh_all(listeners);
         }
+        self.moved += usize::from(different);
     }
 
     pub fn set_occlusion(
@@ -351,13 +357,15 @@ impl SpatialScene {
                 )
             }
         };
-        let mix = spatialize_transmitted(
+        let result = kokoro_spatial::spatialize_motion(
             &self.listeners.views[..self.listeners.count],
             position,
             velocity,
             &transmission,
             &voice.event.as_ref().expect("active voice").spatial.config,
+            self.motion,
         );
+        let mix = result.mix;
         let wet = self
             .zones
             .iter()
@@ -378,6 +386,9 @@ impl SpatialScene {
             .gain
         };
         SpatialTarget {
+            dominant: result.dominant,
+            distance: result.distance,
+            flags: result.flags,
             mix,
             wet,
             reflection,
@@ -398,6 +409,9 @@ impl SpatialScene {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SpatialTarget {
+    pub dominant: Option<u8>,
+    pub distance: f32,
+    pub flags: u8,
     pub mix: SpatialMix,
     reflection: f32,
     wet: f32,
@@ -405,6 +419,9 @@ pub(crate) struct SpatialTarget {
 
 impl SpatialTarget {
     const UNITY: Self = Self {
+        dominant: None,
+        distance: 0.,
+        flags: 0,
         mix: SpatialMix {
             gain: 1.,
             left_gain: 1.,

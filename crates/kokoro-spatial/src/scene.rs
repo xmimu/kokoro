@@ -1,4 +1,4 @@
-use super::{Listener, SpatialConfig, Vec3, doppler_pitch, length, spatialize_from, sub};
+use super::{Listener, MotionConfig, SpatialConfig, Vec3, length, spatialize_from, sub};
 
 /// Maximum number of simultaneous views in one stereo mix.
 pub const MAX_LISTENERS: usize = 4;
@@ -112,6 +112,43 @@ pub fn spatialize_transmitted(
     transmission: &[f32; MAX_LISTENERS],
     config: &SpatialConfig,
 ) -> SpatialMix {
+    spatialize_motion(
+        listeners,
+        position,
+        velocity,
+        transmission,
+        config,
+        MotionConfig::default(),
+    )
+    .mix
+}
+
+/// The dominant slot is the first view with the greatest non-zero audible
+/// power. Flags are combined across contributing views for the weighted mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionMix {
+    pub mix: SpatialMix,
+    pub dominant: Option<u8>,
+    pub distance: f32,
+    pub flags: u8,
+}
+
+/// Version of spatialize_transmitted with an explicit source-clock policy.
+pub fn spatialize_motion(
+    listeners: &[SpatialListener],
+    position: Vec3,
+    velocity: Vec3,
+    transmission: &[f32; MAX_LISTENERS],
+    config: &SpatialConfig,
+    motion: MotionConfig,
+) -> MotionMix {
+    let motion = if motion.is_valid() {
+        motion
+    } else {
+        MotionConfig::default()
+    };
+    let mut best = (0_f64, None, 0., 1., 0);
+    let mut flags = 0;
     let mut weight = 0.;
     let mut power = 0.;
     let mut left = 0.;
@@ -124,27 +161,40 @@ pub fn spatialize_transmitted(
         let anchor = view.attenuation_position.unwrap_or(view.camera.position);
         let output = spatialize_from(&view.camera, anchor, position, config);
         let transmission = transmission[i].clamp(0., 1.);
-        let factor = if velocity == view.velocity {
-            1.
-        } else {
-            doppler_pitch(anchor, view.velocity, position, velocity, 343.)
-        };
+        let (factor, guard) = crate::motion::factor(
+            sub(position, anchor),
+            output.distance,
+            view.velocity,
+            velocity,
+            motion,
+        );
         let gain = output.gain * transmission;
         let l = output.left_gain * transmission;
         let r = output.right_gain * transmission;
         if listeners.len() == 1 {
             // Preserve the original one-camera PCM, including pan endpoints.
-            return SpatialMix {
-                gain,
-                left_gain: l,
-                right_gain: r,
-                pitch: factor,
+            return MotionMix {
+                mix: SpatialMix {
+                    gain,
+                    left_gain: l,
+                    right_gain: r,
+                    pitch: factor,
+                },
+                dominant: (gain > 0.).then_some(0),
+                distance: output.distance,
+                flags: guard,
             };
         }
         // Normalize after summation; tiny but valid weights must not lose
         // all their power when multiplied by an attenuated signal.
         let w = f64::from(view.weight);
         let p = w * f64::from(gain).powi(2);
+        if p > best.0 {
+            best = (p, Some(i as u8), output.distance, factor, guard);
+        }
+        if p > 0. {
+            flags |= guard;
+        }
         weight += w;
         power += p;
         left += w * f64::from(l).powi(2);
@@ -154,15 +204,22 @@ pub fn spatialize_transmitted(
     if weight == 0. {
         weight = 1.;
     }
-    SpatialMix {
-        gain: (power / weight).sqrt() as f32,
-        left_gain: (left / weight).sqrt() as f32,
-        right_gain: (right / weight).sqrt() as f32,
-        pitch: if power > 0. {
-            (pitch / power).clamp(0.5, 2.) as f32
-        } else {
-            1.
+    MotionMix {
+        mix: SpatialMix {
+            gain: (power / weight).sqrt() as f32,
+            left_gain: (left / weight).sqrt() as f32,
+            right_gain: (right / weight).sqrt() as f32,
+            pitch: if motion.dominant_only {
+                best.3
+            } else if power > 0. {
+                (pitch / power).clamp(0.5, 2.) as f32
+            } else {
+                1.
+            },
         },
+        dominant: best.1,
+        distance: best.2,
+        flags: if motion.dominant_only { best.4 } else { flags },
     }
 }
 

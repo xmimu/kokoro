@@ -80,6 +80,10 @@ macro_rules! ffi_try {
     };
 }
 
+mod programme;
+pub use programme::*;
+mod rooms;
+pub use rooms::*;
 mod middleware;
 pub use middleware::*;
 

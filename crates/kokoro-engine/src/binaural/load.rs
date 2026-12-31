@@ -30,9 +30,11 @@ impl BinauralStats {
 }
 
 pub(crate) struct Adaptive {
+    still_frames: u64,
+    motion_onset: bool,
     previous: usize,
     floor: usize,
-    ceiling: usize,
+    pub(super) ceiling: usize,
     pub target: u8,
     pub load: u16,
     frames: u64,
@@ -45,6 +47,8 @@ pub(crate) struct Adaptive {
 impl Adaptive {
     pub fn new(floor: usize, ceiling: usize, target: u8) -> Self {
         Self {
+            still_frames: 0,
+            motion_onset: false,
             previous: 0,
             floor,
             ceiling,
@@ -58,10 +62,22 @@ impl Adaptive {
         }
     }
 
+    // Count changed coordinates, not repeated stationary host submissions.
+    // A fragmented render span cannot trigger this twice in one host block.
+    pub fn poses(&mut self, changed: usize, frames: usize, rate: u32) {
+        if changed >= 48 {
+            self.motion_onset = self.still_frames >= u64::from(rate) / 4;
+            self.still_frames = 0;
+        } else {
+            self.still_frames = self.still_frames.saturating_add(frames as u64);
+        }
+    }
+
     // Reserve pose-refresh headroom before the first timed window on
     // large demand jumps. Feedback can then probe above this initial limit.
     pub fn demand(&mut self, n: usize, limit: &mut usize) {
-        if n >= 64 && n >= self.previous.saturating_add(48) && self.target < 50 {
+        let onset = std::mem::take(&mut self.motion_onset);
+        if n >= 64 && (onset || n >= self.previous.saturating_add(48)) && self.target < 50 {
             // Reserve ten percentage points for the non-HRTF mix and
             // initially allow two moving voices per remaining point.
             let seed = 2 * usize::from(self.target.saturating_sub(10));
@@ -87,7 +103,7 @@ impl Adaptive {
     }
 
     // An offline render interrupts both the measurement and the hysteresis.
-    // Preserve the selected limit, but never join two disjoint live runs.
+    // Admission restores the configured ceiling before the first offline span.
     pub fn reset_window(&mut self) {
         *self = Self::new(self.floor, self.ceiling, self.target);
     }
@@ -261,4 +277,26 @@ fn burst_reserves_headroom_and_can_recover() {
         }
         assert_eq!(limit, if target == 25 { 34 } else { 128 });
     }
+}
+
+#[test]
+fn unchanged_voice_count_still_responds_to_mass_motion_after_rest() {
+    let mut p = Adaptive::new(8, 128, 25);
+    let mut limit = 128;
+    p.demand(128, &mut limit);
+    for _ in 0..50 {
+        p.poses(0, 480, 48000);
+        p.demand(128, &mut limit);
+        p.observe(480, 48000, 0.001, &mut limit);
+    }
+    assert_eq!(limit, 34);
+    p.poses(128, 480, 48000);
+    p.demand(128, &mut limit);
+    assert_eq!(limit, 30);
+    for _ in 0..50 {
+        p.poses(128, 480, 48000);
+        p.demand(128, &mut limit);
+        p.observe(480, 48000, 0.001, &mut limit);
+    }
+    assert_eq!(limit, 34);
 }

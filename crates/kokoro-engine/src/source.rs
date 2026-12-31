@@ -4,10 +4,22 @@ use kokoro_assets::AssetSource;
 use std::sync::atomic::Ordering;
 
 const WING: usize = 16;
+const MAX_WING: usize = 128;
+// Include a zero guard on each end. Adjacent centres use two overlapping
+// rows with one sample of offset and can share a single vectorized walk.
+type BalancedKernel = [f32; 2 * MAX_WING + 3];
 const STEPS: usize = 16;
 const HIGH_WING: usize = 32;
 const PHASES: usize = 32;
-type Kernel = [f32; HIGH_WING * 2];
+/// At 16x the High FIR spans 512 source samples. Only streams need a ring.
+pub(crate) const HISTORY: usize = 256;
+const BANDS: usize = 15 * STEPS;
+fn balanced_wing(node: usize) -> usize {
+    WING.max((STEPS + node).div_ceil(2))
+}
+fn high_wing(node: usize) -> usize {
+    HIGH_WING.max(STEPS + node)
+}
 
 /// Runtime pitch conversion for both decoded and streaming voices. Asset
 /// import and the decoder's sample-rate conversion are independent.
@@ -16,42 +28,74 @@ type Kernel = [f32; HIGH_WING * 2];
 pub enum ResamplingQuality {
     /// Two-point linear interpolation, without anti-alias filtering.
     Linear = 0,
-    /// The original 33-tap anti-alias filter followed by linear interpolation.
+    /// 33–257 tap anti-alias filter followed by linear interpolation.
     #[default]
     Balanced = 1,
-    /// Fractional-phase, 64-tap Blackman-windowed sinc interpolation.
+    /// Fractional-phase, 64–512 tap Blackman-windowed sinc interpolation.
     High = 2,
 }
 
-// Build once, outside rendering. All engines read immutable rate/phase tables.
-fn high_kernels() -> &'static [Kernel] {
-    use std::f64::consts::PI;
-    static TABLE: std::sync::OnceLock<Vec<Kernel>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = Vec::with_capacity((15 * STEPS + 1) * (PHASES + 1));
-        for band in 0..=15 * STEPS {
-            let rate = 1. + band as f64 / STEPS as f64;
-            let cutoff = if band == 0 { 1. } else { 0.9 / rate };
-            for phase in 0..=PHASES {
-                let mut taps: Kernel = std::array::from_fn(|i| {
-                    let x = PI * (i as f64 + 1. - HIGH_WING as f64 - phase as f64 / PHASES as f64);
-                    let angle = x / HIGH_WING as f64;
-                    let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2. * angle).cos();
-                    if x == 0. {
-                        cutoff as f32
+// The resampled frequency falls by an octave whenever the rate doubles.
+// Halve the number of fractional phases at the same time as doubling
+// support. Duplicate shared endpoints so we never interpolate across layouts.
+struct Octave {
+    first: usize,
+    phases: usize,
+    radius: usize,
+    taps: Vec<f32>,
+}
+impl Octave {
+    fn new(octave: usize) -> Self {
+        use std::f64::consts::PI;
+        let phases = PHASES >> octave;
+        let radius = HIGH_WING << octave;
+        let first = (STEPS << octave) - STEPS;
+        let last = radius - STEPS;
+        let mut table = Vec::with_capacity((last - first + 1) * (phases + 1) * radius * 2);
+        for node in first..=last {
+            let wing = high_wing(node);
+            let rate = 1. + node as f64 / STEPS as f64;
+            let cutoff = if node == 0 { 1. } else { 0.9 / rate };
+            for p in 0..=phases {
+                let start = table.len();
+                for i in 0..radius * 2 {
+                    let t = i as f64 + 1. - radius as f64 - p as f64 / phases as f64;
+                    let x = PI * t;
+                    let v = if t.abs() >= wing as f64 {
+                        0.
+                    } else if t == 0. {
+                        cutoff
                     } else {
-                        ((x * cutoff).sin() * window / x) as f32
-                    }
-                });
-                let sum = taps.iter().sum::<f32>();
-                for tap in &mut taps {
+                        let angle = x / wing as f64;
+                        let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2. * angle).cos();
+                        (x * cutoff).sin() * window / x
+                    };
+                    table.push(v as f32);
+                }
+                let sum = table[start..].iter().sum::<f32>();
+                for tap in &mut table[start..] {
                     *tap /= sum;
                 }
-                table.push(taps);
             }
         }
-        table
-    })
+        Self {
+            first,
+            phases,
+            radius,
+            taps: table,
+        }
+    }
+    #[inline]
+    fn kernel(&self, node: usize, phase: usize, wing: usize) -> &[f32] {
+        let index = (node - self.first) * (self.phases + 1) + phase;
+        let base = index * 2 * self.radius + self.radius - wing;
+        &self.taps[base..base + 2 * wing]
+    }
+}
+
+fn high_kernels() -> &'static [Octave] {
+    static TABLE: std::sync::OnceLock<[Octave; 4]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(Octave::new))
 }
 
 /// Carry the table reference across the queue so even the first High render
@@ -59,7 +103,7 @@ fn high_kernels() -> &'static [Kernel] {
 #[derive(Default)]
 pub(crate) struct PreparedQuality {
     mode: ResamplingQuality,
-    high: &'static [Kernel],
+    high: &'static [Octave],
 }
 
 impl ResamplingQuality {
@@ -76,16 +120,27 @@ impl ResamplingQuality {
 /// Rate-indexed FIRs shared by all voices. Integer positions at unity rate
 /// remain a direct copy for every quality mode.
 pub(crate) struct PitchFilters {
-    balanced: Vec<[f32; WING]>,
+    balanced: &'static [BalancedKernel],
     pub(crate) quality: PreparedQuality,
 }
 
 impl PitchFilters {
     pub(crate) fn new() -> Self {
-        let mut table = vec![[0.; WING]; 15 * STEPS + 1];
-        for (i, taps) in table.iter_mut().enumerate().skip(1) {
-            kokoro_decoder::design_lowpass(taps, 0.9 / (1. + i as f64 / STEPS as f64));
-        }
+        static TABLE: std::sync::OnceLock<Vec<BalancedKernel>> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let mut v = vec![[0.; 2 * MAX_WING + 3]; BANDS + 1];
+            for (i, taps) in v.iter_mut().enumerate().skip(1) {
+                kokoro_decoder::design_lowpass(
+                    &mut taps[MAX_WING + 2..MAX_WING + 2 + balanced_wing(i)],
+                    0.9 / (1. + i as f64 / STEPS as f64),
+                );
+                for j in 0..MAX_WING {
+                    taps[MAX_WING - j] = taps[MAX_WING + 2 + j];
+                }
+                taps[MAX_WING + 1] = 1. - 2. * taps[MAX_WING + 2..].iter().sum::<f32>();
+            }
+            v
+        });
         Self {
             balanced: table,
             quality: PreparedQuality::default(),
@@ -94,56 +149,148 @@ impl PitchFilters {
 
     #[inline]
     fn wing(&self, rate: f64, fraction: f32) -> usize {
+        let end = ((rate - 1.) * STEPS as f64).ceil() as usize;
         match self.quality.mode {
-            ResamplingQuality::High if rate > 1. || fraction != 0. => HIGH_WING,
-            ResamplingQuality::Balanced if rate > 1. => WING,
+            ResamplingQuality::High if rate > 1. || fraction != 0. => high_wing(end),
+            ResamplingQuality::Balanced if rate > 1. => balanced_wing(end),
             _ => 0,
         }
     }
 
+    // Consecutive planar samples and coefficient rows can use independent
+    // SIMD lanes. Uncommon rate blends, loop seams and streams retain the
+    // scalar walk so they can use non-contiguous samples without a copy.
+    #[inline]
+    fn planar(
+        &self,
+        rate: f64,
+        fraction: f32,
+        left: &[f32],
+        right: &[f32],
+        center: usize,
+        wing: usize,
+    ) -> [f32; 2] {
+        let node = ((rate - 1.) * STEPS as f64) as usize;
+        let (a, b, t, base) = if self.quality.mode == ResamplingQuality::High {
+            let bank = self.octave(wing);
+            let phase = fraction * bank.phases as f32;
+            let p = (phase as usize).min(bank.phases - 1);
+            (
+                bank.kernel(node, p, wing),
+                bank.kernel(node, p + 1, wing),
+                phase - p as f32,
+                center + 1 - wing,
+            )
+        } else {
+            let w = &self.balanced[node];
+            let start = MAX_WING - wing;
+            let end = MAX_WING + wing + 2;
+            (&w[start + 1..=end], &w[start..end], fraction, center - wing)
+        };
+        let x = &left[base..base + a.len()];
+        let y = &right[base..base + a.len()];
+        const LANES: usize = 8;
+        let mut l = [0.; LANES];
+        let mut r = [0.; LANES];
+        let lc = left[center];
+        let rc = right[center];
+        let (xs, ys) = (x.as_chunks::<LANES>().0, y.as_chunks::<LANES>().0);
+        let (lo, hi) = (a.as_chunks::<LANES>().0, b.as_chunks::<LANES>().0);
+        if t == 0. {
+            for ((u, v), w) in xs.iter().zip(ys).zip(lo) {
+                for i in 0..LANES {
+                    l[i] += w[i] * (u[i] - lc);
+                    r[i] += w[i] * (v[i] - rc);
+                }
+            }
+        } else {
+            for (((u, v), a), b) in xs.iter().zip(ys).zip(lo).zip(hi) {
+                for i in 0..LANES {
+                    let w = a[i] + t * (b[i] - a[i]);
+                    l[i] += w * (u[i] - lc);
+                    r[i] += w * (v[i] - rc);
+                }
+            }
+        }
+        let mut l = lc + l.iter().sum::<f32>();
+        let mut r = rc + r.iter().sum::<f32>();
+        for i in xs.len() * LANES..a.len() {
+            let w = a[i] + t * (b[i] - a[i]);
+            l += w * (x[i] - lc);
+            r += w * (y[i] - rc);
+        }
+        [l, r]
+    }
+    #[inline]
+    fn octave(&self, wing: usize) -> &Octave {
+        &self.quality.high[match wing {
+            0..=32 => 0,
+            33..=64 => 1,
+            65..=128 => 2,
+            _ => 3,
+        }]
+    }
+
     #[inline]
     fn high_sample(&self, band: f64, fraction: f32, at: impl Fn(isize) -> [f32; 2]) -> [f32; 2] {
-        let phase = fraction * PHASES as f32;
-        let p = (phase as usize).min(PHASES - 1);
+        let node = band as usize;
+        let end = band.ceil() as usize;
+        let wing = high_wing(end);
+        let bank = self.octave(wing);
+        let phase = fraction * bank.phases as f32;
+        let p = (phase as usize).min(bank.phases - 1);
         let t = phase - p as f32;
-        let k = band as usize;
-        let u = band.fract() as f32;
-        let a = k * (PHASES + 1) + p;
-        let b = (k + 1).min(15 * STEPS) * (PHASES + 1) + p;
-        let (a0, a1, b0, b1) = (
-            &self.quality.high[a],
-            &self.quality.high[a + 1],
-            &self.quality.high[b],
-            &self.quality.high[b + 1],
-        );
+        // The unity row is a full-band interpolator. Fade it out by the
+        // time the image boundary has moved one 64-tap Fourier bin; using
+        // the full rate step here leaks unfiltered images near unity.
+        let u = if node == 0 {
+            (band * HIGH_WING as f64 / STEPS as f64).min(1.) as f32
+        } else {
+            band.fract() as f32
+        };
+        let a0 = bank.kernel(node, p, wing);
         let center = at(0);
         let mut sum = center;
-        for i in 0..HIGH_WING * 2 {
-            let x = at(i as isize + 1 - HIGH_WING as isize);
+        // Static integer rates need only one side of a symmetric impulse.
+        if fraction == 0. && u == 0. {
+            for (i, &weight) in a0[wing..].iter().enumerate() {
+                let n = i as isize + 1;
+                let (l, r) = (at(-n), at(n));
+                for c in 0..2 {
+                    sum[c] += weight * ((l[c] - center[c]) + (r[c] - center[c]));
+                }
+            }
+            return sum;
+        }
+        let a1 = bank.kernel(node, p + 1, wing);
+        let b0 = bank.kernel(end, p, wing);
+        let b1 = bank.kernel(end, p + 1, wing);
+        for i in 0..wing * 2 {
+            let x = at(i as isize + 1 - wing as isize);
             let lo = a0[i] + (a1[i] - a0[i]) * t;
             let hi = b0[i] + (b1[i] - b0[i]) * t;
             let weight = lo + (hi - lo) * u;
-            for ch in 0..2 {
-                sum[ch] += weight * (x[ch] - center[ch]);
+            for c in 0..2 {
+                sum[c] += weight * (x[c] - center[c]);
             }
         }
         sum
     }
-
     #[inline]
     fn sample(&self, rate: f64, fraction: f32, at: impl Fn(isize) -> [f32; 2]) -> [f32; 2] {
-        let band = ((rate - 1.) * STEPS as f64).clamp(0., (self.balanced.len() - 1) as f64);
+        let band = ((rate - 1.) * STEPS as f64).clamp(0., BANDS as f64);
         if self.quality.mode == ResamplingQuality::High {
             return self.high_sample(band, fraction, at);
         }
+        let wing = balanced_wing(band.ceil() as usize);
         let index = band as usize;
-        let lo = &self.balanced[index];
-        let hi = &self.balanced[(index + 1).min(self.balanced.len() - 1)];
+        let lo = &self.balanced[index][MAX_WING + 2..];
+        let hi = &self.balanced[(index + 1).min(self.balanced.len() - 1)][MAX_WING + 2..];
         let blend = band.fract() as f32;
         if fraction == 0. {
             let center = at(0);
             let mut sum = center;
-            for i in 0..WING {
+            for i in 0..wing {
                 let n = i as isize + 1;
                 let (l, r) = (at(-n), at(n));
                 let weight = lo[i] + (hi[i] - lo[i]) * blend;
@@ -159,7 +306,7 @@ impl PitchFilters {
         let d = at(1);
         let (mut a, mut b) = (c, d);
         let (mut inner_l, mut inner_r) = (c, d);
-        for i in 0..WING {
+        for i in 0..wing {
             let n = i as isize + 1;
             let l = at(-n);
             let r = at(1 + n);
@@ -187,7 +334,6 @@ pub(crate) struct SourceReader {
     next: Option<StreamFrame>,
     fraction: f64,
     last: bool,
-    history: [[f32; 2]; HIGH_WING],
     history_pos: usize,
     wrapped: bool,
 }
@@ -213,7 +359,7 @@ impl SourceReader {
     /// Keep lookahead through the next source position, so even a fast pitch
     /// that skips the last frame sees EOF before this output sample completes.
     pub(crate) fn wait_for_stream_input(&self, stream: &StreamHandle, rate: f64) {
-        let needed = (self.fraction + rate).ceil() as usize + 2 + HIGH_WING;
+        let needed = (self.fraction + rate).ceil() as usize + 2 + HISTORY;
         if stream.consumer.slots() < needed {
             stream.wait_for_prefill();
         }
@@ -328,10 +474,14 @@ impl SourceReader {
                     let right = buffer.channel(usize::from(buffer.channels() > 1));
                     if i0 >= wing && (!self.wrapped || i0 - wing >= start) && end - i0 > wing + 1 {
                         // No modular arithmetic or per-tap loop boundary tests.
-                        filters.sample(rate, fraction, |offset| {
-                            let i = i0.wrapping_add_signed(offset);
-                            [left[i], right[i]]
-                        })
+                        if rate > 2. && (rate * STEPS as f64).fract() == 0. {
+                            filters.planar(rate, fraction, left, right, i0, wing)
+                        } else {
+                            filters.sample(rate, fraction, |offset| {
+                                let i = i0.wrapping_add_signed(offset);
+                                [left[i], right[i]]
+                            })
+                        }
                     } else {
                         filters.sample(rate, fraction, |offset| {
                             let mut i = i0 as isize + offset;
@@ -355,7 +505,7 @@ impl SourceReader {
                 Some(stream) => {
                     let period = region
                         .and_then(|(start, end)| end.checked_sub(start))
-                        .filter(|&n| self.wrapped && n > 0 && n < HIGH_WING as u64)
+                        .filter(|&n| self.wrapped && n > 0 && n < HISTORY as u64)
                         .map(|n| n as usize);
                     let result = self.read_stream(stream, rate, filters, period);
                     if let Some((start, end)) = region
@@ -401,7 +551,7 @@ impl SourceReader {
                 return ReadResult::End;
             }
             let prev = self.current.unwrap();
-            self.history[self.history_pos % HIGH_WING] = [prev.left, prev.right];
+            stream.history[self.history_pos % HISTORY] = [prev.left, prev.right];
             self.history_pos = self.history_pos.wrapping_add(1);
             self.current = self.next.take();
             self.fraction -= 1.0;
@@ -429,7 +579,7 @@ impl SourceReader {
                     // than the loop must repeat the loop instead of the intro.
                     let back = offset.unsigned_abs();
                     let back = short_loop.map_or(back, |period| (back - 1) % period + 1);
-                    return self.history[self.history_pos.wrapping_sub(back) % HIGH_WING];
+                    return stream.history[self.history_pos.wrapping_sub(back) % HISTORY];
                 }
                 let s = match offset {
                     0 => current,
@@ -499,18 +649,18 @@ mod tests {
     }
 
     #[test]
-    fn balanced_fused_windows_match_the_original_two_convolutions_exactly() {
+    fn balanced_fused_windows_match_two_separate_convolutions_exactly() {
         let filters = PitchFilters::new();
         let at = |i: isize| [(i as f32 * 1.37).sin(), (i as f32 * 0.63).cos()];
         for rate in [1.00001, 1.25, 1.333, 2., 3.74, 15.99, 16.] {
             let band = (rate - 1.) * STEPS as f64;
             let k = band as usize;
-            let lo = &filters.balanced[k];
-            let hi = &filters.balanced[(k + 1).min(15 * STEPS)];
+            let lo = &filters.balanced[k][MAX_WING + 2..];
+            let hi = &filters.balanced[(k + 1).min(15 * STEPS)][MAX_WING + 2..];
             let reference = |offset: isize| {
                 let c = at(offset);
                 let mut sum = c;
-                for i in 0..WING {
+                for i in 0..balanced_wing(band.ceil() as usize) {
                     let n = i as isize + 1;
                     let (l, r) = (at(offset - n), at(offset + n));
                     let w = lo[i] + (hi[i] - lo[i]) * band.fract() as f32;
@@ -548,6 +698,7 @@ mod tests {
                     .unwrap();
             }
             let mut handle = StreamHandle {
+                history: Box::new([[0.; 2]; HISTORY]),
                 id: 1,
                 consumer,
                 flags: Default::default(),
@@ -579,10 +730,79 @@ mod tests {
     }
 
     #[test]
+    fn rate_and_quality_switches_preserve_exact_stream_and_pcm_cursors() {
+        const N: usize = 49152;
+        let (mut producer, consumer) = rtrb::RingBuffer::new(N);
+        let mut samples = kokoro_types::AudioBuffer::new(2, N);
+        for i in 0..N {
+            let left = (i as f32 * 0.099).sin() * 0.5;
+            let right = (i as f32 * 0.409).cos() * 0.5;
+            *samples.sample_mut(0, i) = left;
+            *samples.sample_mut(1, i) = right;
+            producer.push(StreamFrame { left, right }).unwrap();
+        }
+        let mut stream = StreamHandle {
+            history: Box::new([[0.; 2]; HISTORY]),
+            id: 1,
+            consumer,
+            flags: Default::default(),
+            finished: Arc::new(AtomicBool::new(true)),
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        let streamed = source();
+        let decoded = AssetSource::Decoded(Arc::new(samples));
+        let (mut pcm, mut reader) = (SourceReader::default(), SourceReader::default());
+        let mut filters = PitchFilters::new();
+        let mut expected = 0.;
+        let rates = [
+            0.25, 1.0625, 2., 2.03125, 2.375, 4., 4.03125, 8., 8.03125, 12.125, 15.96875, 16., 1.,
+            0.75,
+        ];
+        let mut i = 0;
+        while expected < N as f64 {
+            let rate = rates[(i / 67) % rates.len()];
+            let q = [
+                ResamplingQuality::High,
+                ResamplingQuality::Linear,
+                ResamplingQuality::Balanced,
+            ][(i / 67) % 3];
+            if i % 67 == 0 {
+                filters.quality = q.prepare();
+            }
+            let ReadResult::Sample {
+                stereo: a,
+                ended: a_end,
+            } = pcm.read(&decoded, None, rate, None, &filters)
+            else {
+                panic!("PCM ended early")
+            };
+            let ReadResult::Sample {
+                stereo: b,
+                ended: b_end,
+            } = reader.read(&streamed, Some(&mut stream), rate, None, &filters)
+            else {
+                panic!("stream ended early")
+            };
+            expected += rate;
+            assert_eq!(pcm.cursor(), expected);
+            assert_eq!(reader.cursor(), expected);
+            assert_eq!((a_end, b_end), (expected >= N as f64, expected >= N as f64));
+            for ch in 0..2 {
+                assert!(
+                    (a[ch] - b[ch]).abs() < 1e-6,
+                    "{q:?} rate={rate} frame={i}, {a:?} {b:?}"
+                );
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
     fn underrun_preserves_pending_source_advance() {
         let filters = PitchFilters::new();
         let (mut producer, consumer) = rtrb::RingBuffer::new(16);
         let mut handle = StreamHandle {
+            history: Box::new([[0.; 2]; HISTORY]),
             id: 1,
             consumer,
             flags: Default::default(),

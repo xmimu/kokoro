@@ -71,7 +71,7 @@ fn split_views_share_one_pitch_and_normalize_power_after_occlusion() {
         )
     };
     let both = mix(&[a, b], &[]);
-    assert_eq!(both.pitch, 1.25);
+    assert_eq!(both.pitch, 1.);
     assert_eq!(both.gain, 1.);
     assert_eq!(both.left_gain, both.right_gain);
     let blocked = mix(&[a, b], &[1., 0.]);

@@ -22,6 +22,7 @@ use crate::{
 };
 pub(crate) mod automation;
 mod bank;
+mod convolution;
 pub(crate) mod mix;
 mod objects;
 pub(crate) mod routing;
@@ -105,7 +106,7 @@ struct InstanceRecord {
 struct ControlState {
     mix: mix::MixStates,
     positions: HashMap<EmitterId, ([f32; 3], [f32; 3])>,
-    last_listener: Option<Listener>,
+    last_listener: Option<(Listener, [f32; 3])>,
     assets: AssetManager,
     events: HashMap<EventId, Arc<RegisteredEvent>>,
     objects: HashMap<AudioObjectId, AudioObject>,
@@ -2001,21 +2002,27 @@ impl EngineControl {
 
     /// Returns to one stationary listener, retaining the first distance anchor.
     pub fn set_listener(&self, listener: Listener) -> EngineResult<()> {
+        self.set_listener_motion(listener, [0.; 3])
+    }
+    /// Single camera and explicit velocity of the distance anchor, in m/s.
+    /// Keeps slot zero's attenuation position, just like set_listener.
+    pub fn set_listener_motion(&self, listener: Listener, velocity: [f32; 3]) -> EngineResult<()> {
         if !listener
             .position
             .iter()
             .chain(&listener.forward)
             .chain(&listener.up)
+            .chain(&velocity)
             .all(|value| value.is_finite())
         {
             return Err(EngineError::InvalidValue("listener pose must be finite"));
         }
         let mut state = self.lock_state();
-        if state.last_listener == Some(listener) {
+        if state.last_listener == Some((listener, velocity)) {
             return Ok(());
         }
-        self.send(AudioCommand::SetListener { listener })?;
-        state.last_listener = Some(listener);
+        self.send(AudioCommand::SetListener { listener, velocity })?;
+        state.last_listener = Some((listener, velocity));
         Ok(())
     }
 

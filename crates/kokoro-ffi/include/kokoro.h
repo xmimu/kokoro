@@ -39,6 +39,18 @@ extern "C" {
 #define KOKORO_ERR_CLOSED (-9)
 #define KOKORO_ERR_BUDGET (-10)
 
+/* Synchronous offline mono/stereo analysis. sample_count counts individual
+ * interleaved floats, not frames. Pass 8000..384000 Hz. No engine needed.
+ * dB floor is -120. If gated_windows == 0, do not normalize by loudness.
+ * On error the output is unchanged. Do not call in the audio callback. */
+typedef struct KokoroProgrammeMeter {
+    float integrated_lufs, true_peak, true_peak_dbtp;
+    size_t windows, absolute_windows, gated_windows;
+} KokoroProgrammeMeter;
+int32_t kokoro_analyze_programme(const float *pcm, size_t sample_count,
+                                 uint32_t sample_rate, uint16_t channels,
+                                 KokoroProgrammeMeter *out);
+
 /* Asynchronous asset load is still pending. */
 #define KOKORO_LOAD_PENDING 1
 
@@ -562,6 +574,22 @@ typedef struct KokoroSpatialListener {
     uint32_t has_anchor; /* 0: camera position, 1: independent attenuation anchor */
     float anchor[3];
 } KokoroSpatialListener;
+/* Room IDs belong to the host. No path or malformed input returns ERR_INVALID. */
+typedef struct KokoroPortal {
+    uint32_t rooms[2]; float center[3], extent[3], open;
+} KokoroPortal;
+typedef struct KokoroPortalPath {
+    uint32_t hops; float apparent[3], distance, excess_seconds, bands[3];
+} KokoroPortalPath;
+int32_t kokoro_portal_path(const KokoroPortal* portals, uint32_t count,
+    uint32_t ear_room, const float ear[3], uint32_t source_room,
+    const float source[3], KokoroPortalPath* out);
+typedef struct KokoroRoomBake {
+    float size[3], source[3], ear[3], surfaces[6]; uint32_t order, rate;
+} KokoroRoomBake;
+/* Control thread. Return stereo sample count. Pass NULL, 0 to query capacity. */
+int32_t kokoro_bake_room(const KokoroRoomBake* input, float* pcm, uint32_t capacity);
+
 /* Listener regions. Box half extents or {radius,0,0}, blend in metres. */
 typedef struct KokoroEnvironmentZone {
     uint32_t bus;
@@ -576,6 +604,23 @@ typedef struct KokoroReverbZone {
 } KokoroReverbZone;
 /* 1..4 listeners, meters and meters/second. One shared output. */
 int kokoro_engine_set_listeners(KokoroEngine* engine, const KokoroSpatialListener* views, uint32_t count);
+/* Source clock policy. Speed 1..20000 m/s, softening radius 0..100 m.
+ * dominant_only=0 mixes Doppler by audible power, 1 uses the loudest view. */
+int kokoro_engine_set_motion_config(KokoroEngine*, float speed_of_sound, float near_radius, uint32_t dominant_only);
+enum { KOKORO_MOTION_NEAR=1, KOKORO_MOTION_CLIPPED=2, KOKORO_MOTION_OUTLIER=4 };
+enum { KOKORO_REASON_REQUESTED=0, KOKORO_REASON_DISABLED=1, KOKORO_REASON_VOICE_BUDGET=2,
+       KOKORO_REASON_TAP_BUDGET=3, KOKORO_REASON_ADAPTIVE=4, KOKORO_REASON_PARAMETRIC_BANK=5 };
+typedef struct KokoroMotionSample {
+    uint64_t voice, frame, render_ns;
+    uint32_t frames;
+    int32_t listener; /* dominant slot, -1 if inaudible */
+    float distance, pitch; /* metres and target Doppler ratio */
+    uint8_t requested, selected, reason, flags;
+} KokoroMotionSample;
+/* 0 disables the probe. Changes apply on the next render block. */
+int kokoro_engine_probe_motion(KokoroEngine*, uint64_t voice);
+/* Returns 1 on success, 0 if not available, negative on error. */
+int kokoro_engine_motion_sample(KokoroEngine*, KokoroMotionSample* out);
 int kokoro_engine_set_emitter_motion(KokoroEngine* engine, uint32_t id, float x, float y, float z, float vx, float vy, float vz);
 /* Persistent world-space half-angle cone. NULL restores omnidirectional output. */
 typedef struct KokoroDirectivity {
@@ -641,6 +686,15 @@ int kokoro_engine_set_hrtf_bank(KokoroEngine* engine, const uint8_t* data,
 /* The short form above uses NEAREST. BILINEAR requires full azimuth rings. */
 int kokoro_engine_set_hrtf_bank_ex(KokoroEngine* engine, const uint8_t* data,
     size_t len, uint32_t tap_budget, uint32_t interpolation);
+/* Wet-only convolution, 1 or 2 interleaved channels at the engine sample
+ * rate. sample_count counts floats. Both pointers are required. PCM is read
+ * only during the call; the effect index is written only on success. */
+#define KOKORO_CONVOLUTION_LATENCY 256u
+#define KOKORO_MAX_CONVOLUTION_FRAMES 131072u
+int32_t kokoro_engine_add_convolution_reverb(KokoroEngine* engine, uint32_t bus,
+    const float* pcm, uint32_t sample_count, uint16_t channels, uint32_t sample_rate,
+    uint32_t* out_index);
+
 /* 0..8 zones, one pre-bus return. Empty array fades out sends. */
 int kokoro_engine_set_reverb_zones(KokoroEngine* engine, uint32_t bus, const KokoroReverbZone* zones, uint32_t count);
 typedef struct KokoroAttenuationPoint { float distance, gain; } KokoroAttenuationPoint;

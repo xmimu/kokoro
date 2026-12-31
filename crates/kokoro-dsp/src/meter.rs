@@ -1,3 +1,6 @@
+mod programme;
+pub use programme::{ProgrammeMeter, analyze_programme};
+
 use kokoro_types::AudioBuffer;
 use std::f64::consts::PI;
 
