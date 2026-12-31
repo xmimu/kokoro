@@ -98,6 +98,14 @@ class ImportTests(unittest.TestCase):
         self.assertGreater(errors["nearest"]["itd_abs_error_us"]["median"], 0)
         self.assertEqual(errors["bilinear"]["itd_abs_error_us"]["maximum"], 0)
 
+    def test_cube_fixture(self):
+        synthetic(self.path, ring=True)
+        with netCDF4.Dataset(str(self.path), "r+") as ds:
+            ds["SourcePosition"][:] = [[x, y, z] for x in (-1, 1)
+                                       for y in (-1, 1) for z in (-1, 1)]
+        binary, _ = compile_bank(self.path)
+        self.assertEqual(binary, FIXTURE.with_name("cube.khrtf").read_bytes())
+
     def test_holdout_signed_bands_use_original_row_and_exclusion_mask(self):
         ref = [[1, 1], [0, 0]]
         rows = [dict(row=7, rate=48000, reference=ref, nearest=ref, bilinear=ref),

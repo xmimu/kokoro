@@ -23,6 +23,12 @@ struct Measurement {
     end: usize,
 }
 
+#[derive(Debug)]
+enum Interpolation {
+    Rings(grid::Grid),
+    Spherical(grid::Sphere),
+}
+
 /// Immutable, sample-rate-specific stereo impulse responses. Construct on the host.
 #[derive(Debug)]
 pub struct HrirBank {
@@ -30,7 +36,7 @@ pub struct HrirBank {
     max_taps: usize,
     points: Box<[Measurement]>,
     taps: Box<[[f32; 2]]>,
-    grid: Option<Box<grid::Grid>>,
+    grid: Option<Box<Interpolation>>,
 }
 
 impl HrirBank {
@@ -94,8 +100,20 @@ impl HrirBank {
     /// range clamp to its edge. On failure the bank remains unchanged.
     /// [`Self::nearest`] always returns the unmodified nearest measurement.
     pub fn enable_bilinear_interpolation(&mut self) -> Result<(), &'static str> {
-        if self.grid.is_none() {
-            self.grid = Some(Box::new(grid::Grid::build(self)?));
+        if !matches!(self.grid.as_deref(), Some(Interpolation::Rings(_))) {
+            self.grid = Some(Box::new(Interpolation::Rings(grid::Grid::build(self)?)));
+        }
+        Ok(())
+    }
+
+    /// Build a time-aligned spherical triangle index on the control thread.
+    /// Requires a 3D convex hull strictly enclosing the listener. Unsampled
+    /// caps are spanned by triangles. Failure preserves the current mode.
+    pub fn enable_spherical_interpolation(&mut self) -> Result<(), &'static str> {
+        if !matches!(self.grid.as_deref(), Some(Interpolation::Spherical(_))) {
+            self.grid = Some(Box::new(Interpolation::Spherical(grid::Sphere::build(
+                self,
+            )?)));
         }
         Ok(())
     }
@@ -111,7 +129,13 @@ impl HrirBank {
     pub fn resident_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.points)
             + std::mem::size_of_val(&*self.taps)
-            + self.grid.as_ref().map_or(0, |g| g.resident_bytes())
+            + self.grid.as_deref().map_or(0, |g| {
+                size_of::<Interpolation>()
+                    + match g {
+                        Interpolation::Rings(r) => r.heap_bytes(),
+                        Interpolation::Spherical(s) => s.heap_bytes(),
+                    }
+            })
     }
 
     /// Nearest angular measurement; input order breaks ties.
@@ -174,7 +198,10 @@ impl BinauralMode {
             Self::Off => 0,
             Self::Hrir(bank) => {
                 if let Some(grid) = &bank.grid {
-                    grid.add_response(bank, direction, weight, dst);
+                    match grid.as_ref() {
+                        Interpolation::Rings(r) => r.add_response(bank, direction, weight, dst),
+                        Interpolation::Spherical(s) => s.add_response(bank, direction, weight, dst),
+                    }
                     return limit;
                 }
                 let taps = bank.nearest(direction);

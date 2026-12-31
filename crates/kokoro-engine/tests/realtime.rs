@@ -51,6 +51,15 @@ fn realtime(call: impl FnOnce()) {
 
 #[test]
 fn moving_bilinear_hrir_is_allocation_free_and_bounded() {
+    moving_hrir(false);
+}
+
+#[test]
+fn moving_spherical_hrir_is_allocation_free_and_bounded() {
+    moving_hrir(true);
+}
+
+fn moving_hrir(spherical: bool) {
     use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
     let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
     let angles = [[0., 0., -1.], [1., 0., 0.], [0., 0., 1.], [-1., 0., 0.]];
@@ -69,7 +78,11 @@ fn moving_bilinear_hrir_is_allocation_free_and_bounded() {
         })
         .collect();
     let mut bank = HrirBank::new(48000, &points).unwrap();
-    bank.enable_bilinear_interpolation().unwrap();
+    if spherical {
+        bank.enable_spherical_interpolation().unwrap();
+    } else {
+        bank.enable_bilinear_interpolation().unwrap();
+    }
     let bytes = bank.resident_bytes() as u64;
     c.set_binaural(BinauralMode::Hrir(bank)).unwrap();
     assert!(c.voice_management_diagnostics().resident_effect_bytes >= bytes);

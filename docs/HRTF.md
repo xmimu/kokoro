@@ -1,6 +1,6 @@
 # 从 SOFA 到双耳渲染
 
-[深化计划](PLAN_05_06.md)的第一阶段提供离线 SOFA 编译器、独立 Rust 加载库和 C 字节接口。Python、NumPy 和 NetCDF 用于制备文件和离线测量。已有 `HrirBank::new`、C 数组接口以及参数化双耳仍可单独使用。默认按最近方向选取 FIR，可对按仰角分圈的数据启用时间对齐的双线性插值。[方向切换、内存和抽头预算](SPATIAL_AUDIO.md)保持原有规则。
+[深化计划](PLAN_05_06.md)的第一阶段提供离线 SOFA 编译器、独立 Rust 加载库和 C 字节接口。Python、NumPy 和 NetCDF 用于制备文件和离线测量。已有 `HrirBank::new`、C 数组接口以及参数化双耳仍可单独使用。默认按最近方向选取 FIR，按仰角分圈的数据可启用双线性插值，非规则方向可启用球面三角插值。[方向切换、内存和抽头预算](SPATIAL_AUDIO.md)保持原有规则。
 
 ## 快速验证
 
@@ -64,6 +64,12 @@ Rust 在发布给引擎之前调用 `compiled.bank.enable_bilinear_interpolation
 5. 对有两侧外圈且间隔不超过 30° 的区间，预存纬圈半径差 s = cos(下圈仰角) − cos(上圈仰角)。下圈、上圈的增益权重分别为 `(1−t)(1+ts)` 和 `t(1−(1−t)s)`，略偏向半径较大的圈。二者非负且和为 1，到达时间仍用原线性权重。其他区间 s = 0。
 6. 方向变化时二分查找相邻圈和方位，最多取四个方向。将各耳波形平移到加权到达时间，按方位和仰角修正相对延迟，分数部分分配给相邻两个抽头。固定核长容纳不了平移的前后片段保留在原位置。单个实测方向仍使用原始系数。已有的 5 ms 动态过渡继续生效。
 7. 索引内存计入 `resident_bytes()` 和引擎效果内存预算。插值不增加每帧卷积次数，更新方向时会增加核计算。移动声源的分配跟踪见 [realtime.rs](../crates/kokoro-engine/tests/realtime.rs)。高频响应、快速运动下的音色及 CPU 峰值仍需单独验证。
+
+### 可选的球面三角插值
+
+Rust 使用 `bank.enable_spherical_interpolation()?`，C 的 `kokoro_engine_set_hrtf_bank_ex` 最后一个参数传 `KOKORO_HRTF_SPHERICAL`（2）。原默认值 0 和双线性模式 1 保持不变。要求至少四个非共面方向，且三维凸包严格包围原点。单侧采样或所有方向落在同一平面时拒绝启用，原模式保持有效。**没有测量的球冠会被三角面跨过**，大角度空缺处的声学可信度需要单独检查。
+
+[球面索引](../crates/kokoro-spatial/src/binaural/grid/sphere.rs)在控制线程构建单位方向的凸包，预计算每条边的双耳互相关校正。共享边在相反方向使用相反符号，离开三角形时第三个顶点的贡献连续趋零。六个立方体面各分 8×8 格，保守筛选可能相交的三角形。运行时将射线投向凸包面，以交点的平面重心坐标混合三条逐耳对齐的脉冲。索引计入内存预算，回调不构造网格、不分配内存。实测点直接保留原系数。球面模式不使用仰角圈的中点与增益经验修正。
 
 ## 输入约束和处理
 
@@ -188,4 +194,84 @@ for rate in 44100 48000; do
   done
 done
 KOKORO_KEMAR_DIR="$data" KOKORO_ARI_DIR="$data" python -m unittest discover -s tools/hrtf
+```
+
+### ARI 通道分组与同方向对照
+
+nh2、nh4 的 SOFA 变量 `MeasurementSourceAudioChannel` 表明，−30° 起每 10° 至 80° 对应通道 1–12，−25° 起每 10° 至 65° 对应 13–22。原整圈留出恰好用第一组预测整组第二组。以 nh4 正前方为例，48 kHz 下 −10°、−5°、0°、5°、10° 的实测 ITD 依次为 −10、24、−20、20、−28 µs，交替偏差在参考测量中已经存在。直接线性插值邻圈的实测 ITD，nh2 / nh4 全部 738 行的 p95 也有 41.1 / 68 µs。现有证据无法区分通道校准、采集姿态或其他成因，没有对输入做通道补偿。
+
+`--within-odd` 只保留奇数内部圈，在其中隔圈留出 −15°、5°、25°、45°。用 `--match-rows` 从原留出中选取完全相同的 320 个目标，核对行号、采样率和参考脉冲。组内训练间距从 10° 增至 20°，ITD 仍明显改善，但 nh2 的 ILD 变差。这个诊断不替换原验收基准。各格为双线性模式 p95 / 最大绝对误差。
+
+| 数据与 kHz | 原分组 ITD (µs) | 组内 ITD (µs) | 原分组 ILD (dB) | 组内 ILD (dB) |
+| --- | --- | --- | --- | --- |
+| nh2 44.1 | 40 / 54 | 20.1 / 30 | 1.688 / 6.229 | 2.120 / 9.752 |
+| nh2 48 | 40 / 54 | 22 / 30 | 1.638 / 4.664 | 2.086 / 10.235 |
+| nh4 44.1 | 72 / 102 | 22 / 32 | 2.675 / 10.941 | 1.979 / 8.392 |
+| nh4 48 | 72 / 102 | 22 / 32 | 2.604 / 10.968 | 2.000 / 8.350 |
+
+```sh
+file="$data/nh4-48000.khrtf"
+cargo run --quiet --locked -p kokoro-hrtf --example hrtf_holdout -- "$file" --within-odd > "$data/odd.jsonl"
+python tools/hrtf/metrics.py < "$data/odd.jsonl"
+cargo run --quiet --locked -p kokoro-hrtf --example hrtf_holdout -- "$file" --elevation |
+  python tools/hrtf/metrics.py --match-rows "$data/odd.jsonl"
+```
+
+### 非规则方向与球面模式
+
+采用 [CIPIC subject_003.sofa](https://sofacoustics.org/data/database/cipic/)（SHA-256 `a9db5f938ed1113b118dcbeb43f5fe1b27b9e191d1bbdb63fbc4803b6959b220`）。引用 Algazi, Duda, Thompson & Avendano, *The CIPIC HRTF Database*, IEEE WASPAA 2001, 99–102。输入文件及编译数据不入库，使用时查阅文件内加州大学的许可与署名要求。原始 44.1 kHz、1250 个方向、每耳 200 点，不满足本项目的全方位圈条件。48 kHz 编译后 256 点、公共延时 27 帧，最大单耳尾损比例约 1.63 × 10⁻⁹。
+
+`--scattered` 将原行号乘以 `0x9e3779b9` 取低 32 位，再按升序留出前 20%，两档共用同一组 250 个方向。各格为 p95 / 最大绝对误差。球面插值改善了 p95，**最大 ILD 误差反而增大**，44.1 和 48 kHz 的最差行分别为 403、353。散点留出与整圈留出的难度不同。
+
+| kHz | 最近邻 ITD (µs) | 球面 ITD (µs) | 最近邻 ILD (dB) | 球面 ILD (dB) |
+| --- | --- | --- | --- | --- |
+| 44.1 | 64 / 74 | 6 / 32 | 1.945 / 3.292 | 0.549 / 5.393 |
+| 48 | 64 / 74 | 6 / 32 | 1.945 / 3.292 | 0.517 / 4.062 |
+
+```sh
+for rate in 44100 48000; do
+  file="$data/cipic-$rate.khrtf"
+  python tools/hrtf/compile_sofa.py "$data/subject_003.sofa" "$file" --rate "$rate" --max-tail-loss 0.08 --measure
+  cargo run --quiet --locked -p kokoro-hrtf --example check_hrtf -- "$file" --spherical
+  cargo run --quiet --locked -p kokoro-hrtf --example hrtf_holdout -- "$file" --scattered --spherical |
+    python tools/hrtf/metrics.py --high-band
+done
+KOKORO_KEMAR_DIR="$data" KOKORO_ARI_DIR="$data" KOKORO_CIPIC_DIR="$data" python -m unittest discover -s tools/hrtf
+```
+
+在原三套分圈库上也用同一水平和垂直留出运行 `--spherical`。四套完整库两档球面实测点均逐样本复现。原双线性水平与垂直输出和 `60bccb8` 逐字节一致。下表为球面模式 p95 / 最大误差，未剔除比较项。KEMAR 垂直 ITD p95 从双线性的 16 µs 增至 28 µs，仍建议分圈库优先使用双线性。
+
+| 数据与 kHz | 水平 ITD (µs) | 水平 ILD (dB) | 垂直 ITD (µs) | 垂直 ILD (dB) |
+| --- | --- | --- | --- | --- |
+| KEMAR 44.1 | 6 / 16 | 0.814 / 2.893 | 28 / 30 | 1.815 / 3.751 |
+| KEMAR 48 | 6 / 16 | 0.711 / 2.838 | 28 / 32 | 1.781 / 3.687 |
+| nh2 44.1 | 12 / 40 | 0.871 / 8.225 | 40 / 52 | 1.663 / 9.440 |
+| nh2 48 | 12 / 40 | 0.843 / 5.889 | 40 / 52 | 1.652 / 9.320 |
+| nh4 44.1 | 18 / 54 | 0.986 / 7.800 | 66.3 / 100 | 2.532 / 11.090 |
+| nh4 48 | 18 / 54 | 0.976 / 7.908 | 66.3 / 100 | 2.528 / 11.127 |
+
+### 高频与时间对齐
+
+`metrics.py --high-band` 在 4–16 kHz（不含上界）按耳计算对数幅度谱差的均方根，幅度下限为该耳参考峰值的 −80 dB。另在 ±1 ms 内以 1/8 帧为步长搜索使复频谱残差最小的延时，报告残差范数占参考范数的百分比。两者仅对高频带能量高于各组峰值 −100 dB 的耳计算。延时搜索仅供离线诊断，不改变 ITD 或渲染结果。
+
+48 kHz 垂直留出 p95 按双线性 / 球面顺序，KEMAR 为 7.502 / 7.373 dB 和 67.71% / 67.80%，nh2 为 7.996 / 7.735 dB 和 61.67% / 61.65%，nh4 为 7.910 / 7.727 dB 和 64.49% / 64.13%。CIPIC 48 kHz 散点留出的对齐残差 p95 从最近邻的 33.06% 降到球面的 25.19%。
+
+### 32 路短时离线对照
+
+[hrtf_motion](../crates/kokoro-hrtf/examples/hrtf_motion.rs) 使用 32 路单声道循环信号，每块更新全部位置，方位每秒两圈，俯仰每秒一次正弦往复，幅度 1.2 弧度。静态与移动各预热 64 块、记录 1024 块，只计 `render_interleaved` 墙钟耗时。逐块核对真实声部数与输出有限性。Apple M5 Pro、macOS 27.2.1 arm64、Rust 1.98.0 Release，48 kHz、256 帧、256 抽头，块时长 5.333 ms。
+
+| 库与模式 | 静态 p99 / 最大 (ms) | 运动 p99 / 最大 (ms) | 运动 p99 占比 |
+| --- | --- | --- | --- |
+| KEMAR 最近邻 | 1.369 / 1.701 | 1.602 / 2.193 | 30.0% |
+| KEMAR 双线性 | 1.168 / 1.611 | 1.846 / 2.887 | 34.6% |
+| KEMAR 球面 | 1.255 / 1.428 | 1.690 / 1.939 | 31.7% |
+| CIPIC 球面 | 1.236 / 1.562 | 1.813 / 5.059 | 34.0% |
+
+本次没有超出块时长。CIPIC 单块峰值接近时限，仍需真实设备连续 30 分钟验证，短测不证明设备无欠载。
+
+```sh
+for mode in nearest bilinear spherical; do
+  cargo run --release --locked -p kokoro-hrtf --example hrtf_motion -- "$data/kemar-48000.khrtf" "--$mode"
+done
+cargo run --release --locked -p kokoro-hrtf --example hrtf_motion -- "$data/cipic-48000.khrtf" --spherical
 ```

@@ -9,10 +9,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = args.next().ok_or("expected a .khrtf file")?;
     let CompiledHrtf { mut bank, metadata } = CompiledHrtf::load(path)?;
     if let Some(arg) = args.next() {
-        if arg != "--bilinear" || args.next().is_some() {
-            return Err("usage: check_hrtf FILE [--bilinear]".into());
+        match (arg.to_str(), args.next()) {
+            (Some("--bilinear"), None) => bank.enable_bilinear_interpolation()?,
+            (Some("--spherical"), None) => bank.enable_spherical_interpolation()?,
+            _ => return Err("usage: check_hrtf FILE [--bilinear|--spherical]".into()),
         }
-        bank.enable_bilinear_interpolation()?;
     }
     println!("{metadata:#?}");
     let reference: Vec<_> = bank.measurements().map(|(d, h)| (d, h.to_vec())).collect();

@@ -242,3 +242,101 @@ fn latitude_gain_is_convex_and_preserves_the_measured_endpoints() {
         assert!((r - 1.).abs() < 1e-5);
     }
 }
+
+#[test]
+fn spherical_octants_match_radial_weights_across_cube_bins_and_shared_edges() {
+    let axes = [
+        [1., 0., 0.],
+        [-1., 0., 0.],
+        [0., 1., 0.],
+        [0., -1., 0.],
+        [0., 0., 1.],
+        [0., 0., -1.],
+    ];
+    let gains = [[1.], [2.], [3.], [4.], [5.], [6.]];
+    let points: Vec<_> = axes
+        .iter()
+        .zip(&gains)
+        .map(|(&direction, gain)| HrirDirection {
+            direction,
+            left: gain,
+            right: &[1.],
+        })
+        .collect();
+    let mut bank = HrirBank::new(RATE, &points).unwrap();
+    let before = bank.resident_bytes();
+    bank.enable_spherical_interpolation().unwrap();
+    let bytes = bank.resident_bytes();
+    assert!(bytes > before);
+    bank.enable_spherical_interpolation().unwrap();
+    assert_eq!(bytes, bank.resident_bytes());
+    let mode = BinauralMode::Hrir(bank);
+    for x in -9..=9 {
+        for y in -9..=9 {
+            for z in -9..=9 {
+                let d = [x as f32, y as f32, z as f32];
+                let total = d.iter().map(|v| v.abs()).sum::<f32>();
+                if total == 0. {
+                    continue;
+                }
+                let expected = d
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| v.abs() * gains[2 * i + usize::from(*v < 0.)][0])
+                    .sum::<f32>()
+                    / total;
+                let mut k = [[0.; 2]; MAX_HRIR_TAPS];
+                mode.add_response(RATE, d, 1., &mut k);
+                assert!((k[0][0] - expected).abs() < 1e-5, "{d:?}");
+                assert!((k[0][1] - 1.).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn irregular_mesh_keeps_measured_delays_and_crosses_rear_edge_continuously() {
+    let early = &[1., 0., 0., 0., 0.];
+    let late = &[0., 0., 0., 0., 1.];
+    let points = [
+        point(-83., -3., early),
+        point(97., 7., late),
+        point(0., 90., early),
+        point(0., -90., late),
+        point(180., 0., late),
+        point(5., -2., early),
+    ];
+    let mut bank = HrirBank::new(RATE, &points).unwrap();
+    bank.enable_spherical_interpolation().unwrap();
+    let bytes = bank.resident_bytes();
+    assert!(bank.enable_bilinear_interpolation().is_err());
+    assert_eq!(bytes, bank.resident_bytes());
+    let mode = BinauralMode::Hrir(bank);
+    for p in points {
+        let mut k = [[0.; 2]; MAX_HRIR_TAPS];
+        mode.add_response(RATE, p.direction, 1., &mut k);
+        for (tap, gain) in k.iter().zip(p.left) {
+            assert_eq!(*tap, [*gain; 2]);
+        }
+    }
+    let mid = response(&mode, 180., 45.);
+    assert!((mid[2][0] - 1.).abs() < 1e-5);
+    for az in [-179.999, 179.999] {
+        let side = response(&mode, az, 45.);
+        for (x, y) in side.iter().zip(mid) {
+            assert!((x[0] - y[0]).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn spherical_rejects_coplanar_or_one_sided_hulls_without_changing_mode() {
+    let ring = [0., 90., 180., -90.].map(|az| point(az, 0., &[1.]));
+    for extra in [vec![], vec![point(0., 90., &[2.])]] {
+        let mut bank = HrirBank::new(RATE, &[ring.to_vec(), extra].concat()).unwrap();
+        bank.enable_bilinear_interpolation().unwrap();
+        let bytes = bank.resident_bytes();
+        assert!(bank.enable_spherical_interpolation().is_err());
+        assert_eq!(bytes, bank.resident_bytes());
+    }
+}

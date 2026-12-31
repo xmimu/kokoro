@@ -1,4 +1,4 @@
-//! Withhold alternating azimuths or entire interior elevation rings.
+//! Withhold alternating azimuths, entire interior rings or scattered measurements.
 //! Pipe the resulting JSON lines to tools/hrtf/metrics.py for a paired comparison.
 use kokoro_hrtf::CompiledHrtf;
 use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_TAPS};
@@ -8,11 +8,22 @@ use std::io::{BufWriter, Write};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().ok_or("expected a .khrtf file")?;
-    let vertical = match args.next() {
-        None => false,
-        Some(arg) if arg == "--elevation" && args.next().is_none() => true,
-        _ => return Err("usage: hrtf_holdout FILE [--elevation]".into()),
-    };
+    let mut split = None;
+    let mut spherical = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--spherical") if !spherical => spherical = true,
+            Some(flag @ ("--within-odd" | "--elevation" | "--scattered")) if split.is_none() => {
+                split = Some(flag.to_owned())
+            }
+            _ => {
+                return Err(
+                    "usage: hrtf_holdout FILE [--elevation|--within-odd|--scattered] [--spherical]"
+                        .into(),
+                );
+            }
+        }
+    }
     let original = CompiledHrtf::load(path)?.bank;
     let rate = original.sample_rate();
     let mut order: Vec<_> = original
@@ -28,28 +39,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut held = vec![false; order.len()];
-    let mut remaining = order.as_mut_slice();
-    let mut ring_index = 0;
-    while let Some(&(elevation, ..)) = remaining.first() {
-        let count = remaining.partition_point(|p| p.0 - elevation <= 1e-5);
-        let (ring, rest) = remaining.split_at_mut(count);
-        remaining = rest;
-        if vertical {
-            if ring_index % 2 == 1 && !remaining.is_empty() {
+    let mut excluded = vec![false; order.len()];
+    if split.as_deref() == Some("--scattered") {
+        // A reproducible 20% split independent of coordinate convention.
+        order.sort_unstable_by_key(|p| (p.2 as u32).wrapping_mul(0x9e37_79b9));
+        for &(_, _, i) in &order[..order.len() / 5] {
+            held[i] = true;
+        }
+    } else {
+        let mut remaining = order.as_mut_slice();
+        let mut rings = Vec::new();
+        while let Some(&(elevation, ..)) = remaining.first() {
+            let count = remaining.partition_point(|p| p.0 - elevation <= 1e-5);
+            let (ring, rest) = remaining.split_at_mut(count);
+            remaining = rest;
+            rings.push(ring);
+        }
+        let total = rings.len();
+        for (ring_index, ring) in rings.into_iter().enumerate() {
+            let interior = ring_index + 1 < total;
+            if split.as_deref() == Some("--within-odd") {
+                // Retain only odd interior rings and withhold every other one,
+                // leaving both outermost odd interior rings in training.
                 for &(_, _, i) in ring.iter() {
+                    excluded[i] = ring_index % 2 == 0 || !interior;
+                    held[i] = ring_index % 4 == 3 && ring_index + 3 < total;
+                }
+            } else if split.as_deref() == Some("--elevation") {
+                if ring_index % 2 == 1 && interior {
+                    for &(_, _, i) in ring.iter() {
+                        held[i] = true;
+                    }
+                }
+            } else if ring.len() >= 6 {
+                ring.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                for &(_, _, i) in ring.iter().skip(1).step_by(2) {
                     held[i] = true;
                 }
             }
-        } else if count >= 6 {
-            ring.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-            for &(_, _, i) in ring.iter().skip(1).step_by(2) {
-                held[i] = true;
-            }
         }
-        ring_index += 1;
     }
     if !held.contains(&true) {
-        return Err("need an interior elevation ring or at least six azimuths".into());
+        return Err("no measurements selected for this split".into());
     }
     let stereo: Vec<(Vec<f32>, Vec<f32>)> = original
         .measurements()
@@ -58,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let training: Vec<_> = original
         .measurements()
         .enumerate()
-        .filter(|(i, _)| !held[*i])
+        .filter(|(i, _)| !held[*i] && !excluded[*i])
         .map(|(i, (direction, _))| HrirDirection {
             direction,
             left: &stereo[i].0,
@@ -66,7 +97,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let mut bank = HrirBank::new(rate, &training)?;
-    bank.enable_bilinear_interpolation()?;
+    let label = if spherical {
+        bank.enable_spherical_interpolation()?;
+        "spherical"
+    } else {
+        bank.enable_bilinear_interpolation()?;
+        "bilinear"
+    };
     let mode = BinauralMode::Hrir(bank);
     let BinauralMode::Hrir(grid) = &mode else {
         unreachable!()
@@ -78,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let len = mode.add_response(rate, direction, 1., &mut predicted);
             let result = json!({
                 "row": row, "rate": rate, "reference": reference,
-                "nearest": grid.nearest(direction), "bilinear": &predicted[..len]
+                "nearest": grid.nearest(direction), (label): &predicted[..len]
             });
             writeln!(out, "{result}")?;
         }

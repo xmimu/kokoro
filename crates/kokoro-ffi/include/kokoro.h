@@ -504,6 +504,8 @@ int kokoro_engine_set_hrtf_bank(KokoroEngine* engine, const uint8_t* data,
     size_t len, uint32_t tap_budget);
 #define KOKORO_HRTF_NEAREST 0u
 #define KOKORO_HRTF_BILINEAR 1u
+/* SPHERICAL needs a 3D hull enclosing the listener and spans unsampled caps. */
+#define KOKORO_HRTF_SPHERICAL 2u
 /* The short form above uses NEAREST. BILINEAR requires full azimuth rings. */
 int kokoro_engine_set_hrtf_bank_ex(KokoroEngine* engine, const uint8_t* data,
     size_t len, uint32_t tap_budget, uint32_t interpolation);

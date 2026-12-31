@@ -1,5 +1,7 @@
 //! Indexed elevation rings. All sorting and onset detection run before publication.
+mod sphere;
 use super::{HrirBank, MAX_HRIR_TAPS, Vec3};
+pub(super) use sphere::Sphere;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const ANGLE_EPS: f32 = 1e-5;
@@ -18,6 +20,7 @@ struct Ring {
 
 #[derive(Debug)]
 struct Point {
+    elevation: f32,
     azimuth: f32,
     index: usize,
     ears: [Option<Arrival>; 2],
@@ -166,37 +169,68 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
     f64::from(best) + sub - predicted
 }
 
+fn prepare(bank: &HrirBank) -> Vec<Point> {
+    let mut polar = Vec::with_capacity(bank.directions());
+    let mut earliest = [f64::INFINITY; 2];
+    let mut latest = [f64::NEG_INFINITY; 2];
+    for (index, (d, taps)) in bank.measurements().enumerate() {
+        let (el, az) = angles(d);
+        let times = std::array::from_fn::<_, 2, _>(|ear| {
+            let time = onset(taps, ear)?;
+            earliest[ear] = earliest[ear].min(time);
+            latest[ear] = latest[ear].max(time);
+            Some(time)
+        });
+        polar.push((el, az, index, times));
+    }
+    polar
+        .into_iter()
+        .map(|(elevation, azimuth, index, times)| {
+            let ears = std::array::from_fn(|ear| {
+                let time = times[ear]?;
+                Some(Arrival {
+                    time,
+                    start: (time - earliest[ear]).ceil() as usize,
+                    end: bank
+                        .max_taps
+                        .saturating_sub((latest[ear] - time).ceil() as usize),
+                })
+            });
+            Point {
+                elevation,
+                azimuth,
+                index,
+                ears,
+                correction: [0.; 2],
+                vertical: [0.; 2],
+                itd_bend: 0.,
+            }
+        })
+        .collect()
+}
+
 impl Grid {
     pub(super) fn build(bank: &HrirBank) -> Result<Self, &'static str> {
-        let mut polar = Vec::with_capacity(bank.directions());
-        let mut earliest = [f64::INFINITY; 2];
-        let mut latest = [f64::NEG_INFINITY; 2];
-        for (index, (d, taps)) in bank.measurements().enumerate() {
-            let (el, az) = angles(d);
-            let times = std::array::from_fn::<_, 2, _>(|ear| {
-                let time = onset(taps, ear)?;
-                earliest[ear] = earliest[ear].min(time);
-                latest[ear] = latest[ear].max(time);
-                Some(time)
-            });
-            polar.push((el, az, index, times));
-        }
-        polar.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut polar = prepare(bank);
+        polar.sort_unstable_by(|a, b| a.elevation.total_cmp(&b.elevation));
         let mut rings = Vec::new();
-        let mut remaining = polar.as_mut_slice();
+        let mut remaining = polar.into_iter();
         let mut has_ring = false;
-        while let Some(&(elevation, ..)) = remaining.first() {
-            let count = remaining.partition_point(|p| p.0 - elevation <= ANGLE_EPS);
-            let (row, rest) = remaining.split_at_mut(count);
-            remaining = rest;
-            row.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        while let Some(first) = remaining.as_slice().first() {
+            let elevation = first.elevation;
+            let count = remaining
+                .as_slice()
+                .partition_point(|p| p.elevation - elevation <= ANGLE_EPS);
+            let mut row: Vec<_> = remaining.by_ref().take(count).collect();
+            row.sort_unstable_by(|a, b| a.azimuth.total_cmp(&b.azimuth));
             if FRAC_PI_2 - elevation.abs() <= ANGLE_EPS {
                 if count != 1 {
                     return Err("ambiguous HRIR pole");
                 }
             } else {
-                let mut previous = row[count - 1].1 - TAU;
-                for &(_, az, ..) in row.iter() {
+                let mut previous = row[count - 1].azimuth - TAU;
+                for p in &row {
+                    let az = p.azimuth;
                     if count < 3 || az - previous > PI + ANGLE_EPS {
                         return Err("bilinear HRIR requires full azimuth rings");
                     }
@@ -204,29 +238,7 @@ impl Grid {
                 }
                 has_ring = true;
             }
-            let mut points: Box<[Point]> = row
-                .iter()
-                .map(|&(_, azimuth, index, times)| {
-                    let ears = std::array::from_fn(|ear| {
-                        let time = times[ear]?;
-                        Some(Arrival {
-                            time,
-                            start: (time - earliest[ear]).ceil() as usize,
-                            end: bank
-                                .max_taps
-                                .saturating_sub((latest[ear] - time).ceil() as usize),
-                        })
-                    });
-                    Point {
-                        azimuth,
-                        index,
-                        ears,
-                        correction: [0.; 2],
-                        vertical: [0.; 2],
-                        itd_bend: 0.,
-                    }
-                })
-                .collect();
+            let mut points: Box<[Point]> = row.into_boxed_slice();
             if count > 1 {
                 for i in 0..count {
                     points[i].correction = std::array::from_fn(|ear| {
@@ -278,9 +290,8 @@ impl Grid {
         })
     }
 
-    pub(super) fn resident_bytes(&self) -> usize {
-        size_of::<Self>()
-            + size_of_val(&*self.rings)
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.rings)
             + self
                 .rings
                 .iter()
@@ -327,34 +338,50 @@ impl Grid {
         dst: &mut [[f32; 2]; MAX_HRIR_TAPS],
     ) {
         let (neighbors, gains) = self.neighbors(direction);
-        for ear in 0..2 {
-            // Silent ears contribute zero gain and have no arrival time.
-            let mut sum = 0.;
-            let mut delay = 0.;
-            for (point, w, _) in neighbors {
-                if let Some(arrival) = &point.ears[ear] {
-                    sum += f64::from(w);
-                    delay += f64::from(w) * arrival.time;
-                }
+        mix(
+            bank,
+            neighbors,
+            [gains[0], gains[0], gains[1], gains[1]],
+            weight,
+            dst,
+        );
+    }
+}
+
+fn mix<const N: usize>(
+    bank: &HrirBank,
+    neighbors: [Neighbor<'_>; N],
+    gains: [f32; N],
+    weight: f32,
+    dst: &mut [[f32; 2]; MAX_HRIR_TAPS],
+) {
+    for ear in 0..2 {
+        // Silent ears contribute zero gain and have no arrival time.
+        let mut sum = 0.;
+        let mut delay = 0.;
+        for (point, w, _) in neighbors {
+            if let Some(arrival) = &point.ears[ear] {
+                sum += f64::from(w);
+                delay += f64::from(w) * arrival.time;
             }
-            if sum == 0. {
+        }
+        if sum == 0. {
+            continue;
+        }
+        let delay = delay / sum;
+        for (index, (point, w, correction)) in neighbors.into_iter().enumerate() {
+            if w == 0. {
                 continue;
             }
-            let delay = delay / sum;
-            for (index, (point, w, correction)) in neighbors.into_iter().enumerate() {
-                if w == 0. {
-                    continue;
-                }
-                if let Some(arrival) = &point.ears[ear] {
-                    let m = &bank.points[point.index];
-                    arrival.add(
-                        &bank.taps[m.start..m.end],
-                        ear,
-                        delay + correction[ear],
-                        weight * w * gains[index / 2],
-                        &mut dst[..bank.max_taps],
-                    );
-                }
+            if let Some(arrival) = &point.ears[ear] {
+                let m = &bank.points[point.index];
+                arrival.add(
+                    &bank.taps[m.start..m.end],
+                    ear,
+                    delay + correction[ear],
+                    weight * w * gains[index],
+                    &mut dst[..bank.max_taps],
+                );
             }
         }
     }

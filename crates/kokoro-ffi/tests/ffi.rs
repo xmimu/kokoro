@@ -139,6 +139,11 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
             4
         );
         assert_eq!(pcm, [0., 0.375, 0., -0.125, 0.125, 0., 0., 0.]);
+        let cube = include_bytes!("../../kokoro-hrtf/tests/cube.khrtf");
+        assert_eq!(
+            kokoro_engine_set_hrtf_bank_ex(engine, cube.as_ptr(), cube.len(), 5, 2),
+            KOKORO_OK
+        );
         let ring = include_bytes!("../../kokoro-hrtf/tests/ring.khrtf");
         assert_eq!(
             kokoro_engine_set_hrtf_bank_ex(engine, ring.as_ptr(), ring.len(), 5, 1),

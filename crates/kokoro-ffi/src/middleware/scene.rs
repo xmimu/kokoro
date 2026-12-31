@@ -144,6 +144,7 @@ pub unsafe extern "C" fn kokoro_engine_set_hrtf_bank_ex(
         match interpolation {
             0 => {}
             1 if compiled.bank.enable_bilinear_interpolation().is_ok() => {}
+            2 if compiled.bank.enable_spherical_interpolation().is_ok() => {}
             _ => return KOKORO_ERR_INVALID,
         }
         e.control

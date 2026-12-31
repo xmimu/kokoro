@@ -68,7 +68,54 @@ def measure(ir, delays, source_rate, output, rate, *, detail_index=None):
     return result
 
 
-def compare_holdout(rows, *, detail_row=None):
+def high_band(reference, prediction, rate):
+    """Per-ear 4–16 kHz log-magnitude and delay-aligned complex errors."""
+    if rate < 32000 or rate % 10:
+        raise ValueError("high-band measurement requires >=32 kHz divisible by 10")
+    lsd, residual, levels = [], [], []
+    for start in range(0, len(reference), 16):
+        def transform(ir):
+            return np.fft.rfft(ir[start:start+16], n=rate // 10)[..., 400:1600]
+
+        x, y = transform(reference), transform(prediction)
+        px, py = (np.sum(np.abs(h)**2, axis=-1) for h in (x, y))
+        levels.append(np.stack([px, py], axis=-1))
+        # Per-ear phase ramps do not change magnitude. Floor both spectra
+        # at -80 dB relative to the reference peak for the log distance.
+        floor = np.maximum(np.abs(x).max(axis=-1, keepdims=True) * 1e-4, 1e-30)
+        db = 20 * np.log10(np.maximum(np.abs(y), floor) / np.maximum(np.abs(x), floor))
+        lsd.append(np.sqrt(np.mean(db**2, axis=-1)))
+
+        # Maximize Re(sum(X conj(Y) exp(i omega lag))) over ±1 ms, 1/8
+        # sample resolution. Zero padding changes only the lag sampling.
+        n = 8 * (rate // 10)
+        cross = np.pad(x * y.conj(), ((0, 0), (0, 0), (400, 0)))
+        corr = np.fft.irfft(cross, n=n) * (n / 2)
+        radius = n // 100
+        peak = np.maximum(corr[..., :radius+1].max(axis=-1), corr[..., -radius:].max(axis=-1))
+        error = np.maximum(px + py - 2 * peak, 0.)
+        residual.append(100 * np.sqrt(error / np.maximum(px, 1e-30)))
+    levels = np.concatenate(levels)
+    valid = (levels > levels.max(axis=(0, 1)) * 1e-10).all(axis=-1)
+    return {"high_lsd_db": _summary(np.concatenate(lsd), valid),
+            "high_aligned_rms_percent": _summary(np.concatenate(residual), valid)}
+
+
+def matched_rows(rows, subset):
+    """Match original measurement IDs and reject comparisons to other banks."""
+    index = {r["row"]: r for r in rows}
+    if not subset or len(index) != len(rows) or len({r["row"] for r in subset}) != len(subset):
+        raise ValueError("expected nonempty holdouts with unique rows")
+    result = []
+    for r in subset:
+        other = index.get(r["row"])
+        if other is None or other["rate"] != r["rate"] or other["reference"] != r["reference"]:
+            raise ValueError("holdouts do not share the same reference measurements")
+        result.append(other)
+    return result
+
+
+def compare_holdout(rows, *, detail_row=None, high=False):
     """Compare both modes to the withheld measurements, reporting original row IDs."""
     if not rows or len({row["rate"] for row in rows}) != 1:
         raise ValueError("expected held-out measurements at one sample rate")
@@ -78,9 +125,11 @@ def compare_holdout(rows, *, detail_row=None):
     if detail_row is not None:
         index = [row["row"] for row in rows].index(detail_row)
     results = {}
-    for mode in ("nearest", "bilinear"):
+    for mode in ("nearest", "spherical" if "spherical" in rows[0] else "bilinear"):
         predicted = np.array([row[mode] for row in rows]).transpose(0, 2, 1)
         errors = measure(reference, None, rate, predicted, rate, detail_index=index)
+        if high:
+            errors.update(high_band(reference, predicted, rate))
         for summary in errors.values():
             if "worst_row" in summary:
                 summary["worst_row"] = rows[summary["worst_row"]]["row"]
@@ -96,8 +145,14 @@ if __name__ == "__main__":
     import sys
     parser = argparse.ArgumentParser(description="Compare held-out HRIR measurements from stdin")
     parser.add_argument("--row", type=int, help="show signed ILD errors for this original row ID")
+    parser.add_argument("--high-band", action="store_true", help="also compare 4–16 kHz spectra")
+    parser.add_argument("--match-rows", metavar="FILE",
+                        help="restrict stdin to identical reference rows in this other JSONL holdout")
     args = parser.parse_args()
     rows = [json.loads(line) for line in sys.stdin]
+    if args.match_rows is not None:
+        with open(args.match_rows, encoding="utf-8") as other:
+            rows = matched_rows(rows, [json.loads(line) for line in other])
     if args.row is not None and not any(row["row"] == args.row for row in rows):
         parser.error(f"row {args.row} was not held out")
-    print(json.dumps(compare_holdout(rows, detail_row=args.row), indent=2))
+    print(json.dumps(compare_holdout(rows, detail_row=args.row, high=args.high_band), indent=2))
