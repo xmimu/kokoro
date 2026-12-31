@@ -933,3 +933,41 @@ fn sidechain_queue_failure_keeps_dependency_and_envelope() {
     render(&mut r, 1);
     assert!(c.set_bus_send(a, b, 1.).is_err());
 }
+
+#[test]
+fn parametric_eq_snapshot_restores_gain_and_bypass_keeps_phase() {
+    use kokoro_dsp::{EqBand, EqKind, ParametricEq};
+    let (c, mut r) = create_engine(config()).unwrap();
+    let b = BusId::MASTER;
+    let input: Vec<_> = (0..48)
+        .map(|i| (std::f32::consts::TAU * i as f32 / 48.).sin() * 0.25)
+        .collect();
+    signal(&c, "eq", b, input.clone());
+    let band = EqBand {
+        kind: EqKind::Peak,
+        frequency: 1000.,
+        q: 1.,
+        gain_db: 6.,
+    };
+    let idx = c
+        .add_bus_effect_with_id(b, Box::new(ParametricEq::new(&[band]).unwrap()))
+        .unwrap();
+    c.save_snapshot("bright").unwrap();
+    let mut check = |db: f32| {
+        let y = render(&mut r, 48 * 60);
+        for (&actual, &x) in y[y.len() - 48..].iter().zip(&input) {
+            assert!((actual - x * 10f32.powf(db / 20.)).abs() < 1e-5);
+        }
+    };
+    check(6.);
+    assert!(c.set_bus_effect_param_at(b, idx, "b2.q", 1.).is_err());
+    assert!(c.set_bus_effect_param_at(b, idx, "b1.q", 0.).is_err());
+    c.set_bus_effect_param_at(b, idx, "b1.gain_db", -3.)
+        .unwrap();
+    check(-3.);
+    c.set_bus_effect_bypass(b, idx, true, 5.).unwrap();
+    c.apply_snapshot("bright").unwrap();
+    check(0.);
+    c.set_bus_effect_bypass(b, idx, false, 5.).unwrap();
+    check(6.);
+}

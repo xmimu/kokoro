@@ -794,9 +794,15 @@ impl EngineRenderer {
         }
         match command {
             AudioCommand::SetAttenuationPosition(position) => {
-                self.scene.listeners.views[0].attenuation_position = position
+                self.scene.listeners.views[0].attenuation_position = position;
+                self.scene.refresh_listeners();
             }
-            AudioCommand::SetListeners(listeners) => self.scene.listeners = listeners,
+            AudioCommand::SetListeners(listeners) => {
+                self.scene.listeners = listeners;
+                self.scene.refresh_listeners();
+            }
+            AudioCommand::SetDirectivity(id, cone) => self.scene.set_directivity(id, cone),
+            AudioCommand::SetAirAbsorption(id, loss) => self.scene.set_air(id, loss),
             AudioCommand::SetOcclusion(id, slot, measurement, pole, spectrum) => self
                 .scene
                 .set_occlusion(id, slot, measurement, pole, spectrum),
@@ -1213,6 +1219,7 @@ impl EngineRenderer {
                     attenuation_position: self.scene.listeners.views[0].attenuation_position,
                     ..SpatialListener::default()
                 }]);
+                self.scene.refresh_listeners();
             }
             AudioCommand::SetEmitterPosition {
                 emitter,

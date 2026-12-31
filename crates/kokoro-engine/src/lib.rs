@@ -60,7 +60,7 @@ pub use shared::{
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 pub use source::ResamplingQuality;
-pub use spatial::{MAX_REVERB_ZONES, Occlusion, Propagation};
+pub use spatial::{Directivity, MAX_REVERB_ZONES, Occlusion, Propagation};
 
 use std::sync::{Arc, Mutex};
 

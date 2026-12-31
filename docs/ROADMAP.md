@@ -77,7 +77,7 @@
 
 **验收**：水下、战斗、对话按任意顺序叠加撤销，玩家设置始终保留。用脉冲、扫频与分块对比验证自动化、静音、Solo、路由和尾音。高频更新不产生非有限采样。
 
-当前回归覆盖全部 36 种进出顺序，详见[测试矩阵](TESTING.md)。批量计划只替换 Send；父级关系保持不变。补偿按汇合 Bus 显式启用，旁路继续处理效果和尾音。`stress-test --mode steady --pitch 1.25 --quality balanced --binaural` 可对比[变速与双耳成本](BENCHMARKS.md)。
+[分层参数自动化、独立侧链与多段均衡](MIX_AUTOMATION.md)已实现。当前回归覆盖全部 36 种进出顺序，详见[测试矩阵](TESTING.md)。批量计划只替换 Send；父级关系保持不变。补偿按汇合 Bus 显式启用，旁路继续处理效果和尾音。`stress-test --mode steady --pitch 1.25 --quality balanced --binaural` 可对比[变速与双耳成本](BENCHMARKS.md)。
 
 ## 0.6：高级空间音频
 
@@ -85,7 +85,7 @@
 
 **验收**：第三人称转镜头、分屏、瞬移、遮挡变化和区域边界均有可重复的距离、声像与平滑测试。
 
-当前将最多 4 个视角合并到同一输出，8 个区域共享返回 Bus。宿主提供测量帧、遮挡量和可选低通截止频率。双耳处理可选内置参数模型或宿主解码的外部 HRIR。独立多设备输出不在本轮范围。与 0.5 的联动见[空间混音回归](../crates/kokoro/tests/spatial_mix.rs)和[延迟补偿回归](../crates/kokoro-engine/tests/latency.rs)。实测数据的定位听感、跨平台与设备长测留作发布前验收。
+当前将最多 4 个视角合并到同一输出，8 个区域共享返回 Bus。宿主可提供带有效期的三频段材质透射，核心叠加[指向性与空气吸收](SPATIAL_AUDIO.md#声源指向性与空气吸收)。独立反射路径待实现。双耳处理可选内置参数模型或宿主解码的外部 HRIR。独立多设备输出不在本轮范围。与 0.5 的联动见[空间混音回归](../crates/kokoro/tests/spatial_mix.rs)和[延迟补偿回归](../crates/kokoro-engine/tests/latency.rs)。实测数据的定位听感、跨平台与设备长测留作发布前验收。
 
 ## 0.7：音乐与容器
 

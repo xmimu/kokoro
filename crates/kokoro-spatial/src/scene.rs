@@ -98,6 +98,20 @@ pub fn spatialize_listeners(
     occlusion: &[f32],
     config: &SpatialConfig,
 ) -> SpatialMix {
+    let transmission: [f32; MAX_LISTENERS] =
+        std::array::from_fn(|i| 1. - occlusion.get(i).copied().unwrap_or(0.).clamp(0., 1.));
+    spatialize_transmitted(listeners, position, velocity, &transmission, config)
+}
+
+/// As for spatialize_listeners, with linear transmission per view. This
+/// avoids losing very quiet distant sources to a round trip through 1 - gain.
+pub fn spatialize_transmitted(
+    listeners: &[SpatialListener],
+    position: Vec3,
+    velocity: Vec3,
+    transmission: &[f32; MAX_LISTENERS],
+    config: &SpatialConfig,
+) -> SpatialMix {
     let mut weight = 0.;
     let mut power = 0.;
     let mut left = 0.;
@@ -109,7 +123,7 @@ pub fn spatialize_listeners(
         }
         let anchor = view.attenuation_position.unwrap_or(view.camera.position);
         let output = spatialize_from(&view.camera, anchor, position, config);
-        let transmission = 1. - occlusion.get(i).copied().unwrap_or(0.).clamp(0., 1.);
+        let transmission = transmission[i].clamp(0., 1.);
         let factor = if velocity == view.velocity {
             1.
         } else {

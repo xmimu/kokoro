@@ -123,6 +123,8 @@ impl PlayOptions {
 pub(crate) enum AudioCommand {
     SetListeners(crate::spatial::Listeners),
     SetReverbZones(BusId, Box<[ReverbZone]>),
+    SetDirectivity(EmitterId, Option<crate::spatial::Cone>),
+    SetAirAbsorption(EmitterId, [f32; 3]),
     SetOcclusion(
         EmitterId,
         usize,

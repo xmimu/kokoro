@@ -1853,12 +1853,15 @@ impl EngineControl {
                 "invalid effect index or parameter value",
             ));
         }
-        if !record.effects[index]
+        let descriptor = record.effects[index]
             .params
             .iter()
-            .any(|descriptor| descriptor.name == param)
+            .find(|descriptor| descriptor.name == param)
+            .ok_or(EngineError::InvalidValue("unknown effect parameter"))?;
+        if let kokoro_dsp::ParamKind::Bounded { min, max } = descriptor.kind
+            && !(min..=max).contains(&value)
         {
-            return Err(EngineError::InvalidValue("unknown effect parameter"));
+            return Err(EngineError::InvalidValue("effect parameter out of bounds"));
         }
         let short = ShortName::new(param).ok_or(EngineError::InvalidValue(
             "parameter name must be 1..=32 bytes",

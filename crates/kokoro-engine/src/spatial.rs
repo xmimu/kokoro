@@ -1,9 +1,12 @@
+mod emission;
 use crate::voice::{SpatialPosition, Voice};
+pub(crate) use emission::Cone;
+pub use emission::Directivity;
 use kokoro_dsp::SmoothedValue;
 use kokoro_mixer::Mixer;
 use kokoro_spatial::{
     MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, Vec3, spatialize_from,
-    spatialize_listeners,
+    spatialize_transmitted,
 };
 use kokoro_types::{AudioBuffer, BusId, EmitterId};
 
@@ -65,6 +68,53 @@ struct Emitter {
     occlusion: [Occlusion; MAX_LISTENERS],
     poles: [f32; MAX_LISTENERS],
     spectra: [Spectrum; MAX_LISTENERS],
+    emission: emission::Emission,
+    paths: [PathGain; MAX_LISTENERS],
+}
+
+#[derive(Clone, Copy)]
+struct PathGain {
+    level: f32,
+    bands: [f32; 3],
+}
+impl Default for PathGain {
+    fn default() -> Self {
+        Self {
+            level: 1.,
+            bands: [1.; 3],
+        }
+    }
+}
+impl Emitter {
+    fn refresh(&mut self, listeners: &Listeners, slot: usize) {
+        let view = &listeners.views[slot];
+        let bands = self.spectra[slot].bands;
+        let (gain, bands) = if self.emission.active() {
+            self.emission.response(
+                self.position.unwrap_or(listeners.views[0].camera.position),
+                view.attenuation_position.unwrap_or(view.camera.position),
+                bands,
+            )
+        } else {
+            (1., bands)
+        };
+        self.paths[slot] = PathGain {
+            level: (1. - self.occlusion[slot].amount) * gain,
+            bands,
+        };
+    }
+    fn refresh_all(&mut self, listeners: &Listeners) {
+        // On disable also clear inactive slots: a later split-screen expansion
+        // needs no geometric refresh for an omnidirectional dry emitter.
+        let count = if self.emission.active() {
+            listeners.count
+        } else {
+            MAX_LISTENERS
+        };
+        for slot in 0..count {
+            self.refresh(listeners, slot);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -103,20 +153,43 @@ impl SpatialScene {
         self.emitters.binary_search_by_key(&id, |entry| entry.0)
     }
 
-    fn emitter_mut(&mut self, id: EmitterId) -> &mut Emitter {
+    fn emitter_mut(&mut self, id: EmitterId) -> (&mut Emitter, &Listeners) {
         let i = self.index(id).unwrap_or_else(|i| {
             // Control validates capacity and publishes removals before reuse.
             assert!(self.emitters.len() < self.emitters.capacity());
             self.emitters.insert(i, (id, Emitter::default()));
             i
         });
-        &mut self.emitters[i].1
+        (&mut self.emitters[i].1, &self.listeners)
+    }
+
+    pub fn refresh_listeners(&mut self) {
+        for (_, e) in &mut self.emitters {
+            if e.emission.active() {
+                e.refresh_all(&self.listeners);
+            }
+        }
+    }
+
+    pub fn set_directivity(&mut self, id: EmitterId, cone: Option<Cone>) {
+        let (emitter, listeners) = self.emitter_mut(id);
+        emitter.emission.cone = cone;
+        emitter.refresh_all(listeners);
+    }
+
+    pub fn set_air(&mut self, id: EmitterId, loss: [f32; 3]) {
+        let (emitter, listeners) = self.emitter_mut(id);
+        emitter.emission.air = loss;
+        emitter.refresh_all(listeners);
     }
 
     pub fn set_motion(&mut self, id: EmitterId, position: Vec3, velocity: Vec3) {
-        let emitter = self.emitter_mut(id);
+        let (emitter, listeners) = self.emitter_mut(id);
         emitter.position = Some(position);
         emitter.velocity = velocity;
+        if emitter.emission.active() {
+            emitter.refresh_all(listeners);
+        }
     }
 
     pub fn set_occlusion(
@@ -127,12 +200,13 @@ impl SpatialScene {
         pole: f32,
         spectrum: Spectrum,
     ) {
-        let emitter = self.emitter_mut(id);
+        let (emitter, listeners) = self.emitter_mut(id);
         let current = &mut emitter.occlusion[listener];
         if result.sample_frame >= current.sample_frame {
             *current = result;
             emitter.poles[listener] = pole;
             emitter.spectra[listener] = spectrum;
+            emitter.refresh(listeners, listener);
             self.next_expiry = self.next_expiry.min(spectrum.expires);
         }
     }
@@ -142,13 +216,14 @@ impl SpatialScene {
         if self.next_expiry <= now {
             self.next_expiry = u64::MAX;
             for (_, e) in &mut self.emitters {
-                for (i, s) in e.spectra.iter_mut().enumerate() {
-                    if s.expires <= now {
-                        *s = Spectrum::default();
+                for i in 0..MAX_LISTENERS {
+                    if e.spectra[i].expires <= now {
+                        e.spectra[i] = Spectrum::default();
                         e.occlusion[i].amount = 0.;
                         e.poles[i] = 0.;
+                        e.refresh(&self.listeners, i);
                     }
-                    self.next_expiry = self.next_expiry.min(s.expires);
+                    self.next_expiry = self.next_expiry.min(e.spectra[i].expires);
                 }
             }
         }
@@ -181,7 +256,7 @@ impl SpatialScene {
         };
         if !binaural
             && emitter.is_none_or(|e| {
-                e.poles == [0.; MAX_LISTENERS] && e.spectra.iter().all(|s| s.bands == [1.; 3])
+                e.poles == [0.; MAX_LISTENERS] && e.paths.iter().all(|s| s.bands == [1.; 3])
             })
         {
             return paths;
@@ -201,7 +276,7 @@ impl SpatialScene {
             }
             let anchor = view.attenuation_position.unwrap_or(view.camera.position);
             let output = spatialize_from(&view.camera, anchor, position, config);
-            let transmission = 1. - emitter.map_or(0., |e| e.occlusion[i].amount);
+            let transmission = emitter.map_or(1., |e| e.paths[i].level);
             let w = f64::from(view.weight) * f64::from(transmission).powi(2);
             powers[i] = w * f64::from(output.gain).powi(2);
             total += powers[i];
@@ -221,7 +296,7 @@ impl SpatialScene {
                 energy[ch] += power;
                 filtered[ch] += power * f64::from(pole);
                 if let Some(e) = emitter {
-                    for (sum, b) in bands[ch].iter_mut().zip(e.spectra[i].bands) {
+                    for (sum, b) in bands[ch].iter_mut().zip(e.paths[i].bands) {
                         *sum += power * f64::from(b).powi(2);
                     }
                 }
@@ -261,26 +336,24 @@ impl SpatialScene {
     }
 
     pub fn target(&self, voice: &Voice) -> SpatialTarget {
-        let (position, velocity, occlusion) = match voice.spatial_position {
+        let (position, velocity, transmission) = match voice.spatial_position {
             SpatialPosition::None => return SpatialTarget::UNITY,
-            SpatialPosition::Fixed(p) => (p, [0.; 3], [0.; MAX_LISTENERS]),
+            SpatialPosition::Fixed(p) => (p, [0.; 3], [1.; MAX_LISTENERS]),
             SpatialPosition::Emitter(id) => {
-                let default = Emitter::default();
-                let emitter = self.emitter(id).unwrap_or(&default);
+                let e = self.emitter(id);
                 (
-                    emitter
-                        .position
+                    e.and_then(|e| e.position)
                         .unwrap_or(self.listeners.views[0].camera.position),
-                    emitter.velocity,
-                    emitter.occlusion.map(|r| r.amount),
+                    e.map_or([0.; 3], |e| e.velocity),
+                    e.map_or([1.; MAX_LISTENERS], |e| e.paths.map(|p| p.level)),
                 )
             }
         };
-        let mix = spatialize_listeners(
+        let mix = spatialize_transmitted(
             &self.listeners.views[..self.listeners.count],
             position,
             velocity,
-            &occlusion,
+            &transmission,
             &voice.event.as_ref().expect("active voice").spatial.config,
         );
         let wet = self

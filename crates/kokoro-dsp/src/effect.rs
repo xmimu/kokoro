@@ -16,6 +16,8 @@ pub struct ParamDesc {
 pub enum ParamKind {
     /// Unbounded or externally bounded float.
     Float { min: f32, max: f32 },
+    /// Strict bounds, also checked on the control side before publishing a change.
+    Bounded { min: f32, max: f32 },
     /// Normalized value in `[0, 1]`.
     Normalized,
 }

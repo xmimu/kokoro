@@ -176,6 +176,43 @@ impl EngineControl {
         Ok(())
     }
 
+    /// Persistent source cone in world space. None restores omnidirectional output.
+    pub fn set_emitter_directivity(
+        &self,
+        emitter: EmitterId,
+        model: Option<crate::Directivity>,
+    ) -> EngineResult<()> {
+        let cone = match model {
+            Some(m) => Some(
+                m.prepare()
+                    .ok_or(EngineError::InvalidValue("invalid emission cone"))?,
+            ),
+            None => None,
+        };
+        let state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        self.send(AudioCommand::SetDirectivity(emitter, cone))
+    }
+
+    /// Positive dB loss per metre in low/middle/high bands. Zero disables
+    /// absorption. This setting is independent of ray measurement expiry.
+    pub fn set_emitter_air_absorption(
+        &self,
+        emitter: EmitterId,
+        loss_db_per_m: [f32; 3],
+    ) -> EngineResult<()> {
+        if !loss_db_per_m.iter().all(|v| (0.0..=12.).contains(v)) {
+            return Err(EngineError::InvalidValue("invalid air absorption"));
+        }
+        let state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        self.send(AudioCommand::SetAirAbsorption(emitter, loss_db_per_m))
+    }
+
     /// Submit a host measurement for one emitter and listener slot. Older
     /// results are ignored; the last command wins for equal sample frames.
     pub fn set_emitter_occlusion(

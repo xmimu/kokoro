@@ -164,6 +164,16 @@ int main(void) {
     uint32_t dry = 0, wet = 0;
     assert(kokoro_engine_create_bus(managed, "dry", 0, &dry) == KOKORO_OK);
     assert(kokoro_engine_create_bus(managed, "wet", 0, &wet) == KOKORO_OK);
+    KokoroEqBand eq[] = {{KOKORO_EQ_LOW_SHELF, 150, .707f, 4},
+                         {KOKORO_EQ_PEAK, 1200, 2, -6}, {KOKORO_EQ_HIGH_SHELF, 8000, .707f, 3}};
+    assert(kokoro_engine_add_eq_effect(managed, wet, NULL, 1) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_add_eq_effect(managed, wet, eq, 9) == KOKORO_ERR_INVALID);
+    eq[2].kind = 3;
+    assert(kokoro_engine_add_eq_effect(managed, wet, eq, 3) == KOKORO_ERR_INVALID);
+    eq[2].kind = KOKORO_EQ_HIGH_SHELF;
+    assert(kokoro_engine_add_eq_effect(managed, wet, eq, 3) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_effect_param_at(managed, wet, 0, "b2.gain_db", 6) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_effect_param_at(managed, wet, 0, "b2.q", 0) == KOKORO_ERR_INVALID);
     KokoroSidechain key = {dry, 1, 10, 1, 6, -24, 5, 20, 80};
     assert(kokoro_engine_set_sidechain(managed, wet, &key) == KOKORO_OK);
     assert(kokoro_engine_set_sidechain(managed, dry, &key) == KOKORO_ERR_INVALID);
@@ -212,6 +222,12 @@ int main(void) {
     assert(kokoro_engine_set_listeners(managed, NULL, 5) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_create_emitter(managed, &emitter) == KOKORO_OK);
     assert(kokoro_engine_set_emitter_motion(managed, emitter, 0, 0, -2, 0, 0, 1) == KOKORO_OK);
+    KokoroDirectivity cone = {{0,0,1}, 25, 70, .2f};
+    assert(kokoro_engine_set_emitter_directivity(managed, emitter, &cone) == KOKORO_OK);
+    cone.inner_degrees = 70;
+    assert(kokoro_engine_set_emitter_directivity(managed, emitter, &cone) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_emitter_air_absorption(managed, emitter, 0, .1f, .2f) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_air_absorption(managed, emitter, 0, -1, 0) == KOKORO_ERR_INVALID);
     KokoroPropagation wall = {0, 48000, 0.8f, {0.7f, 0.4f, 0.1f}};
     assert(kokoro_engine_set_emitter_propagation(managed, emitter, 0, wall) == KOKORO_OK);
     wall.valid_frames = 0;
@@ -229,6 +245,8 @@ int main(void) {
     assert(kokoro_engine_post_event(managed, "Spatial", actor, emitter, NULL) != 0);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
     assert(kokoro_engine_bus_meter(managed, wet, &peak, &rms) == KOKORO_OK && rms > 0);
+    assert(kokoro_engine_set_emitter_directivity(managed, emitter, NULL) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_air_absorption(managed, emitter, 0, 0, 0) == KOKORO_OK);
     uint64_t positioned = kokoro_engine_play_event_at_with_profile(
         managed, "Spatial", 0, 0, -1, KOKORO_SPATIAL_PAN);
     assert(positioned != 0);

@@ -139,6 +139,31 @@ Peak 取声道最大绝对值，Rms 对声道平均功率作指数平滑后开�
 
 `cargo test --locked -p kokoro-engine --test mix_automation` 覆盖 48 kHz 第 7 帧脉冲、48 帧保持、静音、Solo、环路、背压、1 ms 启动释放和跨块逐样本对照。
 
+## 多段参数均衡
+
+一个 `parametric_eq` 槽可串联 1–8 段，每段可选峰值、低架或高架。创建时整组检查，运行时按插入顺序从 1 编号。段数与类型在创建时确定。
+
+```rust
+use kokoro_dsp::{EqBand, EqKind, ParametricEq};
+let eq = ParametricEq::new(&[
+    EqBand { kind: EqKind::LowShelf, frequency: 160., q: 0.7071, gain_db: 6. },
+    EqBand { kind: EqKind::Peak, frequency: 1200., q: 2., gain_db: -9. },
+    EqBand { kind: EqKind::HighShelf, frequency: 6500., q: 0.7071, gain_db: 4. },
+]).unwrap();
+let slot = c.add_bus_effect_with_id(bus, Box::new(eq))?;
+c.set_bus_effect_param_at(bus, slot, "b2.gain_db", -3.)?;
+```
+
+| 参数 | 可写范围 | 含义 |
+| --- | --- | --- |
+| `b1.frequency` | 20–20000 Hz | 峰值中心或架式中点，计算系数时最高取采样率的 45% |
+| `b1.q` | 0.1–12 | 架式取 1/√2 时单调，更高的 Q 会出现谐振 |
+| `b1.gain_db` | −24 至 +24 dB | 0 dB 稳态逐样本直通 |
+
+越界、非有限值和不存在的段在控制侧拒绝。C 调用 `kokoro_engine_add_eq_effect` 传入 `KokoroEqBand` 数组，再用 `kokoro_engine_set_bus_effect_param_at` 写同名参数。效果槽索引从 0 开始。支持快照和旁路。各段左右声道状态独立，采用双精度二阶滤波，无额外缓冲延迟。每次重调在 5 ms 内交叉淡化两套滤波器，期间重复写入只保留最新目标。高增益叠加可能削波，试听时请留出余量。
+
+运行 `cargo run --locked --release -p kokoro-dsp --example eq_sweep > sweep.csv` 可复测。每个频点先渲染 200 ms，再用后 200 ms 的正弦输出 RMS 与独立计算的理论值比较。44.1、48、96、192 kHz 各测 20 Hz 至 19 kHz 的 33 点，最大绝对误差小于 0.000001 dB。48 kHz 下，20、1200、19000 Hz 分别实测 +5.998、−8.994、+3.996 dB。示例采用上表中的单调架式 Q 和上面三段的初始增益。
+
 ## 指定汇合 Bus 的延迟补偿
 
 ```rust

@@ -557,3 +557,152 @@ fn material_response_across_bands() {
     near(measure(1200., 0.), 1.);
     assert!((measure(50., 0.5) - 0.9).abs() < 0.02);
 }
+
+const CONE: Directivity = Directivity {
+    forward: [0., 0., 2.],
+    inner_degrees: 60.,
+    outer_degrees: 120.,
+    outer_gain: 0.2,
+};
+
+#[test]
+fn emitter_cone_and_air_follow_anchor_independently_of_wall_expiry() {
+    fn run(block: usize) -> Vec<f32> {
+        let (c, mut r) = engine(block, 1, false);
+        register(&c, vec![1.; 64], FLAT, LoopMode::Loop);
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, [0., 0., -10.]).unwrap();
+        c.set_emitter_air_absorption(id, [1.; 3]).unwrap();
+        c.set_emitter_directivity(id, Some(CONE)).unwrap();
+        c.set_emitter_propagation(id, 0, wall(0, 128, [0.5; 3]))
+            .unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        let g = 10f32.powf(-0.5);
+        let mut out = pcm(&mut r, 368);
+        near(out[127], g * 0.5);
+        near(out[128], g * (0.5 + 0.5 / 240.));
+        near(out[367], g);
+        for (anchor, expected) in [
+            ([10., 0., -10.], 0.6 * g),
+            ([0., 0., -20.], 0.2 * g),
+            ([0., 0., -10.], 1.),
+        ] {
+            c.set_attenuation_position(Some(anchor)).unwrap();
+            out.extend(pcm(&mut r, 240));
+            near(*out.last().unwrap(), expected);
+        }
+        c.set_emitter_positions([(id, [0., 0., 10.])]).unwrap();
+        out.extend(pcm(&mut r, 240));
+        near(*out.last().unwrap(), 0.02);
+        c.set_emitter_air_absorption(id, [0.; 3]).unwrap();
+        out.extend(pcm(&mut r, 240));
+        near(*out.last().unwrap(), 0.2);
+        c.set_emitter_directivity(id, None).unwrap();
+        out.extend(pcm(&mut r, 240));
+        near(*out.last().unwrap(), 1.);
+        assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.005));
+        out
+    }
+    let a = run(1);
+    assert_eq!(a, run(37));
+    assert_eq!(a, run(512));
+}
+
+#[test]
+fn cone_split_listener_power_and_slot_reactivation() {
+    let (c, mut r) = engine(128, 1, false);
+    register(&c, vec![1.; 64], FLAT, LoopMode::Loop);
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_position(id, ORIGIN).unwrap();
+    let views = [1., -1.].map(|z| SpatialListener {
+        attenuation_position: Some([0., 0., z]),
+        ..Default::default()
+    });
+    c.set_listeners(&views).unwrap();
+    c.set_emitter_directivity(id, Some(CONE)).unwrap();
+    c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    near(pcm(&mut r, 256)[255], 0.52f32.sqrt());
+    c.set_listeners(&views[..1]).unwrap();
+    c.set_emitter_directivity(id, None).unwrap();
+    c.set_listeners(&views).unwrap();
+    near(pcm(&mut r, 256)[255], 1.);
+    c.set_emitter_directivity(id, Some(CONE)).unwrap();
+    c.set_emitter_air_absorption(id, [2.; 3]).unwrap();
+    c.destroy_emitter(id).unwrap();
+    near(pcm(&mut r, 256)[255], 1.);
+    assert!(c.set_emitter_air_absorption(id, [0.; 3]).is_err());
+    assert!(c.set_emitter_directivity(id, None).is_err());
+}
+
+#[test]
+fn emission_rejects_invalid_settings_before_enqueue() {
+    let (c, mut r) = engine(256, 2, false);
+    let id = c.create_emitter().unwrap();
+    pcm(&mut r, 256);
+    for bad in [
+        Directivity {
+            forward: ORIGIN,
+            ..CONE
+        },
+        Directivity {
+            forward: [f32::INFINITY; 3],
+            ..CONE
+        },
+        Directivity {
+            inner_degrees: 120.,
+            ..CONE
+        },
+        Directivity {
+            outer_degrees: 180.01,
+            ..CONE
+        },
+        Directivity {
+            outer_gain: f32::NAN,
+            ..CONE
+        },
+        Directivity {
+            inner_degrees: -1.,
+            ..CONE
+        },
+    ] {
+        assert!(c.set_emitter_directivity(id, Some(bad)).is_err());
+    }
+    for bad in [-1., 12.1, f32::INFINITY, f32::NAN] {
+        assert!(c.set_emitter_air_absorption(id, [0., bad, 0.]).is_err());
+    }
+    assert_eq!(c.stats().pending_commands, 0);
+}
+
+#[test]
+fn air_is_band_specific_and_multiplies_material_before_normalization() {
+    let response = |hz: f32| {
+        let (c, mut r) = engine(257, 1, false);
+        register(
+            &c,
+            (0..4800)
+                .map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.).sin())
+                .collect(),
+            FLAT,
+            LoopMode::Loop,
+        );
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, [0., 0., -10.]).unwrap();
+        c.set_emitter_propagation(id, 0, wall(0, 12000, [0.5, 1., 1.]))
+            .unwrap();
+        c.set_emitter_air_absorption(id, [0., 0.60206, 1.20412])
+            .unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        pcm(&mut r, 4800);
+        (pcm(&mut r, 4800).into_iter().map(|x| x * x).sum::<f32>() / 2400.).sqrt()
+    };
+    let gains = [50., 1200., 16000.].map(response);
+    eprintln!("10m material and air gain {gains:?}");
+    assert!(
+        (gains[0] - 0.5).abs() < 0.01
+            && (gains[1] - 0.5).abs() < 0.04
+            && (gains[2] - 0.25).abs() < 0.03
+    );
+}

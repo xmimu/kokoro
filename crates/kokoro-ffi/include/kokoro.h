@@ -304,6 +304,14 @@ int kokoro_engine_set_listener(KokoroEngine* engine,
                                float ux, float uy, float uz);
 
 int kokoro_engine_add_gain_effect(KokoroEngine* engine, uint32_t bus_id, float gain);
+/* One zero-latency bus slot, 1..8 ordered bands. Runtime keys are
+ * b1.frequency, b1.q, b1.gain_db, ... under effect "parametric_eq". */
+enum { KOKORO_EQ_PEAK = 0, KOKORO_EQ_LOW_SHELF = 1, KOKORO_EQ_HIGH_SHELF = 2 };
+typedef struct KokoroEqBand {
+    uint32_t kind;
+    float frequency, q, gain_db; /* 20..20000 Hz, 0.1..12, -24..24 dB */
+} KokoroEqBand;
+int kokoro_engine_add_eq_effect(KokoroEngine*, uint32_t bus, const KokoroEqBand*, uint32_t count);
 int kokoro_engine_add_lowpass_effect(KokoroEngine* engine, uint32_t bus_id, float frequency, float q);
 int kokoro_engine_add_highpass_effect(KokoroEngine* engine, uint32_t bus_id, float frequency, float q);
 int kokoro_engine_add_delay_effect(KokoroEngine* engine, uint32_t bus_id, float delay_ms, float feedback, float mix);
@@ -555,6 +563,13 @@ typedef struct KokoroReverbZone {
 /* 1..4 listeners, meters and meters/second. One shared output. */
 int kokoro_engine_set_listeners(KokoroEngine* engine, const KokoroSpatialListener* views, uint32_t count);
 int kokoro_engine_set_emitter_motion(KokoroEngine* engine, uint32_t id, float x, float y, float z, float vx, float vy, float vz);
+/* Persistent world-space half-angle cone. NULL restores omnidirectional output. */
+typedef struct KokoroDirectivity {
+    float forward[3], inner_degrees, outer_degrees, outer_gain;
+} KokoroDirectivity;
+int kokoro_engine_set_emitter_directivity(KokoroEngine*, uint32_t id, const KokoroDirectivity* cone);
+/* 0..12 dB/metre per band. All zeros disable absorption. */
+int kokoro_engine_set_emitter_air_absorption(KokoroEngine*, uint32_t id, float low, float mid, float high);
 typedef struct KokoroPropagation {
     uint64_t sample_frame;
     uint32_t valid_frames;

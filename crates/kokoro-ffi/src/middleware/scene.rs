@@ -790,3 +790,89 @@ pub unsafe extern "C" fn kokoro_engine_set_emitter_propagation(
         )
     })
 }
+
+#[repr(C)]
+pub struct KokoroEqBand {
+    pub kind: u32,
+    pub frequency: f32,
+    pub q: f32,
+    pub gain_db: f32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_eq_effect(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    bands: *const KokoroEqBand,
+    count: u32,
+) -> i32 {
+    use kokoro_dsp::{EqBand, EqKind, MAX_EQ_BANDS, ParametricEq};
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let rows = match unsafe { input(bands, count, MAX_EQ_BANDS) } {
+            Ok(rows) => rows,
+            Err(code) => return code,
+        };
+        let mut parsed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind = match row.kind {
+                0 => EqKind::Peak,
+                1 => EqKind::LowShelf,
+                2 => EqKind::HighShelf,
+                _ => return KOKORO_ERR_INVALID,
+            };
+            parsed.push(EqBand {
+                kind,
+                frequency: row.frequency,
+                q: row.q,
+                gain_db: row.gain_db,
+            });
+        }
+        let Some(eq) = ParametricEq::new(&parsed) else {
+            return KOKORO_ERR_INVALID;
+        };
+        e.control
+            .add_bus_effect(BusId(bus), Box::new(eq))
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
+    })
+}
+
+#[repr(C)]
+pub struct KokoroDirectivity {
+    pub forward: [f32; 3],
+    pub inner_degrees: f32,
+    pub outer_degrees: f32,
+    pub outer_gain: f32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_emitter_directivity(
+    engine: *mut KokoroEngine,
+    id: u32,
+    cone: *const KokoroDirectivity,
+) -> i32 {
+    submit(engine, |c| {
+        let model = unsafe { cone.as_ref() }.map(|d| kokoro_engine::Directivity {
+            forward: d.forward,
+            inner_degrees: d.inner_degrees,
+            outer_degrees: d.outer_degrees,
+            outer_gain: d.outer_gain,
+        });
+        c.set_emitter_directivity(EmitterId(id), model)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_emitter_air_absorption(
+    engine: *mut KokoroEngine,
+    id: u32,
+    low: f32,
+    mid: f32,
+    high: f32,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_emitter_air_absorption(EmitterId(id), [low, mid, high])
+    })
+}

@@ -13,6 +13,7 @@ mod scene;
 pub use binaural::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS};
 pub use scene::{
     AttenuationCurve, MAX_LISTENERS, ReverbZone, SpatialListener, SpatialMix, spatialize_listeners,
+    spatialize_transmitted,
 };
 
 /// A 3D vector represented as a plain array, compatible with Godot and most

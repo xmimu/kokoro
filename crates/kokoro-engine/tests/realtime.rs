@@ -289,6 +289,17 @@ fn split_screen_motion_occlusion_and_zone_replacement_do_not_touch_allocator() {
     c.play_event_with("spatial", PlayOptions::new().on_emitter(id))
         .unwrap();
     realtime(|| r.render_block(64));
+    c.set_emitter_directivity(
+        id,
+        Some(Directivity {
+            forward: [-1., 0., 0.],
+            inner_degrees: 20.,
+            outer_degrees: 90.,
+            outer_gain: 0.15,
+        }),
+    )
+    .unwrap();
+    c.set_emitter_air_absorption(id, [0.01, 0.1, 0.5]).unwrap();
     c.set_emitter_propagation(
         id,
         0,
@@ -1093,4 +1104,30 @@ fn live_spatial_profile_overrides_and_recovery_do_not_touch_allocator() {
         c.voice_management_diagnostics().source_frames_read,
         64 * 64 * 2
     );
+}
+
+#[test]
+fn eight_band_eq_retarget_and_snapshot_are_allocation_free() {
+    use kokoro_dsp::{EqBand, EqKind, ParametricEq};
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let band = EqBand {
+        kind: EqKind::Peak,
+        frequency: 1000.,
+        q: 1.,
+        gain_db: -2.,
+    };
+    let idx = c
+        .add_bus_effect_with_id(
+            BusId::MASTER,
+            Box::new(ParametricEq::new(&[band; 8]).unwrap()),
+        )
+        .unwrap();
+    c.save_snapshot("eq").unwrap();
+    for i in 0..20 {
+        c.set_bus_effect_param_at(BusId::MASTER, idx, "b8.frequency", 200. + 100. * i as f32)
+            .unwrap();
+        realtime(|| r.render_block(63));
+    }
+    c.apply_snapshot("eq").unwrap();
+    realtime(|| r.render_block(512));
 }
