@@ -180,6 +180,10 @@ impl Voice {
         self.source_finished
     }
 
+    pub(crate) fn ready_to_render(&self) -> bool {
+        !self.paused && (self.stream.is_some() || !self.streaming())
+    }
+
     pub(crate) fn streaming(&self) -> bool {
         self.event
             .as_ref()
@@ -660,7 +664,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     voice.rendered_frames = 0;
     voice.source_frames = 0;
     voice.dsp_calls = 0;
-    if voice.paused || (voice.stream.is_none() && voice.streaming()) {
+    if !voice.ready_to_render() {
         return false;
     }
     let start = voice

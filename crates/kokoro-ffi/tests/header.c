@@ -170,6 +170,10 @@ int main(void) {
     assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 65537) == KOKORO_ERR_CAPACITY);
     assert(kokoro_engine_set_resampling_quality(managed, KOKORO_RESAMPLE_HIGH) == KOKORO_OK);
     assert(kokoro_engine_set_resampling_quality(managed, 3) == KOKORO_ERR_INVALID);
+    KokoroBinauralStats ears = {0};
+    assert(kokoro_engine_binaural_stats(managed, &ears) == KOKORO_OK);
+    assert(ears.voice_limit == 0 && ears.target_percent == 0);
+    assert(kokoro_engine_enable_builtin_hrtf_adaptive(managed, 32768, 1, 1, 300) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_set_binaural(managed, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET) == KOKORO_OK);
     KokoroSpatialListener views[2] = {0};
     views[0].forward[2] = -1; views[0].up[1] = 1; views[0].weight = 1;

@@ -31,6 +31,57 @@ impl EngineControl {
         tap_pairs_per_frame: usize,
         limit: usize,
     ) -> EngineResult<()> {
+        self.install_binaural(mode, tap_pairs_per_frame, limit, None)
+    }
+
+    /// Opt into render-time feedback. Start at max_voices, lower the priority
+    /// limit after sustained pressure, then slowly restore it with headroom.
+    /// target_percent (10..=90) budgets Kokoro rendering, excluding host work.
+    pub fn set_adaptive_binaural(
+        &self,
+        mode: BinauralMode,
+        tap_pairs_per_frame: usize,
+        min_voices: usize,
+        max_voices: usize,
+        target_percent: u8,
+    ) -> EngineResult<()> {
+        if min_voices == 0
+            || min_voices > max_voices
+            || max_voices > self.config().max_voices
+            || !(10..=90).contains(&target_percent)
+            || cfg!(all(target_family = "wasm", target_os = "unknown"))
+        {
+            return Err(EngineError::InvalidValue("adaptive binaural settings"));
+        }
+        self.install_binaural(
+            mode,
+            tap_pairs_per_frame,
+            max_voices,
+            Some(crate::binaural::Adaptive::new(
+                min_voices,
+                max_voices,
+                target_percent,
+            )),
+        )
+    }
+
+    /// Last published settings and measured load, without taking a lock.
+    pub fn binaural_stats(&self) -> crate::BinauralStats {
+        crate::BinauralStats::unpack(
+            self.inner
+                .shared
+                .binaural_stats
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    fn install_binaural(
+        &self,
+        mode: BinauralMode,
+        tap_pairs_per_frame: usize,
+        limit: usize,
+        adaptive: Option<crate::binaural::Adaptive>,
+    ) -> EngineResult<()> {
         if limit == 0 {
             return Err(EngineError::InvalidValue("zero binaural voice limit"));
         }
@@ -55,7 +106,8 @@ impl EngineControl {
             .checked_add(bytes)
             .filter(|&n| n <= config.max_effect_memory_bytes)
             .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
-        let prepared = PreparedBinaural::new(mode, config, bytes, limit);
+        let mut prepared = PreparedBinaural::new(mode, config, bytes, limit);
+        prepared.adaptive = adaptive;
         self.send(AudioCommand::SetBinaural(Some(prepared)))?;
         state.binaural_max_taps = cost;
         state.binaural_pools += 1;

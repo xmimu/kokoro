@@ -1685,3 +1685,54 @@ fn builtin_bank_obeys_feature_and_tap_budget() {
         kokoro_engine_destroy(engine);
     }
 }
+
+#[test]
+fn builtin_feedback_is_opt_in_and_rejected_updates_keep_settings() {
+    unsafe {
+        let engine = kokoro_engine_create(&KokoroEngineConfig {
+            max_voices: 4,
+            ..Default::default()
+        });
+        assert!(!engine.is_null());
+        let mut stats = KokoroBinauralStats::default();
+        assert_eq!(
+            kokoro_engine_binaural_stats(engine, ptr::null_mut()),
+            KOKORO_ERR_NULL
+        );
+        assert_eq!(kokoro_engine_binaural_stats(engine, &mut stats), KOKORO_OK);
+        assert_eq!(stats.voice_limit, 0);
+        let choose =
+            |lo, hi, p| kokoro_engine_enable_builtin_hrtf_adaptive(engine, 1024, lo, hi, p);
+        for (lo, hi, p) in [
+            (0, 4, 60),
+            (4, 3, 60),
+            (1, 5, 60),
+            (1, 4, 9),
+            (1, 4, 91),
+            (1, 4, 316),
+        ] {
+            assert_eq!(choose(lo, hi, p), KOKORO_ERR_INVALID);
+        }
+        if cfg!(feature = "builtin-hrtf") {
+            assert_eq!(choose(1, 4, 60), KOKORO_OK);
+            let mut pcm = [0.; 1024];
+            assert_eq!(
+                kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 512),
+                512
+            );
+            assert_eq!(
+                kokoro_engine_enable_builtin_hrtf_adaptive(engine, 1023, 1, 2, 40),
+                KOKORO_ERR_CAPACITY
+            );
+            assert_eq!(
+                kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 512),
+                512
+            );
+            assert_eq!(kokoro_engine_binaural_stats(engine, &mut stats), KOKORO_OK);
+            assert_eq!((stats.voice_limit, stats.target_percent), (4, 60));
+        } else {
+            assert_eq!(choose(1, 4, 60), KOKORO_ERR_INVALID);
+        }
+        kokoro_engine_destroy(engine);
+    }
+}

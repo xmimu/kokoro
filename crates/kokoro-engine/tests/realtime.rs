@@ -967,3 +967,42 @@ fn priority_overflow_and_recovery_are_allocation_free() {
         }
     }
 }
+
+#[test]
+fn adaptive_motion_and_window_updates_do_not_touch_allocator() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(4)).unwrap();
+    c.set_adaptive_binaural(kokoro_spatial::BinauralMode::Parametric, 32768, 1, 3, 50)
+        .unwrap();
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 64, vec![0.1; 64]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("adaptive", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let voices: [VoiceHandle; 4] = std::array::from_fn(|i| {
+        c.play_event_with(
+            "adaptive",
+            PlayOptions::new()
+                .at_position([1., 0., 0.])
+                .with_priority(i as u8),
+        )
+        .unwrap()
+    });
+    let mut out = [0.; 512];
+    for i in 0..120 {
+        let (x, z) = (i as f32 * 0.1).sin_cos();
+        for &h in &voices {
+            c.set_voice_position(h, [x, 0., z]).unwrap();
+        }
+        realtime(|| {
+            r.render_interleaved(&mut out);
+        });
+        let stats = c.binaural_stats();
+        assert_eq!(stats.target_percent, 50);
+        assert!((1..=3).contains(&stats.voice_limit));
+        c.maintain();
+    }
+}

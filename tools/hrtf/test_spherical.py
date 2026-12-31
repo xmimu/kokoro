@@ -108,3 +108,29 @@ class RingTests(unittest.TestCase):
                 ild = current["ild_abs_error_db"]
                 self.assertLessEqual(ild["p95"], 2.02 if subject == "nh2" else 1.93)
                 self.assertLessEqual(ild["maximum"], 8.2 if subject == "nh2" else 8.7)
+
+
+@unittest.skipUnless(os.getenv("KOKORO_HUTUBS_DIR"), "local measured HUTUBS banks not supplied")
+class HutubsTests(unittest.TestCase):
+    def test_sparse_polar_rings(self):
+        # pp4 and pp5 were evaluated after freezing the polar rule.
+        banks = Path(os.environ["KOKORO_HUTUBS_DIR"])
+        for subject, p95, maximum in (
+            ("pp1", 3.11, 12.01), ("pp2", 2.85, 7.70), ("pp3", 2.83, 14.34),
+            ("pp4", 2.86, 11.36), ("pp5", 3.07, 11.68),
+        ):
+            for rate in (44100, 48000):
+                with self.subTest(subject=subject, rate=rate):
+                    rows = holdout(banks / f"{subject}-{rate}.khrtf", "--elevation")
+                    report = compare_holdout(rows)
+                    self.assertEqual((report["held_out"], report["sample_rate"]), (216, rate))
+                    ild = report["bilinear"]["ild_abs_error_db"]
+                    self.assertEqual(ild["count"], 864)
+                    self.assertLessEqual(ild["p95"], p95)
+                    self.assertLessEqual(ild["maximum"], maximum)
+                    if subject in ("pp1", "pp2", "pp3"):
+                        # Rows 22..39 are the +60 degree ring in these measured files.
+                        upper = [r for r in rows if 22 <= r["row"] <= 39]
+                        self.assertEqual(len(upper), 18)
+                        result = compare_holdout(upper)["bilinear"]
+                        self.assertLessEqual(result["ild_abs_error_db"]["maximum"], 1.)

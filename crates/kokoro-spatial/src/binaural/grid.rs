@@ -253,11 +253,8 @@ fn prepare(bank: &HrirBank, allow_edge_shift: bool) -> Vec<Point> {
         .collect()
 }
 
-// Estimate the curvature of broadband ILD from four equally spaced rings.
-// The midpoint residual of a quadratic is (B+C-A-D)/16. Use twice that
-// residual at the filter peak since attenuation falls off on either side.
-// Avoid extrapolating deep shadows and cap the empirical correction at 3 dB.
-fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<f64> {
+// Sample broadband ILD at a common azimuth on four equally spaced rings.
+fn ring_ild(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<[f64; 4]> {
     let level =
         |q: &Point| Some(10. * (q.ears[0].as_ref()?.energy / q.ears[1].as_ref()?.energy).log10());
     let sample = |ring: &Ring| {
@@ -269,11 +266,40 @@ fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<
         }
         Some(sum)
     };
-    let (b, c) = (level(p)?, sample(upper)?);
+    Some([sample(prev)?, level(p)?, sample(upper)?, sample(next)?])
+}
+
+// One confidence for the entire ring. A steeper change on the final
+// interval to the pole suggests that a strong head shadow persists.
+// Fade the taper out as the mean squared change rises from 1x to 1.5x.
+fn polar_confidence(prev: &Ring, lower: &Ring, upper: &Ring, next: &Ring) -> f64 {
+    let (mut inner, mut edge) = (0., 0.);
+    for p in &lower.points {
+        let Some([a, b, c, d]) = ring_ild(prev, p, upper, next) else {
+            continue;
+        };
+        inner += (b - c).powi(2);
+        edge += if prev.points.len() == 1 {
+            (a - b).powi(2)
+        } else {
+            (c - d).powi(2)
+        };
+    }
+    if inner == 0. {
+        0.
+    } else {
+        (3. - 2. * edge / inner).clamp(0., 1.)
+    }
+}
+
+// The midpoint residual of a quadratic is (B+C-A-D)/16. Use twice that
+// residual at the filter peak since attenuation falls off on either side.
+// Avoid extrapolating deep shadows and cap the combined correction at 3 dB.
+fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring, polar: f64) -> Option<f64> {
+    let [a, b, c, d] = ring_ild(prev, p, upper, next)?;
     if b.abs().max(c.abs()) > 15. {
         return None;
     }
-    let (a, d) = (sample(prev)?, sample(next)?);
     let bend = (b + c - a - d) / 8.;
     // When both rings put the same ear in shadow and the outer slopes
     // predict a shallower shadow, the smoothing filter under-corrects.
@@ -283,7 +309,15 @@ fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<
     } else {
         0.
     };
-    Some(bend * (1. + 0.6 * shadow))
+    // Near the pole, reduce the treble bias toward the wider ring
+    // without changing DC gain or the timing weights. Scale the measured
+    // gradient by the difference in projected ring radii.
+    let taper = if polar > 0. {
+        f64::from(p.elevation.cos() - upper.elevation.cos()) * (c - b) * polar
+    } else {
+        0.
+    };
+    Some(bend * (1. + 0.6 * shadow) + taper)
 }
 
 // Sample the FIR at a single frequency using Horner's rule on the unit circle.
@@ -312,7 +346,7 @@ fn cancellation_db(bank: &HrirBank, lower: &Point, upper: &Point, ear: usize, de
     let lag = b.time - a.time + delta;
     let (lower, upper) = (taps(lower), taps(upper));
     // Midpoints of 250 Hz bins. Reject negligible bands and avoid computing
-    // the upper octave unless the lower one differs by more than 6 dB.
+    // the upper octave unless the lower one differs by more than 3 dB.
     let energies = |band: std::ops::Range<i32>, treble: bool| {
         let (mut low, mut high, mut mixed) = (0., 0., 0.);
         for k in band {
@@ -331,14 +365,14 @@ fn cancellation_db(bank: &HrirBank, lower: &Point, upper: &Point, ear: usize, de
         }
         (low, high, mixed)
     };
-    let spread = |low: f64, high: f64| 10. * (low / high).log10().abs();
+    let contrast = |low: f64, high: f64| 10. * (low / high).log10();
     let audible = |low: f64, high: f64| low > a.energy * 1e-10 && high > b.energy * 1e-10;
     let (low, high, _) = energies(0..8, false);
     if !audible(low, high) {
         return 0.;
     }
-    let mid_change = spread(low, high);
-    if mid_change <= 6. {
+    let mid = contrast(low, high);
+    if mid.abs() <= 3. {
         return 0.;
     }
     let (low, high, mixed) = energies(8..24, true);
@@ -347,8 +381,16 @@ fn cancellation_db(bank: &HrirBank, lower: &Point, upper: &Point, ear: usize, de
     }
     let reference = (low * high).sqrt();
     let loss = 10. * (reference / mixed.max(reference * 1e-10)).log10();
-    let confidence = ((mid_change - spread(low, high).max(6.)) / 2.).clamp(0., 1.);
-    confidence * ((loss - 1.) * 0.75).clamp(0., 3.)
+    let high = contrast(low, high);
+    let confidence = ((mid.abs() - high.abs().max(6.)) / 2.).clamp(0., 1.);
+    let baseline = confidence * ((loss - 1.) * 0.75).clamp(0., 3.);
+    // Opposing octave slopes can cancel even when their absolute contrasts
+    // are similar. Require a large change in tilt and actual phase loss.
+    if mid * high >= 0. {
+        return baseline;
+    }
+    let tilt = ((mid - high).abs() - 9.).clamp(0., 1.);
+    baseline.max(((loss - 0.5) * tilt).clamp(0., 3.))
 }
 
 impl Grid {
@@ -428,6 +470,12 @@ impl Grid {
             if outer.is_some() && !polar && span <= PI / 6. + ANGLE_EPS {
                 lower.gain_skew = lower.elevation.cos() - upper.elevation.cos();
             }
+            let confidence = match outer {
+                Some((prev, next)) if spectral && polar => {
+                    polar_confidence(prev, lower, upper, next)
+                }
+                _ => 0.,
+            };
             for point in &mut lower.points {
                 let mut db = 0.;
                 for (other, w, _) in upper.pair(point.azimuth, 1.) {
@@ -445,7 +493,8 @@ impl Grid {
                 }
                 if let Some((prev, next)) = outer {
                     if spectral && uniform {
-                        db += midpoint_treble(prev, point, upper, next).unwrap_or_default();
+                        db += midpoint_treble(prev, point, upper, next, confidence)
+                            .unwrap_or_default();
                     }
                     if !polar {
                         point.itd_bend = midpoint_bend(prev, point, lower.elevation, upper, next)

@@ -1,9 +1,12 @@
-//! Short offline callback timing probe. This does not open an audio device.
+//! Short callback timing probe. This does not open an audio device.
+//! FILE --bilinear 128 128 25 adds pressure/recovery at a 25% target.
+//! Use the filename parametric:96000 to exercise other rates without a bank.
+//! Append --four-listeners after the limit or target to mix four viewpoints.
 use kokoro_engine::{
     ClipDefinition, EngineConfig, EventDefinition, LoopMode, PlayOptions, create_engine,
 };
 use kokoro_hrtf::CompiledHrtf;
-use kokoro_spatial::BinauralMode;
+use kokoro_spatial::{BinauralMode, Listener, SpatialListener};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 use serde_json::json;
 use std::f32::consts::TAU;
@@ -22,7 +25,7 @@ fn pose(voices: usize, voice: usize, seconds: f32) -> [f32; 3] {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let file = args.next().ok_or("expected a .khrtf file")?;
-    let mut bank = CompiledHrtf::load(file)?.bank;
+    let synthetic = file.to_str().and_then(|s| s.strip_prefix("parametric:"));
     let mode = args.next().unwrap_or_else(|| "--nearest".into());
     let voices = args
         .next()
@@ -33,18 +36,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limit = args
         .next()
         .map_or(Ok(voices), |s| s.to_string_lossy().parse::<usize>())?;
-    match (mode.to_str(), args.next()) {
-        (Some("--nearest"), None) => {}
-        (Some("--bilinear"), None) => bank.enable_bilinear_interpolation()?,
-        (Some("--spherical"), None) => bank.enable_spherical_interpolation()?,
-        _ => {
-            return Err(
-                "usage: hrtf_motion FILE [--nearest|--bilinear|--spherical] [voices] [limit]"
-                    .into(),
-            );
-        }
+    let mut tail = args.next();
+    let target = tail
+        .take_if(|s| s != "--four-listeners")
+        .map(|s| s.to_string_lossy().parse::<u8>())
+        .transpose()?;
+    let usage = "usage: hrtf_motion (FILE [--nearest|--bilinear|--spherical] | parametric:RATE --parametric) [voices] [limit] [target_percent] [--four-listeners]";
+    let listeners = match tail.or_else(|| args.next()) {
+        None => 1,
+        Some(s) if s == "--four-listeners" => 4,
+        _ => return Err(usage.into()),
+    };
+    if args.next().is_some() {
+        return Err(usage.into());
     }
-    let rate = bank.sample_rate();
+    let (model, rate, directions, bank_bytes) = if let Some(rate) = synthetic {
+        if mode != "--parametric" {
+            return Err(usage.into());
+        }
+        (BinauralMode::Parametric, rate.parse::<u32>()?, 0, 0)
+    } else {
+        let mut bank = CompiledHrtf::load(&file)?.bank;
+        match mode.to_str() {
+            Some("--nearest") => {}
+            Some("--bilinear") => bank.enable_bilinear_interpolation()?,
+            Some("--spherical") => bank.enable_spherical_interpolation()?,
+            _ => return Err(usage.into()),
+        }
+        let stats = (bank.sample_rate(), bank.directions(), bank.resident_bytes());
+        (BinauralMode::Hrir(bank), stats.0, stats.1, stats.2)
+    };
     let config = EngineConfig::new(AudioConfig {
         sample_rate: rate,
         max_block_size: BLOCK,
@@ -52,17 +73,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .with_max_voices(voices);
     let (control, mut renderer) = create_engine(config)?;
+    if listeners == 4 {
+        let views = [[0., -1.], [1., 0.], [0., 1.], [-1., 0.]].map(|[x, z]| SpatialListener {
+            camera: Listener {
+                position: [x * 0.25, 0., z * 0.25],
+                forward: [x, 0., z],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        control.set_listeners(&views)?;
+    }
     let period = BLOCK as f64 / rate as f64;
     let info = json!({
-        "mode": mode.to_str(), "rate": rate, "directions": bank.directions(),
-        "taps": bank.max_taps(), "bank_bytes": bank.resident_bytes(),
-        "voices": voices, "limit":limit, "block_frames": BLOCK, "blocks": SAMPLES
+        "mode": mode.to_str(), "rate": rate, "directions":directions, "target_percent":target,
+        "taps":model.max_taps(rate)?, "bank_bytes":bank_bytes,
+        "voices": voices, "limit":limit, "listeners":listeners, "block_frames": BLOCK, "blocks": SAMPLES
     });
-    control.set_binaural_with_voice_limit(
-        BinauralMode::Hrir(bank),
-        kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET,
-        limit,
-    )?;
+    let budget = kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET;
+    if let Some(target) = target {
+        control.set_adaptive_binaural(model, budget, limit.min(8), limit, target)?;
+    } else {
+        control.set_binaural_with_voice_limit(model, budget, limit)?;
+    }
     let signal = (0..4096)
         .map(|i| (TAU * 37. * i as f32 / 4096.).sin() / 1024.)
         .collect();
@@ -82,25 +115,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let mut out = [0.; BLOCK * 2];
-    for moving in [false, true] {
+    let mut last_limit = limit as u32;
+    let mut elapsed_blocks = 0;
+    for phase in ["static", "motion", "recovery", "resume"] {
+        let moving = phase != "static";
+        if phase == "recovery" && target.is_none() {
+            break;
+        }
+        let active = if phase == "recovery" {
+            voices.min(8)
+        } else {
+            voices
+        };
+        if phase == "recovery" || phase == "resume" {
+            for &h in handles.iter().skip(8) {
+                if phase == "recovery" {
+                    control.pause(h)?;
+                } else {
+                    control.resume(h)?;
+                }
+            }
+        }
+        let mut min_limit = last_limit;
+        let (mut drops, mut rises) = (0, 0);
+        let mut warm_over = 0;
         let mut times = Vec::with_capacity(SAMPLES);
         let mut peak = 0_f32;
         for block in 0..SAMPLES + 64 {
             if moving {
-                for (i, &handle) in handles.iter().enumerate() {
+                for (i, &handle) in handles.iter().take(active).enumerate() {
                     control.set_voice_position(
                         handle,
-                        pose(voices, i, (block as f64 * period) as f32),
+                        pose(voices, i, (elapsed_blocks as f64 * period) as f32),
                     )?;
                 }
             }
             let start = Instant::now();
             renderer.render_interleaved(&mut out);
             let elapsed = start.elapsed().as_secs_f64();
+            elapsed_blocks += 1;
+            let next = control.binaural_stats().voice_limit;
+            min_limit = min_limit.min(next);
+            drops += usize::from(next < last_limit);
+            rises += usize::from(next > last_limit);
+            last_limit = next;
+            if block < 64 && elapsed > period {
+                warm_over += 1;
+            }
             if block >= 64 {
                 times.push(elapsed);
             }
-            if control.voice_management_diagnostics().real_voices as usize != voices
+            let stats = control.voice_management_diagnostics();
+            if stats.real_voices as usize != voices
+                || stats.paused_voices as usize != voices - active
                 || !out.iter().all(|x| x.is_finite())
             {
                 return Err("unexpected voice count or non-finite output".into());
@@ -114,7 +181,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         times.sort_unstable_by(f64::total_cmp);
         let p99 = times[(99 * SAMPLES).div_ceil(100) - 1];
         let report = json!({
-            "config": info, "moving": moving, "p99_us": p99 * 1e6,
+            "config": info, "moving": moving, "phase":phase, "playing":active,
+            "min_limit":min_limit,"end_limit":last_limit,"drops":drops,"rises":rises,
+            "warmup_over_period":warm_over, "p99_us": p99 * 1e6,
             "max_us": times[SAMPLES - 1] * 1e6, "p99_percent": 100. * p99 / period,
             "over_period": times.iter().filter(|&&s| s > period).count(), "peak": peak
         });

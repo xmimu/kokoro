@@ -467,6 +467,12 @@ impl EngineRenderer {
             return;
         }
 
+        let started = (!OFFLINE
+            && self
+                .binaural
+                .as_ref()
+                .is_some_and(|p| p.adaptive.is_some() && !p.disabling))
+        .then(std::time::Instant::now);
         self.events.sample_position = self.shared.sample_position.load(Ordering::Relaxed);
         let detailed = self.shared.playback_diagnostics.load(Ordering::Relaxed);
         if self.events.detailed != detailed {
@@ -663,6 +669,11 @@ impl EngineRenderer {
         self.shared
             .virtual_voices
             .store(self.virtual_count as u32, Ordering::Relaxed);
+        let stats = self
+            .binaural
+            .as_mut()
+            .map_or(0, |p| p.finish_block(frames, started).pack());
+        self.shared.binaural_stats.store(stats, Ordering::Relaxed);
         self.shared.publish();
     }
 

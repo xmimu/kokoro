@@ -64,8 +64,12 @@ class KemarHoldout(unittest.TestCase):
             odd = read("--elevation")
             self.assertEqual((len(even), len(odd)), (320, 333))
             self.assertEqual(len({r["row"] for r in even + odd}), 653)
-            result = compare_holdout(even)["bilinear"]
+            result = compare_holdout(even, bands=True)["bilinear"]
             self.assertLessEqual(result["itd_abs_error_us"]["p95"], 20)
             self.assertLessEqual(result["itd_abs_error_us"]["maximum"], 32)
-            self.assertLessEqual(result["ild_abs_error_db"]["p95"], 1.70)
-            self.assertLessEqual(result["ild_abs_error_db"]["maximum"], 7.8)
+            self.assertLessEqual(result["ild_abs_error_db"]["p95"], 1.54 if rate == 44100 else 1.46)
+            self.assertLessEqual(result["ild_abs_error_db"]["maximum"], 6.5 if rate == 44100 else 6.1)
+            self.assertLessEqual(sum(b["above_1_db"] for b in
+                                     result["ild_abs_error_by_band_db"].values()), 120)
+            treble = result["ild_abs_error_by_band_db"]["4000-8000"]
+            self.assertLessEqual(treble["p95"], 2.15)

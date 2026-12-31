@@ -562,3 +562,41 @@ fn polar_outer_sample_preserves_linear_delay_and_gain_in_both_hemispheres() {
         }
     }
 }
+
+#[test]
+fn polar_treble_taper_is_symmetric_and_preserves_dc() {
+    // Both sequences have zero discrete curvature. The second has a much
+    // steeper change to the pole and should suppress the taper completely.
+    for (levels, tapered) in [([12., 8., 4., 0.], true), ([14., 8., 6., 0.], false)] {
+        let pulses = levels.map(|db| {
+            let mut pulse = [0.; 64];
+            pulse[32] = 10f32.powf(db / 20.);
+            pulse
+        });
+        for hemisphere in [-1., 1.] {
+            let mut points = Vec::new();
+            for (i, el) in [30., 50., 70., 90.].into_iter().enumerate() {
+                for az in [0., 90., 180., -90.] {
+                    points.push(HrirDirection {
+                        direction: direction(az, hemisphere * el),
+                        left: &pulses[i],
+                        right: &pulses[3],
+                    });
+                    if el == 90. {
+                        break;
+                    }
+                }
+            }
+            let mid = response(&bilinear(&points), 0., hemisphere * 60.);
+            if tapered {
+                assert!(mid[28][0] > 0.05);
+            } else {
+                assert!(mid[28][0].abs() < 1e-6);
+            }
+            assert_eq!(mid[28], mid[36]);
+            assert_eq!(mid[32][1], 1.);
+            let gain = mid.iter().map(|v| v[0]).sum::<f32>();
+            assert!((gain - (pulses[1][32] + pulses[2][32]) / 2.).abs() < 1e-5);
+        }
+    }
+}

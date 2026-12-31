@@ -26,6 +26,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   banks with `kokoro_hrtf::CompiledHrtf` or `kokoro_engine_set_hrtf_bank`.
 - Opt-in time-aligned bilinear interpolation for measured elevation rings in
   Rust and C, with nearest-neighbor reference and held-out direction checks.
+- Sparse elevation interpolation now accounts for opposing octave slopes and
+  the change in head shadow near a pole. Irregular banks can opt into spherical
+  interpolation. The optional MIT KEMAR banks include [attribution](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt).
+- Rust and C support [fixed or adaptive binaural voice limits](docs/HRTF_RUNTIME.md)
+  with priority selection, transitions to stereo panning and load statistics.
+  Scheduled voices and streams waiting to bind no longer take audible slots.
 - `EngineControl::diagnose_bank_update` collects field-level errors and warns
   about tighter concurrency caps. `audio_check --batch` checks a JSON manifest,
   including selection probes, asset payloads and simultaneous stream demand.

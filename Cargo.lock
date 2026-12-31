@@ -745,7 +745,10 @@ dependencies = [
 name = "stress-test"
 version = "0.4.0"
 dependencies = [
+ "cpal",
  "kokoro",
+ "kokoro-hrtf",
+ "rtrb",
  "windows",
 ]
 

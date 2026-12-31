@@ -460,6 +460,29 @@ pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf_limited(
     tap_budget: u32,
     limit: u32,
 ) -> i32 {
+    unsafe { install_builtin_hrtf(engine, tap_budget, limit, None) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf_adaptive(
+    engine: *mut KokoroEngine,
+    tap_budget: u32,
+    min_voices: u32,
+    max_voices: u32,
+    target_percent: u32,
+) -> i32 {
+    let Ok(target) = u8::try_from(target_percent) else {
+        return KOKORO_ERR_INVALID;
+    };
+    unsafe { install_builtin_hrtf(engine, tap_budget, max_voices, Some((min_voices, target))) }
+}
+
+unsafe fn install_builtin_hrtf(
+    engine: *mut KokoroEngine,
+    tap_budget: u32,
+    limit: u32,
+    adaptive: Option<(u32, u8)>,
+) -> i32 {
     guard(|| {
         let Some(e) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
@@ -469,7 +492,7 @@ pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf_limited(
         }
         #[cfg(not(feature = "builtin-hrtf"))]
         {
-            let _ = (e, tap_budget);
+            let _ = (e, tap_budget, adaptive);
             KOKORO_ERR_INVALID
         }
         #[cfg(feature = "builtin-hrtf")]
@@ -477,9 +500,51 @@ pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf_limited(
             let Ok(mode) = kokoro_hrtf::builtin_mode(e.control.audio_config().sample_rate) else {
                 return KOKORO_ERR_INVALID;
             };
-            e.control
-                .set_binaural_with_voice_limit(mode, tap_budget as usize, limit as usize)
-                .map_or_else(map_audio_error, |_| KOKORO_OK)
+            let result = if let Some((floor, target)) = adaptive {
+                e.control.set_adaptive_binaural(
+                    mode,
+                    tap_budget as usize,
+                    floor as usize,
+                    limit as usize,
+                    target,
+                )
+            } else {
+                e.control
+                    .set_binaural_with_voice_limit(mode, tap_budget as usize, limit as usize)
+            };
+            result.map_or_else(map_audio_error, |_| KOKORO_OK)
         }
+    })
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct KokoroBinauralStats {
+    pub voice_limit: u32,
+    pub target_percent: u32,
+    pub render_permille: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_binaural_stats(
+    engine: *mut KokoroEngine,
+    out: *mut KokoroBinauralStats,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let stats = e.control.binaural_stats();
+        unsafe {
+            *out = KokoroBinauralStats {
+                voice_limit: stats.voice_limit,
+                target_percent: stats.target_percent.into(),
+                render_permille: stats.render_permille.into(),
+            };
+        }
+        KOKORO_OK
     })
 }

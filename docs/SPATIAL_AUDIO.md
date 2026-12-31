@@ -92,9 +92,11 @@ fn use_custom_ears(c: &EngineControl) -> Result<(), EngineError> {
 
 **方向与分屏。** 双耳输入使用原有声像前增益。最多四个视角按 `weight × (距离增益 × 透射增益)²` 的相对占比线性合成脉冲响应，每个真实 Voice 只读一次音源、执行一次双耳卷积。零权重或完全遮挡的视角不参与合成。多个方向的延时、相位可能互相干涉，输出仍是一份立体声。首次发声直接用目标响应；转头、切换数据集时按样本在 5 ms 内插值 FIR 系数，中途改向从当前系数继续，相同目标不重启。动态开启或关闭时在普通声像与双耳输出间过渡 5 ms。
 
-**运动声源降级。** Rust 的 `set_binaural_with_voice_limit(mode, tap_pairs_per_frame, limit)` 和 C 的 `kokoro_engine_enable_builtin_hrtf_limited(engine, tap_budget, limit)` 接受正整数上限。每块用固定大小的优先级计数表，在活跃、未暂停且未进入尾音的定位声部中优先保留高优先级，同级按物理槽顺序。超出名额的声部继续普通声像播放，名额恢复时重新进入双耳。已发声的声部过渡 5 ms，尾音自然结束。默认接口不限额。这里按声部数主动降级，未按时钟测量动态调整。渐变和尾音期间卷积数可能暂时超过上限，完整抽头和内存预算仍然生效。
+**运动声源降级。** Rust 的 `set_binaural_with_voice_limit(mode, tap_pairs_per_frame, limit)` 和 C 的 `kokoro_engine_enable_builtin_hrtf_limited(engine, tap_budget, limit)` 接受正整数上限。在每个渲染片段用固定大小的计数表，优先保留高优先级的真实定位声部。未到期、已暂停、等待流绑定、虚拟和尾音声部不占新名额，同级按物理槽顺序。超出名额的声部继续普通声像播放，名额恢复时重新进入双耳。已发声的声部过渡 5 ms，尾音自然结束。默认接口不限额。固定上限不读取时钟。渐变和尾音期间卷积数可能暂时超过上限，完整抽头和内存预算仍然生效。
 
 **预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。需求为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
+
+**自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](HRTF_RUNTIME.md)。
 
 每个真实槽预留固定长度的输入历史、当前核和目标核。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
 
@@ -127,4 +129,4 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 - `kokoro-spatial/tests/binaural.rs`、`kokoro-engine/tests/binaural.rs`：自制脉冲、内置头影与时差、方向和模式中途切换、滤波与尾音、最长抽头、分屏、暂停/恢复、虚拟与复用、流式 Seek、队列与预算失败。
 - `kokoro-engine/tests/realtime.rs`：跟踪分配、扩容和释放，覆盖四视角、八区域、变速、遮挡虚拟化/恢复、区域数组替换、双耳数据集替换、效果处理及销毁发声点。
 
-内置模型是参数近似；自动测试使用合成响应，未评价第三方实测数据的定位质量或个体适配。分屏不提供独立多设备输出。C 与 Godot 的 Windows 联调见[测试记录](TESTING.md)，双耳和三档变速联合抽测见[性能基准](BENCHMARKS.md)。未进行耳机听评、设备长测和跨平台复测。
+参数模型和实测 HRIR 分开验证。实测库的[方向留出结果](HRTF.md#垂直留出快速转头与声部上限)不能代表个人听感。分屏不提供独立多设备输出。C 与 Godot 的 Windows 联调见[测试记录](TESTING.md)，双耳和三档变速联合抽测见[性能基准](BENCHMARKS.md)。[本机设备长测](HRTF_RUNTIME.md)使用静音输出。尚未完成耳机听评和同条件跨平台复测。

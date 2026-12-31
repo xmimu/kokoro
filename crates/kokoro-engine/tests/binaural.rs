@@ -681,3 +681,73 @@ fn split_fir_matches_scalar_reference_at_all_wrap_offsets() {
         }
     }
 }
+
+#[test]
+fn scheduled_high_priority_does_not_reserve_a_binaural_slot() {
+    for adaptive in [false, true] {
+        let (c, mut r) = create_engine(config(64).with_max_voices(2)).unwrap();
+        let mode = bank(&[1.], &[0.]);
+        if adaptive {
+            c.set_adaptive_binaural(mode, 2, 1, 1, 60).unwrap();
+        } else {
+            c.set_binaural_with_voice_limit(mode, 2, 1).unwrap();
+        }
+        register(&c, "live", vec![0.25; 64], LoopMode::Loop);
+        register(&c, "future", vec![0.5; 64], LoopMode::Loop);
+        c.play_event_with(
+            "live",
+            PlayOptions::new().at_position(RIGHT).with_priority(1),
+        )
+        .unwrap();
+        c.schedule_event_with(
+            "future",
+            333,
+            PlayOptions::new().at_position(RIGHT).with_priority(255),
+        )
+        .unwrap();
+        let frames = pcm(&mut r, 640);
+        assert!(frames[..333].iter().all(|&v| v == [0.25, 0.]));
+        near(frames[639][0], 0.5);
+        near(frames[639][1], 0.25);
+        assert_eq!(c.binaural_stats().voice_limit, 1);
+    }
+}
+
+#[test]
+fn adaptive_binaural_is_explicit_and_offline_rendering_does_not_use_the_clock() {
+    let (c, mut r) = create_engine(config(64).with_max_voices(4)).unwrap();
+    assert_eq!(c.binaural_stats(), BinauralStats::default());
+    for (floor, ceiling, target) in [(0, 2, 60), (3, 2, 60), (2, 5, 60), (1, 2, 9), (1, 2, 91)] {
+        assert!(
+            c.set_adaptive_binaural(directional(), 4, floor, ceiling, target)
+                .is_err()
+        );
+    }
+    assert!(matches!(
+        c.set_adaptive_binaural(directional(), 3, 1, 2, 30),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    c.set_adaptive_binaural(directional(), 4, 1, 3, 30).unwrap();
+    let mut out = AudioBuffer::new(2, 4096);
+    r.render_planar_offline(&mut out);
+    assert_eq!(
+        c.binaural_stats(),
+        BinauralStats {
+            voice_limit: 3,
+            target_percent: 30,
+            render_permille: 0
+        }
+    );
+    c.set_binaural(directional()).unwrap();
+    r.render_block(64);
+    assert_eq!(
+        c.binaural_stats(),
+        BinauralStats {
+            voice_limit: 4,
+            ..Default::default()
+        }
+    );
+    c.set_binaural(BinauralMode::Off).unwrap();
+    r.render_block(64);
+    assert_eq!(c.binaural_stats(), BinauralStats::default());
+}

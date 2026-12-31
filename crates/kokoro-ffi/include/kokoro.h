@@ -506,6 +506,18 @@ int kokoro_engine_enable_builtin_hrtf(KokoroEngine* engine, uint32_t tap_budget)
    Full tap budget still required for overlapping fades and tails. */
 int kokoro_engine_enable_builtin_hrtf_limited(KokoroEngine* engine, uint32_t tap_budget,
                                                uint32_t limit);
+/* Opt in to measured rendering feedback. 1 <= min <= max <= real slots,
+   target_percent is 10..90. The default/fixed functions do not time blocks. */
+int kokoro_engine_enable_builtin_hrtf_adaptive(KokoroEngine* engine, uint32_t tap_budget,
+                                                uint32_t min_voices, uint32_t max_voices,
+                                                uint32_t target_percent);
+typedef struct KokoroBinauralStats {
+    uint32_t voice_limit;      /* next block, 0 when disabled */
+    uint32_t target_percent;   /* 0 for a fixed limit */
+    uint32_t render_permille;  /* 1000 = one audio period, 0 before first window */
+} KokoroBinauralStats;
+int kokoro_engine_binaural_stats(KokoroEngine* engine, KokoroBinauralStats* out);
+
 
 /* Control thread only. Supply a complete .khrtf v1 file at the engine rate.
    The bytes are borrowed for this call only. Failure leaves the current mode active. */

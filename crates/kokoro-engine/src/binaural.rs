@@ -1,8 +1,11 @@
 //! Fixed-memory direct FIR, shared by the synthetic and measured models.
+mod load;
 use crate::{EngineConfig, spatial::Direction, voice::Voice};
 use kokoro_dsp::SmoothedValue;
 use kokoro_spatial::{BinauralMode, MAX_HRIR_TAPS, MAX_LISTENERS};
 use kokoro_types::VoiceHandle;
+pub(crate) use load::Adaptive;
+pub use load::BinauralStats;
 
 /// Default maximum of real slots times stereo FIR tap pairs per frame.
 pub const DEFAULT_BINAURAL_TAP_BUDGET: usize = 32_768;
@@ -15,6 +18,7 @@ type Directions = [Direction; MAX_LISTENERS];
 pub(crate) struct PreparedBinaural {
     mode: BinauralMode,
     limit: usize,
+    pub adaptive: Option<Adaptive>,
     slots: Box<[Convolver]>,
     pub bytes: usize,
     pub disabling: bool,
@@ -40,6 +44,7 @@ impl PreparedBinaural {
         Self {
             mode,
             limit,
+            adaptive: None,
             slots,
             bytes,
             disabling: false,
@@ -71,15 +76,49 @@ impl PreparedBinaural {
         (slot.owner == handle).then_some(slot)
     }
 
-    // One bounded histogram per block. No sorting, clock or heap in the callback.
+    pub fn finish_block(
+        &mut self,
+        frames: usize,
+        start: Option<std::time::Instant>,
+    ) -> BinauralStats {
+        if self.disabling {
+            return BinauralStats::default();
+        }
+        let mut stats = BinauralStats::default();
+        if let Some(policy) = &mut self.adaptive {
+            if let Some(start) = start {
+                policy.observe(
+                    frames,
+                    self.rate,
+                    start.elapsed().as_secs_f64(),
+                    &mut self.limit,
+                );
+            } else {
+                policy.reset_window();
+            }
+            stats.target_percent = policy.target;
+            stats.render_permille = policy.load;
+        }
+        stats.voice_limit = self.limit.min(self.slots.len()) as u32;
+        stats
+    }
+
+    // One bounded histogram per render span. No sorting or heap allocation.
     pub fn select(&mut self, voices: &[Voice]) {
-        if self.disabling || self.limit >= self.slots.len() {
+        if self.disabling || (self.adaptive.is_none() && self.limit >= self.slots.len()) {
             return;
         }
-        let eligible = |v: &Voice| v.active && !v.paused && v.spatial_enabled && !v.is_draining();
+        // Staged starts and virtual voices occupy the suffix of this slice.
+        // Their priorities must not take slots from audible voices.
+        let voices = &voices[..self.slots.len()];
+        let eligible =
+            |v: &Voice| v.active && v.spatial_enabled && !v.is_draining() && v.ready_to_render();
         let mut counts = [0usize; 256];
         for v in voices.iter().filter(|v| eligible(v)) {
             counts[v.priority as usize] += 1;
+        }
+        if let Some(policy) = &mut self.adaptive {
+            policy.peak_demand = policy.peak_demand.max(counts.iter().sum());
         }
         let mut remaining = self.limit;
         for n in counts.iter_mut().rev() {
@@ -315,5 +354,103 @@ impl OcclusionFilter {
         } else {
             (1e-5f32.ln() / pole.ln()).ceil() as usize
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClipDefinition, EventDefinition, create_engine, event::RegisteredEvent};
+    use kokoro_spatial::{HrirBank, HrirDirection};
+    use kokoro_types::{AudioConfig, BusId};
+    use std::sync::Arc;
+
+    #[test]
+    fn adaptive_recovery_clears_overflow_and_fades_over_five_ms() {
+        let config = EngineConfig::new(AudioConfig::default()).with_max_voices(2);
+        let front = [0., 0., -1.];
+        let bank = HrirBank::new(
+            48000,
+            &[HrirDirection {
+                direction: front,
+                left: &[1.],
+                right: &[0.],
+            }],
+        )
+        .unwrap();
+        let mut pool = PreparedBinaural::new(BinauralMode::Hrir(bank), &config, 0, 2);
+        pool.adaptive = Some(Adaptive::new(1, 2, 60));
+        let mut voices = [Voice::inactive(48000, 0), Voice::inactive(48000, 0)];
+        for (i, v) in voices.iter_mut().enumerate() {
+            v.active = true;
+            v.spatial_enabled = true;
+            v.handle = VoiceHandle(i as u64 + 1);
+            v.priority = i as u8;
+        }
+        let mut paths = Directions::default();
+        paths[0] = Direction {
+            local: front,
+            weight: 1.,
+        };
+        let dry = [0., 1.];
+        let mut last = pool
+            .prepare(0, &voices[0], paths, false, true)
+            .unwrap()
+            .sample(1., dry);
+        assert_eq!(last, [1., 0.]);
+        for (windows, seconds, enabled, end) in
+            [(2, 0.008, false, dry), (50, 0.002, true, [1., 0.])]
+        {
+            for _ in 0..windows {
+                pool.select(&voices);
+                pool.adaptive
+                    .as_mut()
+                    .unwrap()
+                    .observe(480, 48000, seconds, &mut pool.limit);
+            }
+            pool.select(&voices);
+            assert!(pool.enabled(1));
+            assert_eq!(pool.enabled(0), enabled);
+            let slot = pool.prepare(0, &voices[0], paths, false, false).unwrap();
+            for _ in 0..240 {
+                let out = slot.sample(1., dry);
+                for ear in 0..2 {
+                    assert!((out[ear] - last[ear]).abs() <= 1. / 240. + 1e-5);
+                }
+                last = out;
+            }
+            assert_eq!(last, end);
+        }
+    }
+
+    #[test]
+    fn unbound_stream_cannot_take_an_audible_voices_quota() {
+        let config = EngineConfig::new(AudioConfig::default()).with_max_voices(2);
+        let mut pool = PreparedBinaural::new(BinauralMode::Parametric, &config, 0, 1);
+        pool.adaptive = Some(Adaptive::new(1, 2, 60));
+        let (control, _) = create_engine(config).unwrap();
+        let id = control
+            .load_asset_bytes_streaming(
+                "pending",
+                include_bytes!("../../../testdata/tone_440_1s.wav"),
+                Some("wav"),
+            )
+            .unwrap();
+        let mut voices = [Voice::inactive(48000, 0), Voice::inactive(48000, 0)];
+        for v in &mut voices {
+            v.active = true;
+            v.spatial_enabled = true;
+        }
+        voices[1].priority = 255;
+        voices[1].event = Some(Arc::new(RegisteredEvent {
+            definition: Arc::new(
+                EventDefinition::new("pending", BusId::MASTER)
+                    .with_clip(ClipDefinition::new(control.asset(id).unwrap())),
+            ),
+            playback_state: None,
+        }));
+        pool.select(&voices);
+        assert!(pool.enabled(0));
+        assert_eq!(pool.adaptive.as_ref().unwrap().peak_demand, 1);
     }
 }

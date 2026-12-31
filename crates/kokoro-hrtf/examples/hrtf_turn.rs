@@ -1,5 +1,7 @@
 //! Render repeatable broadband noise through yaw, elevation and abrupt turns.
 //! The DC pass isolates motion-induced steps from the input waveform.
+//! With --parametric, FILE supplies only the sample rate. --match-rms applies
+//! one gain to both ears over the full noise clip. It never scales the DC pass.
 use kokoro_engine::{ClipDefinition, EngineConfig, EventDefinition, PlayOptions, create_engine};
 use kokoro_hrtf::CompiledHrtf;
 use kokoro_spatial::{BinauralMode, Listener};
@@ -30,21 +32,45 @@ fn pose(t: f32) -> Listener {
     }
 }
 
+// RMS uses the mean square of both channels, not the mono sum. Keep the
+// render's interaural and temporal level changes. This is not LUFS matching.
+fn matching_gain(rms: f64, peak: f32) -> Result<f64, &'static str> {
+    let gain = 10f64.powf(-32. / 20.) / rms;
+    if !gain.is_finite() || f64::from(peak) * gain > 0.9 {
+        return Err("cannot reach -32 dBFS RMS with peak headroom");
+    }
+    Ok(gain)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let file = args.next().ok_or("expected bank")?;
     let path = args.next().ok_or("expected output wav")?;
-    let nearest = match args.next().as_deref().and_then(|s| s.to_str()) {
-        None => false,
-        Some("--nearest") => true,
-        _ => return Err("usage: hrtf_turn FILE OUT.wav [--nearest]".into()),
-    };
+    let mut mode = "bilinear";
+    let mut match_rms = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--nearest") if mode == "bilinear" => mode = "nearest",
+            Some("--parametric") if mode == "bilinear" => mode = "parametric",
+            Some("--match-rms") if !match_rms => match_rms = true,
+            _ => {
+                return Err(
+                    "usage: hrtf_turn FILE OUT.wav [--nearest|--parametric] [--match-rms]".into(),
+                );
+            }
+        }
+    }
     for dc in [true, false] {
         let mut bank = CompiledHrtf::load(&file)?.bank;
-        if !nearest {
-            bank.enable_bilinear_interpolation()?;
-        }
         let rate = bank.sample_rate();
+        let binaural = if mode == "parametric" {
+            BinauralMode::Parametric
+        } else {
+            if mode == "bilinear" {
+                bank.enable_bilinear_interpolation()?;
+            }
+            BinauralMode::Hrir(bank)
+        };
         let n = rate as usize * 6;
         let (control, mut renderer) = create_engine(
             EngineConfig::new(AudioConfig {
@@ -54,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .with_max_voices(1),
         )?;
-        control.set_binaural(BinauralMode::Hrir(bank))?;
+        control.set_binaural(binaural)?;
         let mut seed = 13u32;
         let mut low = 0.;
         let signal = (0..n)
@@ -94,11 +120,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             jumps.sort_unstable_by(f32::total_cmp);
             println!(
-                "rate={rate} nearest={nearest} dc_step_p99={} dc_step_max={}",
+                "rate={rate} mode={mode} dc_step_p99={} dc_step_max={}",
                 jumps[jumps.len() * 99 / 100],
                 jumps.last().unwrap()
             );
         } else {
+            let energy: f64 = pcm
+                .as_flattened()
+                .iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum();
+            let rms = (energy / (2 * n) as f64).sqrt();
+            let gain = if match_rms {
+                matching_gain(rms, peak)?
+            } else {
+                1.
+            };
+            println!("render_rms={rms:.8} render_peak={peak:.8} wav_gain={gain:.8}");
             let mut out = hound::WavWriter::create(
                 &path,
                 hound::WavSpec {
@@ -109,10 +147,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             for x in pcm.as_flattened() {
-                out.write_sample((x * 32767.).round() as i16)?;
+                out.write_sample(((x * 32767.) as f64 * gain).round() as i16)?;
             }
             out.finalize()?;
         }
     }
     Ok(())
+}
+
+#[test]
+fn matching_preserves_headroom_or_rejects_the_clip() {
+    let gain = matching_gain(0.01, 0.2).unwrap();
+    assert!((20. * (gain * 0.01).log10() + 32.).abs() < 1e-9);
+    assert!(matching_gain(0., 0.).is_err());
+    assert!(matching_gain(0.001, 0.3).is_err());
 }
