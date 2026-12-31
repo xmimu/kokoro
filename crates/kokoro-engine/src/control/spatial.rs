@@ -214,9 +214,62 @@ impl EngineControl {
         if !state.emitters.contains(&emitter) {
             return Err(EngineError::InvalidValue("unknown emitter"));
         }
-        self.send(AudioCommand::SetOcclusion(emitter, listener, result, pole))
+        self.send(AudioCommand::SetOcclusion(
+            emitter,
+            listener,
+            result,
+            pole,
+            Default::default(),
+        ))
     }
 
+    /// Publish a finite-lived visibility and material measurement for one listener.
+    pub fn set_emitter_propagation(
+        &self,
+        emitter: EmitterId,
+        listener: usize,
+        result: crate::Propagation,
+    ) -> EngineResult<()> {
+        let crate::Propagation {
+            sample_frame,
+            valid_frames,
+            blocked,
+            transmission,
+        } = result;
+        let expires = sample_frame
+            .checked_add(u64::from(valid_frames))
+            .ok_or(EngineError::InvalidValue("propagation timestamp overflow"))?;
+        if valid_frames == 0
+            || sample_frame > self.sample_position()
+            || listener >= MAX_LISTENERS
+            || !std::iter::once(blocked)
+                .chain(transmission)
+                .all(|v| (0.0..=1.).contains(&v))
+        {
+            return Err(EngineError::InvalidValue("invalid propagation measurement"));
+        }
+        let state = self.lock_state();
+        if !state.emitters.contains(&emitter) {
+            return Err(EngineError::InvalidValue("unknown emitter"));
+        }
+        let gains = transmission.map(|t| 1. - blocked * (1. - t));
+        let peak = gains.into_iter().fold(0., f32::max);
+        let bands = if peak > 0. {
+            gains.map(|g| g / peak)
+        } else {
+            [1.; 3]
+        };
+        self.send(AudioCommand::SetOcclusion(
+            emitter,
+            listener,
+            Occlusion {
+                sample_frame,
+                amount: 1. - peak,
+            },
+            0.,
+            crate::spatial::Spectrum { bands, expires },
+        ))
+    }
     /// Replace the emitter regions feeding a dedicated wet-only return bus.
     /// The send taps the voice after its effects, before its dry bus fader.
     /// Use a common parent for volume/mute. An empty list fades out all sends.

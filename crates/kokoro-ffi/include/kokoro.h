@@ -555,6 +555,12 @@ typedef struct KokoroReverbZone {
 /* 1..4 listeners, meters and meters/second. One shared output. */
 int kokoro_engine_set_listeners(KokoroEngine* engine, const KokoroSpatialListener* views, uint32_t count);
 int kokoro_engine_set_emitter_motion(KokoroEngine* engine, uint32_t id, float x, float y, float z, float vx, float vy, float vz);
+typedef struct KokoroPropagation {
+    uint64_t sample_frame;
+    uint32_t valid_frames;
+    float blocked, transmission[3]; /* linear, low/mid/high */
+} KokoroPropagation;
+int kokoro_engine_set_emitter_propagation(KokoroEngine*, uint32_t id, uint32_t slot, KokoroPropagation value);
 int kokoro_engine_set_emitter_occlusion(KokoroEngine* engine, uint32_t id, uint32_t slot, uint64_t sample_frame, float amount);
 /* 20 Hz through Nyquist. The unfiltered call clears the low-pass. */
 int kokoro_engine_set_emitter_occlusion_filtered(KokoroEngine* engine, uint32_t id, uint32_t slot,

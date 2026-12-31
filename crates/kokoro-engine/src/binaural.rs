@@ -397,6 +397,10 @@ impl Convolver {
 
 /// One bounded low-pass state per ear; an unfiltered path is an exact bypass.
 pub(crate) struct OcclusionFilter {
+    bands: [[SmoothedValue; 3]; 2],
+    split: [f32; 2],
+    memory: [[f32; 2]; 2],
+    active: bool,
     poles: [SmoothedValue; 2],
     last: [f32; 2],
 }
@@ -404,12 +408,36 @@ pub(crate) struct OcclusionFilter {
 impl OcclusionFilter {
     pub fn new(rate: u32) -> Self {
         Self {
+            bands: [[SmoothedValue::new(1., rate, 5.); 3]; 2],
+            split: [400f32, 4000.].map(|hz| {
+                let w = (std::f32::consts::PI * hz.min(rate as f32 * 0.45) / rate as f32).tan();
+                w / (1. + w)
+            }),
+            memory: [[0.; 2]; 2],
+            active: false,
             poles: [SmoothedValue::new(0., rate, 5.); 2],
             last: [0.; 2],
         }
     }
 
-    pub fn prepare(&mut self, poles: [f32; 2], reset: bool) {
+    pub fn prepare(&mut self, poles: [f32; 2], bands: [[f32; 3]; 2], reset: bool) {
+        if reset || !self.active {
+            self.memory = [[0.; 2]; 2];
+        }
+        self.active = false;
+        for (ramp, gain) in self
+            .bands
+            .iter_mut()
+            .flatten()
+            .zip(bands.into_iter().flatten())
+        {
+            if reset {
+                ramp.set_immediate(gain)
+            } else {
+                ramp.set_target(gain)
+            }
+            self.active |= gain != 1. || ramp.is_smoothing();
+        }
         if reset {
             self.last = [0.; 2];
         }
@@ -431,18 +459,52 @@ impl OcclusionFilter {
                 (1. - pole) * x + pole * self.last[ch]
             };
         }
-        self.last
+        if !self.active {
+            return self.last;
+        }
+        let mut out = self.last;
+        for (ch, y) in out.iter_mut().enumerate() {
+            let mut split = [0.; 2];
+            for ((state, alpha), value) in
+                self.memory[ch].iter_mut().zip(self.split).zip(&mut split)
+            {
+                let delta = alpha * (*y - *state);
+                *value = *state + delta;
+                *state = *value + delta;
+            }
+            let [low, wide] = split;
+            let [l, m, h] = self.bands[ch].each_mut().map(SmoothedValue::next);
+            // Complementary first-order splits sum to the exact input at unity.
+            *y = *y * h + wide * (m - h) + low * (l - m);
+        }
+        self.active = self
+            .bands
+            .iter()
+            .flatten()
+            .any(|g| g.current() != 1. || g.is_smoothing());
+        out
     }
 
     pub fn tail_frames(&self) -> usize {
         let pole = self.poles[0]
             .upper_bound_after(0)
             .max(self.poles[1].upper_bound_after(0));
-        if pole == 0. {
-            0
+        let bands = if self.active {
+            let pole = self
+                .split
+                .map(|a| (1. - 2. * a).abs())
+                .into_iter()
+                .fold(0., f32::max);
+            1 + (1e-5f32.ln() / pole.ln()).ceil() as usize
         } else {
-            (1e-5f32.ln() / pole.ln()).ceil() as usize
-        }
+            0
+        };
+        bands
+            + if pole == 0. {
+                0
+            } else {
+                (1e-5f32.ln() / pole.ln()).ceil() as usize
+            }
     }
 }
 

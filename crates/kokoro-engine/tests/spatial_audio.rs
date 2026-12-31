@@ -469,3 +469,91 @@ fn invalid_scene_inputs_fail_before_enqueue() {
     );
     assert_eq!(c.stats().pending_commands, 0);
 }
+
+fn wall(sample_frame: u64, valid_frames: u32, transmission: [f32; 3]) -> Propagation {
+    Propagation {
+        sample_frame,
+        valid_frames,
+        blocked: 1.,
+        transmission,
+    }
+}
+#[test]
+fn door_expiry_and_delayed_updates_follow_audio_time() {
+    let run = |block| {
+        let (c, mut r) = engine(block, 1, false);
+        register(&c, vec![1.; 512], FLAT, LoopMode::Loop);
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, ORIGIN).unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        pcm(&mut r, 37);
+        for bad in [
+            wall(38, 1, [0.; 3]),
+            wall(0, 0, [1.; 3]),
+            wall(0, 10, [f32::NAN; 3]),
+        ] {
+            assert!(c.set_emitter_propagation(id, 0, bad).is_err());
+        }
+        c.set_emitter_propagation(id, 0, wall(30, 307, [0.25; 3]))
+            .unwrap();
+        c.set_emitter_propagation(id, 0, wall(29, 500, [1.; 3]))
+            .unwrap();
+        let mut a = pcm(&mut r, 540);
+        near(a[239], 0.25);
+        near(a[299], 0.25);
+        near(a[300], 0.25 + 0.75 / 240.);
+        near(a[539], 1.);
+        c.set_emitter_propagation(id, 0, wall(29, 4096, [0.; 3]))
+            .unwrap();
+        assert_eq!(pcm(&mut r, 10), [1.; 10]);
+        for t in [[0.9, 0.5, 0.1], [0.3, 0.2, 0.1], [1.; 3]] {
+            c.set_emitter_propagation(id, 0, wall(c.sample_position(), 480, t))
+                .unwrap();
+            a.extend(pcm(&mut r, 320));
+        }
+        assert!(a.windows(2).all(|w| (w[1] - w[0]).abs() < 0.01));
+        a
+    };
+    let a = run(1);
+    assert_eq!(a, run(37));
+    assert_eq!(a, run(512));
+}
+#[test]
+fn material_response_across_bands() {
+    let measure = |hz: f32, blocked: f32| {
+        let (c, mut r) = engine(257, 1, false);
+        register(
+            &c,
+            (0..4800)
+                .map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.).sin())
+                .collect(),
+            FLAT,
+            LoopMode::Loop,
+        );
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, ORIGIN).unwrap();
+        c.set_emitter_propagation(
+            id,
+            0,
+            Propagation {
+                blocked,
+                ..wall(0, 12000, [0.8, 0.4, 0.1])
+            },
+        )
+        .unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        pcm(&mut r, 4800);
+        (pcm(&mut r, 4800).into_iter().map(|x| x * x).sum::<f32>() / 2400.).sqrt()
+    };
+    let amps = [50., 1200., 16000.].map(|hz| measure(hz, 1.));
+    eprintln!("material gain {amps:?}");
+    assert!(
+        (amps[0] - 0.8).abs() < 0.02
+            && (amps[1] - 0.4).abs() < 0.08
+            && (amps[2] - 0.1).abs() < 0.04
+    );
+    near(measure(1200., 0.), 1.);
+    assert!((measure(50., 0.5) - 0.9).abs() < 0.02);
+}

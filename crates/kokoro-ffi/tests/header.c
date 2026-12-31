@@ -212,6 +212,10 @@ int main(void) {
     assert(kokoro_engine_set_listeners(managed, NULL, 5) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_create_emitter(managed, &emitter) == KOKORO_OK);
     assert(kokoro_engine_set_emitter_motion(managed, emitter, 0, 0, -2, 0, 0, 1) == KOKORO_OK);
+    KokoroPropagation wall = {0, 48000, 0.8f, {0.7f, 0.4f, 0.1f}};
+    assert(kokoro_engine_set_emitter_propagation(managed, emitter, 0, wall) == KOKORO_OK);
+    wall.valid_frames = 0;
+    assert(kokoro_engine_set_emitter_propagation(managed, emitter, 0, wall) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_set_emitter_occlusion(managed, emitter, 0, 0, 0.5f) == KOKORO_OK);
     assert(kokoro_engine_set_emitter_occlusion_filtered(managed, emitter, 1, 0, 0.25f, 1200.f) == KOKORO_OK);
     KokoroReverbZone room = {{0,0,0}, 2, 4, 0.5f};

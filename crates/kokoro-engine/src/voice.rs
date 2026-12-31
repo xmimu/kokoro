@@ -719,7 +719,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         // Match the scalar path on slot reuse. Later positioning must blend
         // from this already audible dry signal, even after a direct copy.
         if voice.reset_acoustics {
-            voice.occlusion_filter.prepare([0.; 2], true);
+            voice.occlusion_filter.prepare([0.; 2], [[1.; 3]; 2], true);
             voice.reset_acoustics = false;
         }
         return false;
@@ -745,7 +745,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     if !voice.source_finished {
         voice
             .occlusion_filter
-            .prepare(paths.poles, voice.reset_acoustics);
+            .prepare(paths.poles, paths.bands, voice.reset_acoustics);
         voice.reset_acoustics = false;
     }
     let target = scene.target(voice);

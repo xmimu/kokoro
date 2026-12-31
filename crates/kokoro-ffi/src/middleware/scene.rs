@@ -762,3 +762,31 @@ pub unsafe extern "C" fn kokoro_engine_set_sidechain(
             .map_or_else(map_audio_error, |_| KOKORO_OK)
     })
 }
+
+#[repr(C)]
+pub struct KokoroPropagation {
+    pub sample_frame: u64,
+    pub valid_frames: u32,
+    pub blocked: f32,
+    pub transmission: [f32; 3],
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_emitter_propagation(
+    engine: *mut KokoroEngine,
+    id: u32,
+    slot: u32,
+    value: KokoroPropagation,
+) -> i32 {
+    submit(engine, |c| {
+        c.set_emitter_propagation(
+            EmitterId(id),
+            slot as usize,
+            kokoro_engine::Propagation {
+                sample_frame: value.sample_frame,
+                valid_frames: value.valid_frames,
+                blocked: value.blocked,
+                transmission: value.transmission,
+            },
+        )
+    })
+}

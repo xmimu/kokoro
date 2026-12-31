@@ -146,6 +146,19 @@ C 的 `KokoroEventDesc.spatial_profile` 使用 `KOKORO_SPATIAL_*` 常量。宿�
 
 **发送位置在 Voice 效果之后、干声 Bus 之前。** 干声 Bus 的音量、Mute 和效果只作用于干声路径。将两条路径接到同一父 Bus 可一起控制；Solo 遵循各自的 Bus 图。返回 Bus 必须已创建且不能是 Master，直接路由到返回 Bus 的 Voice 不再重复发送。区域共用一个返回 Bus，需要宿主自己挂纯湿效果；更换返回 Bus 会立即换路，建议先在旧 Bus 上清空区域并等淡出结束。区域设置独立于普通 Bus Send 和快照。
 
+### 三频段材质
+
+```rust
+control.set_emitter_propagation(id, 0, Propagation {
+    sample_frame: control.sample_position(), valid_frames: 9600,
+    blocked: 0.8, transmission: [0.8, 0.4, 0.1],
+})?;
+```
+
+C 的 `kokoro_engine_set_emitter_propagation` 按值接收 `KokoroPropagation`。blocked 是遮挡比例，transmission 为低中高频线性透射振幅，四个值均为 0–1。每带增益为 1 − blocked × (1 − transmission)。最大值参与距离衰减和虚拟化，剩余比例按各视角对每耳贡献的功率合成，再用 400 Hz、4 kHz 一阶互补分频（上限为采样率的 45%）。三带相等时无需分频。双耳在卷积后处理，区域返回仍取处理后的 Voice。分频带有重叠，参数并非中心频点的精确幅值。
+
+三种遮挡接口共用时间戳，等时后写覆盖，旧结果丢弃，未来时间报错。新接口必须给正有效期，到测量帧加有效帧数时开始回落，保留时间戳以防老结果复活。旧接口持续至下次更新。首次发声直接取目标，播放中总增益和各带比例分别用 5 ms 线性过渡。按截止帧拆块。48 kHz 单声道全遮挡、透射 [0.8, 0.4, 0.1]，50、1200、16000 Hz 稳态增益实测 0.796、0.462、0.119。复跑 `cargo test -p kokoro-engine --test spatial_audio -- --nocapture`。
+
 ## 平滑、实时约束与验证
 
 首次混音直接采用当前空间目标；此后左右增益、Doppler、湿声量以 5 ms 线性过渡，重复目标不重启。管理模式按同一组目标估计声像前增益、干声和湿声路由，下降时投影包络，按越阈帧拆块。虚拟恢复按当前目标评分，避免冻结的旧增益阻止恢复。估算不分析素材样本、声道抵消或效果器实际输出。

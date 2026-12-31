@@ -549,6 +549,7 @@ impl EngineRenderer {
                 }
                 count = (at - now) as usize;
             }
+            count = self.scene.propagation_span(now, count);
             if self.shared.management.is_some() {
                 count = self.recover_virtualizing_voices(count);
                 count = self.virtualize_quiet_loops(count, &mut restore_due);
@@ -796,9 +797,9 @@ impl EngineRenderer {
                 self.scene.listeners.views[0].attenuation_position = position
             }
             AudioCommand::SetListeners(listeners) => self.scene.listeners = listeners,
-            AudioCommand::SetOcclusion(id, slot, measurement, pole) => {
-                self.scene.set_occlusion(id, slot, measurement, pole)
-            }
+            AudioCommand::SetOcclusion(id, slot, measurement, pole, spectrum) => self
+                .scene
+                .set_occlusion(id, slot, measurement, pole, spectrum),
             AudioCommand::SetBinaural(Some(mut next)) => {
                 if let Some(mut old) = self.binaural.take() {
                     next.inherit(&mut old);

@@ -19,6 +19,29 @@ pub struct Occlusion {
     pub amount: f32,
 }
 
+/// Three linear transmission coefficients in low, mid, high order.
+/// Expires on the engine clock even if the emitter is paused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Propagation {
+    pub sample_frame: u64,
+    pub valid_frames: u32,
+    pub blocked: f32,
+    pub transmission: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Spectrum {
+    pub bands: [f32; 3],
+    pub expires: u64,
+}
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self {
+            bands: [1.; 3],
+            expires: u64::MAX,
+        }
+    }
+}
 pub(crate) struct Listeners {
     pub views: [SpatialListener; MAX_LISTENERS],
     pub count: usize,
@@ -41,6 +64,7 @@ struct Emitter {
     velocity: Vec3,
     occlusion: [Occlusion; MAX_LISTENERS],
     poles: [f32; MAX_LISTENERS],
+    spectra: [Spectrum; MAX_LISTENERS],
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -49,10 +73,10 @@ pub(crate) struct Direction {
     pub weight: f32,
 }
 
-#[derive(Default)]
 pub(crate) struct AcousticPaths {
     pub directions: [Direction; MAX_LISTENERS],
     pub poles: [f32; 2],
+    pub bands: [[f32; 3]; 2],
 }
 
 pub(crate) struct SpatialScene {
@@ -61,6 +85,7 @@ pub(crate) struct SpatialScene {
     emitters: Vec<(EmitterId, Emitter)>,
     pub zones: Box<[ReverbZone]>,
     pub return_bus: Option<BusId>,
+    next_expiry: u64,
 }
 
 impl SpatialScene {
@@ -70,6 +95,7 @@ impl SpatialScene {
             emitters: Vec::with_capacity(capacity),
             zones: Box::default(),
             return_bus: None,
+            next_expiry: u64::MAX,
         }
     }
 
@@ -93,19 +119,54 @@ impl SpatialScene {
         emitter.velocity = velocity;
     }
 
-    pub fn set_occlusion(&mut self, id: EmitterId, listener: usize, result: Occlusion, pole: f32) {
+    pub fn set_occlusion(
+        &mut self,
+        id: EmitterId,
+        listener: usize,
+        result: Occlusion,
+        pole: f32,
+        spectrum: Spectrum,
+    ) {
         let emitter = self.emitter_mut(id);
         let current = &mut emitter.occlusion[listener];
         if result.sample_frame >= current.sample_frame {
             *current = result;
             emitter.poles[listener] = pole;
+            emitter.spectra[listener] = spectrum;
+            self.next_expiry = self.next_expiry.min(spectrum.expires);
         }
     }
 
+    /// Keep the timestamp watermark after expiry so delayed results cannot revive a wall.
+    pub fn propagation_span(&mut self, now: u64, frames: usize) -> usize {
+        if self.next_expiry <= now {
+            self.next_expiry = u64::MAX;
+            for (_, e) in &mut self.emitters {
+                for (i, s) in e.spectra.iter_mut().enumerate() {
+                    if s.expires <= now {
+                        *s = Spectrum::default();
+                        e.occlusion[i].amount = 0.;
+                        e.poles[i] = 0.;
+                    }
+                    self.next_expiry = self.next_expiry.min(s.expires);
+                }
+            }
+        }
+        frames.min(
+            self.next_expiry
+                .saturating_sub(now)
+                .max(1)
+                .min(usize::MAX as u64) as usize,
+        )
+    }
     /// Resolve directional cues only for real rendering, never during scoring
     /// or virtual clock advancement. The source gain is already in SpatialMix.
     pub fn acoustic_paths(&self, voice: &Voice, stereo: bool, binaural: bool) -> AcousticPaths {
-        let mut paths = AcousticPaths::default();
+        let mut paths = AcousticPaths {
+            directions: Default::default(),
+            poles: [0.; 2],
+            bands: [[1.; 3]; 2],
+        };
         let (position, emitter) = match voice.spatial_position {
             SpatialPosition::None => return paths,
             SpatialPosition::Fixed(p) => (p, None),
@@ -118,7 +179,11 @@ impl SpatialScene {
                 )
             }
         };
-        if !binaural && emitter.is_none_or(|e| e.poles == [0.; MAX_LISTENERS]) {
+        if !binaural
+            && emitter.is_none_or(|e| {
+                e.poles == [0.; MAX_LISTENERS] && e.spectra.iter().all(|s| s.bands == [1.; 3])
+            })
+        {
             return paths;
         }
         let config = &voice.event.as_ref().expect("active voice").spatial.config;
@@ -126,6 +191,7 @@ impl SpatialScene {
         let mut total = 0.;
         let mut energy = [0.; 2];
         let mut filtered = [0.; 2];
+        let mut bands = [[0f64; 3]; 2];
         for (i, view) in self.listeners.views[..self.listeners.count]
             .iter()
             .enumerate()
@@ -154,6 +220,11 @@ impl SpatialScene {
                 let power = w * f64::from(gains[ch]).powi(2);
                 energy[ch] += power;
                 filtered[ch] += power * f64::from(pole);
+                if let Some(e) = emitter {
+                    for (sum, b) in bands[ch].iter_mut().zip(e.spectra[i].bands) {
+                        *sum += power * f64::from(b).powi(2);
+                    }
+                }
             }
         }
         if total > 0. {
@@ -164,6 +235,9 @@ impl SpatialScene {
         for ch in 0..2 {
             if energy[ch] > 0. {
                 paths.poles[ch] = (filtered[ch] / energy[ch]) as f32;
+                if emitter.is_some() {
+                    paths.bands[ch] = bands[ch].map(|s| (s / energy[ch]).sqrt() as f32);
+                }
             }
         }
         paths

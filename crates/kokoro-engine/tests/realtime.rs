@@ -289,6 +289,18 @@ fn split_screen_motion_occlusion_and_zone_replacement_do_not_touch_allocator() {
     c.play_event_with("spatial", PlayOptions::new().on_emitter(id))
         .unwrap();
     realtime(|| r.render_block(64));
+    c.set_emitter_propagation(
+        id,
+        0,
+        kokoro_engine::Propagation {
+            sample_frame: c.sample_position(),
+            valid_frames: 17,
+            blocked: 0.8,
+            transmission: [0.9, 0.3, 0.1],
+        },
+    )
+    .unwrap();
+    realtime(|| r.render_block(64));
     for amount in [1., 0.] {
         for slot in 0..MAX_LISTENERS {
             c.set_emitter_occlusion(

@@ -68,11 +68,11 @@ pub mod prelude {
         ConcurrencySettings, DEFAULT_BINAURAL_TAP_BUDGET, Detector, Dynamics, EngineConfig,
         EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition, EventInstance,
         EventInstanceId, EventParameters, InstanceState, LatePolicy, LoopMode, MAX_REVERB_ZONES,
-        MaxWithinRadius, MixStateId, Occlusion, ParameterScope, PlayOptions, RealizePolicy,
-        ResamplingQuality, RtpcBinding, RtpcTarget, SelectionMode, Sidechain, SpatialProfile,
-        SpatialSettings, StateRequirement, SwitchRequirement, VoiceEvent, VoiceEventKind,
-        VoiceGroupBudget, VoiceManagementConfig, VoiceManagementDiagnostics, VoicePolicy,
-        VoiceRejectReason, VoiceTrace, VoiceTransitionCause, create_engine,
+        MaxWithinRadius, MixStateId, Occlusion, ParameterScope, PlayOptions, Propagation,
+        RealizePolicy, ResamplingQuality, RtpcBinding, RtpcTarget, SelectionMode, Sidechain,
+        SpatialProfile, SpatialSettings, StateRequirement, SwitchRequirement, VoiceEvent,
+        VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig, VoiceManagementDiagnostics,
+        VoicePolicy, VoiceRejectReason, VoiceTrace, VoiceTransitionCause, create_engine,
         create_engine_with_voice_management, default_engine_config,
     };
     pub use crate::mixer::{BusMeter, MAX_GROUP_LATENCY, RoutingPlan};
