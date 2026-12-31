@@ -27,6 +27,9 @@ jobs:
           "$RUNNER_TEMP/sofa/bin/python" -m pip install -r tools/hrtf/requirements.txt
           "$RUNNER_TEMP/sofa/bin/python" -m unittest discover -s tools/hrtf -v
       - run: cargo test --workspace --locked
+      - run: cargo test --locked -p kokoro-hrtf -p kokoro-ffi --features builtin-hrtf
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/assets/kemar-44100.khrtf --bilinear
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/assets/kemar-48000.khrtf --bilinear
       - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/impulses.khrtf
       - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/ring.khrtf --bilinear
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

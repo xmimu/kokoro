@@ -2,6 +2,18 @@
 
 [深化计划](PLAN_05_06.md)的第一阶段提供离线 SOFA 编译器、独立 Rust 加载库和 C 字节接口。Python、NumPy 和 NetCDF 用于制备文件和离线测量。已有 `HrirBank::new`、C 数组接口以及参数化双耳仍可单独使用。默认按最近方向选取 FIR，按仰角分圈的数据可启用双线性插值，非规则方向可启用球面三角插值。[方向切换、内存和抽头预算](SPATIAL_AUDIO.md)保持原有规则。
 
+## 内置 KEMAR 与分发
+
+在 `kokoro-hrtf` 或 `kokoro-ffi` 上开启 Cargo 特性 `builtin-hrtf` 可嵌入两份共约 2.8 MiB 的[编译数据](../crates/kokoro-hrtf/assets)。核心默认关闭此特性。引擎启动仍为普通声像，已有外部 Bank 的最近邻默认值不变。控制线程上调用以下接口。
+
+- Rust 使用 `control.set_binaural(kokoro_hrtf::builtin_mode(control.audio_config().sample_rate)?)?`。署名可用 `kokoro_hrtf::KEMAR_NOTICE` 读取。
+- C 使用 `kokoro_engine_enable_builtin_hrtf(engine, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET)`，未编入数据时返回 `KOKORO_ERR_INVALID`。用 `kokoro_engine_set_binaural(engine, false, 0)` 关闭。
+- Godot 启用该特性的插件提供 `AudioManager.enable_hrtf(true)`。内置数据无需单独复制到 PCK。
+
+44.1 和 48 kHz 各用对应的 710 方向、256 抽头数据和时间对齐双线性插值。其他采样率使用参数化双耳。准备工作在控制线程执行，仅在切换时调用。32768 抽头对预算最多支持 128 个真实声部。非立体声、预算不足或准备失败均保留原模式。两个采样率均通过全部测量点的逐样本复测。截尾与重采样造成的误差见[实测基线](#实测基线)。
+
+分发含数据的产品时，请在用户可见的第三方声明中保留[作者与论文引用](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。[MIT 原始条款](https://sound.media.mit.edu/resources/KEMAR.html)要求研究及商业应用引用作者。数据授权独立于代码许可。原始 SOFA、ARI 和 CIPIC 均未打包。
+
 ## 快速验证
 
 在仓库根目录执行。前两条命令只依赖 Rust，使用仓库内的合成脉冲。Python 测试在临时目录生成小型 NetCDF 文件，并逐字节核对 Rust 读取的同一份样本。
@@ -51,7 +63,7 @@ int install(KokoroEngine *engine, const uint8_t *bytes, size_t len) {
 }
 ```
 
-Godot 集成分支从 `320472e` 起支持 `AudioManager.load_hrtf_bank(path, 32768)` 和 `AudioManager.set_hrtf_bank(bytes, 32768)`。导出预设需包含 `*.khrtf`。Demo 按 B 加载对应采样率的六方向合成数据，按 H 可关闭双耳。
+Godot 集成分支从 `320472e` 起支持 `AudioManager.load_hrtf_bank(path, 32768)` 和 `AudioManager.set_hrtf_bank(bytes, 32768)`。导出预设需包含 `*.khrtf`。内置版 Demo 按 B 启用内置模式，按 H 可关闭双耳。
 
 ## 可选的方向插值
 
@@ -275,7 +287,7 @@ KOKORO_ARI_VALIDATION_DIR="$data" python -m unittest discover -s tools/hrtf
 
 下文保留 `170ced5` 及之前版本的对照记录，其中“本版”指当时的实现。复跑命令会使用当前渲染器，最新结果见[当前插值复测](#当前插值复测)。
 
-使用 [MIT KEMAR 原始测量说明](https://sound.media.mit.edu/resources/KEMAR.html)对应的 [SOFA 数据目录](https://sofacoustics.org/data/database/mit/)中 `mit_kemar_normal_pinna.sofa`。作者为 W. G. Gardner、K. D. Martin，论文为 *HRTF measurements of a KEMAR*，JASA 97，3907–3908（1995）。该文件的 License 字段说明使用不受限制，并请求引用上述论文。仓库只包含合成测试脉冲。
+使用 [MIT KEMAR 原始测量说明](https://sound.media.mit.edu/resources/KEMAR.html)对应的 [SOFA 数据目录](https://sofacoustics.org/data/database/mit/)中 `mit_kemar_normal_pinna.sofa`。作者为 W. G. Gardner、K. D. Martin，论文为 *HRTF measurements of a KEMAR*，JASA 97，3907–3908（1995）。该文件的 License 字段说明使用不受限制，并请求引用上述论文。内置库使用以下命令生成，原始 SOFA 留在仓库外。
 
 输入文件 SHA-256 为 `e7035994f5fd754058424c061380ee92b1d5ed58fccef2887a4266916616acdf`。输入 44.1 kHz、710 个方向、每耳 512 点。以下命令为比较两个采样率显式允许最高 8% 的单耳尾部损失，项目默认值仍为 0。
 

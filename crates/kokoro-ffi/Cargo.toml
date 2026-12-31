@@ -21,3 +21,6 @@ kokoro-dsp.workspace = true
 
 [dev-dependencies]
 hound.workspace = true
+
+[features]
+builtin-hrtf = ["kokoro-hrtf/builtin-hrtf"]

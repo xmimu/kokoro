@@ -445,3 +445,29 @@ pub unsafe extern "C" fn kokoro_engine_register_spatial_event(
         )
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf(
+    engine: *mut KokoroEngine,
+    tap_budget: u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        #[cfg(not(feature = "builtin-hrtf"))]
+        {
+            let _ = (e, tap_budget);
+            KOKORO_ERR_INVALID
+        }
+        #[cfg(feature = "builtin-hrtf")]
+        {
+            let Ok(mode) = kokoro_hrtf::builtin_mode(e.control.audio_config().sample_rate) else {
+                return KOKORO_ERR_INVALID;
+            };
+            e.control
+                .set_binaural_with_budget(mode, tap_budget as usize)
+                .map_or_else(map_audio_error, |_| KOKORO_OK)
+        }
+    })
+}

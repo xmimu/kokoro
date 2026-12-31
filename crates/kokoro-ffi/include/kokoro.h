@@ -498,6 +498,11 @@ typedef struct KokoroHrirDirection {
 /* Copies 1..2048 responses at engine sample rate before returning. */
 int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
     const KokoroHrirDirection* points, uint32_t count, uint32_t tap_budget);
+/* Requires the builtin-hrtf feature (otherwise ERR_INVALID). Uses bilinear
+ * MIT KEMAR at 44100/48000 Hz, parametric at other rates. Ship the attribution
+ * in kokoro-hrtf/THIRD_PARTY_NOTICES.txt. Disable with set_binaural(false). */
+int kokoro_engine_enable_builtin_hrtf(KokoroEngine* engine, uint32_t tap_budget);
+
 /* Control thread only. Supply a complete .khrtf v1 file at the engine rate.
    The bytes are borrowed for this call only. Failure leaves the current mode active. */
 int kokoro_engine_set_hrtf_bank(KokoroEngine* engine, const uint8_t* data,

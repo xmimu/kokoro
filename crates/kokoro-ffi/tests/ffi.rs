@@ -1648,3 +1648,32 @@ fn ffi_event_policy_on_realize_selects_restored_source_position() {
     assert!((resumed - 0.5).abs() < 0.05, "resumed {resumed}");
     assert!((elapsed - 0.75).abs() < 0.05, "elapsed {elapsed}");
 }
+
+#[test]
+fn builtin_bank_obeys_feature_and_tap_budget() {
+    unsafe {
+        assert_eq!(
+            kokoro_engine_enable_builtin_hrtf(ptr::null_mut(), 256),
+            KOKORO_ERR_NULL
+        );
+        let engine = kokoro_engine_create(&KokoroEngineConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        assert!(!engine.is_null());
+        if cfg!(feature = "builtin-hrtf") {
+            assert_eq!(
+                kokoro_engine_enable_builtin_hrtf(engine, 255),
+                KOKORO_ERR_CAPACITY
+            );
+            assert_eq!(kokoro_engine_enable_builtin_hrtf(engine, 256), KOKORO_OK);
+            assert_eq!(kokoro_engine_set_binaural(engine, false, 0), KOKORO_OK);
+        } else {
+            assert_eq!(
+                kokoro_engine_enable_builtin_hrtf(engine, 256),
+                KOKORO_ERR_INVALID
+            );
+        }
+        kokoro_engine_destroy(engine);
+    }
+}
