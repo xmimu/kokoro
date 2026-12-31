@@ -37,6 +37,9 @@ class KemarHoldout(unittest.TestCase):
                     self.assertLessEqual(ild["maximum"], 4.4 if vertical else 3.1)
                     if vertical:
                         detail = compare_holdout(rows, detail_row=350)["bilinear"]["ild_by_band_db"]
-                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 4.35)
+                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 3.0)
+                        target = [r for r in rows if r["row"] == 350]
+                        timing = compare_holdout(target)["bilinear"]["itd_abs_error_us"]
+                        self.assertLessEqual(timing["maximum"], 12)
                         for band in mode["ild_by_band_db"].values():
                             self.assertLessEqual(abs(band["error"]), 1.)

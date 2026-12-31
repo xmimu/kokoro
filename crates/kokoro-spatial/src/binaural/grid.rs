@@ -40,6 +40,8 @@ struct Arrival {
     peak_index: i32,
     energy: f64,
     cubic: f32,
+    spare_start: bool,
+    spare_end: bool,
     // This interval can move to any interpolated delay without clipping.
     start: usize,
     end: usize,
@@ -185,7 +187,7 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
     f64::from(best) + sub - predicted
 }
 
-fn prepare(bank: &HrirBank) -> Vec<Point> {
+fn prepare(bank: &HrirBank, allow_edge_shift: bool) -> Vec<Point> {
     let mut polar = Vec::with_capacity(bank.directions());
     let mut earliest = [f64::INFINITY; 2];
     let mut latest = [f64::NEG_INFINITY; 2];
@@ -220,7 +222,10 @@ fn prepare(bank: &HrirBank) -> Vec<Point> {
                 let l1 = taps.iter().map(|t| f64::from(t[ear]).abs()).sum::<f64>();
                 let headroom = (4. * (16. / l1 - 1.)).clamp(0., 1.) as f32;
                 let cubic = headroom.min(2. * (1. - m.direction[0].abs()).max(0.));
+                let threshold = taps[peak_index as usize][ear].abs() * 0.1;
                 Some(Arrival {
+                    spare_start: allow_edge_shift && taps[0][ear].abs() < threshold,
+                    spare_end: allow_edge_shift && taps[taps.len() - 1][ear].abs() < threshold,
                     time,
                     peak_index,
                     energy,
@@ -246,7 +251,7 @@ fn prepare(bank: &HrirBank) -> Vec<Point> {
 
 impl Grid {
     pub(super) fn build(bank: &HrirBank) -> Result<Self, &'static str> {
-        let mut polar = prepare(bank);
+        let mut polar = prepare(bank, true);
         polar.sort_unstable_by(|a, b| a.elevation.total_cmp(&b.elevation));
         let mut rings = Vec::new();
         let mut remaining = polar.into_iter();
@@ -501,8 +506,17 @@ impl Arrival {
     fn add(&self, taps: &[[f32; 2]], ear: usize, delay: f64, gain: f32, dst: &mut [[f32; 2]]) {
         // Translate to the weighted ear arrival. Keep pre-roll and late
         // taps outside the common support at their original times.
-        let start = self.start.min(taps.len());
-        let end = self.end.min(taps.len()).max(start);
+        // Correlation can move an extreme onset beyond the onset range.
+        // Only in that direction, leave one weak boundary tap stationary
+        // to free one sample of travel. Strong boundary taps stay protected.
+        let mut start = self.start.min(taps.len());
+        if start == 0 && delay < self.time && self.spare_start {
+            start = 1;
+        }
+        let mut end = self.end.min(taps.len()).max(start);
+        if end == dst.len() && delay > self.time && self.spare_end && end > start {
+            end -= 1;
+        }
         for (out, tap) in dst[..start].iter_mut().zip(&taps[..start]) {
             out[ear] += tap[ear] * gain;
         }

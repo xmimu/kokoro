@@ -468,3 +468,30 @@ fn spherical_cap_uses_nearby_measurement_only_for_unreliable_boundary_lag() {
         }
     }
 }
+
+#[test]
+fn latest_onset_can_delay_the_main_peak_without_losing_the_last_tap() {
+    // The precursor makes the lower onset earlier, but its main peak
+    // arrives two samples later. Both peaks should meet at sample 19.
+    let mut lower = [0.; 40];
+    lower[6] = 0.12;
+    lower[20] = 1.;
+    for tail in [0.01, 0.25] {
+        let mut upper = [0.; 40];
+        upper[18] = 1.;
+        upper[39] = tail;
+        let ring = |el, taps| {
+            [0., 90., 180., -90.].map(|az| HrirDirection {
+                direction: direction(az, el),
+                left: taps,
+                right: taps,
+            })
+        };
+        let mode = bilinear(&[ring(0., &lower), ring(20., &upper)].concat());
+        let mid = response(&mode, 0., 10.);
+        let expected = if tail < 0.1 { 1. } else { 0.5 };
+        assert!((mid[19][0] - expected).abs() < 1e-5);
+        assert!((mid[39][0] - tail * 0.5).abs() < 1e-6);
+        assert_eq!(&response(&mode, 0., 20.)[..40], &upper.map(|v| [v; 2]));
+    }
+}

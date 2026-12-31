@@ -111,7 +111,13 @@ class ImportTests(unittest.TestCase):
         rows = [dict(row=7, rate=48000, reference=ref, nearest=ref, bilinear=ref),
                 dict(row=353, rate=48000, reference=ref, nearest=[[1, 0], [0, 0]],
                      bilinear=[[1, 2], [0, 0]])]
-        report = compare_holdout(rows, detail_row=353)
+        report = compare_holdout(rows, detail_row=353, bands=True)
+        for summary in report["nearest"]["ild_abs_error_by_band_db"].values():
+            self.assertEqual((summary["excluded"], summary["above_1_db"]), (1, 0))
+        for summary in report["bilinear"]["ild_abs_error_by_band_db"].values():
+            self.assertEqual((summary["count"], summary["above_1_db"]), (2, 1))
+            self.assertEqual(summary["worst_row"], 353)
+            self.assertAlmostEqual(summary["maximum"], 6.020599913)
         self.assertEqual(report["detail_row"], 353)
         self.assertIsNone(report["nearest"]["ild_by_band_db"]["4000-8000"])
         bands = report["bilinear"]["ild_by_band_db"]

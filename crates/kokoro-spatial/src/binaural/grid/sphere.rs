@@ -212,7 +212,7 @@ impl Sphere {
             })
             .collect();
         let mut faces = hull(&v)?;
-        let points = prepare(bank);
+        let points = prepare(bank, false);
         let sources = extend_boundary(bank, &points, &mut v, &mut faces);
         let mut triangles = Vec::with_capacity(faces.len());
         let mut cells = vec![Vec::new(); CELLS];
