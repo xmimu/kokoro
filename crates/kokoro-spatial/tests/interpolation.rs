@@ -141,3 +141,70 @@ fn invalid_grid_keeps_nearest_and_original_memory_budget() {
         assert_eq!(response(&BinauralMode::Hrir(bank), 10., 0.)[0], [1.; 2]);
     }
 }
+
+#[test]
+fn vertical_alignment_rejects_an_isolated_high_frequency_precursor() {
+    // Each ear has an alternating precursor in only one ring. The
+    // main wavefront is identical even though threshold crossings differ.
+    let a = &[0., 0.12, -0.12, 0., 0., 0., 1., 0., 0.];
+    let b = &[0., 0., 0., 0., 0., 0., 1., 0., 0.];
+    let points = [0., 90., 180., -90.].map(|az| point(az, 0., a));
+    let upper = [45., 135., -135., -45.].map(|az| point(az, 20., b));
+    let points = [points, upper].concat();
+    let mode = bilinear(&points);
+    // A rounded 0.1 ms search would miss the fifth lag at 44.1 kHz.
+    let mut bank = HrirBank::new(44100, &points).unwrap();
+    bank.enable_bilinear_interpolation().unwrap();
+    let mut kernel = [[0.; 2]; MAX_HRIR_TAPS];
+    BinauralMode::Hrir(bank).add_response(44100, direction(0., 10.), 1., &mut kernel);
+    assert!((kernel[6][0] - 1.).abs() < 1e-5);
+    for az in [-180., -12., 0., 135.] {
+        let k = response(&mode, az, 10.);
+        assert!((k[6][0] - 1.).abs() < 1e-5);
+        assert!((k[1][0] - 0.06).abs() < 1e-5);
+        assert_eq!(&response(&mode, az, 20.)[..9], &b.map(|v| [v; 2]));
+    }
+}
+
+#[test]
+fn interior_itd_curvature_preserves_center_time_and_measured_rings() {
+    let mut pulses = [[0.; 32]; 4];
+    pulses[0][10] = 1.;
+    pulses[1][20] = 1.;
+    pulses[2][5] = 1.;
+    pulses[3][25] = 1.;
+    let mut points = Vec::new();
+    for el in [-30., -10., 10., 30.] {
+        for az in [-90., 0., 90., 180.] {
+            points.push(HrirDirection {
+                direction: direction(az, el),
+                left: if az == 180. {
+                    &pulses[3]
+                } else {
+                    &pulses[usize::from(el.abs() < 20.)]
+                },
+                right: if az == 180. { &pulses[2] } else { &pulses[0] },
+            });
+        }
+    }
+    let mode = bilinear(&points);
+    let times = |el| {
+        let k = response(&mode, 0., el);
+        [0, 1].map(|ear| {
+            k.iter()
+                .enumerate()
+                .map(|(i, p)| i as f32 * p[ear])
+                .sum::<f32>()
+        })
+    };
+    let [l, r] = times(0.);
+    assert!((l + r - 30.).abs() < 1e-5);
+    assert!((l - r - 10. / 10_f32.to_radians().cos()).abs() < 0.005);
+    for el in [-10., 10.] {
+        assert_eq!(times(el), [20., 10.]);
+        for side in [-0.001, 0.001] {
+            assert!((times(el + side)[0] - 20.).abs() < 0.001);
+        }
+    }
+    assert_eq!(times(-40.), [10., 10.]);
+}

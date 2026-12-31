@@ -37,7 +37,7 @@ def _summary(errors, valid):
     return result
 
 
-def measure(ir, delays, source_rate, output, rate):
+def measure(ir, delays, source_rate, output, rate, *, detail_index=None):
     """Return absolute ITD and ILD errors. Exclude inaudible bands from level ratios."""
     ref_lags, ref = _cues(ir, source_rate, delays)
     out_lags, out = _cues(output, rate, None)
@@ -53,30 +53,51 @@ def measure(ir, delays, source_rate, output, rate):
 
     # A peak at the edge of the lag window may be clipped.
     valid_lag = valid[:, 0] & (np.abs(ref_lags) < 1000) & (np.abs(out_lags) < 1000)
-    return {
+    ref_db, out_db = ild(ref), ild(out)
+    result = {
         "itd_abs_error_us": _summary(np.abs(ref_lags - out_lags), valid_lag),
-        "ild_abs_error_db": _summary(np.abs(ild(ref) - ild(out)), valid[:, 1:]),
+        "ild_abs_error_db": _summary(np.abs(ref_db - out_db), valid[:, 1:]),
     }
+    if detail_index is not None:
+        i = detail_index
+        result["ild_by_band_db"] = {
+            band: dict(reference=float(ref_db[i, j]), predicted=float(out_db[i, j]),
+                       error=float(out_db[i, j] - ref_db[i, j])) if valid[i, j + 1] else None
+            for j, band in enumerate(("500-1000", "1000-2000", "2000-4000", "4000-8000"))
+        }
+    return result
 
 
-def compare_holdout(rows):
+def compare_holdout(rows, *, detail_row=None):
     """Compare both modes to the withheld measurements, reporting original row IDs."""
     if not rows or len({row["rate"] for row in rows}) != 1:
         raise ValueError("expected held-out measurements at one sample rate")
     rate = rows[0]["rate"]
     reference = np.array([row["reference"] for row in rows]).transpose(0, 2, 1)
+    index = None
+    if detail_row is not None:
+        index = [row["row"] for row in rows].index(detail_row)
     results = {}
     for mode in ("nearest", "bilinear"):
         predicted = np.array([row[mode] for row in rows]).transpose(0, 2, 1)
-        errors = measure(reference, None, rate, predicted, rate)
+        errors = measure(reference, None, rate, predicted, rate, detail_index=index)
         for summary in errors.values():
             if "worst_row" in summary:
                 summary["worst_row"] = rows[summary["worst_row"]]["row"]
         results[mode] = errors
+    if index is not None:
+        results["detail_row"] = detail_row
     return dict(sample_rate=rate, held_out=len(rows), **results)
 
 
 if __name__ == "__main__":
+    import argparse
     import json
     import sys
-    print(json.dumps(compare_holdout([json.loads(line) for line in sys.stdin]), indent=2))
+    parser = argparse.ArgumentParser(description="Compare held-out HRIR measurements from stdin")
+    parser.add_argument("--row", type=int, help="show signed ILD errors for this original row ID")
+    args = parser.parse_args()
+    rows = [json.loads(line) for line in sys.stdin]
+    if args.row is not None and not any(row["row"] == args.row for row in rows):
+        parser.error(f"row {args.row} was not held out")
+    print(json.dumps(compare_holdout(rows, detail_row=args.row), indent=2))

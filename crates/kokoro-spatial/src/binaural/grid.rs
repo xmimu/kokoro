@@ -22,6 +22,10 @@ struct Point {
     ears: [Option<Arrival>; 2],
     // Difference between the correlation lag and the onset lag to the next azimuth.
     correction: [f64; 2],
+    // Relative lag correction to the next ring at this azimuth.
+    vertical: [f64; 2],
+    // Midpoint adjustment in samples to left minus right onset delay.
+    itd_bend: f64,
 }
 
 type Neighbor<'a> = (&'a Point, f32, [f64; 2]);
@@ -62,7 +66,7 @@ fn onset(taps: &[[f32; 2]], ear: usize) -> Option<f64> {
 // A small early reflection can cross the onset threshold in just one of
 // two adjacent measurements. Refine their relative delay by aligning the
 // waveforms near the estimated lag. This search never runs on the mixer.
-fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize) -> f64 {
+fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bool) -> f64 {
     let (Some(a), Some(b)) = (&left.ears[ear], &right.ears[ear]) else {
         return 0.;
     };
@@ -71,7 +75,7 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize) -> f64 {
         &bank.taps[m.start..m.end]
     };
     let (x, y) = (taps(left), taps(right));
-    let correlation = |lag: i32| -> f64 {
+    let raw = |lag: i32| -> f64 {
         let offset_x = (-lag).max(0) as usize;
         let offset_y = lag.max(0) as usize;
         x[offset_x.min(x.len())..]
@@ -82,7 +86,40 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize) -> f64 {
     };
     let predicted = b.time - a.time;
     let center = predicted.round() as i32;
-    let radius = (bank.sample_rate as f64 * 0.0001).round().clamp(1., 16.) as i32;
+    const MAX_RADIUS: usize = 16;
+    // Cover the full 100 us across rings (five lags at both 44.1 and
+    // 48 kHz); keep the existing rounded horizontal search unchanged.
+    let span = bank.sample_rate as f64 * 0.0001;
+    let radius =
+        if vertical { span.ceil() } else { span.round() }.clamp(1., MAX_RADIUS as f64) as i32;
+    // Smooth the cross-correlation with a triangular window, equivalent to
+    // averaging both waveforms before comparing them. Across elevations,
+    // reduce the influence of high-frequency pinna notches on the peak.
+    // Cache raw lags including the halo needed by the parabolic fit.
+    const MAX_WIDTH: usize = 8;
+    let width = if vertical {
+        (bank.sample_rate as f64 / 16000.)
+            .round()
+            .clamp(1., MAX_WIDTH as f64) as usize
+    } else {
+        1
+    };
+    let mut lags = [0.; 2 * (MAX_RADIUS + MAX_WIDTH) + 1];
+    let first = center - radius - width as i32;
+    for (i, value) in lags[..2 * (radius as usize + width) + 1]
+        .iter_mut()
+        .enumerate()
+    {
+        *value = raw(first + i as i32);
+    }
+    let correlation = |lag: i32| {
+        let i = (lag - first) as usize;
+        let mut sum = width as f64 * lags[i];
+        for k in 1..width {
+            sum += (width - k) as f64 * (lags[i - k] + lags[i + k]);
+        }
+        sum
+    };
     let mut best = center;
     let mut peak = correlation(center);
     for lag in center - radius..=center + radius {
@@ -161,13 +198,15 @@ impl Grid {
                         index,
                         ears,
                         correction: [0.; 2],
+                        vertical: [0.; 2],
+                        itd_bend: 0.,
                     }
                 })
                 .collect();
             if count > 1 {
                 for i in 0..count {
                     points[i].correction = std::array::from_fn(|ear| {
-                        refine(bank, &points[i], &points[(i + 1) % count], ear)
+                        refine(bank, &points[i], &points[(i + 1) % count], ear, false)
                     });
                 }
             }
@@ -175,6 +214,27 @@ impl Grid {
         }
         if !has_ring {
             return Err("no HRIR azimuth ring");
+        }
+        // Tabulate corrections at the lower ring's knots. Different azimuth
+        // grids need no matching indices or additional callback lookups.
+        for i in 0..rings.len() - 1 {
+            let (before, rest) = rings.split_at_mut(i);
+            let (lower, above) = rest.split_first_mut().unwrap();
+            let upper = &above[0];
+            for point in &mut lower.points {
+                for (other, w, _) in upper.pair(point.azimuth, 1.) {
+                    if w > 0. {
+                        for ear in 0..2 {
+                            point.vertical[ear] +=
+                                f64::from(w) * refine(bank, point, other, ear, true);
+                        }
+                    }
+                }
+                if let (Some(prev), Some(next)) = (before.last(), above.get(1)) {
+                    point.itd_bend = midpoint_bend(prev, point, lower.elevation, upper, next)
+                        .unwrap_or_default();
+                }
+            }
         }
         Ok(Self {
             rings: rings.into_boxed_slice(),
@@ -197,9 +257,28 @@ impl Grid {
         let lower = &self.rings[i.saturating_sub(1)];
         let upper = &self.rings[i.min(self.rings.len() - 1)];
         let t = fraction(lower.elevation, upper.elevation, el);
-        let [a, b] = lower.pair(az, 1. - t);
+        let [a, b] = lower.pair(az, 1.);
         let [c, d] = upper.pair(az, t);
-        [a, b, c, d]
+        let mut neighbors = [a, b, c, d];
+        neighbors[0].1 *= 1. - t;
+        neighbors[1].1 *= 1. - t;
+        if t > 0. && t < 1. {
+            let t = f64::from(t);
+            let mix = |x: f64, y: f64| x * f64::from(a.1) + y * f64::from(b.1);
+            // Split 4t(1-t) times the midpoint correction equally between
+            // the ears. Relative alignment within each ear is unchanged.
+            let bend = 2. * t * (1. - t) * mix(a.0.itd_bend, b.0.itd_bend);
+            for ear in 0..2 {
+                let delta = mix(a.0.vertical[ear], b.0.vertical[ear]);
+                let shift = if ear == 0 { bend } else { -bend };
+                // As in Ring::pair, preserve the weighted mean arrival.
+                for (index, (_, _, correction)) in neighbors.iter_mut().enumerate() {
+                    let relative = if index < 2 { t } else { t - 1. };
+                    correction[ear] += shift + delta * relative;
+                }
+            }
+        }
+        neighbors
     }
 
     pub(super) fn add_response(
@@ -241,6 +320,34 @@ impl Grid {
             }
         }
     }
+}
+
+// Empirical second-order correction for interior rings. The lateral
+// projection varies as cos(elevation), so averaging endpoints at ±h
+// underestimates its midpoint by ~h²/2. Account for the measured trend
+// toward the poles using an outer secant weighted by tan(elevation/2).
+// Bound the model for sparse grids and leave constant ITDs unchanged.
+fn midpoint_bend(before: &Ring, point: &Point, el: f32, upper: &Ring, after: &Ring) -> Option<f64> {
+    let itd = |p: &Point| Some(p.ears[0].as_ref()?.time - p.ears[1].as_ref()?.time);
+    let sample = |ring: &Ring| {
+        let mut sum = 0.;
+        for (p, w, _) in ring.pair(point.azimuth, 1.) {
+            if w > 0. {
+                sum += f64::from(w) * itd(p)?;
+            }
+        }
+        Some(sum)
+    };
+    let a = sample(before)?;
+    let b = itd(point)?;
+    let c = sample(upper)?;
+    let d = sample(after)?;
+    let slope = (d - a) / f64::from(after.elevation - before.elevation);
+    let half = f64::from(upper.elevation - el).min(std::f64::consts::FRAC_PI_6) * 0.5;
+    let mid = f64::from(upper.elevation + el) * 0.5;
+    let bend = half * half * ((b + c) * 0.25 - 2. * (mid * 0.5).tan() * slope);
+    let limit = (a.max(b).max(c).max(d) - a.min(b).min(c).min(d)) * 0.25;
+    Some(bend.clamp(-limit, limit))
 }
 
 impl Ring {

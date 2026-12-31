@@ -54,15 +54,20 @@ fn moving_bilinear_hrir_is_allocation_free_and_bounded() {
     use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
     let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
     let angles = [[0., 0., -1.], [1., 0., 0.], [0., 0., 1.], [-1., 0., 0.]];
-    let points = angles.map(|direction| HrirDirection {
-        direction,
-        left: if direction[0] > 0. {
-            &[0., 0., 1.]
-        } else {
-            &[1., 0., 0.]
-        },
-        right: &[0.5, 0., 0.],
-    });
+    let points: Vec<_> = [-1., 0., 0.5, 1.]
+        .into_iter()
+        .flat_map(|y| {
+            angles.map(move |direction| HrirDirection {
+                direction: [direction[0], y, direction[2]],
+                left: if direction[0] > y {
+                    &[0., 0., 1.]
+                } else {
+                    &[1., 0., 0.]
+                },
+                right: &[0.5, 0., 0.],
+            })
+        })
+        .collect();
     let mut bank = HrirBank::new(48000, &points).unwrap();
     bank.enable_bilinear_interpolation().unwrap();
     let bytes = bank.resident_bytes() as u64;
@@ -91,7 +96,8 @@ fn moving_bilinear_hrir_is_allocation_free_and_bounded() {
     assert_eq!(out[..4], [0., 0.25, 0.5, 0.25]);
     for i in 1..100 {
         let (x, z) = (i as f32 * 0.21).sin_cos();
-        c.set_voice_position(h, [x, 0., -z]).unwrap();
+        c.set_voice_position(h, [0.5 * x, 0.5 * (i as f32 * 0.17).sin(), -0.5 * z])
+            .unwrap();
         realtime(|| {
             r.render_interleaved(&mut out);
         });

@@ -98,6 +98,19 @@ class ImportTests(unittest.TestCase):
         self.assertGreater(errors["nearest"]["itd_abs_error_us"]["median"], 0)
         self.assertEqual(errors["bilinear"]["itd_abs_error_us"]["maximum"], 0)
 
+    def test_holdout_signed_bands_use_original_row_and_exclusion_mask(self):
+        ref = [[1, 1], [0, 0]]
+        rows = [dict(row=7, rate=48000, reference=ref, nearest=ref, bilinear=ref),
+                dict(row=353, rate=48000, reference=ref, nearest=[[1, 0], [0, 0]],
+                     bilinear=[[1, 2], [0, 0]])]
+        report = compare_holdout(rows, detail_row=353)
+        self.assertEqual(report["detail_row"], 353)
+        self.assertIsNone(report["nearest"]["ild_by_band_db"]["4000-8000"])
+        bands = report["bilinear"]["ild_by_band_db"]
+        self.assertEqual(len(bands), 4)
+        for band in bands.values():
+            self.assertAlmostEqual(band["error"], -6.020599913)
+
     def test_invalid_geometry_and_data(self):
         for name, index, value, reason in [
             ("ListenerView", (0, 0), -1, "ListenerView"),
