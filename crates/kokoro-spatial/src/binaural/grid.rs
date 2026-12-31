@@ -12,6 +12,7 @@ pub(super) struct Grid {
 #[derive(Debug)]
 struct Ring {
     elevation: f32,
+    gain_skew: f32,
     points: Box<[Point]>,
 }
 
@@ -92,10 +93,8 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
     let span = bank.sample_rate as f64 * 0.0001;
     let radius =
         if vertical { span.ceil() } else { span.round() }.clamp(1., MAX_RADIUS as f64) as i32;
-    // Smooth the cross-correlation with a triangular window, equivalent to
-    // averaging both waveforms before comparing them. Across elevations,
-    // reduce the influence of high-frequency pinna notches on the peak.
-    // Cache raw lags including the halo needed by the parabolic fit.
+    // At 48 kHz the three-sample difference has its first maximum at
+    // 8 kHz. Cache enough lags for either filter and the parabolic fit.
     const MAX_WIDTH: usize = 8;
     let width = if vertical {
         (bank.sample_rate as f64 / 16000.)
@@ -104,16 +103,41 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
     } else {
         1
     };
-    let mut lags = [0.; 2 * (MAX_RADIUS + MAX_WIDTH) + 1];
-    let first = center - radius - width as i32;
-    for (i, value) in lags[..2 * (radius as usize + width) + 1]
-        .iter_mut()
-        .enumerate()
-    {
+    let mut lags = [0.; 2 * (MAX_RADIUS + MAX_WIDTH + 1) + 1];
+    let reach = if vertical {
+        (2 * radius).min(MAX_RADIUS as i32)
+    } else {
+        radius
+    };
+    let halo = reach as usize + width + 1;
+    let first = center - halo as i32;
+    for (i, value) in lags[..2 * halo + 1].iter_mut().enumerate() {
         *value = raw(first + i as i32);
+    }
+    // A precursor can put the true peak outside the onset window. Only
+    // widen the search for a strong match, using full (not overlap) energy
+    // so that a tiny common tail cannot qualify. Keep the smoothed fit for
+    // near-identical inputs and for dissimilar pinna responses.
+    let mut emphasize = false;
+    let mut search = radius;
+    if vertical {
+        let energy = |v: &[[f32; 2]]| v.iter().map(|t| f64::from(t[ear]).powi(2)).sum::<f64>();
+        let scale = (energy(x) * energy(y)).sqrt();
+        let peak = lags[halo - reach as usize..=halo + reach as usize]
+            .iter()
+            .copied()
+            .fold(0., f64::max);
+        if peak > 0.8 * scale {
+            search = reach;
+            emphasize = peak < 0.98 * scale;
+        }
     }
     let correlation = |lag: i32| {
         let i = (lag - first) as usize;
+        if emphasize {
+            // Correlate first differences separated by width samples.
+            return 2. * lags[i] - lags[i - width] - lags[i + width];
+        }
         let mut sum = width as f64 * lags[i];
         for k in 1..width {
             sum += (width - k) as f64 * (lags[i - k] + lags[i + k]);
@@ -122,7 +146,7 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
     };
     let mut best = center;
     let mut peak = correlation(center);
-    for lag in center - radius..=center + radius {
+    for lag in center - search..=center + search {
         let value = correlation(lag);
         if value > peak {
             best = lag;
@@ -210,7 +234,11 @@ impl Grid {
                     });
                 }
             }
-            rings.push(Ring { elevation, points });
+            rings.push(Ring {
+                elevation,
+                gain_skew: 0.,
+                points,
+            });
         }
         if !has_ring {
             return Err("no HRIR azimuth ring");
@@ -221,6 +249,15 @@ impl Grid {
             let (before, rest) = rings.split_at_mut(i);
             let (lower, above) = rest.split_first_mut().unwrap();
             let upper = &above[0];
+            // For interior spans up to 30°, bias gain toward the larger
+            // latitude circle. The difference of radii is bounded by one,
+            // so both adjusted gains stay convex. Delay weights stay linear.
+            if !before.is_empty()
+                && above.len() > 1
+                && upper.elevation - lower.elevation <= PI / 6. + ANGLE_EPS
+            {
+                lower.gain_skew = lower.elevation.cos() - upper.elevation.cos();
+            }
             for point in &mut lower.points {
                 for (other, w, _) in upper.pair(point.azimuth, 1.) {
                     if w > 0. {
@@ -251,7 +288,7 @@ impl Grid {
                 .sum::<usize>()
     }
 
-    fn neighbors(&self, d: Vec3) -> [Neighbor<'_>; 4] {
+    fn neighbors(&self, d: Vec3) -> ([Neighbor<'_>; 4], [f32; 2]) {
         let (el, az) = angles(d);
         let i = self.rings.partition_point(|r| r.elevation < el);
         let lower = &self.rings[i.saturating_sub(1)];
@@ -278,7 +315,8 @@ impl Grid {
                 }
             }
         }
-        neighbors
+        let skew = lower.gain_skew;
+        (neighbors, [1. + t * skew, 1. - (1. - t) * skew])
     }
 
     pub(super) fn add_response(
@@ -288,7 +326,7 @@ impl Grid {
         weight: f32,
         dst: &mut [[f32; 2]; MAX_HRIR_TAPS],
     ) {
-        let neighbors = self.neighbors(direction);
+        let (neighbors, gains) = self.neighbors(direction);
         for ear in 0..2 {
             // Silent ears contribute zero gain and have no arrival time.
             let mut sum = 0.;
@@ -303,7 +341,7 @@ impl Grid {
                 continue;
             }
             let delay = delay / sum;
-            for (point, w, correction) in neighbors {
+            for (index, (point, w, correction)) in neighbors.into_iter().enumerate() {
                 if w == 0. {
                     continue;
                 }
@@ -313,7 +351,7 @@ impl Grid {
                         &bank.taps[m.start..m.end],
                         ear,
                         delay + correction[ear],
-                        weight * w,
+                        weight * w * gains[index / 2],
                         &mut dst[..bank.max_taps],
                     );
                 }

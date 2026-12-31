@@ -22,8 +22,8 @@ class KemarHoldout(unittest.TestCase):
                     if vertical:
                         cmd.append("--elevation")
                     lines = subprocess.check_output(cmd, cwd=root).splitlines()
-                    report = compare_holdout([json.loads(line) for line in lines],
-                                             detail_row=353 if vertical else None)
+                    rows = [json.loads(line) for line in lines]
+                    report = compare_holdout(rows, detail_row=353 if vertical else None)
                     self.assertEqual(report["sample_rate"], rate)
                     count = 333 if vertical else 354
                     mode = report["bilinear"]
@@ -33,8 +33,10 @@ class KemarHoldout(unittest.TestCase):
                     # Regression ceilings for this fixture, not project acceptance targets.
                     self.assertLessEqual(itd["p95"], 20 if vertical else 10)
                     self.assertLessEqual(itd["maximum"], 32 if vertical else 22)
-                    self.assertLessEqual(ild["p95"], 1.75 if vertical else 0.9)
-                    self.assertLessEqual(ild["maximum"], 5.4 if vertical else 3.1)
+                    self.assertLessEqual(ild["p95"], 1.65 if vertical else 0.9)
+                    self.assertLessEqual(ild["maximum"], 4.4 if vertical else 3.1)
                     if vertical:
+                        detail = compare_holdout(rows, detail_row=350)["bilinear"]["ild_by_band_db"]
+                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 4.35)
                         for band in mode["ild_by_band_db"].values():
                             self.assertLessEqual(abs(band["error"]), 1.)

@@ -208,3 +208,37 @@ fn interior_itd_curvature_preserves_center_time_and_measured_rings() {
     }
     assert_eq!(times(-40.), [10., 10.]);
 }
+
+#[test]
+fn strong_vertical_match_recovers_wavefront_beyond_onset_window() {
+    // A precursor eight samples ahead of the main wavefront puts its
+    // correlation peak outside the usual five-sample search radius.
+    let a = &[0., 0.3, 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.];
+    let b = &[0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.];
+    let lower = [0., 90., 180., -90.].map(|az| point(az, 0., a));
+    let upper = [0., 90., 180., -90.].map(|az| point(az, 20., b));
+    let mode = bilinear(&[lower, upper].concat());
+    let k = response(&mode, 0., 10.);
+    assert_eq!(k[9], [1.; 2]);
+    assert!(k[1].iter().all(|v| (v - 0.15).abs() < 1e-6));
+}
+
+#[test]
+fn latitude_gain_is_convex_and_preserves_the_measured_endpoints() {
+    let mut points = Vec::new();
+    for el in [0., 20., 40., 60.] {
+        for az in [0., 90., 180., -90.] {
+            let mut p = point(az, el, if el <= 20. { &[1.] } else { &[3.] });
+            p.right = &[1.];
+            points.push(p);
+        }
+    }
+    let mode = bilinear(&points);
+    let skew = 20_f32.to_radians().cos() - 40_f32.to_radians().cos();
+    for step in 0..=20 {
+        let t = step as f32 / 20.;
+        let [l, r] = response(&mode, -135., 20. + step as f32)[0];
+        assert!((l - (1. + 2. * t * (1. - skew * (1. - t)))).abs() < 1e-5);
+        assert!((r - 1.).abs() < 1e-5);
+    }
+}
