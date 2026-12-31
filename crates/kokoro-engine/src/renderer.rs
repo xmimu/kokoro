@@ -1089,7 +1089,11 @@ impl EngineRenderer {
                     );
                 }
             }
-            AudioCommand::SeekStream { handle, stream } => {
+            AudioCommand::SeekStream {
+                handle,
+                target_frame,
+                stream,
+            } => {
                 if let Some(index) = self.find_voice(handle) {
                     stream.set_paused(self.voices[index].paused);
                     if let Some(old) = self.voices[index].stream.replace(stream) {
@@ -1099,7 +1103,8 @@ impl EngineRenderer {
                         }
                         self.push_garbage(Garbage::Stream(old));
                     }
-                    self.voices[index].reset_stream_state();
+                    // Loop wrapping and filter history use the decoder's absolute cursor.
+                    self.voices[index].seek_stream(target_frame);
                 } else {
                     self.push_garbage(Garbage::Stream(stream));
                 }
@@ -2434,10 +2439,8 @@ impl EngineRenderer {
             let rtpc = v.gain_ramp(target);
             let gains = self.scene.gains(v, false);
             let wet = self.scene.wet_bus(v);
-            let gain = base
-                * rtpc.upper_bound_after(0)
-                * gains.direct.upper_bound_after(0)
-                * gains.route(&self.mixer, v.bus, wet, 0);
+            let route = gains.route(&self.mixer, v.bus, wet, 0);
+            let gain = base * rtpc.upper_bound_after(0) * gains.direct.upper_bound_after(0) * route;
             if gain * Self::estimated_volume(v) > threshold {
                 // The route estimate and max(current, target) are monotone
                 // until the next command. Search only if a crossing is due.
@@ -2471,7 +2474,25 @@ impl EngineRenderer {
                         }
                     }
                 }
+                self.voices[index].quiet_tail_remaining = None;
                 continue;
+            }
+            // The gain ramp precedes the FIR and low-pass. Give the last
+            // audible input time to reach the ears before retiring the slot.
+            // A muted downstream route already gates the delayed output.
+            if route > 0. && v.spatial_enabled && v.has_started {
+                let remaining = v.quiet_tail_remaining.unwrap_or_else(|| {
+                    let ears = self
+                        .binaural
+                        .as_ref()
+                        .and_then(|b| b.convolver_for(index, v.handle));
+                    v.acoustic_tail_frames(ears)
+                });
+                if remaining > 0 {
+                    self.voices[index].quiet_tail_remaining = Some(remaining);
+                    frames = frames.min(remaining);
+                    continue;
+                }
             }
             *restore_due = true;
             if self.events.detailed {

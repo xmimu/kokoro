@@ -220,3 +220,52 @@ fn quality_command_retains_fifo_backpressure_and_close_errors() {
         Err(EngineError::Closed)
     ));
 }
+
+#[test]
+fn seek_preserves_short_loop_filter_boundaries() {
+    // A loud intro followed by a silent seven-frame loop.
+    let mut bytes = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut bytes,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for i in 0..128 {
+        writer
+            .write_sample(if i < 100 { 30000i16 } else { 0 })
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    for quality in [ResamplingQuality::Balanced, ResamplingQuality::High] {
+        let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(4)).unwrap();
+        let id = c
+            .load_asset_bytes_streaming("loop", bytes.get_ref(), Some("wav"))
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("loop", BusId::MASTER)
+                .with_pitch(1.25)
+                .with_loop_mode(kokoro_engine::LoopMode::Loop)
+                .with_clip(
+                    ClipDefinition::new(c.asset(id).unwrap()).with_loop_region(100, Some(107)),
+                ),
+        )
+        .unwrap();
+        c.set_resampling_quality(quality).unwrap();
+        let h = c.play_event("loop").unwrap();
+        r.render_block(1);
+        c.seek_voice(h, 60. / 48000.).unwrap();
+        let mut out = AudioBuffer::new(2, 100);
+        r.render_planar_offline(&mut out);
+        assert!(out.channel(0)[0] > 0.9);
+        // First wrap after ceil((107 - 60) / 1.25) == 38 output frames.
+        assert!(
+            out.channel(0)[38..].iter().all(|x| x.abs() < 1e-6),
+            "{quality:?}"
+        );
+    }
+}

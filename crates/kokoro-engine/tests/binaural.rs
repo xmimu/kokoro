@@ -522,3 +522,104 @@ fn split_occlusion_uses_independent_ear_powers_and_clear_restores_both() {
     let clear = pcm(&mut r, 240);
     near(clear[239][0], clear[239][1]);
 }
+
+#[test]
+fn positioning_an_active_voice_crossfades_even_after_contiguous_pcm_copy() {
+    let play = |channels| {
+        let (c, mut r) = create_engine(config(64)).unwrap();
+        c.set_binaural(directional()).unwrap();
+        let asset = c
+            .register_asset_buffer(
+                None,
+                AudioBuffer::from_planar(channels, 512, vec![1.; 512 * channels as usize]),
+                SR,
+            )
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("dc", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+        )
+        .unwrap();
+        let h = c.play_event("dc").unwrap();
+        assert_eq!(pcm(&mut r, 8), [[1.; 2]; 8]);
+        c.set_voice_position(h, RIGHT).unwrap();
+        pcm(&mut r, 240)
+    };
+    // Mono takes the scalar path. Identical stereo channels allow a direct copy.
+    let reference = play(1);
+    assert!(reference[0][0] > 0.98);
+    assert_eq!(reference[239], [0., 1.]);
+    assert_eq!(play(2), reference);
+}
+
+#[test]
+fn automatic_virtualization_waits_for_the_delayed_occlusion_ramp() {
+    let play = |block, managed| {
+        let (c, mut r) = if managed {
+            create_engine_with_voice_management(config(block), VoiceManagementConfig::new(2))
+        } else {
+            create_engine(config(block))
+        }
+        .unwrap();
+        let mut impulse = [0.; MAX_HRIR_TAPS];
+        impulse[MAX_HRIR_TAPS - 1] = 1.;
+        c.set_binaural(bank(&impulse, &impulse)).unwrap();
+        register(&c, "dc", vec![1.; 64], LoopMode::Loop);
+        let id = c.create_emitter().unwrap();
+        c.play_event_with("dc", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        pcm(&mut r, 512);
+        c.set_emitter_occlusion(
+            id,
+            0,
+            Occlusion {
+                sample_frame: 512,
+                amount: 1.,
+            },
+        )
+        .unwrap();
+        let output = pcm(&mut r, 512);
+        if managed {
+            assert_eq!(c.stats().virtual_voices, 1);
+            let event = std::iter::from_fn(|| c.poll_voice_event())
+                .find(|e| e.kind == VoiceEventKind::Virtualized)
+                .unwrap();
+            assert_eq!(event.sample_position, 512 + 240 + MAX_HRIR_TAPS as u64 - 1);
+        }
+        output
+    };
+    let reference = play(512, false);
+    assert_eq!(reference[240], [1.; 2]);
+    near(reference[374][0], 0.5);
+    for block in [1, 64, 512] {
+        assert_eq!(play(block, true), reference);
+    }
+}
+
+#[test]
+fn quiet_lowpass_tail_freezes_on_pause_and_restarts_after_recovery() {
+    let (c, mut r) =
+        create_engine_with_voice_management(config(64), VoiceManagementConfig::new(2)).unwrap();
+    register(&c, "dc", vec![1.; 64], LoopMode::Loop);
+    let id = c.create_emitter().unwrap();
+    c.set_emitter_occlusion_filtered(id, 0, Occlusion::default(), Some(500.))
+        .unwrap();
+    let h = c
+        .play_event_with("dc", PlayOptions::new().on_emitter(id))
+        .unwrap();
+    pcm(&mut r, 512);
+    // At 48 kHz the 500 Hz low-pass has a 176-frame decay after the gain ramp.
+    c.set_voice_volume(h, 0.).unwrap();
+    assert!(pcm(&mut r, 300)[240][0] > 0.01);
+    c.pause(h).unwrap();
+    assert_eq!(pcm(&mut r, 256), [[0.; 2]; 256]);
+    c.resume(h).unwrap();
+    assert!(pcm(&mut r, 1)[0][0] > 0.);
+    c.set_voice_volume(h, 1.).unwrap();
+    near(pcm(&mut r, 512)[511][0], std::f32::consts::FRAC_1_SQRT_2);
+    c.set_voice_volume(h, 0.).unwrap();
+    pcm(&mut r, 400);
+    assert_eq!(c.stats().virtual_voices, 0);
+    pcm(&mut r, 32);
+    assert_eq!(c.stats().virtual_voices, 1);
+}

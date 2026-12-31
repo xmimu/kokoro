@@ -63,6 +63,11 @@ impl PreparedBinaural {
                 .any(|(slot, v)| v.active && v.handle == slot.owner && slot.blend.current() > 0.)
     }
 
+    pub fn convolver_for(&self, index: usize, handle: VoiceHandle) -> Option<&Convolver> {
+        let slot = &self.slots[index];
+        (slot.owner == handle).then_some(slot)
+    }
+
     pub fn prepare(
         &mut self,
         index: usize,

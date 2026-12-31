@@ -26,6 +26,7 @@ impl Drop for Charge {
 pub(super) struct DelayLine {
     samples: Vec<[f32; 2]>,
     position: usize,
+    priming: bool,
 }
 
 impl DelayLine {
@@ -57,6 +58,7 @@ impl DelayLine {
         Some(Self {
             samples: vec![[0.; 2]; length],
             position: 0,
+            priming: false,
         })
     }
 
@@ -70,14 +72,23 @@ impl DelayLine {
         }
     }
 
+    /// Invalidate buffered samples in constant time. The next pass replaces
+    /// all of them before any previously buffered frame can be heard.
+    pub(super) fn discard(&mut self) {
+        self.position = 0;
+        self.priming = true;
+    }
+
     pub(super) fn tick(&mut self, channel: usize, input: f32) -> f32 {
-        std::mem::replace(&mut self.samples[self.position][channel], input)
+        let old = std::mem::replace(&mut self.samples[self.position][channel], input);
+        if self.priming { 0. } else { old }
     }
 
     pub(super) fn advance(&mut self) {
         self.position += 1;
         if self.position == self.samples.len() {
             self.position = 0;
+            self.priming = false;
         }
     }
 
@@ -104,6 +115,21 @@ pub(super) struct BusDelays {
 pub(super) struct LatencyPlan {
     pub buses: Vec<BusDelays>,
     _charge: Option<Charge>,
+}
+
+impl LatencyPlan {
+    pub fn send_line(&mut self, bus: usize, slot: usize, target: BusId) -> Option<&mut DelayLine> {
+        let sends = &mut self.buses.get_mut(bus)?.sends;
+        // Prepared routes use sorted slots. Incremental edits can reuse a
+        // different slot, but the delay still belongs to the same destination.
+        let index = if sends.get(slot).is_some_and(|s| s.0 == target) {
+            slot
+        } else {
+            sends.binary_search_by_key(&target, |s| s.0).ok()?
+        };
+        let line = &mut sends[index].1;
+        line.active().then_some(line)
+    }
 }
 
 /// Single-use route transaction. Return the consumed transaction to a control

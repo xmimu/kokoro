@@ -539,8 +539,11 @@ impl Mixer {
     pub fn remove_bus_send(&mut self, bus: BusId, target: BusId) {
         if let Some(index) = self.find_index(bus) {
             let mut removed = false;
-            for send in &mut self.buses[index].sends {
+            for (slot, send) in self.buses[index].sends.iter_mut().enumerate() {
                 if send.active && send.target == target {
+                    if let Some(line) = self.latency.send_line(index, slot, target) {
+                        line.discard();
+                    }
                     send.active = false;
                     send.gain.set_immediate(0.0);
                     removed = true;
@@ -555,9 +558,12 @@ impl Mixer {
     /// Releases sends absent from an atomically applied routing snapshot.
     pub fn retain_sends(&mut self, keep: impl Fn(BusId, BusId) -> bool) {
         let mut removed = false;
-        for bus in &mut self.buses {
-            for send in &mut bus.sends {
+        for (index, bus) in self.buses.iter_mut().enumerate() {
+            for (slot, send) in bus.sends.iter_mut().enumerate() {
                 if send.active && !keep(bus.id, send.target) {
+                    if let Some(line) = self.latency.send_line(index, slot, send.target) {
+                        line.discard();
+                    }
                     send.active = false;
                     send.gain.set_immediate(0.0);
                     removed = true;
@@ -957,13 +963,7 @@ impl Mixer {
                         .get_disjoint_mut([index, target_index])
                         .expect("validated send edge");
                     let send = &mut source.sends[s];
-                    if let Some((_, line)) = self
-                        .latency
-                        .buses
-                        .get_mut(index)
-                        .and_then(|b| b.sends.get_mut(s))
-                        .filter(|(id, line)| *id == send.target && line.active())
-                    {
+                    if let Some(line) = self.latency.send_line(index, s, send.target) {
                         // Gain is evaluated at the source clock, not when the
                         // previously sent sample leaves the delay line.
                         for frame in 0..frames {

@@ -216,6 +216,7 @@ pub(crate) enum AudioCommand {
     },
     SeekStream {
         handle: VoiceHandle,
+        target_frame: u64,
         stream: StreamHandle,
     },
     SeekManaged(VoiceHandle, u64),

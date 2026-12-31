@@ -279,3 +279,56 @@ fn aggregate_delay_storage_is_bounded_across_pending_plans_and_reclaimed_by_main
     c.set_bus_latency_compensation(m, 0).unwrap();
     assert!(c.create_bus("too many", None).is_ok());
 }
+
+#[test]
+fn removed_compensated_sends_discard_history_even_when_slots_reorder() {
+    use kokoro_mixer::{LatencyBudget, Mixer, MixerConfig, RoutingPlan};
+    let (source, group, slow) = (BusId(1), BusId(2), BusId(3));
+    let master = BusId::MASTER;
+    for retain in [false, true] {
+        let mut mixer = Mixer::new(MixerConfig::default());
+        mixer.add_bus(source, "source".into(), None).unwrap();
+        mixer.add_bus(group, "group".into(), None).unwrap();
+        mixer.add_bus(slow, "slow".into(), Some(group)).unwrap();
+        assert!(mixer.push_effect(slow, lag(4)).is_ok());
+        let mut plan = RoutingPlan::compile(
+            vec![None, Some(master), Some(master), Some(group)],
+            [(source, master, 0.), (source, group, 1.)],
+            4,
+        )
+        .unwrap()
+        .prepare_latency(
+            &[(group, 4)],
+            &[vec![], vec![], vec![], vec![4]],
+            &LatencyBudget::default(),
+        )
+        .unwrap();
+        assert!(mixer.apply_prepared_routing(&mut plan));
+        let mut out = AudioBuffer::new(2, 32);
+        let input = AudioBuffer::from_planar(2, 1, vec![1.; 2]);
+        mixer.begin_block(1);
+        mixer.add_to_bus(source, &input, 1);
+        mixer.process(1, &mut out);
+        if retain {
+            mixer.retain_sends(|_, _| false);
+        } else {
+            mixer.remove_bus_send(source, group);
+        }
+        mixer.begin_block(32);
+        mixer.process(32, &mut out);
+        assert_eq!(out.peak(), 0.);
+        // After retain_sends the group edge now occupies the first slot.
+        let gain = if retain { 1. } else { 0. };
+        mixer.set_bus_send(source, group, gain).unwrap();
+        mixer.begin_block(32);
+        mixer.add_to_bus(source, &input, 1);
+        mixer.process(32, &mut out);
+        for ch in 0..2 {
+            if retain {
+                assert_eq!(events(out.channel(ch)), [(0, 1.), (4, 1.)]);
+            } else {
+                assert_eq!(events(out.channel(ch)), [(0, 1.)]);
+            }
+        }
+    }
+}

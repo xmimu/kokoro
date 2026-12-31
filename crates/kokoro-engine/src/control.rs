@@ -2290,6 +2290,7 @@ impl EngineControl {
         state.streams.insert(new_stream_id, new_control);
         if let Err(err) = self.send(AudioCommand::SeekStream {
             handle,
+            target_frame,
             stream: new_stream,
         }) {
             let control = state

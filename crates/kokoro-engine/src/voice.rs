@@ -96,6 +96,8 @@ pub(crate) struct Voice {
     spatial_initialized: bool,
     reset_acoustics: bool,
     occlusion_filter: OcclusionFilter,
+    /// None while audible, Some(0) once the pre-threshold samples have cleared.
+    pub(crate) quiet_tail_remaining: Option<usize>,
     fade_in_frames: u32,
     fade_in_pos: u32,
     fade_in_from: f32,
@@ -245,6 +247,7 @@ impl Voice {
         self.fade_in_from = 0.0;
         self.spatial_initialized = false;
         self.reset_acoustics = true;
+        self.quiet_tail_remaining = None;
         self.has_started = false;
         // An elapsed timeline keeps its live pitch ramp across rebinds. Other
         // parameters still initialize from the current scene on the first frame.
@@ -501,6 +504,7 @@ impl Voice {
             spatial_initialized: false,
             reset_acoustics: true,
             occlusion_filter: OcclusionFilter::new(sample_rate),
+            quiet_tail_remaining: None,
             fade_in_frames: 0,
             fade_in_pos: 0,
             fade_in_from: 0.0,
@@ -599,9 +603,18 @@ impl Voice {
     pub(crate) fn reset_stream_state(&mut self) {
         self.source.reset();
         self.reset_acoustics = true;
+        self.quiet_tail_remaining = None;
         self.source_finished = false;
         self.tail_remaining = 0;
         self.effects.reset();
+    }
+
+    pub(crate) fn acoustic_tail_frames(&self, ears: Option<&Convolver>) -> usize {
+        if self.reset_acoustics {
+            return 0;
+        }
+        ears.map_or(0, Convolver::tail_frames)
+            .saturating_add(self.occlusion_filter.tail_frames())
     }
 
     fn finish_source(&mut self, ears: Option<&Convolver>) {
@@ -609,8 +622,7 @@ impl Voice {
         self.tail_remaining = self
             .effects
             .tail_frames()
-            .saturating_add(ears.map_or(0, Convolver::tail_frames))
-            .saturating_add(self.occlusion_filter.tail_frames());
+            .saturating_add(self.acoustic_tail_frames(ears));
     }
 
     pub(crate) fn add_effect(
@@ -688,6 +700,12 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         voice.rendered_frames = available as u32;
         voice.source_frames = available as u32;
         voice.spatial_initialized = true;
+        // Match the scalar path on slot reuse. Later positioning must blend
+        // from this already audible dry signal, even after a direct copy.
+        if voice.reset_acoustics {
+            voice.occlusion_filter.prepare([0.; 2], true);
+            voice.reset_acoustics = false;
+        }
         return false;
     }
     let stereo = out.channels() >= 2;
@@ -872,6 +890,9 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         write_frame(out, frame, filtered, voice.rtpc_pan.current());
     }
     voice.rendered_frames = processed as u32;
+    if let Some(remaining) = &mut voice.quiet_tail_remaining {
+        *remaining = remaining.saturating_sub(processed);
+    }
     if processed > 0 && !voice.effects.is_empty() {
         voice.dsp_calls = voice.effects.len() as u32;
     }
