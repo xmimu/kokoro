@@ -92,9 +92,45 @@ fn use_custom_ears(c: &EngineControl) -> Result<(), EngineError> {
 
 **方向与分屏。** 双耳输入使用原有声像前增益。最多四个视角按 `weight × (距离增益 × 透射增益)²` 的相对占比线性合成脉冲响应，每个真实 Voice 只读一次音源、执行一次双耳卷积。零权重或完全遮挡的视角不参与合成。多个方向的延时、相位可能互相干涉，输出仍是一份立体声。首次发声直接用目标响应；转头、切换数据集时按样本在 5 ms 内插值 FIR 系数，中途改向从当前系数继续，相同目标不重启。动态开启或关闭时在普通声像与双耳输出间过渡 5 ms。
 
+### 事件与声部的空间档位
+
+事件用 `EventDefinition::with_spatial_profile` 设默认值，播放用 `PlayOptions::with_spatial_profile` 单次覆盖。运行中调用 `set_voice_spatial_profile`，传 `None` 恢复这个声部起播时持有的事件定义。覆盖跟随声部句柄，适用于预约、暂停和虚拟的声部。热替换同名事件不会修改旧声部。未定位或全局双耳关闭时不会因选档而额外创建卷积池。
+
+| Rust 档位 | C / Godot 值 | 双耳开启时的行为 |
+|---|---:|---|
+| `Auto` | 0 | 事件默认值。固定名额时走高档。自适应达到上限时为高档，低于上限时为中档，不超过上限一半时为低档 |
+| `Pan` | 1 | 普通声像，不抢双耳名额，保留距离、遮挡和区域发送 |
+| `Parametric` | 2 | 使用合成头部模型。自定义小预算不足以容纳该模型时用普通声像，不占名额 |
+| `HrtfLow` | 3 | 按 20 ms 间隔更新运动方向 |
+| `HrtfMedium` | 4 | 按 10 ms 间隔更新运动方向 |
+| `HrtfHigh` | 5 | 每个渲染片段响应方向变化 |
+
+三档实测模式使用同一份完整脉冲，遵循所选库的插值方式。全局只开启参数模型时，各双耳档位均使用参数模型。名额耗尽时，包括显式高档在内的所有双耳声部仍按优先级分配。重要近场提示建议单独设高优先级和高档，背景循环声可设低档。
+
+```rust
+use kokoro_engine::{EngineControl, EngineError, PlayOptions, SpatialProfile};
+
+fn play_beacon(control: &EngineControl) -> Result<kokoro_types::VoiceHandle, EngineError> {
+    let options = PlayOptions::new()
+        .at_position([2., 1., -4.])
+        .with_priority(210)
+        .with_spatial_profile(SpatialProfile::HrtfHigh);
+    control.play_event_with("Beacon", options)
+}
+
+// 例如在玩家离开当前房间时调用
+fn background(control: &EngineControl, h: kokoro_types::VoiceHandle) -> Result<(), EngineError> {
+    control.set_voice_spatial_profile(h, Some(SpatialProfile::HrtfLow))
+}
+```
+
+C 的 `KokoroEventDesc.spatial_profile` 使用 `KOKORO_SPATIAL_*` 常量。宿主需要与新头文件一同构建。单次播放用 `kokoro_engine_play_event_at_with_profile`，运行中用 `kokoro_engine_set_voice_spatial_profile`。后两个接口接受 `KOKORO_SPATIAL_INHERIT`（−1）继承或恢复事件设置。Godot 的 `AudioEvent.spatial_profile`、`AudioManager.play_event_at`、`AudioManager.set_voice_spatial_profile` 使用相同编号。显式 0 表示自动档，即便事件默认使用普通声像也会参与双耳分配。
+
+中低档将不同物理槽的更新时间错开，按音频帧计时，到期后在下一渲染片段开始时使用最新姿态。首次发声、换档、任一有效视角方向跳过 30°、视角从无声变为可听、归一化权重变化至少 0.25 均可提前更新。换档保留输入历史和当前过渡进度。普通声像及超额声部在双耳池开启时只写单声道历史。新建池接管已在播放的声部时，先让干声继续，等输入历史足够后再渐变 5 ms。已进入尾音阶段的声部保持原响应。详见[运行负载与切换回归](HRTF_RUNTIME.md#分档实测)。
+
 **运动声源降级。** Rust 的 `set_binaural_with_voice_limit(mode, tap_pairs_per_frame, limit)` 和 C 的 `kokoro_engine_enable_builtin_hrtf_limited(engine, tap_budget, limit)` 接受正整数上限。在每个渲染片段用固定大小的计数表，优先保留高优先级的真实定位声部。未到期、已暂停、等待流绑定、虚拟和尾音声部不占新名额，同级按物理槽顺序。超出名额的声部继续普通声像播放，名额恢复时重新进入双耳。已发声的声部过渡 5 ms，尾音自然结束。默认接口不限额。固定上限不读取时钟。渐变和尾音期间卷积数可能暂时超过上限，完整抽头和内存预算仍然生效。
 
-**预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。需求为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
+**预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。全局模式所需预算为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。如果本次预算还能容纳参数模型，保留两种模式中较长的核作为预算高水位，允许单独覆盖参数模型。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
 
 **自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](HRTF_RUNTIME.md)。
 

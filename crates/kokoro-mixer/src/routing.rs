@@ -6,7 +6,7 @@ use std::collections::BinaryHeap;
 /// Compile on the control thread, apply and retire at a render boundary.
 pub struct RoutingPlan {
     pub(super) parents: Vec<Option<BusId>>,
-    pub(super) sends: Vec<Vec<(BusId, f32)>>,
+    pub(super) sends: Vec<Vec<(BusId, f32, f32)>>,
     pub(super) order: Vec<usize>,
 }
 
@@ -16,6 +16,19 @@ impl RoutingPlan {
     pub fn compile(
         parents: Vec<Option<BusId>>,
         routes: impl IntoIterator<Item = (BusId, BusId, f32)>,
+        max_sends_per_bus: usize,
+    ) -> Result<Self, MixerError> {
+        Self::compile_smoothed(
+            parents,
+            routes.into_iter().map(|(a, b, gain)| (a, b, gain, 5.)),
+            max_sends_per_bus,
+        )
+    }
+
+    /// As in [`Self::compile`], with the duration in ms for updates to each existing edge.
+    pub fn compile_smoothed(
+        parents: Vec<Option<BusId>>,
+        routes: impl IntoIterator<Item = (BusId, BusId, f32, f32)>,
         max_sends_per_bus: usize,
     ) -> Result<Self, MixerError> {
         let n = parents.len();
@@ -33,19 +46,19 @@ impl RoutingPlan {
             dependents[parent.raw() as usize].push(i);
             degree[i] = 1;
         }
-        for (source, target, gain) in routes {
+        for (source, target, gain, ms) in routes {
             let i = source.raw() as usize;
             let j = target.raw() as usize;
             if i >= n || j >= n {
                 return Err(MixerError::UnknownBus(if i >= n { source } else { target }));
             }
-            if i == 0 || i == j || !gain.is_finite() || gain < 0. {
+            if i == 0 || i == j || !gain.is_finite() || gain < 0. || !ms.is_finite() || ms < 0. {
                 return Err(MixerError::InvalidSend { source, target });
             }
             if sends[i].len() >= max_sends_per_bus {
                 return Err(MixerError::TooManySends(source));
             }
-            sends[i].push((target, gain.min(16.)));
+            sends[i].push((target, gain.min(16.), ms));
             dependents[j].push(i);
             degree[i] += 1;
         }
@@ -115,7 +128,7 @@ impl Mixer {
         for (bus, edges) in self.buses.iter_mut().zip(&plan.sends) {
             // Carry forward ramps by destination, regardless of changes to
             // slot order. Clear only the lookup entries we are about to read.
-            for &(target, _) in edges {
+            for &(target, _, _) in edges {
                 self.route_ramps[target.raw() as usize] = None;
             }
             for send in &mut bus.sends {
@@ -124,12 +137,12 @@ impl Mixer {
                     send.active = false;
                 }
             }
-            for (send, &(target, gain)) in bus.sends.iter_mut().zip(edges) {
+            for (send, &(target, gain, ms)) in bus.sends.iter_mut().zip(edges) {
                 send.active = true;
                 send.target = target;
                 if let Some(ramp) = self.route_ramps[target.raw() as usize] {
                     send.gain = ramp;
-                    send.gain.set_target(gain);
+                    super::retarget(&mut send.gain, gain, ms);
                 } else {
                     send.gain.set_immediate(gain);
                 }

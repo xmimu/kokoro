@@ -4,7 +4,7 @@ use kokoro_dsp::AudioEffect;
 use kokoro_spatial::{Listener, ReverbZone};
 use kokoro_types::{BusId, EmitterId, VoiceHandle};
 
-use crate::control::automation::{BusUpdate, BusUpdates};
+use crate::control::automation::BusUpdates;
 use crate::parameters::ShortName;
 use crate::stream::StreamHandle;
 use crate::{AudioObjectId, EventInstanceId, event::RegisteredEvent, instance::InstanceData};
@@ -49,6 +49,8 @@ pub struct PlayOptions {
     pub bus: Option<BusId>,
     /// Overrides the event's priority.
     pub priority: Option<u8>,
+    /// Override the event profile. None inherits the event, including on scheduled plays.
+    pub spatial_profile: Option<crate::SpatialProfile>,
 }
 
 impl Default for PlayOptions {
@@ -60,6 +62,7 @@ impl Default for PlayOptions {
             position: None,
             bus: None,
             priority: None,
+            spatial_profile: None,
         }
     }
 }
@@ -100,6 +103,12 @@ impl PlayOptions {
         self
     }
 
+    /// Overrides the event's rendering profile for this play.
+    pub fn with_spatial_profile(mut self, profile: crate::SpatialProfile) -> Self {
+        self.spatial_profile = Some(profile);
+        self
+    }
+
     /// Overrides the voice priority.
     pub fn with_priority(mut self, priority: u8) -> Self {
         self.priority = Some(priority);
@@ -127,7 +136,7 @@ pub(crate) enum AudioCommand {
     ObjectRtpc(AudioObjectId, ShortName, Option<f32>),
     InstanceRtpc(EventInstanceId, ShortName, Option<f32>),
     ApplyMixPlan(Box<crate::control::routing::MixPlan>),
-    SetBusAutomation(Option<BusUpdate>),
+    SetBusAutomation(BusUpdates),
     SetBusEffectBypass {
         bus: BusId,
         index: usize,
@@ -140,6 +149,7 @@ pub(crate) enum AudioCommand {
         target: BusId,
     },
     SetBusEffectParamAt {
+        smoothing_ms: f32,
         bus: BusId,
         index: usize,
         param: ShortName,
@@ -171,6 +181,10 @@ pub(crate) enum AudioCommand {
         handle: VoiceHandle,
         pitch: f32,
     },
+    SetVoiceSpatialProfile {
+        handle: VoiceHandle,
+        profile: Option<crate::SpatialProfile>,
+    },
     SetVoicePosition {
         handle: VoiceHandle,
         position: [f32; 3],
@@ -189,6 +203,7 @@ pub(crate) enum AudioCommand {
         routes: Option<Box<kokoro_mixer::PreparedRouting>>,
     },
     SetBusVolume {
+        smoothing_ms: f32,
         bus: BusId,
         volume: f32,
     },
@@ -206,6 +221,7 @@ pub(crate) enum AudioCommand {
         routes: Option<Box<kokoro_mixer::PreparedRouting>>,
     },
     SetBusSend {
+        smoothing_ms: f32,
         bus: BusId,
         target: BusId,
         gain: f32,

@@ -37,10 +37,10 @@ mod spatial;
 mod stream;
 mod voice;
 
-pub use binaural::{BinauralStats, DEFAULT_BINAURAL_TAP_BUDGET};
+pub use binaural::{BinauralStats, DEFAULT_BINAURAL_TAP_BUDGET, SpatialProfile};
 pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
-pub use control::automation::{BusRtpcBinding, BusRtpcTarget};
+pub use control::automation::{BusRtpcBinding, BusRtpcCurve, BusRtpcMode, BusRtpcTarget};
 pub use control::{AssetLoadHandle, BankDiagnostic, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{

@@ -685,17 +685,21 @@ fn bus_automation_and_route_swaps_retire_off_thread_under_pressure() {
         source: bus,
         target,
     };
-    for (dest, end) in [
+    let bindings = [
+        (Volume { bus }, 0.5),
         (FilterFrequency { bus, index: 0 }, 800.),
         (FilterQ { bus, index: 0 }, 2.),
         (FilterFrequency { bus, index: 1 }, 20.),
         (FilterQ { bus, index: 1 }, 0.5),
         (edge, 0.75),
-    ] {
-        c.bind_bus_rtpc(BusRtpcBinding::new("depth", dest, 0., 1., end, end * 2.))
-            .unwrap();
-    }
+    ]
+    .map(|(dest, end)| {
+        BusRtpcBinding::new("depth", dest, 0., 1., end, end * 2.)
+            .with_curve(BusRtpcCurve::Logarithmic)
+            .with_smoothing_ms(3.)
+    });
     c.set_rtpc("depth", 1.).unwrap();
+    c.bind_bus_rtpcs(&bindings).unwrap();
     c.set_bus_effect_bypass(bus, 0, true, 2.).unwrap();
     realtime(|| r.render_block(111));
     c.set_bus_effect_bypass(bus, 0, false, 1.).unwrap();
@@ -1005,4 +1009,58 @@ fn adaptive_motion_and_window_updates_do_not_touch_allocator() {
         assert!((1..=3).contains(&stats.voice_limit));
         c.maintain();
     }
+}
+
+#[test]
+fn live_spatial_profile_overrides_and_recovery_do_not_touch_allocator() {
+    use SpatialProfile::*;
+    use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(2)).unwrap();
+    let ir = [0.001; 166];
+    let bank = HrirBank::new(
+        48000,
+        &[HrirDirection {
+            direction: [0., 0., -1.],
+            left: &ir,
+            right: &ir,
+        }],
+    )
+    .unwrap();
+    c.set_adaptive_binaural(BinauralMode::Hrir(bank), 32768, 1, 1, 60)
+        .unwrap();
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 64, vec![0.25; 64]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("select", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_loop_mode(LoopMode::Loop)
+            .with_spatial_profile(HrtfLow),
+    )
+    .unwrap();
+    let options = PlayOptions::new().at_position([1., 0., 0.]);
+    c.play_event_with("select", options.with_priority(1))
+        .unwrap();
+    let voice = c
+        .play_event_with("select", options.with_priority(200))
+        .unwrap();
+    for i in 0..64 {
+        let profile = [
+            Some(Pan),
+            Some(Parametric),
+            Some(HrtfHigh),
+            Some(HrtfMedium),
+            Some(HrtfLow),
+            Some(Auto),
+            None,
+        ][i % 7];
+        c.set_voice_spatial_profile(voice, profile).unwrap();
+        c.set_voice_position(voice, [(i as f32).sin(), 0., -1.])
+            .unwrap();
+        realtime(|| r.render_block(64));
+    }
+    assert_eq!(
+        c.voice_management_diagnostics().source_frames_read,
+        64 * 64 * 2
+    );
 }

@@ -71,6 +71,9 @@ pub struct Biquad {
     prepared: bool,
     tail: usize,
     previous: Option<FilterState>,
+    // Keep queued parameter times separate from the active crossfade.
+    requested_frames: [usize; 2],
+    fading: [bool; 2],
     transition: usize,
     remaining: usize,
     // Parameters of the current coefficients, distinct from queued targets.
@@ -111,6 +114,8 @@ impl Biquad {
             prepared: false,
             tail: 0,
             previous: None,
+            requested_frames: [0; 2],
+            fading: [false; 2],
             transition: 0,
             remaining: 0,
             applied: (0., 0.),
@@ -134,6 +139,7 @@ impl Biquad {
 
     /// Sets cutoff frequency in Hz, clamped to `[20, sample_rate * 0.45]`.
     pub fn set_frequency(&mut self, frequency: f32) {
+        self.requested_frames[0] = kokoro_types::ms_to_frames(self.sample_rate, 5.).max(1);
         let frequency = crate::finite_or(frequency, self.frequency).max(20.0);
         let frequency = if self.prepared {
             frequency.min(self.sample_rate as f32 * 0.45)
@@ -145,6 +151,7 @@ impl Biquad {
 
     /// Sets the quality factor, clamped to `[0.1, 20.0]`.
     pub fn set_q(&mut self, q: f32) {
+        self.requested_frames[1] = kokoro_types::ms_to_frames(self.sample_rate, 5.).max(1);
         let q = crate::finite_or(q, self.q).clamp(0.1, 20.0);
         self.q = q;
     }
@@ -206,7 +213,7 @@ impl AudioEffect for Biquad {
 
     fn prepare(&mut self, config: &AudioConfig) {
         self.sample_rate = config.sample_rate;
-        self.transition = config.ms_to_frames(5.0).max(1);
+        self.requested_frames = [config.ms_to_frames(5.0).max(1); 2];
         self.update_coefficients();
         self.reset();
         self.prepared = true;
@@ -222,11 +229,22 @@ impl AudioEffect for Biquad {
         let channels = channels.min(2);
         let data = buffer.samples_mut();
         let mut dirty = self.needs_update();
+        // Both parameters describe a single coefficient set. Use the longer
+        // request when both change before the next crossfade begins.
+        let changed = [self.frequency != self.applied.0, self.q != self.applied.1];
+        let duration = changed
+            .into_iter()
+            .zip(self.requested_frames)
+            .filter_map(|(changed, frames)| changed.then_some(frames))
+            .max()
+            .unwrap_or(0);
         for frame in 0..frames {
             // Crossfade two fixed, stable filters. Rapid parameter updates are
             // coalesced until the current transition finishes, even mid-block.
-            if dirty && self.remaining == 0 {
-                self.previous = Some(FilterState {
+            if dirty && (self.remaining == 0 || duration == 0) {
+                self.transition = duration;
+                self.fading = std::array::from_fn(|i| changed[i] && self.requested_frames[i] != 0);
+                self.previous = (duration > 0).then_some(FilterState {
                     coeff: [self.b0, self.b1, self.b2, self.a1, self.a2],
                     z1: self.z1,
                     z2: self.z2,
@@ -297,6 +315,27 @@ impl AudioEffect for Biquad {
             }
             _ => false,
         }
+    }
+
+    fn set_param_smoothed(&mut self, param: &str, value: f32, ms: f32) -> bool {
+        if !ms.is_finite() || ms < 0. || !self.set_param(param, value) {
+            return false;
+        }
+        let frames = if ms == 0. {
+            0
+        } else {
+            kokoro_types::ms_to_frames(self.sample_rate, ms).max(1)
+        };
+        let index = usize::from(param == "q");
+        self.requested_frames[index] = frames;
+        if frames == 0 && self.remaining != 0 && !self.needs_update() {
+            self.fading[index] = false;
+            if !self.fading.contains(&true) {
+                self.remaining = 0;
+                self.previous = None;
+            }
+        }
+        true
     }
 
     fn params(&self) -> &'static [ParamDesc] {

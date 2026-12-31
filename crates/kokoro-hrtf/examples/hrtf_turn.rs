@@ -2,7 +2,9 @@
 //! The DC pass isolates motion-induced steps from the input waveform.
 //! With --parametric, FILE supplies only the sample rate. --match-rms applies
 //! one gain to both ears over the full noise clip. It never scales the DC pass.
-use kokoro_engine::{ClipDefinition, EngineConfig, EventDefinition, PlayOptions, create_engine};
+use kokoro_engine::{
+    ClipDefinition, EngineConfig, EventDefinition, PlayOptions, SpatialProfile, create_engine,
+};
 use kokoro_hrtf::CompiledHrtf;
 use kokoro_spatial::{BinauralMode, Listener};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
@@ -48,14 +50,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = args.next().ok_or("expected output wav")?;
     let mut mode = "bilinear";
     let mut match_rms = false;
+    let mut profile = SpatialProfile::Auto;
     for arg in args {
         match arg.to_str() {
+            Some("--low") if profile == SpatialProfile::Auto => profile = SpatialProfile::HrtfLow,
+            Some("--medium") if profile == SpatialProfile::Auto => {
+                profile = SpatialProfile::HrtfMedium
+            }
             Some("--nearest") if mode == "bilinear" => mode = "nearest",
             Some("--parametric") if mode == "bilinear" => mode = "parametric",
             Some("--match-rms") if !match_rms => match_rms = true,
             _ => {
                 return Err(
-                    "usage: hrtf_turn FILE OUT.wav [--nearest|--parametric] [--match-rms]".into(),
+                    "usage: hrtf_turn FILE OUT.wav [--nearest|--parametric] [--match-rms] [--low|--medium]".into(),
                 );
             }
         }
@@ -99,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             control.register_asset_buffer(None, AudioBuffer::from_planar(1, n, signal), rate)?;
         control.register_event(
             EventDefinition::new("turn", BusId::MASTER)
+                .with_spatial_profile(profile)
                 .with_clip(ClipDefinition::new(control.asset(id).unwrap()))
                 .with_fades(0., 0.),
         )?;
@@ -120,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             jumps.sort_unstable_by(f32::total_cmp);
             println!(
-                "rate={rate} mode={mode} dc_step_p99={} dc_step_max={}",
+                "rate={rate} mode={mode} profile={profile:?} dc_step_p99={} dc_step_max={}",
                 jumps[jumps.len() * 99 / 100],
                 jumps.last().unwrap()
             );

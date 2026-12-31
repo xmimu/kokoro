@@ -3,8 +3,8 @@ use kokoro_mixer::{MixerError, PreparedRouting, RoutingPlan};
 
 pub(crate) struct MixPlan {
     pub routes: PreparedRouting,
-    pub buses: Vec<BusState>,
-    pub params: Vec<EffectParamState>,
+    pub buses: Vec<(BusState, f32)>,
+    pub params: Vec<(EffectParamState, f32)>,
 }
 
 pub(super) enum Addition {
@@ -126,13 +126,12 @@ impl EngineControl {
                  target,
                  gain,
              }| {
-                let gain = state
-                    .automated(BusRtpcTarget::SendGain { source, target })
-                    .unwrap_or(gain);
-                (source, target, gain)
+                let (gain, ms) =
+                    state.automated(BusRtpcTarget::SendGain { source, target }, gain.min(16.));
+                (source, target, gain, ms)
             },
         );
-        let routes = RoutingPlan::compile(parents, edges, self.config().max_sends_per_bus)
+        let routes = RoutingPlan::compile_smoothed(parents, edges, self.config().max_sends_per_bus)
             .map_err(|e| match e {
                 MixerError::TooManySends(_) => EngineError::CapacityExceeded("bus sends"),
                 MixerError::UnknownBus(bus) => EngineError::BusNotFound(format!("{bus:?}")),
@@ -152,13 +151,29 @@ impl EngineControl {
         params: &[EffectParamState],
     ) -> EngineResult<()> {
         let routes = self.compile_routes(state, sends, &state.latency_groups, None)?;
-        let mut params = params.to_vec();
-        for entry in &mut params {
-            entry.value = state.effect_value(entry.bus, entry.index, &entry.param, entry.value);
-        }
+        let buses = buses
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                let (volume, ms) =
+                    state.automated(BusRtpcTarget::Volume { bus: entry.bus }, entry.volume);
+                entry.volume = volume;
+                (entry, ms)
+            })
+            .collect();
+        let params = params
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                let (value, ms) =
+                    state.effect_value(entry.bus, entry.index, &entry.param, entry.value);
+                entry.value = value;
+                (entry, ms)
+            })
+            .collect();
         self.send(AudioCommand::ApplyMixPlan(Box::new(MixPlan {
             routes,
-            buses: buses.to_vec(),
+            buses,
             params,
         })))
     }

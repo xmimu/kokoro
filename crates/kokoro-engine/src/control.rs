@@ -1508,7 +1508,12 @@ impl EngineControl {
         if !state.buses.contains_key(&bus) {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
-        self.send(AudioCommand::SetBusVolume { bus, volume })?;
+        let (value, smoothing_ms) = state.automated(BusRtpcTarget::Volume { bus }, volume);
+        self.send(AudioCommand::SetBusVolume {
+            bus,
+            volume: value,
+            smoothing_ms,
+        })?;
         if let Some(record) = state.buses.get_mut(&bus) {
             record.volume = volume;
         }
@@ -1583,12 +1588,13 @@ impl EngineControl {
             });
             self.submit_routing_plan(&state, &sends, &[], &[])?;
         } else {
+            let (value, smoothing_ms) =
+                state.automated(BusRtpcTarget::SendGain { source, target }, gain);
             self.send(AudioCommand::SetBusSend {
                 bus: source,
                 target,
-                gain: state
-                    .automated(BusRtpcTarget::SendGain { source, target })
-                    .unwrap_or(gain),
+                gain: value,
+                smoothing_ms,
             })?;
         }
         state.bus_sends.insert((source, target), gain);
@@ -1835,11 +1841,13 @@ impl EngineControl {
         let short = ShortName::new(param).ok_or(EngineError::InvalidValue(
             "parameter name must be 1..=32 bytes",
         ))?;
+        let (resolved, smoothing_ms) = state.effect_value(bus, index, param, value);
         self.send(AudioCommand::SetBusEffectParamAt {
             bus,
             index,
             param: short,
-            value: state.effect_value(bus, index, param, value),
+            value: resolved,
+            smoothing_ms,
         })?;
         state
             .effect_params

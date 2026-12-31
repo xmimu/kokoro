@@ -199,6 +199,14 @@ pub struct BusMeter {
     pub rms: f32,
 }
 
+// Repeating a target does not restart a ramp. A zero-time command may
+// explicitly finish it. Every new target carries its own duration.
+fn retarget(ramp: &mut SmoothedValue, value: f32, ms: f32) {
+    if value.is_finite() && (value != ramp.target() || ms == 0.) {
+        ramp.ramp_to(value, ms);
+    }
+}
+
 impl Mixer {
     /// Creates a mixer with a preallocated master bus and room for
     /// `max_buses - 1` additional buses.
@@ -386,9 +394,17 @@ impl Mixer {
 
     /// Sets the target volume of a bus (smoothed over 5 ms).
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError> {
-        self.slot_mut(bus)?
-            .volume
-            .set_target(volume.clamp(0.0, 16.0));
+        self.set_bus_volume_smoothed(bus, volume, 5.)
+    }
+
+    /// Sets the bus fader with an explicit linear transition in milliseconds.
+    pub fn set_bus_volume_smoothed(
+        &mut self,
+        bus: BusId,
+        volume: f32,
+        ms: f32,
+    ) -> Result<(), MixerError> {
+        retarget(&mut self.slot_mut(bus)?.volume, volume.clamp(0., 16.), ms);
         self.invalidate_route_cache();
         Ok(())
     }
@@ -428,6 +444,17 @@ impl Mixer {
     /// Parent and send edges must form an acyclic graph. Creation order is
     /// independent of the cached processing order. Gain updates are smoothed.
     pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError> {
+        self.set_bus_send_smoothed(bus, target, gain, 5.)
+    }
+
+    /// Updates an existing route over the given duration. New routes start at the target.
+    pub fn set_bus_send_smoothed(
+        &mut self,
+        bus: BusId,
+        target: BusId,
+        gain: f32,
+        ms: f32,
+    ) -> Result<(), MixerError> {
         if bus == BusId::MASTER || bus == target {
             return Err(MixerError::InvalidSend {
                 source: bus,
@@ -447,7 +474,7 @@ impl Mixer {
             .iter_mut()
             .find(|s| s.active && s.target == target)
         {
-            send.gain.set_target(gain);
+            retarget(&mut send.gain, gain, ms);
             self.invalidate_route_cache();
             return Ok(());
         }
@@ -502,6 +529,17 @@ impl Mixer {
 
     /// Retarget an existing send without changing the graph.
     pub fn set_send_gain(&mut self, bus: BusId, target: BusId, gain: f32) -> bool {
+        self.set_send_gain_smoothed(bus, target, gain, 5.)
+    }
+
+    /// Retarget an existing send over the given duration in milliseconds.
+    pub fn set_send_gain_smoothed(
+        &mut self,
+        bus: BusId,
+        target: BusId,
+        gain: f32,
+        ms: f32,
+    ) -> bool {
         let Ok(slot) = self.slot_mut(bus) else {
             return false;
         };
@@ -512,7 +550,7 @@ impl Mixer {
         else {
             return false;
         };
-        send.gain.set_target(gain.clamp(0., 16.));
+        retarget(&mut send.gain, gain.clamp(0., 16.), ms);
         self.invalidate_route_cache();
         true
     }
@@ -650,10 +688,22 @@ impl Mixer {
         param: &str,
         value: f32,
     ) -> bool {
+        self.set_effect_param_at_smoothed(bus, index, param, value, 5.)
+    }
+
+    /// Update one parameter, requesting a specific transition time if supported.
+    pub fn set_effect_param_at_smoothed(
+        &mut self,
+        bus: BusId,
+        index: usize,
+        param: &str,
+        value: f32,
+        ms: f32,
+    ) -> bool {
         let changed = match self.find_index(bus) {
             Some(bus_index) => self.buses[bus_index]
                 .effects
-                .set_param_at(index, param, value),
+                .set_param_at_smoothed(index, param, value, ms),
             None => false,
         };
         if changed {

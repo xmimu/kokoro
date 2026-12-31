@@ -1,9 +1,11 @@
 //! Short callback timing probe. This does not open an audio device.
 //! FILE --bilinear 128 128 25 adds pressure/recovery at a 25% target.
 //! Use the filename parametric:96000 to exercise other rates without a bank.
-//! Append --four-listeners after the limit or target to mix four viewpoints.
+//! Append --four-listeners to mix four viewpoints. --profile=low/medium/high
+//! controls motion refresh. Other choices are auto, pan and parametric.
 use kokoro_engine::{
-    ClipDefinition, EngineConfig, EventDefinition, LoopMode, PlayOptions, create_engine,
+    ClipDefinition, EngineConfig, EventDefinition, LoopMode, PlayOptions, SpatialProfile,
+    create_engine,
 };
 use kokoro_hrtf::CompiledHrtf;
 use kokoro_spatial::{BinauralMode, Listener, SpatialListener};
@@ -36,20 +38,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limit = args
         .next()
         .map_or(Ok(voices), |s| s.to_string_lossy().parse::<usize>())?;
-    let mut tail = args.next();
-    let target = tail
-        .take_if(|s| s != "--four-listeners")
-        .map(|s| s.to_string_lossy().parse::<u8>())
-        .transpose()?;
-    let usage = "usage: hrtf_motion (FILE [--nearest|--bilinear|--spherical] | parametric:RATE --parametric) [voices] [limit] [target_percent] [--four-listeners]";
-    let listeners = match tail.or_else(|| args.next()) {
-        None => 1,
-        Some(s) if s == "--four-listeners" => 4,
-        _ => return Err(usage.into()),
-    };
-    if args.next().is_some() {
-        return Err(usage.into());
+    let mut target = None;
+    let mut listeners = 1;
+    let mut profile = None;
+    let usage = "usage: hrtf_motion (FILE [--nearest|--bilinear|--spherical] | parametric:RATE --parametric) [voices] [limit] [target_percent] [--four-listeners] [--profile=auto|pan|parametric|low|medium|high]";
+    for arg in args {
+        let arg = arg.to_str().ok_or(usage)?;
+        if let Some(name) = arg.strip_prefix("--profile=") {
+            if profile.is_some() {
+                return Err(usage.into());
+            }
+            profile = Some(match name {
+                "auto" => SpatialProfile::Auto,
+                "pan" => SpatialProfile::Pan,
+                "parametric" => SpatialProfile::Parametric,
+                "low" => SpatialProfile::HrtfLow,
+                "medium" => SpatialProfile::HrtfMedium,
+                "high" => SpatialProfile::HrtfHigh,
+                _ => return Err(usage.into()),
+            });
+        } else if arg == "--four-listeners" && listeners == 1 {
+            listeners = 4;
+        } else if target.is_none() {
+            target = Some(arg.parse::<u8>().map_err(|_| usage)?);
+        } else {
+            return Err(usage.into());
+        }
     }
+    let profile = profile.unwrap_or_default();
     let (model, rate, directions, bank_bytes) = if let Some(rate) = synthetic {
         if mode != "--parametric" {
             return Err(usage.into());
@@ -86,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let period = BLOCK as f64 / rate as f64;
     let info = json!({
-        "mode": mode.to_str(), "rate": rate, "directions":directions, "target_percent":target,
+        "mode": mode.to_str(), "profile": format!("{profile:?}"), "rate": rate, "directions":directions, "target_percent":target,
         "taps":model.max_taps(rate)?, "bank_bytes":bank_bytes,
         "voices": voices, "limit":limit, "listeners":listeners, "block_frames": BLOCK, "blocks": SAMPLES
     });
@@ -103,6 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         control.register_asset_buffer(None, AudioBuffer::from_planar(1, 4096, signal), rate)?;
     control.register_event(
         EventDefinition::new("probe", BusId::MASTER)
+            .with_spatial_profile(profile)
             .with_clip(ClipDefinition::new(control.asset(asset).unwrap()))
             .with_loop_mode(LoopMode::Loop)
             .with_fades(0., 0.),
@@ -183,7 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let report = json!({
             "config": info, "moving": moving, "phase":phase, "playing":active,
             "min_limit":min_limit,"end_limit":last_limit,"drops":drops,"rises":rises,
-            "warmup_over_period":warm_over, "p99_us": p99 * 1e6,
+            "warmup_over_period":warm_over, "median_us":times[SAMPLES / 2] * 1e6, "p99_us": p99 * 1e6,
             "max_us": times[SAMPLES - 1] * 1e6, "p99_percent": 100. * p99 / period,
             "over_period": times.iter().filter(|&&s| s > period).count(), "peak": peak
         });

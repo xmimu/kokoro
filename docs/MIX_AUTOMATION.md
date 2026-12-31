@@ -1,12 +1,14 @@
 # 动态混音与 Bus 自动化（0.5）
 
-在 Rust 控制端用一个全局 RTPC 同时驱动多个 Bus 效果实例和 Send。渲染端在内部块开始时按 FIFO 处理命令，过渡按采样帧推进。没有绑定时，原有 Voice RTPC、Bus、快照和混音层的用法不变。
+一个全局 RTPC 可以同时驱动多个 Bus 的音量、滤波器和 Send。渲染端在内部块开始时按 FIFO 处理命令，过渡按采样帧推进。没有绑定时，原有 Voice RTPC、Bus、快照和混音层的用法不变。
 
 ## 示例：水下、战斗和对白
 
 ```rust
 use kokoro_dsp::{Biquad, Reverb};
-use kokoro_engine::{BusRtpcBinding, BusRtpcTarget, EngineControl, EngineError};
+use kokoro_engine::{
+    BusRtpcBinding, BusRtpcCurve, BusRtpcMode, BusRtpcTarget, EngineControl, EngineError,
+};
 
 fn setup(c: &EngineControl) -> Result<(), EngineError> {
     let music = c.create_bus("Music", None)?;
@@ -17,13 +19,23 @@ fn setup(c: &EngineControl) -> Result<(), EngineError> {
     c.save_snapshot("base")?;
     c.set_user_volume(music, 0.5)?;
 
-    for (target, from, to) in [
-        (BusRtpcTarget::FilterFrequency { bus: music, index }, 16_000., 800.),
-        (BusRtpcTarget::FilterQ { bus: music, index }, 0.707, 1.1),
-        (BusRtpcTarget::SendGain { source: music, target: wet }, 0., 0.75),
-    ] {
-        c.bind_bus_rtpc(BusRtpcBinding::new("depth", target, 0., 1., from, to))?;
-    }
+    c.bind_bus_rtpcs(&[
+        BusRtpcBinding::new("depth", BusRtpcTarget::FilterFrequency { bus: music, index },
+                            0., 1., 16_000., 800.)
+            .with_curve(BusRtpcCurve::Logarithmic)
+            .with_smoothing_ms(30.),
+        BusRtpcBinding::new("depth", BusRtpcTarget::FilterQ { bus: music, index },
+                            0., 1., 0.707, 1.1)
+            .with_smoothing_ms(30.),
+        BusRtpcBinding::new("depth", BusRtpcTarget::SendGain { source: music, target: wet },
+                            0., 1., 0., 0.75)
+            .with_curve(BusRtpcCurve::Power { exponent: 2. }),
+        BusRtpcBinding::new("depth", BusRtpcTarget::Volume { bus: music },
+                            0., 1., 0., -6.)
+            .with_curve(BusRtpcCurve::Decibels)
+            .with_mode(BusRtpcMode::Multiply)
+            .with_smoothing_ms(80.),
+    ])?;
     Ok(())
 }
 ```
@@ -32,7 +44,7 @@ fn setup(c: &EngineControl) -> Result<(), EngineError> {
 
 ```rust
 let music = c.bus_id("Music").unwrap();
-c.set_rtpc("depth", 1.)?;                              // 入水，三个目标同一条命令
+c.set_rtpc("depth", 1.)?;                              // 入水，四个目标同一条命令
 let combat = c.push_mix_state(&[(music, 6.)], 80.)?;   // 战斗音乐 +6 dB
 let speech = c.push_mix_state(&[(music, -12.)], 15.)?; // 对白期间音乐 -12 dB
 c.apply_snapshot("base")?;                            // 保留玩家音量、两个层和当前水深
@@ -44,27 +56,58 @@ c.pop_mix_state(speech, 60.)?;
 
 每次调用单独提交。在渲染之前连续提交进入和退出命令，可能听不到中间状态。多个绑定可提前装好，再用一次 `set_rtpc` 激活。
 
+## 0.5.1 曲线与批量绑定
+
+`BusRtpcBinding::new(name, target, input_min, input_max, output_min, output_max)` 默认线性覆盖，优先级 0，过渡 5 ms。名称占 1–32 个 UTF-8 字节。输入端点必须有限且严格递增。输入先夹到端点，再归一化为 `t ∈ [0, 1]`。两个输出端点 `a`、`b` 可以反向或相等。所有数值必须有限。
+
+| `.with_curve(BusRtpcCurve::…)` | 计算和校验 |
+| --- | --- |
+| `Linear` | `a + (b - a) × t` |
+| `Decibels` | 按 dB 插值后转为线性振幅 `10^((a + (b - a) × t) / 20)`。只用于音量或 Send 的 `Override`、`Multiply`，端点为 −120 至 +24 dB。需要完全静音时使用可达 0 的线性增益曲线。 |
+| `Logarithmic` | `a^(1-t) × b^t`，两个输出端点必须严格为正。适合扫频。 |
+| `Stepped { steps }` | 将区间分为 1–65,535 段，用 `floor(t × steps) / steps` 作线性映射。抵达输入上限才取最后一级。 |
+| `Power { exponent }` | 用 `t^exponent` 作线性映射，指数必须大于 0。 |
+| `Hermite { start_slope, end_slope }` | 单调三次 Hermite 插值。两端斜率以归一化坐标表示，范围均为 0–3。两端取 0 为平滑起止，取 1 等同线性。 |
+
+曲线决定目标值，`.with_smoothing_ms(ms)` 决定听到新目标所需的时间。例中水深为 0.5 时，截止频率约 3578 Hz，Send 增益为 0.1875，音乐音量乘以 −3 dB 对应的 0.708。它们按各自的过渡时间变化。
+
+`bind_bus_rtpc(binding)` 注册单条。调用 `bind_bus_rtpcs(&[...])` 可用一个命令一次提交多条，按切片顺序增加或替换 `(名称, 目标)`。重复键取最后一条，保留其他绑定，空切片不入队。任何一条非法、目标不存在、超出每目标 `EngineConfig::max_rtpcs` 限制或队列已满，整批均不生效。绑定本身不占用全局值槽。
+
+C 宿主可用 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 中的 `KokoroBusRtpcBinding` 和 `kokoro_engine_bind_bus_rtpcs`。结构体全零初始化时 `smoothing_ms` 为 0，需要淡化时显式赋值。原单条入口仍使用线性覆盖和 5 ms。
+
 ## 参数归属与回落
 
-- `BusRtpcBinding::new(name, target, input_min, input_max, output_min, output_max)` 要求名称为 1–32 字节、输入端点有限且严格递增。输入夹到区间后线性映射；允许输出反向或恒定。所有输出端点必须在下表范围内。
+| `BusRtpcTarget` | 覆盖值与最终结果的范围 |
+| --- | --- |
+| `Volume { bus }` | 效果前的 Bus 音量，线性 0–16，支持 Master |
+| `FilterFrequency { bus, index }` | 内置 `lowpass` 或 `highpass` 的 `frequency`，20–20,000 Hz。Biquad 还会限制到采样率的 0.45 倍。 |
+| `FilterQ { bus, index }` | 同一类效果的 `q`，0.1–20 |
+| `SendGain { source, target }` | 已配置的推子后 Send，线性 0–16 |
 
-  | `BusRtpcTarget` | 目标及范围 |
-  | --- | --- |
-  | `FilterFrequency { bus, index }` | `lowpass` / `highpass` 的 `frequency`，20–20,000 Hz；Biquad 还会限制到采样率的 0.45 倍 |
-  | `FilterQ { bus, index }` | 同一类效果的 `q`，0.1–20 |
-  | `SendGain { source, target }` | 已配置的推子后 Send，线性 0–16 |
+滤波器用 `add_bus_effect_with_id` 返回的插入索引定位。绑定时检查效果名、参数描述和可恢复的有限基础值。只使用显式 `set_rtpc` 的全局值，也支持先设值再绑定。对象或实例的覆盖只影响相应 Voice。一个名称可以同时驱动 Voice 和 Bus。显式设为零仍参与计算。
 
-- `bind_bus_rtpc(binding)` 以 `(名称, 目标)` 为键，重复绑定替换映射。每个目标最多 `EngineConfig::max_rtpcs` 条绑定。滤波按 `add_bus_effect_with_id` 返回的插入索引定位；检查效果名、参数描述和可恢复的有限基础值。绑定本身不占用全局值槽。
-- 只使用显式 `set_rtpc` 的全局值，支持先设值再绑定。对象、实例覆盖只影响相应 Voice。一个名称可以同时驱动 Voice 和 Bus。`clear_rtpc(name)` 释放全局值槽、保留绑定；无局部覆盖的 Voice 重新读到零。显式设为零仍参与 Bus 优先级比较。
-- 每个目标单独选取最高优先级的有效绑定。用 `.with_priority(i16)` 指定，默认 0，同级取最近绑定的那条。写入值不改变同级顺序。`unbind_bus_rtpc(name, target)` 删除该绑定，未知绑定报错。解绑或清除值后，下一条有效绑定接管；没有有效绑定时回到最新基础值。
-- 手动 `set_bus_effect_param_at`、按名设参、`set_bus_send` 和恢复快照均可更新基础值。生效中的 RTPC 继续覆盖它。`save_snapshot` 记录基础值，不捕获 RTPC、绑定、玩家音量、混音层、旁路或 DSP 历史。移除 Send 或恢复缺少该边的快照时释放路由槽，原绑定休眠。再次建立同一条边时直接使用当前有效值。RTPC 更新不会创建路由。
-- 各混音层在效果前乘入，各自保留过渡时长；`set_user_volume` 在效果后作用于直达和 Send。Send 已有边以 5 ms 线性过渡，新边直接使用目标增益。Biquad 在两个固定滤波器间交叉淡化 5 ms。淡化期间只保留最近的目标；回到当前系数对应的参数时保留历史，不额外启动淡化。
+每个目标独立解析 `.with_mode(BusRtpcMode::…)`，按以下顺序合成。
+
+1. `Override` 选取优先级最高的有效覆盖。用 `.with_priority(i16)` 指定优先级，同级按最近绑定决胜。写入值不改变顺序。没有覆盖时取最新基础值。
+2. `Add` 累加所有有效偏移。偏移单位与目标相同，端点的绝对值不得超过该目标的上限。
+3. `Multiply` 乘入所有有效倍率。线性倍率端点范围为 0–16。最后将总结果夹到目标范围。比如基础值 0.5，加 0.25，再乘 0.5，得到 0.375。
+
+`clear_rtpc(name)` 释放全局值槽并保留绑定，无局部覆盖的 Voice 重新读到零。`unbind_bus_rtpc(name, target)` 只移除指定绑定，未知绑定报错。两种操作都会重新合成其余有效绑定。全部失效后回到最新基础值。
+
+手动 `set_bus_volume`、`set_bus_effect_param_at`、按名设参、`set_bus_send`、批量路由和恢复快照均可更新基础值。有效绑定继续参与计算。`save_snapshot` 只记录基础值，不捕获 RTPC、绑定、玩家音量、混音层、旁路或 DSP 历史。移除 Send 或恢复缺少该边的快照时释放路由槽，原绑定休眠。再次建立同一条边时直接使用当前有效值。RTPC 更新不会创建路由。各混音层在效果前乘入，各自保留过渡时长。`set_user_volume` 在效果后作用于直达和 Send。
+
+### 过渡与同帧冲突
+
+- 时长为 0–60,000 ms。一个目标共用一条过渡，所有有效绑定中优先级最高、同级最近绑定的那条决定时长。最后一个有效绑定退出时，用其时长回到基础值，后续手动调整恢复默认 5 ms。
+- Bus 音量和已有 Send 按帧线性过渡，重定向从当前值出发。重复相同目标不会重启，改为零时长可立即结束。超过 2,048 帧的过渡按剩余帧数用双精度算出当前值，避免细小步长被逐帧舍入。新 Send 直接采用目标增益。
+- Biquad 在两套固定系数间交叉淡化。频率和 Q 共用一套系数，同一帧两者都变化时取较长时长。非零过渡期间仅保留最新请求，在当前淡化结束后逐帧接续。零时长可立即切换。处理前撤回同块内的参数变更不会重置滤波历史。第三方效果通过 `AudioEffect::set_param_smoothed` 可自行实现过渡，默认交给原 `set_param`。
+- 渲染端在内部块边界按 FIFO 处理命令。需避免中间状态或部分成功时用一次批量绑定。批量绑定不包含全局值写入。
 
 ## 旁路、尾音和路由
 
 `set_bus_effect_bypass(bus, index, bypass, fade_ms)` 在同一个效果的输入与输出间线性交叉淡化。`true` 切到干声，`false` 恢复效果；时长须有限且非负，零立即切换。重复相同目标不会重启未完成的淡化，传零可以立即结束。旁路期间效果仍接收输入，参数与尾音继续推进，恢复时能听到当前历史。Mute/Solo 在效果后门控，均不会冻结效果。要让返回总线自然收尾，降低或移除源 Send，保持返回效果启用；直接旁路返回效果会隐藏它的湿声。
 
-`replace_bus_sends(&[BusSendState { source, target, gain }, ...])` 一次替换全部 Send，空切片清空。单条增删仍可用 `set_bus_send` 和 `remove_bus_send`。整批替换和 `apply_snapshot` 在控制端用 `kokoro_mixer::RoutingPlan::compile` 合并父级依赖、验证最终图并排序；因此能在满槽时直接反转边。拒绝未知 Bus、Master 发出、自环、重复、超容量、父级或 Send 形成的环，以及非有限或负增益。与单条写入一致，基础增益超过 16 时截到 16。
+`replace_bus_sends(&[BusSendState { source, target, gain }, ...])` 一次替换全部 Send，空切片清空。单条增删仍可用 `set_bus_send` 和 `remove_bus_send`。整批替换和 `apply_snapshot` 在控制端用 `kokoro_mixer::RoutingPlan::compile_smoothed` 合并父级依赖、验证最终图并排序；因此能在满槽时直接反转边。拒绝未知 Bus、Master 发出、自环、重复、超容量、父级或 Send 形成的环，以及非有限或负增益。与单条写入一致，基础增益超过 16 时截到 16。
 
 渲染端在块边界用 `Mixer::apply_prepared_routing` 核对 Bus 布局，再按源和目标保留原有平滑进度。底层计划要求从 Master 0 起连续编号、父级先于子级；引擎创建的 Bus 满足此约束。快照早于新增 Bus 时，保留新 Bus 和父级，但清除快照未记录的 Send。图切换不会重建效果链。
 
@@ -129,7 +172,7 @@ cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block
 
 - 校验、优先级选择、目标计算与批量路由编译在控制侧。提交失败（包括 `CommandQueueFull`）不更新控制镜像，可在队列恢复后重试。每次 RTPC 写入只占一个普通命令槽，最多三个变更目标直接存入命令。更多目标和批量路由计划由控制端分配，渲染后交回垃圾队列。宿主需持续调用 `maintain()`，否则回收积压时会暂停消费命令。
 - 渲染使用预分配的旁路缓冲、增益包络和路由查表空间。内置路径不做堆操作、加锁或 I/O。自定义效果仍需遵守 `AudioEffect` 的实时契约。旁路不节省效果计算量。
-- 此处说明 Rust API。支持按块提交的线性全局映射；未增加采样帧预约曲线、任意插件参数自动化或动态修改父级。
+- 曲线、叠加和平滑针对全局 Bus 绑定。事件级 Voice 映射仍按已有规则工作。暂不支持按采样帧预约曲线、任意插件参数自动化或动态修改父级。
 
 ## 自动验证
 
@@ -140,8 +183,8 @@ cargo fmt --all -- --check
 cargo clippy --locked -p kokoro-engine -p kokoro-mixer -p kokoro-dsp -p stress-test --all-targets --all-features -- -D warnings
 ```
 
-- `kokoro-engine/tests/mix_automation.rs`：水下、战斗、对白 6 × 6 种进入及撤销顺序；快照和玩家音量；优先级、清除、解绑与休眠；单槽背压；整批反转路由；脉冲尾音；旁路、Mute、Solo；同名 Voice 与 Bus 参数隔离。每 37 帧重设滤波和 Send 的扫频测试，按 1、64、257、512 帧内部分块逐样本对照手动设参。
+- `kokoro-engine/tests/mix_automation.rs`：水下、战斗、对白 6 × 6 种进入及撤销顺序；快照和玩家音量；优先级、清除、解绑与休眠；单槽背压；整批反转路由；脉冲尾音；旁路、Mute、Solo；同名 Voice 与 Bus 参数隔离。六种曲线、同帧重绑、整批失败回滚、音量叠加和自定义过渡覆盖 1、37、64、257、512 帧分块。每 37 帧重设滤波和 Send 的扫频测试，按 1、64、257、512 帧内部分块逐样本对照手动设参。
 - `kokoro-engine/tests/latency.rs`：脉冲验证分组、嵌套、Send、旁路与重排，1/7/64/257 帧分块对照，创作回声、计划及总驻留预算、队列回滚和回收。
 - `kokoro-engine/tests/resampling.rs`：三档频谱、切档前后游标、流式环回绕、短循环、分块和 EOF。`source.rs` 对照优化前的两次独立卷积，验证 Balanced 结果逐样本相等。
-- `kokoro-engine/tests/realtime.rs`：五目标 RTPC、旁路、快照、整批替换、回收堵塞及恢复、延迟线重编译和三档 PCM/流式切换，统计回调内分配、扩容和释放。
-- `kokoro-dsp/tests/automation.rs`：同一块取消参数变化后脉冲尾音保持一致。`kokoro-mixer/src/routing.rs`：布局不匹配时原路由和估算保持不变，重排槽位时继续原有淡化。
+- `kokoro-engine/tests/realtime.rs`：六目标批量 RTPC、旁路、快照、整批替换、回收堵塞及恢复、延迟线重编译和三档 PCM/流式切换，统计回调内分配、扩容和释放。
+- `kokoro-dsp/tests/automation.rs`：同一块取消参数变化后脉冲尾音保持一致，频率与 Q 过渡共同生效，零时长可提前结束。`kokoro-mixer/src/routing.rs`：布局不匹配时原路由和估算保持不变，重排槽位时继续原有淡化。

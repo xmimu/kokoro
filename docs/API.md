@@ -154,10 +154,11 @@ pub struct PlayOptions {
     pub position: Option<[f32; 3]>,
     pub bus: Option<BusId>,     // 覆盖事件目标 Bus
     pub priority: Option<u8>,   // 覆盖事件优先级
+    pub spatial_profile: Option<SpatialProfile>, // None 继承事件
 }
 ```
 
-Builder：`new()`、`with_volume(v)`、`with_pitch(p)`、`on_emitter(id)`、`at_position([x,y,z])`、`on_bus(bus)`、`with_priority(p)`。
+Builder：`new()`、`with_volume(v)`、`with_pitch(p)`、`on_emitter(id)`、`at_position([x,y,z])`、`on_bus(bus)`、`with_priority(p)`、`with_spatial_profile(profile)`。
 
 ### Event / Clip 定义
 
@@ -211,6 +212,7 @@ pub struct EventDefinition {
     pub concurrency: ConcurrencySettings,
     pub priority: u8,
     pub spatial: SpatialSettings,
+    pub spatial_profile: SpatialProfile, // Auto | Pan | Parametric | HrtfLow | HrtfMedium | HrtfHigh
     pub fade_in_ms: f32,
     pub fade_out_ms: f32,                // 默认 5.0
     pub volume_randomization: f32,       // [0,1]
@@ -247,6 +249,7 @@ impl EventDefinition {
     pub fn with_concurrency(self, max_instances: u32, mode: ConcurrencyMode) -> Self;
     pub fn with_priority(self, priority: u8) -> Self;
     pub fn with_spatial(self, config: SpatialConfig) -> Self;
+    pub fn with_spatial_profile(self, profile: SpatialProfile) -> Self;
     pub fn with_fades(self, fade_in_ms: f32, fade_out_ms: f32) -> Self;
     pub fn with_randomization(self, volume_randomization: f32, pitch_randomization_semitones: f32) -> Self;
     pub fn with_cooldown_ms(self, cooldown_ms: f32) -> Self;
@@ -434,7 +437,8 @@ while let Some(row) = control.poll_voice_trace() {
 | 方法 | 说明 |
 | --- | --- |
 | `set_rtpc(name, value) -> Result<(), EngineError>` | 设置全局连续参数（名称 1..=32 字节，值需有限；事件通过 `RtpcBinding` 映射到 Gain/Pitch/Pan） |
-| `bind_bus_rtpc(BusRtpcBinding)` | 映射全局 RTPC 到 `BusRtpcTarget::FilterFrequency`、`FilterQ` 或 `SendGain`。按优先级、绑定先后决定生效项。对象和实例覆盖只影响 Voice |
+| `bind_bus_rtpc(BusRtpcBinding)` | 映射全局 RTPC 到 `BusRtpcTarget::Volume`、`FilterFrequency`、`FilterQ` 或 `SendGain`。对象和实例覆盖只影响 Voice |
+| `bind_bus_rtpcs(&[BusRtpcBinding])` | 原子绑定，支持六种[曲线、叠加与平滑](MIX_AUTOMATION.md)。任一参数非法或命令提交失败时整批不生效 |
 | `unbind_bus_rtpc(name, target)` | 移除指定绑定，回落到下一个有效绑定或最新基础值。手动设参与快照修改基础值 |
 | `clear_rtpc(name)` | 释放全局值槽，保留绑定。没有局部覆盖的 Voice 读到 0，Bus 按优先级回落。显式写入 0 仍参与优先级比较 |
 | `set_switch(group, switch_value) -> Result<(), EngineError>` | 设置全局 Switch 组当前值（Play 时选择满足条件的 Clip） |
@@ -455,6 +459,7 @@ while let Some(row) = control.poll_voice_trace() {
 | `set_emitter_occlusion(emitter, slot, Occlusion { sample_frame, amount })` | 按发声点与视角槽 0..3 记录遮挡。拒绝未来测量帧，忽略旧帧，遮挡量 0..1 |
 | `set_emitter_occlusion_filtered(emitter, slot, result, cutoff_hz)` | 同一测量同时提交遮挡量与低通截止频率 `Some(20.0..=采样率/2)`；`None` 或普通遮挡调用清除低通 |
 | `set_binaural(mode)` / `set_binaural_with_budget(mode, tap_pairs_per_frame)` | `BinauralMode::Off`（默认）、`Parametric` 或 `Hrir(HrirBank)`；仅立体声空间 Voice。默认预算每帧 32768 对抽头，按真实槽上限核算，驻留字节与 Voice 效果共用预算 |
+| `set_voice_spatial_profile(handle, Option<SpatialProfile>)` | 改变[空间档位](SPATIAL_AUDIO.md#事件与声部的空间档位)。`None` 恢复事件默认，`Some(SpatialProfile::Auto)` 显式选择自动档 |
 | `set_reverb_zones(return_bus, &[ReverbZone])` | 最多 8 个球形区域，重叠取最大值。逐 Voice 发送到同一非 Master 返回 Bus。空数组淡出 |
 
 区域发送在 Voice 效果链后、干声 Bus 前分出。要统一控制两路音量或静音，应使用共同父 Bus。参见[分屏与区域接入示例](SPATIAL_AUDIO.md)。
@@ -864,6 +869,7 @@ typedef struct KokoroEventDesc {
     uint32_t max_instances;
     uint32_t concurrency_mode;  // 0 reject / 1 steal oldest
     uint32_t spatial_enabled;
+    int32_t spatial_profile;    // 0..5, zero = Auto
     float fade_in_ms;
     float fade_out_ms;
     float volume_randomization;
@@ -903,10 +909,11 @@ typedef struct KokoroEventDesc {
 
 #### 0.5 / 0.6 控制接口
 
-以下函数名省略 `kokoro_engine_`，返回状态码。均由控制线程调用，数组在调用期间须有效；空数组可用 `NULL, 0`，仍须符合各接口的最小数量。新增参数通过独立结构和函数传入，`KokoroEventDesc`、`KokoroEngineConfig`、`KokoroVoiceEvent` 布局不变。见 [C 联调用例](../crates/kokoro-ffi/tests/header.c)。
+以下函数名省略 `kokoro_engine_`，播放入口返回声部句柄，设置入口返回状态码。均由控制线程调用，数组在调用期间须有效；空数组可用 `NULL, 0`，仍须符合各接口的最小数量。`KokoroEventDesc` 新增 `spatial_profile`，需使用当前头文件重编宿主。见 [C 联调用例](../crates/kokoro-ffi/tests/header.c)。
 
-- `bind_bus_rtpc` / `unbind_bus_rtpc` 使用 `KokoroBusRtpcTarget { kind, bus, index_or_target }`。`kind` 0/1 分别设置滤波器频率/Q，最后一个字段为效果索引；2 设置 Send 增益，最后一个字段为目标 Bus。`clear_rtpc` 清除全局值。`set_bus_effect_bypass`、`replace_bus_sends` 和 `set_bus_latency_compensation` 沿用 Rust 语义。`set_resampling_quality` 接受 0 线性、1 均衡、2 高质量。
-- `register_spatial_event` 同时接收旧事件描述和 `KokoroSpatialEvent`，可指定曲线、组、可选策略和是否替换。`set_listeners` 提交 1–4 个视角；`set_emitter_motion` 提交位置与速度；`set_emitter_occlusion` 和 `set_emitter_occlusion_filtered` 使用同一组时间戳；`set_reverb_zones` 整组替换区域。
+- `bind_bus_rtpc` / `unbind_bus_rtpc` 使用 `KokoroBusRtpcTarget { kind, bus, index_or_target }`。`kind` 0/1 分别设置滤波器频率/Q，最后一个字段为效果索引；2 设置 Send 增益，最后一个字段为目标 Bus。3 设置总线音量，最后一个字段填 0。用 `bind_bus_rtpcs` 一次提交 `KokoroBusRtpcBinding` 数组。`clear_rtpc` 清除全局值。`set_bus_effect_bypass`、`replace_bus_sends` 和 `set_bus_latency_compensation` 沿用 Rust 语义。`set_resampling_quality` 接受 0 线性、1 均衡、2 高质量。
+- `play_event_at_with_profile` 单次覆盖空间档位，`set_voice_spatial_profile` 运行中修改。两者可传 −1 恢复事件值。
+- `register_spatial_event` 同时接收事件描述和 `KokoroSpatialEvent`，可指定曲线、组、可选策略和是否替换。`set_listeners` 提交 1–4 个视角；`set_emitter_motion` 提交位置与速度；`set_emitter_occlusion` 和 `set_emitter_occlusion_filtered` 使用同一组时间戳；`set_reverb_zones` 整组替换区域。
 - `set_binaural(engine, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET)` 开启内置模型。`set_hrir(engine, sample_rate, points, count, budget)` 切到外部模型，复制各 `KokoroHrirDirection` 的脉冲。传 `set_binaural(engine, false, 0)` 淡出任一模式。预算不足返回 `KOKORO_ERR_CAPACITY`，参数非法返回 `KOKORO_ERR_INVALID`。
 
 C 侧典型流程：

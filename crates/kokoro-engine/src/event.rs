@@ -352,6 +352,8 @@ pub struct EventDefinition {
     pub concurrency: ConcurrencySettings,
     /// Voice priority. Higher values survive voice stealing longer.
     pub priority: u8,
+    /// Directional rendering policy for positioned plays. Defaults to automatic.
+    pub spatial_profile: crate::SpatialProfile,
     /// Spatialization settings.
     pub spatial: SpatialSettings,
     /// Fade-in time in milliseconds. `0` disables fade-in.
@@ -393,6 +395,7 @@ impl EventDefinition {
             concurrency: ConcurrencySettings::default(),
             priority: 128,
             spatial: SpatialSettings::default(),
+            spatial_profile: crate::SpatialProfile::Auto,
             fade_in_ms: 0.0,
             fade_out_ms: 5.0,
             volume_randomization: 0.0,
@@ -500,6 +503,13 @@ impl EventDefinition {
     /// Sets the finite virtual timeout in milliseconds.
     pub fn with_max_virtual_ms(mut self, max_virtual_ms: f32) -> Self {
         self.max_virtual_ms = Some(max_virtual_ms);
+        self
+    }
+
+    /// Sets the preferred rendering profile. The global headphone switch and
+    /// priority budget still apply. A position or emitter is required.
+    pub fn with_spatial_profile(mut self, profile: crate::SpatialProfile) -> Self {
+        self.spatial_profile = profile;
         self
     }
 

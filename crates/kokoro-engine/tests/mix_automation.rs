@@ -509,3 +509,310 @@ fn invalid_targets_ranges_and_fades_never_queue() {
     assert!(c.set_bus_effect_bypass(bus, 2, true, 1.).is_err());
     assert_eq!(c.stats().pending_commands, 0);
 }
+
+#[test]
+fn bus_curves_reach_exact_endpoints_and_expected_interior_levels() {
+    use BusRtpcCurve::*;
+    let (c, mut r) = create_engine(config()).unwrap();
+    let bus = BusId::MASTER;
+    signal(&c, "constant", bus, vec![0.25; 8]);
+    settled(&mut r, 0.25);
+    for (curve, from, to, t, expected) in [
+        (Linear, 1., 0., 0.25, 0.75),
+        (Decibels, -40., 0., 0.5, 0.1),
+        (Logarithmic, 0.125, 2., 0.5, 0.5),
+        (Stepped { steps: 4 }, 0., 1., 0.74, 0.5),
+        (Stepped { steps: 4 }, 0., 1., 0.75, 0.75),
+        (Stepped { steps: 1 }, 1., 0., 0.999, 1.),
+        (Power { exponent: 2. }, 0., 1., 0.25, 0.0625),
+        (Power { exponent: 0.5 }, 0., 1., 0.25, 0.5),
+        (
+            Hermite {
+                start_slope: 0.,
+                end_slope: 0.,
+            },
+            1.,
+            0.,
+            0.25,
+            0.84375,
+        ),
+        (
+            Hermite {
+                start_slope: 3.,
+                end_slope: 0.,
+            },
+            0.,
+            1.,
+            0.5,
+            0.875,
+        ),
+    ] {
+        c.bind_bus_rtpc(
+            BusRtpcBinding::new("p", Volume { bus }, 0., 1., from, to)
+                .with_curve(curve)
+                .with_smoothing_ms(0.),
+        )
+        .unwrap();
+        let endpoint = |v: f32| {
+            if curve == Decibels {
+                10f32.powf(v / 20.)
+            } else {
+                v
+            }
+        };
+        for (input, gain) in [
+            (-f32::MAX, endpoint(from)),
+            (t, expected),
+            (f32::MAX, endpoint(to)),
+        ] {
+            c.set_rtpc("p", input).unwrap();
+            let actual = render(&mut r, 1)[0];
+            assert!(
+                (actual - 0.25 * gain).abs() < 1e-6,
+                "{curve:?}, {input}: {actual}"
+            );
+        }
+    }
+}
+
+#[test]
+fn volume_layers_resolve_once_per_batch_and_follow_base_snapshot_and_clear() {
+    use BusRtpcMode::*;
+    let (c, mut r) = create_engine(config()).unwrap();
+    let bus = c.create_bus("mix", None).unwrap();
+    let volume = Volume { bus };
+    signal(&c, "dry", bus, vec![0.25; 8]);
+    c.set_bus_volume(bus, 0.25).unwrap();
+    c.save_snapshot("quarter").unwrap();
+    for p in ["other", "scale", "offset", "base"] {
+        c.set_rtpc(p, 1.).unwrap();
+    }
+    settled(&mut r, 0.0625);
+    let b = |name, mode, value| {
+        BusRtpcBinding::new(name, volume, 0., 1., 0., value)
+            .with_mode(mode)
+            .with_smoothing_ms(0.)
+    };
+    c.bind_bus_rtpcs(&[
+        b("scale", Multiply, 2.),
+        b("base", Override, 0.75),
+        b("offset", Add, -0.125),
+        b("other", Override, 0.5),
+        b("base", Override, 1.),
+    ])
+    .unwrap();
+    assert_eq!(c.stats().pending_commands, 1);
+    assert_eq!(render(&mut r, 1), [0.4375]);
+    c.set_bus_volume(bus, 0.625).unwrap();
+    c.save_snapshot("edited-volume").unwrap();
+    assert_eq!(render(&mut r, 1), [0.4375]);
+    c.clear_rtpc("base").unwrap();
+    assert_eq!(render(&mut r, 1), [0.1875]);
+    c.unbind_bus_rtpc("other", volume).unwrap();
+    assert_eq!(render(&mut r, 1), [0.25]);
+    c.apply_snapshot("quarter").unwrap();
+    assert_eq!(render(&mut r, 1), [0.0625]);
+    c.apply_snapshot("edited-volume").unwrap();
+    c.set_rtpc("scale", 0.).unwrap();
+    assert_eq!(render(&mut r, 1), [0.]);
+    c.clear_rtpc("scale").unwrap();
+    c.clear_rtpc("offset").unwrap();
+    assert_eq!(render(&mut r, 1), [0.15625]);
+    c.set_bus_volume(bus, 1.).unwrap();
+    let fade = render(&mut r, 240);
+    assert!((fade[119] - 0.203125).abs() < 1e-5);
+    assert_eq!(fade[239], 0.25);
+}
+
+#[test]
+fn bindings_roll_back_on_invalid_curve_target_capacity_or_full_queue() {
+    use BusRtpcCurve::*;
+    let mut cfg = config().with_max_commands(1);
+    cfg.max_rtpcs = 1;
+    let (c, mut r) = create_engine(cfg).unwrap();
+    let bus = BusId::MASTER;
+    let v = Volume { bus };
+    signal(&c, "one", bus, vec![0.25; 8]);
+    settled(&mut r, 0.25);
+    c.set_rtpc("a", 1.).unwrap();
+    r.render_block(1);
+    let b = BusRtpcBinding::new("a", v, 0., 1., 0., 0.5).with_smoothing_ms(0.);
+    let replacement = b.clone().with_curve(Power { exponent: 0.25 });
+    for curve in [
+        Stepped { steps: 0 },
+        Power { exponent: f32::NAN },
+        Power { exponent: 0. },
+        Power {
+            exponent: f32::INFINITY,
+        },
+        Hermite {
+            start_slope: -1.,
+            end_slope: 0.,
+        },
+        Hermite {
+            start_slope: 0.,
+            end_slope: 3.001,
+        },
+        Hermite {
+            start_slope: f32::NAN,
+            end_slope: 0.,
+        },
+        Logarithmic,
+    ] {
+        assert!(
+            c.bind_bus_rtpcs(&[b.clone(), b.clone().with_curve(curve)])
+                .is_err()
+        );
+    }
+    for ms in [f32::NAN, -1., 60_001., f32::INFINITY] {
+        assert!(
+            c.bind_bus_rtpcs(&[b.clone(), b.clone().with_smoothing_ms(ms)])
+                .is_err()
+        );
+    }
+    for bad in [
+        BusRtpcBinding::new("b", v, 0., 1., 0., 1.),
+        BusRtpcBinding::new("a", Volume { bus: BusId(99) }, 0., 1., 0., 1.),
+        BusRtpcBinding::new("a", v, 0., 1., -121., 0.).with_curve(Decibels),
+        BusRtpcBinding::new("a", v, 0., 1., 0., 25.).with_curve(Decibels),
+        b.clone().with_curve(Decibels).with_mode(BusRtpcMode::Add),
+        BusRtpcBinding::new("a", v, 0., 1., -0.1, 2.).with_mode(BusRtpcMode::Multiply),
+        BusRtpcBinding::new("a", v, 0., 1., -17., 0.).with_mode(BusRtpcMode::Add),
+    ] {
+        assert!(c.bind_bus_rtpcs(&[b.clone(), bad]).is_err());
+    }
+    c.bind_bus_rtpcs(&[]).unwrap();
+    assert_eq!(c.stats().pending_commands, 0);
+    c.set_rtpc("a", 0.5).unwrap();
+    assert!(matches!(
+        c.bind_bus_rtpcs(&[b.clone(), replacement]),
+        Err(EngineError::CommandQueueFull)
+    ));
+    assert_eq!(render(&mut r, 1), [0.25]);
+    assert!(c.unbind_bus_rtpc("a", v).is_err());
+    c.bind_bus_rtpcs(&[b.clone(), b]).unwrap();
+    assert_eq!(render(&mut r, 1), [0.0625]);
+}
+
+#[test]
+fn send_modulation_applies_to_rebuilt_routes_and_does_not_retime_existing_ramps() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let bus = c.create_bus("source", None).unwrap();
+    let target = BusId::MASTER;
+    let edge = SendGain {
+        source: bus,
+        target,
+    };
+    c.set_bus_send(bus, target, 0.5).unwrap();
+    c.save_snapshot("half").unwrap();
+    signal(&c, "src", bus, vec![0.25; 8]);
+    settled(&mut r, 0.375);
+    c.bind_bus_rtpc(
+        BusRtpcBinding::new("factor", edge, 0., 1., 0., 2.)
+            .with_mode(BusRtpcMode::Multiply)
+            .with_smoothing_ms(10.),
+    )
+    .unwrap();
+    c.set_rtpc("factor", 1.).unwrap();
+    assert!((render(&mut r, 240)[239] - 0.4375).abs() < 1e-5);
+    c.apply_snapshot("half").unwrap();
+    assert_eq!(render(&mut r, 240)[239], 0.5);
+    c.replace_bus_sends(&[send(bus, target, 0.25)]).unwrap();
+    assert!((render(&mut r, 240)[239] - 0.4375).abs() < 1e-5);
+    c.set_bus_send(bus, target, 0.125).unwrap();
+    assert!((render(&mut r, 240)[239] - 0.375).abs() < 1e-5);
+    c.remove_bus_send(bus, target).unwrap();
+    c.apply_snapshot("half").unwrap();
+    assert_eq!(render(&mut r, 1), [0.5]);
+    c.clear_rtpc("factor").unwrap();
+    assert!((render(&mut r, 240)[239] - 0.4375).abs() < 1e-5);
+    assert_eq!(render(&mut r, 240)[239], 0.375);
+}
+
+#[test]
+fn custom_transitions_are_sample_identical_across_block_sizes_and_retargeting() {
+    fn run(block: usize) -> Vec<f32> {
+        let mut cfg = config();
+        cfg.audio.max_block_size = block;
+        let (c, mut r) = create_engine(cfg).unwrap();
+        let bus = c.create_bus("source", None).unwrap();
+        c.set_bus_send(bus, BusId::MASTER, 0.).unwrap();
+        c.add_bus_effect(bus, Box::new(Biquad::low_pass(300., 0.7)))
+            .unwrap();
+        signal(
+            &c,
+            "loop",
+            bus,
+            (0..128).map(|i| 0.1 * (i as f32 * 0.35).sin()).collect(),
+        );
+        c.bind_bus_rtpcs(&[
+            BusRtpcBinding::new(
+                "p",
+                FilterFrequency { bus, index: 0 },
+                0.,
+                1.,
+                200.,
+                15_000.,
+            )
+            .with_curve(BusRtpcCurve::Logarithmic)
+            .with_smoothing_ms(9.),
+            BusRtpcBinding::new("p", FilterQ { bus, index: 0 }, 0., 1., 1., 4.)
+                .with_curve(BusRtpcCurve::Power { exponent: 2. })
+                .with_smoothing_ms(2.),
+            BusRtpcBinding::new(
+                "p",
+                SendGain {
+                    source: bus,
+                    target: BusId::MASTER,
+                },
+                0.,
+                1.,
+                -40.,
+                -6.,
+            )
+            .with_curve(BusRtpcCurve::Decibels)
+            .with_smoothing_ms(1.),
+            BusRtpcBinding::new("p", Volume { bus }, 0., 1., 0.5, 1.)
+                .with_curve(BusRtpcCurve::Hermite {
+                    start_slope: 0.,
+                    end_slope: 0.,
+                })
+                .with_smoothing_ms(11.),
+        ])
+        .unwrap();
+        let mut output = Vec::new();
+        for (v, n) in [(1., 57), (0.8, 177), (0., 295), (0.6, 1), (0.25, 600)] {
+            c.set_rtpc("p", v).unwrap();
+            output.extend(render(&mut r, n));
+        }
+        c.clear_rtpc("p").unwrap();
+        output.extend(render(&mut r, 1000));
+        output
+    }
+    let expected = run(1);
+    assert!(expected.iter().all(|v| v.is_finite()) && expected.iter().any(|v| v.abs() > 0.01));
+    for n in [37, 64, 257, 512] {
+        assert_eq!(run(n), expected);
+    }
+}
+
+#[test]
+fn same_target_zero_time_completes_only_the_requested_ramp() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let bus = c.create_bus("source", None).unwrap();
+    signal(&c, "loop", bus, vec![0.25; 8]);
+    settled(&mut r, 0.25);
+    let binding =
+        |name, target| BusRtpcBinding::new(name, target, 0., 1., 1., 0.5).with_smoothing_ms(10.);
+    let dry = binding("dry", Volume { bus });
+    let master = binding("out", Volume { bus: BusId::MASTER });
+    c.bind_bus_rtpcs(&[dry.clone(), master.clone()]).unwrap();
+    c.set_rtpc("dry", 1.).unwrap();
+    c.set_rtpc("out", 1.).unwrap();
+    assert!((render(&mut r, 240)[239] - 0.25 * 0.75 * 0.75).abs() < 1e-5);
+    c.bind_bus_rtpcs(&[dry.with_smoothing_ms(0.), master])
+        .unwrap();
+    let second = render(&mut r, 240);
+    assert!((second[0] - 0.125 * (0.75 - 0.5 / 480.)).abs() < 1e-5);
+    assert_eq!(second[239], 0.0625);
+}

@@ -56,6 +56,20 @@ impl Adaptive {
         }
     }
 
+    // The existing two-window attack and half-second recovery also govern
+    // automatic pose quality. The configured minimum remains usable at full
+    // quality when the host requests a fixed range (floor == ceiling).
+    pub(super) fn profile(&self, limit: usize) -> super::SpatialProfile {
+        use super::SpatialProfile;
+        if limit >= self.ceiling {
+            SpatialProfile::HrtfHigh
+        } else if limit <= self.ceiling / 2 {
+            SpatialProfile::HrtfLow
+        } else {
+            SpatialProfile::HrtfMedium
+        }
+    }
+
     // An offline render interrupts both the measurement and the hysteresis.
     // Preserve the selected limit, but never join two disjoint live runs.
     pub fn reset_window(&mut self) {

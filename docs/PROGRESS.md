@@ -6,9 +6,11 @@
 
 双耳启动时关闭，外部 HRIR 默认最近邻。[内置 Viking T](HRTF_VIKING.md) 在 44.1 / 48 kHz 使用时间对齐双线性插值，分别为 166 / 128 抽头。1,513 个方向逐样本复现，两种整圈垂直留出 ITD p95 为 13.3 / 14 µs，ILD p95 均不超过 0.924 dB。分发时保留[署名、许可与变更说明](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。MIT KEMAR 保留为[离线校准](HRTF_CALIBRATION.md)和回归参考。ARI、CIPIC 和 [HUTUBS](HRTF.md#hutubs-独立复测) 测量数据不随内置库交付。
 
+0.5.1 支持全局 RTPC 控制总线音量、滤波和发送，六种曲线、优先级覆盖、加法、乘法、平滑和[整批绑定](MIX_AUTOMATION.md)。0.6.3 支持[事件与声部选档](SPATIAL_AUDIO.md#事件与声部的空间档位)。C 的 `KokoroEventDesc` 已加入 `spatial_profile`。新接口见 [API](API.md)。
+
 增加[双耳优先级和自适应降级](HRTF_RUNTIME.md)，覆盖 128 路运动声源、四视角和高采样率参数模型。设备回调测试与离线计时分开记录。快速转头对照样本支持匹配全段 RMS，仍需耳机盲听。
 
-本机工作区 435 项、空间渲染及接口 Release 360 项、离线工具 39 项通过。另有快速转头样本的增益检查。严格 Clippy、rustdoc、格式检查和 C 头文件程序通过。头文件与 macOS 动态库的 126 个函数名一致。远程三平台 CI 未运行。
+本机工作区 454 项、混音与空间渲染及接口 Release 413 项、离线工具 39 项通过。另有快速转头样本的增益检查。严格 Clippy、rustdoc、格式检查和 C 头文件程序通过。头文件与 macOS 动态库的 129 个函数名一致。远程三平台 CI 未运行。
 
 ## 历史快照
 

@@ -34,7 +34,8 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
             left: ptr::null(),
             right: ptr::null(),
         };
-        let apply = |p: &KokoroHrirDirection| kokoro_engine_set_hrir(engine, 48000, p, 1, 256);
+        // Keep this bank's budget below the optional parametric kernel length.
+        let apply = |p: &KokoroHrirDirection| kokoro_engine_set_hrir(engine, 48000, p, 1, 2);
         assert_eq!(apply(&point), KOKORO_ERR_NULL);
         point.taps = 257;
         assert_eq!(apply(&point), KOKORO_ERR_INVALID);
@@ -111,6 +112,13 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
             4
         );
         assert_eq!(pcm, [0.25, 0., 0., 0.125, 0., 0., 0., 0.]);
+        // The synthetic model cannot fit. Its explicit override must pan.
+        assert_ne!(
+            kokoro_engine_play_event_at_with_profile(engine, desc.name, 0., 0., -1., 2),
+            0
+        );
+        let dry = render_frames(engine, 4);
+        assert!(dry[0] > 0.3 && (dry[0] - dry[1]).abs() < 1e-6);
         let mut bank = include_bytes!("../../kokoro-hrtf/tests/impulses.khrtf").to_vec();
         let install = |bytes: &[u8], budget| {
             kokoro_engine_set_hrtf_bank(engine, bytes.as_ptr(), bytes.len(), budget)
@@ -260,6 +268,7 @@ fn ffi_end_to_end_offline() {
         max_instances: 0,
         concurrency_mode: 0,
         spatial_enabled: 0,
+        spatial_profile: 0,
         fade_in_ms: 0.0,
         fade_out_ms: 5.0,
         volume_randomization: 0.0,
@@ -423,6 +432,7 @@ fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
         max_instances: 0,
         concurrency_mode: 0,
         spatial_enabled: 0,
+        spatial_profile: 0,
         fade_in_ms: 0.0,
         fade_out_ms: 5.0,
         volume_randomization: 0.0,
@@ -618,6 +628,7 @@ fn ffi_extended_features() {
         max_instances: 0,
         concurrency_mode: 0,
         spatial_enabled: 0,
+        spatial_profile: 0,
         fade_in_ms: 0.0,
         fade_out_ms: 5.0,
         volume_randomization: 0.0,
@@ -864,6 +875,7 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         max_instances: 0,
         concurrency_mode: 0,
         spatial_enabled: 1,
+        spatial_profile: 0,
         fade_in_ms: 0.0,
         fade_out_ms: 0.0,
         volume_randomization: 0.0,
@@ -1079,6 +1091,7 @@ fn event_desc<'a>(
         max_instances: 0,
         concurrency_mode: 0,
         spatial_enabled: 0,
+        spatial_profile: 0,
         fade_in_ms: 0.0,
         fade_out_ms: 0.0,
         volume_randomization: 0.0,
@@ -1102,6 +1115,240 @@ fn render_frames(engine: *mut KokoroEngine, frames: usize) -> Vec<f32> {
         frames as i32
     );
     pcm
+}
+
+#[test]
+fn spatial_profile_inherits_overrides_and_restores_the_event() {
+    unsafe {
+        let engine = kokoro_engine_create(&KokoroEngineConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        assert!(!engine.is_null());
+        let point = KokoroHrirDirection {
+            direction: [0., 0., -1.],
+            taps: 1,
+            left: &0.,
+            right: &1.,
+        };
+        assert_eq!(
+            kokoro_engine_set_hrir(engine, 48000, &point, 1, 256),
+            KOKORO_OK
+        );
+        // Parametric overrides were admitted, so a replacement must budget
+        // for an existing synthetic kernel as well as the one-tap measurement.
+        assert_eq!(
+            kokoro_engine_set_hrir(engine, 48000, &point, 1, 1),
+            KOKORO_ERR_CAPACITY
+        );
+        let name = CString::new("profile").unwrap();
+        let assets = [load_pcm_wav(engine, "mono", &[0.25; 512])];
+        let mut desc = event_desc(&name, &assets, 1, 1., 100);
+        let mut id = 0;
+        desc.spatial_enabled = 1;
+        for invalid in [-1, 6, 256, i32::MAX] {
+            desc.spatial_profile = invalid;
+            assert_eq!(
+                kokoro_engine_register_event(engine, &desc, &mut id),
+                KOKORO_ERR_INVALID
+            );
+        }
+        desc.spatial_profile = 1; // Pan by default, even with a bank installed.
+        assert_eq!(
+            kokoro_engine_register_event(engine, &desc, &mut id),
+            KOKORO_OK
+        );
+        let voice = kokoro_engine_play_event_at(engine, desc.name, 0., 0., -1.);
+        assert_ne!(voice, 0);
+        let pan = render_frames(engine, 1);
+        assert!(pan[0] > 0.1 && (pan[0] - pan[1]).abs() < 1e-6);
+        let change = |p| kokoro_engine_set_voice_spatial_profile(engine, voice, p);
+        let play = |p| kokoro_engine_play_event_at_with_profile(engine, desc.name, 0., 0., -1., p);
+        assert_eq!(
+            kokoro_engine_set_voice_spatial_profile(engine, 0, 1),
+            KOKORO_ERR_INVALID
+        );
+        assert_eq!(
+            kokoro_engine_set_voice_spatial_profile(ptr::null_mut(), voice, 0),
+            KOKORO_ERR_NULL
+        );
+        for invalid in [-2, 6, 256, i32::MAX] {
+            assert_eq!(change(invalid), KOKORO_ERR_INVALID);
+            assert_eq!(play(invalid), 0);
+            assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_INVALID);
+        }
+        for profile in [0, 3, 4, 5] {
+            assert_eq!(change(profile), KOKORO_OK);
+            render_frames(engine, 256);
+            let right_only = render_frames(engine, 1);
+            assert!(right_only[0].abs() < 1e-6 && right_only[1] > 0.2);
+        }
+        assert_eq!(change(2), KOKORO_OK);
+        render_frames(engine, 256);
+        assert!(render_frames(engine, 1)[0] > 0.1);
+        assert_eq!(change(-1), KOKORO_OK);
+        render_frames(engine, 256);
+        assert_eq!(render_frames(engine, 1), pan);
+        assert_eq!(kokoro_engine_stop_with_fade(engine, voice, 0.), KOKORO_OK);
+        render_frames(engine, 256);
+        // Explicit Auto overrides Pan from the first sample.
+        assert_ne!(play(0), 0);
+        let start = render_frames(engine, 1);
+        assert!(start[0].abs() < 1e-6 && start[1] > 0.2);
+        kokoro_engine_destroy(engine);
+    }
+}
+
+#[test]
+fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
+    unsafe {
+        let engine = kokoro_engine_create(ptr::null());
+        assert!(!engine.is_null());
+        let name = CString::new("constant").unwrap();
+        let assets = [load_pcm_wav(engine, "mono", &[0.25; 512])];
+        let desc = event_desc(&name, &assets, 1, 1., 100);
+        let mut id = 0;
+        assert_eq!(
+            kokoro_engine_register_event(engine, &desc, &mut id),
+            KOKORO_OK
+        );
+        assert_ne!(kokoro_engine_play_event(engine, desc.name), 0);
+        let unity = render_frames(engine, 1)[0];
+        assert!(unity > 0.);
+        let gain = || render_frames(engine, 1)[0] / unity;
+        let bind = |batch: &[KokoroBusRtpcBinding]| {
+            kokoro_engine_bind_bus_rtpcs(engine, batch.as_ptr(), batch.len() as u32)
+        };
+        let level = KokoroBusRtpcBinding {
+            parameter: c"level".as_ptr(),
+            target: KokoroBusRtpcTarget {
+                kind: 3,
+                bus: 0,
+                index_or_target: 0,
+            },
+            input_max: 1.,
+            output_max: 1.,
+            ..Default::default()
+        };
+        assert_eq!(
+            kokoro_engine_bind_bus_rtpcs(ptr::null_mut(), &level, 1),
+            KOKORO_ERR_NULL
+        );
+        assert_eq!(
+            kokoro_engine_bind_bus_rtpcs(engine, ptr::null(), 0),
+            KOKORO_OK
+        );
+        assert_eq!(
+            kokoro_engine_bind_bus_rtpcs(engine, ptr::null(), 1),
+            KOKORO_ERR_NULL
+        );
+        assert_eq!(
+            kokoro_engine_bind_bus_rtpcs(engine, &level, u32::MAX),
+            KOKORO_ERR_INVALID
+        );
+        assert_eq!(
+            kokoro_engine_set_rtpc(engine, level.parameter, 0.25),
+            KOKORO_OK
+        );
+        for (parameter, error) in [
+            (ptr::null(), KOKORO_ERR_NULL),
+            (c"\xff".as_ptr(), KOKORO_ERR_UTF8),
+        ] {
+            assert_eq!(
+                bind(&[level, KokoroBusRtpcBinding { parameter, ..level }]),
+                error
+            );
+        }
+        for bad in [
+            KokoroBusRtpcBinding { curve: 6, ..level },
+            KokoroBusRtpcBinding { mode: 3, ..level },
+            KokoroBusRtpcBinding {
+                smoothing_ms: f32::NAN,
+                ..level
+            },
+            KokoroBusRtpcBinding {
+                curve: 3,
+                steps: 65537,
+                ..level
+            },
+            KokoroBusRtpcBinding {
+                curve: 4,
+                exponent: -1.,
+                ..level
+            },
+            KokoroBusRtpcBinding {
+                curve: 5,
+                end_slope: 3.1,
+                ..level
+            },
+            KokoroBusRtpcBinding {
+                target: KokoroBusRtpcTarget {
+                    index_or_target: 1,
+                    ..level.target
+                },
+                ..level
+            },
+        ] {
+            assert_eq!(bind(&[level, bad]), KOKORO_ERR_INVALID);
+        }
+        assert_eq!(gain(), 1.);
+        assert_eq!(
+            kokoro_engine_unbind_bus_rtpc(engine, level.parameter, level.target),
+            KOKORO_ERR_INVALID
+        );
+        for (curve, lo, hi, expected) in [
+            (0, 0., 1., 0.25),
+            (1, -20., 0., 10f32.powf(-15. / 20.)),
+            (2, 0.0625, 1., 0.125),
+            (3, 0., 1., 0.),
+            (4, 0., 1., 0.0625),
+            (5, 0., 1., 0.15625),
+        ] {
+            let item = KokoroBusRtpcBinding {
+                curve,
+                output_min: lo,
+                output_max: hi,
+                steps: 2,
+                exponent: 2.,
+                ..level
+            };
+            assert_eq!(bind(&[item]), KOKORO_OK);
+            assert!((gain() - expected).abs() < 1e-5, "curve {curve}");
+        }
+        let add = KokoroBusRtpcBinding {
+            parameter: c"add".as_ptr(),
+            mode: 1,
+            ..level
+        };
+        let scale = KokoroBusRtpcBinding {
+            parameter: c"scale".as_ptr(),
+            mode: 2,
+            ..level
+        };
+        assert_eq!(
+            kokoro_engine_set_rtpc(engine, add.parameter, 0.5),
+            KOKORO_OK
+        );
+        assert_eq!(
+            kokoro_engine_set_rtpc(engine, scale.parameter, 0.5),
+            KOKORO_OK
+        );
+        assert_eq!(bind(&[level, add, scale]), KOKORO_OK);
+        assert!((gain() - 0.375).abs() < 1e-5);
+        assert_eq!(kokoro_engine_clear_rtpc(engine, add.parameter), KOKORO_OK);
+        assert!((gain() - 0.125).abs() < 1e-5);
+        let ramp = KokoroBusRtpcBinding {
+            priority: 1,
+            smoothing_ms: 1.,
+            output_max: 2.,
+            ..scale
+        };
+        assert_eq!(bind(&[scale, ramp]), KOKORO_OK);
+        let fade = render_frames(engine, 48);
+        assert!((fade[2 * 24 - 2] / unity - 0.1875).abs() < 1e-5);
+        assert!((fade[2 * 48 - 2] / unity - 0.25).abs() < 1e-5);
+        kokoro_engine_destroy(engine);
+    }
 }
 
 fn vm_stats(engine: *mut KokoroEngine) -> KokoroVoiceManagementStats {

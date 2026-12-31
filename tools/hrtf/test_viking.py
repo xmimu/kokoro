@@ -90,10 +90,12 @@ class VikingMeasurements(unittest.TestCase):
             bank = BANKS / f"viking-t-{rate}.khrtf"
             for mode in ([], ["--bilinear"]):
                 with self.subTest(rate=rate, full=mode):
-                    log = subprocess.check_output([*cmd, "check_hrtf", "--", bank, *mode],
-                                                  cwd=ROOT, text=True)
-                    self.assertEqual(log.splitlines()[-1],
-                                     f"1513 directions, {taps} taps, max absolute error 0")
+                    log = subprocess.check_output(
+                        [*cmd, "check_hrtf", "--", bank, *mode, "--profiles"], cwd=ROOT, text=True)
+                    lines = log.splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("profile=")],
+                                     [f"profile={p}" for p in ("Auto", "HrtfHigh", "HrtfMedium", "HrtfLow")])
+                    self.assertEqual(lines.count(f"1513 directions, {taps} taps, max absolute error 0"), 4)
             vertical = set()
             for flags, count, max_itd, max_ild in [
                     ([], 756, 24, 4.81), (["--elevation"], 728, 20, 3.67),

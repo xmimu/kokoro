@@ -52,6 +52,12 @@ pub trait AudioEffect: Send {
         false
     }
 
+    /// Request a transition in milliseconds. Effects without custom ramp
+    /// durations retain their native handling. Same realtime contract as set_param.
+    fn set_param_smoothed(&mut self, param: &str, value: f32, _ms: f32) -> bool {
+        self.set_param(param, value)
+    }
+
     /// Describes the parameters exposed by this effect.
     fn params(&self) -> &'static [ParamDesc] {
         &[]
@@ -191,6 +197,19 @@ impl EffectChain {
         self.effects
             .get_mut(index)
             .is_some_and(|effect| effect.set_param(param, value))
+    }
+
+    /// Sets one parameter with a requested smoothing time in milliseconds.
+    pub fn set_param_at_smoothed(
+        &mut self,
+        index: usize,
+        param: &str,
+        value: f32,
+        ms: f32,
+    ) -> bool {
+        self.effects
+            .get_mut(index)
+            .is_some_and(|effect| effect.set_param_smoothed(param, value, ms))
     }
 
     /// Iterates over the effects.

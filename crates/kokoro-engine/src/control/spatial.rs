@@ -4,6 +4,16 @@ use crate::spatial::{Listeners, MAX_REVERB_ZONES, Occlusion};
 use kokoro_spatial::{BinauralMode, MAX_LISTENERS, ReverbZone, SpatialListener, Vec3};
 
 impl EngineControl {
+    /// Change a playing, scheduled or virtual voice. None restores its original
+    /// event definition. As for position commands, a stale handle has no effect.
+    pub fn set_voice_spatial_profile(
+        &self,
+        handle: kokoro_types::VoiceHandle,
+        profile: Option<crate::SpatialProfile>,
+    ) -> EngineResult<()> {
+        self.send(AudioCommand::SetVoiceSpatialProfile { handle, profile })
+    }
+
     /// Set the global headphone mode. Off by default. Only spatial voices on
     /// stereo engines are processed; the host supplies already decoded HRIRs.
     pub fn set_binaural(&self, mode: BinauralMode) -> EngineResult<()> {
@@ -93,9 +103,17 @@ impl EngineControl {
         if config.audio.channels != 2 {
             return Err(EngineError::InvalidValue("binaural output requires stereo"));
         }
+        // A voice can switch to the synthetic model while an HRIR bank
+        // is live. Reserve the longer kernel across all slots, including
+        // paused history, only if it fits this installation's tap budget.
+        let parametric = BinauralMode::Parametric
+            .max_taps(config.audio.sample_rate)
+            .ok()
+            .filter(|&cost| config.max_voices <= tap_pairs_per_frame / cost);
         let cost = mode
             .max_taps(config.audio.sample_rate)
             .map_err(EngineError::InvalidValue)?
+            .max(parametric.unwrap_or(0))
             .max(state.binaural_max_taps);
         if config.max_voices > tap_pairs_per_frame / cost {
             return Err(EngineError::CapacityExceeded("binaural tap budget"));
@@ -106,7 +124,7 @@ impl EngineControl {
             .checked_add(bytes)
             .filter(|&n| n <= config.max_effect_memory_bytes)
             .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
-        let mut prepared = PreparedBinaural::new(mode, config, bytes, limit);
+        let mut prepared = PreparedBinaural::new(mode, config, bytes, limit, parametric.is_some());
         prepared.adaptive = adaptive;
         self.send(AudioCommand::SetBinaural(Some(prepared)))?;
         state.binaural_max_taps = cost;

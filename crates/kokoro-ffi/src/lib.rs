@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, EngineConfig, EngineControl, EngineRenderer, EventDefinition,
-    LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, create_engine,
+    LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, SpatialProfile, create_engine,
 };
 use kokoro_spatial::{AttenuationModel, Listener, SpatialConfig};
 use kokoro_types::{AudioConfig, BusId, EmitterId, VoiceHandle};
@@ -277,6 +277,8 @@ pub struct KokoroEventDesc {
     pub concurrency_mode: u32,
     /// Non-zero enables spatialization.
     pub spatial_enabled: u32,
+    /// SpatialProfile code (0 = Auto). Inheritance applies only to voices.
+    pub spatial_profile: i32,
     /// Fade-in time in ms.
     pub fade_in_ms: f32,
     /// Default fade-out time in ms.
@@ -671,7 +673,8 @@ pub(crate) unsafe fn register_event(
             Some(unsafe { std::slice::from_raw_parts(desc.clip_state_values, count) })
         };
 
-        let mut event = EventDefinition::new(name, BusId(desc.bus_id));
+        let mut event = EventDefinition::new(name, BusId(desc.bus_id))
+            .with_spatial_profile(ffi_try!(parse_spatial_profile(desc.spatial_profile)));
         for (index, raw_id) in asset_ids.iter().enumerate() {
             let Some(asset) = engine.control.asset(kokoro_types::AssetId(*raw_id)) else {
                 return KOKORO_ERR_INVALID;
@@ -840,12 +843,43 @@ pub unsafe extern "C" fn kokoro_engine_play_event_at(
     y: f32,
     z: f32,
 ) -> u64 {
+    unsafe { kokoro_engine_play_event_at_with_profile(engine, name, x, y, z, -1) }
+}
+
+fn parse_spatial_profile(value: i32) -> Result<SpatialProfile, i32> {
+    u8::try_from(value)
+        .ok()
+        .and_then(SpatialProfile::from_u8)
+        .ok_or(KOKORO_ERR_INVALID)
+}
+
+fn voice_profile(value: i32) -> Result<Option<SpatialProfile>, i32> {
+    if value == -1 {
+        Ok(None)
+    } else {
+        parse_spatial_profile(value).map(Some)
+    }
+}
+
+/// Submit the position and initial profile in one play command.
+/// -1 inherits the event. 0 explicitly selects Auto.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_play_event_at_with_profile(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    x: f32,
+    y: f32,
+    z: f32,
+    profile: i32,
+) -> u64 {
     submit_handle(|| {
         let engine = unsafe { engine_ref(engine) }.ok_or(KOKORO_ERR_NULL)?;
         let name = unsafe { required_str(name) }?;
+        let mut options = PlayOptions::new().at_position([x, y, z]);
+        options.spatial_profile = voice_profile(profile)?;
         engine
             .control
-            .play_event_with(name, PlayOptions::new().at_position([x, y, z]))
+            .play_event_with(name, options)
             .map(|handle| handle.0)
             .map_err(map_audio_error)
     })

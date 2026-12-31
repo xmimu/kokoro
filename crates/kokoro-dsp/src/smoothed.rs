@@ -10,7 +10,10 @@ use kokoro_types::AudioConfig;
 pub struct SmoothedValue {
     current: f32,
     target: f32,
-    step: f32,
+    // Short ramps keep the original f32 stepping. Long ramps evaluate from
+    // the destination so a sub-ULP increment cannot stall for seconds.
+    step: f64,
+    direct: bool,
     frames_remaining: u32,
     smoothing_frames: u32,
     sample_rate: u32,
@@ -25,6 +28,7 @@ impl SmoothedValue {
             current: value,
             target: value,
             step: 0.0,
+            direct: false,
             frames_remaining: 0,
             smoothing_frames: config_ms_to_frames(sample_rate, smoothing_ms),
             sample_rate,
@@ -58,14 +62,19 @@ impl SmoothedValue {
     fn start_ramp(&mut self, target: f32) {
         self.target = target;
         let delta = target - self.current;
-        if delta.abs() <= f32::EPSILON || self.smoothing_frames == 0 {
+        if target == self.current || self.smoothing_frames == 0 {
             self.current = target;
             self.frames_remaining = 0;
             self.step = 0.0;
             return;
         }
         self.frames_remaining = self.smoothing_frames;
-        self.step = delta / self.frames_remaining as f32;
+        self.direct = self.frames_remaining > 2048 || !delta.is_finite();
+        self.step = if self.direct {
+            (f64::from(target) - f64::from(self.current)) / f64::from(self.frames_remaining)
+        } else {
+            f64::from(delta / self.frames_remaining as f32)
+        };
     }
 
     /// Sets the value immediately, cancelling any ramp.
@@ -85,11 +94,14 @@ impl SmoothedValue {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> f32 {
         if self.frames_remaining > 0 {
-            self.current += self.step;
             self.frames_remaining -= 1;
-            if self.frames_remaining == 0 {
-                self.current = self.target;
-            }
+            self.current = if self.frames_remaining == 0 {
+                self.target
+            } else if self.direct {
+                self.at_remaining(self.frames_remaining)
+            } else {
+                self.current + self.step as f32
+            };
         }
         self.current
     }
@@ -114,11 +126,18 @@ impl SmoothedValue {
         self.frames_remaining
     }
 
+    fn at_remaining(&self, frames: u32) -> f32 {
+        (f64::from(self.target) - self.step * f64::from(frames)) as f32
+    }
+
     /// Upper bound on the linear gain from `frames` onward, assuming no
-    /// further changes. Match the renderer's f32 accumulation at crossings.
+    /// further changes. Match the renderer's precision at crossings.
     pub fn upper_bound_after(mut self, frames: usize) -> f32 {
         if self.current <= self.target || frames >= self.frames_remaining as usize {
             return self.target;
+        }
+        if self.direct && frames != 0 {
+            return self.at_remaining(self.frames_remaining - frames as u32);
         }
         for _ in 0..frames {
             self.next();
@@ -167,5 +186,25 @@ mod tests {
             value.next();
         }
         assert_eq!(value.current(), 0.0);
+    }
+
+    #[test]
+    fn minute_ramp_advances_even_when_each_increment_rounds_to_zero() {
+        let mut gain = SmoothedValue::new(1., 48_000, 60_000.);
+        gain.set_target(0.999);
+        let halfway = 1_440_000;
+        let predicted = gain.upper_bound_after(halfway);
+        gain.set_smoothing_ms(5.);
+        for _ in 0..halfway {
+            gain.next();
+        }
+        assert_eq!(gain.current(), predicted);
+        assert!((gain.current() - 0.9995).abs() <= f32::EPSILON);
+        for _ in 0..halfway {
+            gain.next();
+        }
+        assert_eq!(gain.current(), 0.999);
+        gain.set_target(1.);
+        assert_eq!(gain.frames_remaining(), 240);
     }
 }

@@ -210,7 +210,7 @@ impl RoutingPlan {
                 if let Some(parent) = self.parents[i] {
                     bus.parent = DelayLine::new(gap(parent), &mut charge)?;
                 }
-                for &(target, _) in &self.sends[i] {
+                for &(target, _, _) in &self.sends[i] {
                     bus.sends
                         .push((target, DelayLine::new(gap(target), &mut charge)?));
                 }

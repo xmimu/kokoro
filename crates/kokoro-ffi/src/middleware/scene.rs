@@ -1,6 +1,9 @@
 //! Additive control calls. All host arrays are borrowed only for the call.
 use super::*;
-use kokoro_engine::{BusRtpcBinding, BusRtpcTarget, BusSendState, MAX_REVERB_ZONES, Occlusion};
+use kokoro_engine::{
+    BusRtpcBinding, BusRtpcCurve, BusRtpcMode, BusRtpcTarget, BusSendState, MAX_REVERB_ZONES,
+    Occlusion,
+};
 use kokoro_spatial::{
     AttenuationCurve, BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS,
     MAX_LISTENERS, ReverbZone, SpatialListener,
@@ -22,11 +25,70 @@ unsafe fn input<'a, T>(data: *const T, count: u32, limit: usize) -> Result<&'a [
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct KokoroBusRtpcTarget {
     pub kind: u32,
     pub bus: u32,
     pub index_or_target: u32,
+}
+
+/// One mapping for an atomic batch. Only the selected curve's arguments are read.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KokoroBusRtpcBinding {
+    pub parameter: *const c_char,
+    pub target: KokoroBusRtpcTarget,
+    pub input_min: f32,
+    pub input_max: f32,
+    pub output_min: f32,
+    pub output_max: f32,
+    pub curve: u32,
+    pub steps: u32,
+    pub exponent: f32,
+    pub start_slope: f32,
+    pub end_slope: f32,
+    pub mode: u32,
+    pub smoothing_ms: f32,
+    pub priority: i16,
+}
+
+impl KokoroBusRtpcBinding {
+    unsafe fn parse(&self) -> Result<BusRtpcBinding, i32> {
+        let curve = match self.curve {
+            0 => BusRtpcCurve::Linear,
+            1 => BusRtpcCurve::Decibels,
+            2 => BusRtpcCurve::Logarithmic,
+            3 => BusRtpcCurve::Stepped {
+                steps: u16::try_from(self.steps).map_err(|_| KOKORO_ERR_INVALID)?,
+            },
+            4 => BusRtpcCurve::Power {
+                exponent: self.exponent,
+            },
+            5 => BusRtpcCurve::Hermite {
+                start_slope: self.start_slope,
+                end_slope: self.end_slope,
+            },
+            _ => return Err(KOKORO_ERR_INVALID),
+        };
+        let mode = match self.mode {
+            0 => BusRtpcMode::Override,
+            1 => BusRtpcMode::Add,
+            2 => BusRtpcMode::Multiply,
+            _ => return Err(KOKORO_ERR_INVALID),
+        };
+        Ok(BusRtpcBinding::new(
+            unsafe { required_str(self.parameter) }?,
+            self.target.parse()?,
+            self.input_min,
+            self.input_max,
+            self.output_min,
+            self.output_max,
+        )
+        .with_curve(curve)
+        .with_mode(mode)
+        .with_smoothing_ms(self.smoothing_ms)
+        .with_priority(self.priority))
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -68,6 +130,22 @@ pub unsafe extern "C" fn kokoro_engine_set_binaural(
     };
     submit(engine, |c| {
         c.set_binaural_with_budget(mode, tap_budget as usize)
+    })
+}
+
+/// Change the profile of a single voice. -1 restores its event setting.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_voice_spatial_profile(
+    engine: *mut KokoroEngine,
+    handle: u64,
+    profile: i32,
+) -> i32 {
+    if handle == 0 {
+        return KOKORO_ERR_INVALID;
+    }
+    let profile = ffi_try!(voice_profile(profile));
+    submit(engine, |c| {
+        c.set_voice_spatial_profile(VoiceHandle(handle), profile)
     })
 }
 
@@ -186,6 +264,7 @@ impl KokoroBusRtpcTarget {
                 source: bus,
                 target: BusId(self.index_or_target),
             }),
+            3 if self.index_or_target == 0 => Ok(BusRtpcTarget::Volume { bus }),
             _ => Err(KOKORO_ERR_INVALID),
         }
     }
@@ -209,6 +288,39 @@ pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpc(
             BusRtpcBinding::new(name, target, input_min, input_max, output_min, output_max)
                 .with_priority(priority),
         )
+    })
+}
+
+/// Parse all descriptors before submitting one command. Empty batches are no-ops.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpcs(
+    engine: *mut KokoroEngine,
+    bindings: *const KokoroBusRtpcBinding,
+    count: u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        // Bound the host array by the maximum number of distinct bindings.
+        let cfg = e.control.config();
+        let per_bus = cfg
+            .max_effects_per_bus
+            .saturating_mul(2)
+            .saturating_add(cfg.max_sends_per_bus)
+            .saturating_add(1);
+        let limit = cfg
+            .max_buses
+            .saturating_mul(per_bus)
+            .saturating_mul(cfg.max_rtpcs);
+        let bindings = ffi_try!(unsafe { input(bindings, count, limit) });
+        let mut parsed = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            parsed.push(ffi_try!(unsafe { binding.parse() }));
+        }
+        e.control
+            .bind_bus_rtpcs(&parsed)
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
     })
 }
 

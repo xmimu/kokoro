@@ -9,8 +9,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- Rust bus automation: global RTPC bindings for filter frequency, Q and send gain,
-  priority and fallback, per-effect bypass and atomic send graph replacement.
+- Global bus RTPCs support volume, filter frequency, Q and send gain. Atomic
+  binding batches support six curves, priority overrides, additive and
+  multiplicative layers, and custom smoothing. Long fades retain fractional
+  precision. Per-effect bypass and atomic send graph replacement are available.
   Opt-in per-group processing latency compensation and Linear/Balanced/High
   runtime resampling. See [mix automation](docs/MIX_AUTOMATION.md).
 - Rust spatial audio: up to four listener views, Doppler on real and virtual
@@ -18,9 +20,13 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   Exhaustive matches on `AttenuationModel` must handle the new `Curve` variant.
   Optional filtered occlusion and stereo binaural rendering with a built-in
   parametric model or host-supplied HRIRs. See [spatial audio](docs/SPATIAL_AUDIO.md).
-- Additive C entry points for mix and spatial controls, with existing config,
-  event and notification layouts preserved. The separate Godot adapter exposes
-  the initial mix and spatial controls on its integration branch.
+- Events and individual voices support Auto, Pan, Parametric and three HRTF
+  update rates. Spatial playback retains its input history when panned so
+  delayed impulses can fade back in smoothly. Per-voice changes after source
+  completion preserve pending FIR tails.
+- **C ABI change.** Rebuild hosts with the current header. `KokoroEventDesc`
+  now includes `spatial_profile`. Rust, C and Godot expose voice overrides
+  and batch bus automation.
 - [Offline SOFA compilation](docs/HRTF.md) for a subset of SimpleFreeFieldHRIR,
   with rate conversion, ear delays and opt-in tail loss limits. Load compiled
   banks with `kokoro_hrtf::CompiledHrtf` or `kokoro_engine_set_hrtf_bank`.
@@ -40,8 +46,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   including selection probes, asset payloads and simultaneous stream demand.
 - `VoiceTrace::write_json_line`, `audio_check --trace-jsonl` and `footstep_trace`
   export playback records on the host. `set_playback_diagnostics` enables stream
-  and route transitions in the existing Rust/C queue. The C event layout is
-  unchanged since 0.4.0. Rust exhaustive matches on `VoiceEventKind` need to
+  and route transitions in the existing Rust/C queue. The notification layout is unchanged.
+  Rust exhaustive matches on `VoiceEventKind` need to
   handle `StreamWaiting`, `StreamStarved`, `StreamReady`, `StreamWaitCancelled`,
   `RouteMuted` and `RouteRestored` even when the extra notifications are off.
 

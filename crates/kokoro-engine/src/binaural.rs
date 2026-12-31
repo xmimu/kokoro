@@ -1,11 +1,13 @@
 //! Fixed-memory direct FIR, shared by the synthetic and measured models.
 mod load;
+mod profile;
 use crate::{EngineConfig, spatial::Direction, voice::Voice};
 use kokoro_dsp::SmoothedValue;
 use kokoro_spatial::{BinauralMode, MAX_HRIR_TAPS, MAX_LISTENERS};
 use kokoro_types::VoiceHandle;
 pub(crate) use load::Adaptive;
 pub use load::BinauralStats;
+pub use profile::SpatialProfile;
 
 /// Default maximum of real slots times stereo FIR tap pairs per frame.
 pub const DEFAULT_BINAURAL_TAP_BUDGET: usize = 32_768;
@@ -18,6 +20,7 @@ type Directions = [Direction; MAX_LISTENERS];
 pub(crate) struct PreparedBinaural {
     mode: BinauralMode,
     limit: usize,
+    parametric_allowed: bool,
     pub adaptive: Option<Adaptive>,
     slots: Box<[Convolver]>,
     pub bytes: usize,
@@ -36,7 +39,13 @@ impl PreparedBinaural {
             .saturating_add(bank)
     }
 
-    pub fn new(mode: BinauralMode, config: &EngineConfig, bytes: usize, limit: usize) -> Self {
+    pub fn new(
+        mode: BinauralMode,
+        config: &EngineConfig,
+        bytes: usize,
+        limit: usize,
+        parametric_allowed: bool,
+    ) -> Self {
         let rate = config.audio.sample_rate;
         let slots = (0..config.max_voices)
             .map(|_| Convolver::new(rate))
@@ -44,6 +53,7 @@ impl PreparedBinaural {
         Self {
             mode,
             limit,
+            parametric_allowed,
             adaptive: None,
             slots,
             bytes,
@@ -111,8 +121,13 @@ impl PreparedBinaural {
         // Staged starts and virtual voices occupy the suffix of this slice.
         // Their priorities must not take slots from audible voices.
         let voices = &voices[..self.slots.len()];
-        let eligible =
-            |v: &Voice| v.active && v.spatial_enabled && !v.is_draining() && v.ready_to_render();
+        let eligible = |v: &Voice| {
+            v.active
+                && v.spatial_enabled
+                && v.spatial_profile.uses_slot(self.parametric_allowed)
+                && !v.is_draining()
+                && v.ready_to_render()
+        };
         let mut counts = [0usize; 256];
         for v in voices.iter().filter(|v| eligible(v)) {
             counts[v.priority as usize] += 1;
@@ -134,8 +149,23 @@ impl PreparedBinaural {
         }
     }
 
-    pub fn enabled(&self, index: usize) -> bool {
-        !self.disabling && !self.slots[index].overflow
+    pub fn enabled(&self, index: usize, profile: SpatialProfile) -> bool {
+        !self.disabling && profile.uses_slot(self.parametric_allowed) && !self.slots[index].overflow
+    }
+
+    fn resolve(&self, profile: SpatialProfile) -> SpatialProfile {
+        if matches!(self.mode, BinauralMode::Parametric) {
+            return SpatialProfile::Parametric;
+        }
+        match profile {
+            SpatialProfile::Auto => self
+                .adaptive
+                .as_ref()
+                .map_or(SpatialProfile::HrtfHigh, |policy| {
+                    policy.profile(self.limit)
+                }),
+            other => other,
+        }
     }
 
     pub fn prepare(
@@ -145,15 +175,22 @@ impl PreparedBinaural {
         paths: Directions,
         reset: bool,
         first: bool,
+        now: u64,
     ) -> Option<&mut Convolver> {
-        let bypass = !self.enabled(index);
-        let slot = &mut self.slots[index];
         if !voice.spatial_enabled {
             return None;
         }
+        let bypass = !self.enabled(index, voice.spatial_profile);
+        let profile = self.resolve(voice.spatial_profile);
+        let slot = &mut self.slots[index];
         let new_owner = slot.owner != voice.handle || reset;
+        if voice.is_draining() && !self.disabling {
+            // No new input: preserve the already scheduled FIR tail, even if
+            // the host changes the voice preference after EOF.
+            return (!new_owner && slot.blend.upper_bound_after(0) > 0.).then_some(slot);
+        }
         if new_owner {
-            if bypass || voice.is_draining() {
+            if voice.is_draining() {
                 slot.owner = VoiceHandle(0);
                 return None;
             }
@@ -161,23 +198,35 @@ impl PreparedBinaural {
             slot.history.fill(0.);
             slot.cursor = 0;
             slot.paths = None;
+            slot.len = 0;
+            slot.remaining = 0;
+            // At a true onset or seek, silence before the input is correct.
+            // When enabling a pool mid-stream the missing past is unknown.
+            slot.valid = if first || reset { MAX_HRIR_TAPS } else { 0 };
             slot.blend
-                .set_immediate(if first || reset { 1. } else { 0. });
+                .set_immediate(if !bypass && (first || reset) { 1. } else { 0. });
         }
         if bypass {
+            // Continue writing mono history while panned; no convolution.
+            // Re-admission during a fade must pick up the latest pose.
+            slot.paths = None;
             slot.blend.set_target(0.);
-            if slot.blend.current() == 0. {
-                return None;
-            }
-        } else if !voice.is_draining() {
+        } else {
             slot.blend.set_target(1.);
-            if slot.paths != Some(paths) {
+            if slot.needs_update(profile, &paths, now) {
+                slot.profile = profile;
+                slot.next_refresh = profile.next_refresh(now, index, self.rate);
                 slot.paths = Some(paths);
+                let mode = if profile == SpatialProfile::Parametric {
+                    &BinauralMode::Parametric
+                } else {
+                    &self.mode
+                };
                 let mut impulse = [[0.; 2]; MAX_HRIR_TAPS];
                 let mut len = 0;
                 for path in paths {
                     if path.weight > 0. {
-                        len = len.max(self.mode.add_response(
+                        len = len.max(mode.add_response(
                             self.rate,
                             path.local,
                             path.weight,
@@ -200,9 +249,12 @@ impl PreparedBinaural {
 pub(crate) struct Convolver {
     owner: VoiceHandle,
     overflow: bool,
+    profile: SpatialProfile,
+    next_refresh: u64,
     paths: Option<Directions>,
     history: [f32; 2 * MAX_HRIR_TAPS],
     cursor: usize,
+    valid: usize,
     current: Kernel,
     target: Kernel,
     len: usize,
@@ -216,9 +268,12 @@ impl Convolver {
         Self {
             owner: VoiceHandle(0),
             overflow: false,
+            profile: SpatialProfile::Auto,
+            next_refresh: 0,
             paths: None,
             history: [0.; 2 * MAX_HRIR_TAPS],
             cursor: 0,
+            valid: 0,
             current: [[0.; 2]; MAX_HRIR_TAPS],
             target: [[0.; 2]; MAX_HRIR_TAPS],
             len: 0,
@@ -226,6 +281,34 @@ impl Convolver {
             remaining: 0,
             blend: SmoothedValue::new(0., rate, 5.),
         }
+    }
+
+    fn needs_update(&self, profile: SpatialProfile, paths: &Directions, now: u64) -> bool {
+        let Some(previous) = &self.paths else {
+            return true;
+        };
+        if profile != self.profile {
+            return true;
+        }
+        if previous == paths {
+            return false;
+        }
+        if self.len == 0 || now >= self.next_refresh {
+            return true;
+        }
+        // Even the lowest tier must react immediately to a head snap, a new
+        // audible listener, or a major redistribution of split-screen power.
+        previous.iter().zip(paths).any(|(old, new)| {
+            if (old.weight - new.weight).abs() >= 0.25 {
+                return true;
+            }
+            if new.weight == 0. {
+                return false;
+            }
+            let [a, b, c] = old.local;
+            let [x, y, z] = new.local;
+            old.weight == 0. || a * x + b * y + c * z < 0.866_025_4 // cos(30°)
+        })
     }
 
     fn retarget(&mut self, impulse: Kernel, len: usize, immediate: bool, rate: u32) {
@@ -253,11 +336,23 @@ impl Convolver {
     }
 
     pub fn sample(&mut self, input: f32, dry: [f32; 2]) -> [f32; 2] {
+        self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
+        // Mirror the ring so every FIR reads one contiguous window. No
+        // wrap-dependent tail loop or change in accumulation order.
+        self.history[self.cursor] = input;
+        self.history[self.cursor + MAX_HRIR_TAPS] = input;
+        if self.valid < MAX_HRIR_TAPS {
+            self.valid += 1;
+            if self.valid < self.len && self.blend.current() == 0. {
+                // A newly enabled pool must collect enough input before
+                // fading away the dry signal, even for a 256-tap pure delay.
+                return dry;
+            }
+        }
         let blend = self.blend.next();
         if blend == 0. {
-            // A paused sibling can keep a disabled pool alive. Never reuse
-            // this old delay line if the host enables it again meanwhile.
-            self.owner = VoiceHandle(0);
+            self.len = 0;
+            self.remaining = 0;
             return dry;
         }
         // Interpolate the kernel itself, so a transition still needs just one
@@ -275,11 +370,6 @@ impl Convolver {
             }
             self.remaining -= 1;
         }
-        self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
-        // Mirror the ring so every FIR reads one contiguous window. No
-        // wrap-dependent tail loop or change in accumulation order.
-        self.history[self.cursor] = input;
-        self.history[self.cursor + MAX_HRIR_TAPS] = input;
         let samples = &self.history[self.cursor..self.cursor + self.len];
         let (blocks, rest) = self.current[..self.len].as_chunks::<4>();
         let (inputs, remaining) = samples.as_chunks::<4>();
@@ -377,7 +467,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let mut pool = PreparedBinaural::new(BinauralMode::Hrir(bank), &config, 0, 2);
+        let mut pool = PreparedBinaural::new(BinauralMode::Hrir(bank), &config, 0, 2, true);
         pool.adaptive = Some(Adaptive::new(1, 2, 60));
         let mut voices = [Voice::inactive(48000, 0), Voice::inactive(48000, 0)];
         for (i, v) in voices.iter_mut().enumerate() {
@@ -393,7 +483,7 @@ mod tests {
         };
         let dry = [0., 1.];
         let mut last = pool
-            .prepare(0, &voices[0], paths, false, true)
+            .prepare(0, &voices[0], paths, false, true, 0)
             .unwrap()
             .sample(1., dry);
         assert_eq!(last, [1., 0.]);
@@ -408,9 +498,9 @@ mod tests {
                     .observe(480, 48000, seconds, &mut pool.limit);
             }
             pool.select(&voices);
-            assert!(pool.enabled(1));
-            assert_eq!(pool.enabled(0), enabled);
-            let slot = pool.prepare(0, &voices[0], paths, false, false).unwrap();
+            assert!(pool.enabled(1, SpatialProfile::Auto));
+            assert_eq!(pool.enabled(0, SpatialProfile::Auto), enabled);
+            let slot = pool.prepare(0, &voices[0], paths, false, false, 0).unwrap();
             for _ in 0..240 {
                 let out = slot.sample(1., dry);
                 for ear in 0..2 {
@@ -425,7 +515,7 @@ mod tests {
     #[test]
     fn unbound_stream_cannot_take_an_audible_voices_quota() {
         let config = EngineConfig::new(AudioConfig::default()).with_max_voices(2);
-        let mut pool = PreparedBinaural::new(BinauralMode::Parametric, &config, 0, 1);
+        let mut pool = PreparedBinaural::new(BinauralMode::Parametric, &config, 0, 1, true);
         pool.adaptive = Some(Adaptive::new(1, 2, 60));
         let (control, _) = create_engine(config).unwrap();
         let id = control
@@ -449,7 +539,7 @@ mod tests {
             playback_state: None,
         }));
         pool.select(&voices);
-        assert!(pool.enabled(0));
+        assert!(pool.enabled(0, SpatialProfile::Auto));
         assert_eq!(pool.adaptive.as_ref().unwrap().peak_demand, 1);
     }
 }

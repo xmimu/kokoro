@@ -48,6 +48,7 @@ pub(crate) struct VoiceInit {
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
     pub(crate) spatial_enabled: bool,
+    pub(crate) spatial_profile: crate::SpatialProfile,
     pub(crate) spatial_position: SpatialPosition,
     pub(crate) fade_in_frames: u32,
     pub(crate) default_fade_out_frames: u32,
@@ -87,6 +88,7 @@ pub(crate) struct Voice {
     pub(crate) paused: bool,
     pub(crate) stopping: bool,
     pub(crate) spatial_enabled: bool,
+    pub(crate) spatial_profile: crate::SpatialProfile,
     pub(crate) spatial_gains: SpatialGains,
     doppler: SmoothedValue,
     doppler_initialized: bool,
@@ -499,6 +501,7 @@ impl Voice {
             paused: false,
             stopping: false,
             spatial_enabled: false,
+            spatial_profile: crate::SpatialProfile::Auto,
             spatial_gains: SpatialGains::new(sample_rate),
             doppler: smooth(1.),
             doppler_initialized: false,
@@ -570,6 +573,7 @@ impl Voice {
         self.paused = false;
         self.stopping = false;
         self.spatial_enabled = init.spatial_enabled;
+        self.spatial_profile = init.spatial_profile;
         self.spatial_gains = SpatialGains::new(init.sample_rate);
         self.doppler = smooth(1.);
         self.doppler_initialized = false;
@@ -718,7 +722,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         stereo,
         binaural
             .as_ref()
-            .is_some_and(|(pool, index)| pool.enabled(*index)),
+            .is_some_and(|(pool, index)| pool.enabled(*index, voice.spatial_profile)),
     );
     let mut ears = binaural.and_then(|(pool, index)| {
         pool.prepare(
@@ -727,6 +731,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             paths.directions,
             voice.reset_acoustics,
             first_frame,
+            block_start.saturating_add(start as u64),
         )
     });
     if !voice.source_finished {

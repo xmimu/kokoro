@@ -154,3 +154,33 @@ fn delay_smooths_wet_changes_and_invalidates_old_samples_on_reset() {
     delay.process(&mut zero, 2048);
     assert_eq!(zero.peak_prefix(2048), 0.);
 }
+
+#[test]
+fn filter_fade_uses_the_longer_request_and_zero_can_finish_it_without_resetting_history() {
+    fn run(freq_ms: f32, q_ms: f32, update: Option<&str>) -> Vec<f32> {
+        let mut filter = Biquad::low_pass(100., 0.707);
+        filter.prepare(&AudioConfig::default());
+        assert!(filter.set_param_smoothed("frequency", 2400., freq_ms));
+        assert!(filter.set_param_smoothed("q", 2., q_ms));
+        let mut pcm = vec![];
+        for i in 0..3 {
+            if i == 1
+                && let Some(param) = update
+            {
+                assert!(filter.set_param_smoothed(param, filter.param_value(param).unwrap(), 0.));
+            }
+            let mut input = AudioBuffer::from_planar(1, 24, vec![1.; 24]);
+            filter.process(&mut input, 24);
+            pcm.extend_from_slice(input.channel(0));
+        }
+        pcm
+    }
+    let immediate = run(0., 0., None);
+    let fade = run(1., 0., None);
+    assert_ne!(fade[0], immediate[0]);
+    assert_ne!(fade[24], immediate[24]);
+    assert_eq!(fade[48..], immediate[48..]);
+    assert_eq!(fade, run(0.5, 1., None));
+    assert_eq!(run(1., 0., Some("frequency"))[24..], immediate[24..]);
+    assert_eq!(run(1., 0., Some("q")), fade);
+}

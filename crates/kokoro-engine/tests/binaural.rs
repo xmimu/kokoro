@@ -751,3 +751,251 @@ fn adaptive_binaural_is_explicit_and_offline_rendering_does_not_use_the_clock() 
     r.render_block(64);
     assert_eq!(c.binaural_stats(), BinauralStats::default());
 }
+
+fn near_pair(actual: [f32; 2], expected: [f32; 2]) {
+    near(actual[0], expected[0]);
+    near(actual[1], expected[1]);
+}
+
+fn spatial_loop(
+    c: &EngineControl,
+    name: &str,
+    profile: SpatialProfile,
+    gain: f32,
+) -> EventDefinition {
+    let asset = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 64, vec![gain; 64]), SR)
+        .unwrap();
+    EventDefinition::new(name, BusId::MASTER)
+        .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+        .with_loop_mode(LoopMode::Loop)
+        .with_spatial_profile(profile)
+        .with_fades(0., 0.)
+}
+
+#[test]
+fn per_play_profile_and_live_reset_use_the_original_event_even_after_replacement() {
+    use SpatialProfile::*;
+    let (c, mut r) = create_engine(config(37)).unwrap();
+    c.set_binaural(bank(&[1.], &[0.])).unwrap();
+    c.register_event(spatial_loop(&c, "profile", Pan, 1.))
+        .unwrap();
+    let h = c
+        .schedule_event_with(
+            "profile",
+            12,
+            PlayOptions::new()
+                .at_position(RIGHT)
+                .with_spatial_profile(Auto),
+        )
+        .unwrap();
+    c.replace_event(spatial_loop(&c, "profile", HrtfHigh, 1.))
+        .unwrap();
+    let start = pcm(&mut r, 13);
+    assert!(start[..12].iter().all(|&s| s == [0.; 2]));
+    assert_eq!(start[12], [1., 0.]);
+    c.set_voice_spatial_profile(h, None).unwrap();
+    let out = pcm(&mut r, 240);
+    near(out[119][0], 0.5);
+    near(out[119][1], 0.5);
+    near_pair(out[239], [0., 1.]);
+    for pair in out.windows(2) {
+        assert!((pair[1][0] - pair[0][0]).abs() <= 1. / 240. + 1e-5);
+    }
+    for p in [HrtfLow, HrtfMedium, HrtfHigh, Auto] {
+        c.set_voice_spatial_profile(h, Some(p)).unwrap();
+        assert_eq!(pcm(&mut r, 240)[239], [1., 0.]);
+    }
+    c.set_voice_spatial_profile(h, Some(Parametric)).unwrap();
+    let param = pcm(&mut r, 256);
+    near(param[255][1], 1.35 * std::f32::consts::FRAC_1_SQRT_2);
+    near(param[255][0], 0.65 * std::f32::consts::FRAC_1_SQRT_2);
+    assert_eq!(
+        c.voice_management_diagnostics().source_frames_read,
+        1 + 5 * 240 + 256
+    );
+}
+
+#[test]
+fn pan_and_unavailable_profiles_never_take_priority_slots() {
+    use SpatialProfile::*;
+    for p in [Pan, Parametric] {
+        let (c, mut r) = create_engine(config(23).with_max_voices(2)).unwrap();
+        // This custom bank fits exactly, but the longer synthetic model cannot.
+        c.set_adaptive_binaural(bank(&[1.], &[0.]), 2, 1, 1, 60)
+            .unwrap();
+        c.register_event(spatial_loop(&c, "bypass", p, 0.5))
+            .unwrap();
+        c.register_event(spatial_loop(&c, "ears", HrtfMedium, 0.25))
+            .unwrap();
+        let high = c
+            .play_event_with(
+                "bypass",
+                PlayOptions::new().at_position(RIGHT).with_priority(255),
+            )
+            .unwrap();
+        c.play_event_with(
+            "ears",
+            PlayOptions::new().at_position(RIGHT).with_priority(1),
+        )
+        .unwrap();
+        near_pair(pcm(&mut r, 1)[0], [0.25, 0.5]);
+        c.set_voice_spatial_profile(high, Some(HrtfLow)).unwrap();
+        near_pair(pcm(&mut r, 240)[239], [0.5, 0.25]);
+        c.set_voice_spatial_profile(high, None).unwrap();
+        near_pair(pcm(&mut r, 240)[239], [0.25, 0.5]);
+    }
+}
+
+#[test]
+fn scheduled_voice_profile_changes_and_global_headphone_switch_are_independent() {
+    use SpatialProfile::*;
+    for n in 0..=5 {
+        let p = SpatialProfile::from_u8(n).unwrap();
+        assert_eq!(p as u8, n);
+        let (c, mut r) = create_engine(config(29)).unwrap();
+        c.register_event(spatial_loop(&c, "future", HrtfHigh, 1.))
+            .unwrap();
+        let h = c
+            .schedule_event_with("future", 51, PlayOptions::new().at_position(RIGHT))
+            .unwrap();
+        c.set_voice_spatial_profile(h, Some(p)).unwrap();
+        near_pair(pcm(&mut r, 52)[51], [0., 1.]);
+        c.set_binaural(bank(&[1.], &[0.])).unwrap();
+        let end = pcm(&mut r, 300)[299];
+        match p {
+            Pan => near_pair(end, [0., 1.]),
+            Parametric => near(end[1], 1.35 * std::f32::consts::FRAC_1_SQRT_2),
+            _ => assert_eq!(end, [1., 0.]),
+        }
+        c.set_binaural(BinauralMode::Off).unwrap();
+        near_pair(pcm(&mut r, 240)[239], [0., 1.]);
+    }
+    assert_eq!(SpatialProfile::from_u8(6), None);
+    assert_eq!(SpatialProfile::from_u8(255), None);
+}
+
+#[test]
+fn motion_profiles_keep_measured_taps_and_refresh_after_small_turns_or_instant_flips() {
+    use SpatialProfile::*;
+    let dir = |angle: f32| {
+        let (x, z) = angle.to_radians().sin_cos();
+        [x, 0., -z]
+    };
+    for (profile, period) in [(Auto, 1), (HrtfHigh, 1), (HrtfMedium, 480), (HrtfLow, 960)] {
+        let (c, mut r) = create_engine(config(16)).unwrap();
+        let bank = HrirBank::new(
+            SR,
+            &[
+                HrirDirection {
+                    direction: FRONT,
+                    left: &[1.],
+                    right: &[0.],
+                },
+                HrirDirection {
+                    direction: dir(5.),
+                    left: &[0.],
+                    right: &[1.],
+                },
+                HrirDirection {
+                    direction: LEFT,
+                    left: &[1.],
+                    right: &[0.],
+                },
+            ],
+        )
+        .unwrap();
+        c.set_binaural(BinauralMode::Hrir(bank)).unwrap();
+        c.register_event(spatial_loop(&c, "move", profile, 1.))
+            .unwrap();
+        let h = c
+            .play_event_with("move", PlayOptions::new().at_position(FRONT))
+            .unwrap();
+        assert_eq!(pcm(&mut r, 1)[0], [1., 0.]);
+        c.set_voice_position(h, dir(5.)).unwrap();
+        if period > 1 {
+            assert!(pcm(&mut r, period - 1).iter().all(|&s| s == [1., 0.]));
+        }
+        let turn = pcm(&mut r, 240);
+        near(turn[119][0], 0.5);
+        assert_eq!(turn[239], [0., 1.]);
+        // A large jump must not wait for the lower tier's next update.
+        c.set_voice_position(h, LEFT).unwrap();
+        let snap = pcm(&mut r, 240);
+        near(snap[119][0], 0.5);
+        assert_eq!(snap[239], [1., 0.]);
+    }
+}
+
+#[test]
+fn pan_and_priority_recovery_do_not_expose_a_cold_delay_line() {
+    use SpatialProfile::*;
+    let mut delayed = [0.; MAX_HRIR_TAPS];
+    delayed[255] = 1.;
+    // The maximum delay exceeds the 240-frame blend. With a cold history the
+    // listener would hear a dropout followed by a full-scale step at frame 255.
+    for case in ["pan", "priority", "global"] {
+        let (c, mut r) = create_engine(config(31).with_max_voices(2)).unwrap();
+        let install = || {
+            c.set_binaural_with_voice_limit(bank(&delayed, &[0.; MAX_HRIR_TAPS]), 512, 1)
+                .unwrap()
+        };
+        if case != "global" {
+            install();
+        }
+        let profile = if case == "pan" { Pan } else { HrtfHigh };
+        c.register_event(spatial_loop(&c, "steady", profile, 1.))
+            .unwrap();
+        let position = PlayOptions::new().at_position(RIGHT);
+        let h = c.play_event_with("steady", position).unwrap();
+        let winner = if case == "priority" {
+            c.register_event(spatial_loop(&c, "winner", HrtfHigh, 0.))
+                .unwrap();
+            Some(
+                c.play_event_with("winner", position.with_priority(255))
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        near_pair(pcm(&mut r, 512)[511], [0., 1.]);
+        if let Some(winner) = winner {
+            c.stop(winner).unwrap();
+        }
+        if case == "global" {
+            install();
+        }
+        c.set_voice_spatial_profile(h, Some(HrtfHigh)).unwrap();
+        let out = pcm(&mut r, 512);
+        let mut previous = [0., 1.];
+        for frame in out {
+            near(frame[0] + frame[1], 1.);
+            assert!(
+                (frame[0] - previous[0]).abs() <= 1. / 240. + 1e-5,
+                "{case} {previous:?} -> {frame:?}"
+            );
+            previous = frame;
+        }
+        assert_eq!(previous, [1., 0.]);
+    }
+}
+
+#[test]
+fn live_changes_after_source_end_cannot_erase_the_last_fir_tap() {
+    let (c, mut r) = create_engine(config(33)).unwrap();
+    let mut delayed = [0.; MAX_HRIR_TAPS];
+    delayed[255] = 1.;
+    c.set_binaural(bank(&delayed, &delayed)).unwrap();
+    register(&c, "late", vec![1.], LoopMode::Once);
+    let h = c
+        .play_event_with("late", PlayOptions::new().at_position(FRONT))
+        .unwrap();
+    assert_eq!(pcm(&mut r, 1), [[0.; 2]]);
+    c.set_voice_spatial_profile(h, Some(SpatialProfile::Pan))
+        .unwrap();
+    let tail = pcm(&mut r, 256);
+    assert!(tail[..254].iter().all(|&p| p == [0.; 2]));
+    assert_eq!(tail[254], [1.; 2]);
+    assert_eq!(tail[255], [0.; 2]);
+    assert_eq!(c.stats().active_voices, 0);
+}

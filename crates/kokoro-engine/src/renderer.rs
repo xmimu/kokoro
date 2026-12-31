@@ -896,25 +896,29 @@ impl EngineRenderer {
             AudioCommand::ApplyMixPlan(mut plan) => {
                 // The control lock and FIFO preserve the validated bus layout.
                 if self.mixer.apply_prepared_routing(&mut plan.routes) {
-                    for entry in &plan.buses {
-                        let _ = self.mixer.set_bus_volume(entry.bus, entry.volume);
+                    for (entry, ms) in &plan.buses {
+                        let _ = self
+                            .mixer
+                            .set_bus_volume_smoothed(entry.bus, entry.volume, *ms);
                         let _ = self.mixer.set_bus_mute(entry.bus, entry.muted);
                         let _ = self.mixer.set_bus_solo(entry.bus, entry.solo);
                     }
-                    for entry in &plan.params {
-                        self.mixer.set_effect_param_at(
+                    for (entry, ms) in &plan.params {
+                        self.mixer.set_effect_param_at_smoothed(
                             entry.bus,
                             entry.index,
                             &entry.param,
                             entry.value,
+                            *ms,
                         );
                     }
                 }
                 self.push_garbage(Garbage::MixPlan(plan));
             }
-            AudioCommand::SetBusAutomation(update) => {
-                if let Some(update) = update {
-                    update.apply(&mut self.mixer);
+            AudioCommand::SetBusAutomation(updates) => {
+                let extra = updates.apply(&mut self.mixer);
+                if !extra.is_empty() {
+                    self.push_garbage(Garbage::BusUpdates(extra));
                 }
             }
             AudioCommand::SetBusEffectBypass {
@@ -931,9 +935,15 @@ impl EngineRenderer {
                 index,
                 param,
                 value,
+                smoothing_ms,
             } => {
-                self.mixer
-                    .set_effect_param_at(bus, index, param.as_str(), value);
+                self.mixer.set_effect_param_at_smoothed(
+                    bus,
+                    index,
+                    param.as_str(),
+                    value,
+                    smoothing_ms,
+                );
             }
             AudioCommand::RemoveEmitter(emitter) => {
                 let position = self.scene.remove(emitter);
@@ -985,6 +995,13 @@ impl EngineRenderer {
             AudioCommand::SetVoicePitch { handle, pitch } => {
                 if let Some(index) = self.find_voice(handle) {
                     self.voices[index].pitch_factor = pitch.clamp(0.01, 16.0);
+                }
+            }
+            AudioCommand::SetVoiceSpatialProfile { handle, profile } => {
+                if let Some(index) = self.find_voice(handle) {
+                    let v = &mut self.voices[index];
+                    v.spatial_profile = profile
+                        .unwrap_or_else(|| v.event.as_ref().expect("active voice").spatial_profile);
                 }
             }
             AudioCommand::SetVoicePosition { handle, position } => {
@@ -1049,8 +1066,14 @@ impl EngineRenderer {
                     self.push_garbage(Garbage::Name(name, routes));
                 }
             }
-            AudioCommand::SetBusVolume { bus, volume } => {
-                let _ = self.mixer.set_bus_volume(bus, volume);
+            AudioCommand::SetBusVolume {
+                bus,
+                volume,
+                smoothing_ms,
+            } => {
+                let _ = self
+                    .mixer
+                    .set_bus_volume_smoothed(bus, volume, smoothing_ms);
             }
             AudioCommand::SetBusMute { bus, muted } => {
                 let _ = self.mixer.set_bus_mute(bus, muted);
@@ -1070,8 +1093,15 @@ impl EngineRenderer {
                     self.push_garbage(Garbage::Routes(routes));
                 }
             }
-            AudioCommand::SetBusSend { bus, target, gain } => {
-                let _ = self.mixer.set_bus_send(bus, target, gain);
+            AudioCommand::SetBusSend {
+                bus,
+                target,
+                gain,
+                smoothing_ms,
+            } => {
+                let _ = self
+                    .mixer
+                    .set_bus_send_smoothed(bus, target, gain, smoothing_ms);
             }
             AudioCommand::AddVoiceEffect { handle, effect } => {
                 let bytes = effect.resident_bytes();
@@ -1358,6 +1388,7 @@ impl EngineRenderer {
             bus,
             priority,
             spatial_enabled,
+            spatial_profile: options.spatial_profile.unwrap_or(event.spatial_profile),
             spatial_position,
             fade_in_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_in_ms)),
             default_fade_out_frames: clamp_u32(ms_to_frames(sample_rate, event.fade_out_ms)),
@@ -3068,6 +3099,7 @@ mod tests {
                 bus: BusId::MASTER,
                 index: 0,
                 param: ShortName::new("again").unwrap(),
+                smoothing_ms: 5.,
                 value: 1.0,
             });
             true
@@ -3084,6 +3116,7 @@ mod tests {
                     bus: BusId::MASTER,
                     index: 0,
                     param: ShortName::new("again").unwrap(),
+                    smoothing_ms: 5.,
                     value: 1.0,
                 })
                 .is_ok()

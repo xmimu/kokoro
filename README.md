@@ -23,6 +23,8 @@
 
 ## 当前版本：[v0.4.0](https://github.com/xmimu/kokoro/releases/tag/v0.4.0)（2026-12-29）
 
+开发分支的 C 事件结构 `KokoroEventDesc` 已加入 `spatial_profile`，请让宿主和库使用同一版[头文件](crates/kokoro-ffi/include/kokoro.h)构建。
+
 **从 0.3 升级**：`KokoroVoiceEvent` 的结构体已扩大，使用 C 轮询接口的宿主须用新版头文件重新编译。Rust 和 Godot 迁移说明见[变更记录](CHANGELOG.md)。
 
 | 能力 | 状态 |
@@ -53,8 +55,8 @@
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
 | 内容校验与诊断 | 0.4.x 工作树（未发布）：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
-| 动态混音与 DSP | [0.5 开发版](docs/MIX_AUTOMATION.md)：全局 RTPC 驱动滤波与 Send，按实例旁路，整批替换 Send 图，按组延迟补偿和变速质量档 |
-| 高级空间 | [0.6 开发版](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、滤波遮挡、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，可选[动态双耳上限](docs/HRTF_RUNTIME.md) |
+| 动态混音与 DSP | [0.5 开发版](docs/MIX_AUTOMATION.md)：全局 RTPC 驱动音量、滤波和 Send，支持六种曲线、叠加、可调平滑和整批绑定，按组延迟补偿及变速质量档 |
+| 高级空间 | [0.6 开发版](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、滤波遮挡、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，支持[事件与声部选档](docs/SPATIAL_AUDIO.md#事件与声部的空间档位)及[动态双耳上限](docs/HRTF_RUNTIME.md) |
 | 音乐容器 / Bank 编译 | 分别规划在 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
