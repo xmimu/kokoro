@@ -455,11 +455,17 @@ impl Grid {
             let span = upper.elevation - lower.elevation;
             let wide = (PI / 12. - ANGLE_EPS..=PI / 6. + ANGLE_EPS).contains(&span);
             let spectral = long_enough && wide;
-            let outer = before.last().zip(above.get(1));
-            let uniform = outer.is_some_and(|(prev, next)| {
-                (lower.elevation - prev.elevation - span).abs() < ANGLE_EPS
-                    && (next.elevation - upper.elevation - span).abs() < ANGLE_EPS
-            });
+            // An isolated missing ring leaves closer measurements outside
+            // the gap. Use equally spaced support for the curvature estimate
+            // when available, without changing the pair mixed at render time.
+            let spaced = if wide {
+                Ring::at(before, lower.elevation - span)
+                    .zip(Ring::at(&above[1..], upper.elevation + span))
+            } else {
+                None
+            };
+            let outer = spaced.or_else(|| before.last().zip(above.get(1)));
+            let uniform = spaced.is_some();
             // At a pole all azimuths collapse to one sample. Avoid the
             // outer-slope and latitude biases when an entire wide step
             // reaches that single sample on a uniform four-ring grid.
@@ -658,6 +664,13 @@ fn midpoint_bend(before: &Ring, point: &Point, el: f32, upper: &Ring, after: &Ri
 }
 
 impl Ring {
+    fn at(rings: &[Self], elevation: f32) -> Option<&Self> {
+        let i = rings.partition_point(|r| r.elevation < elevation - ANGLE_EPS);
+        rings
+            .get(i)
+            .filter(|r| (r.elevation - elevation).abs() <= ANGLE_EPS)
+    }
+
     fn pair(&self, mut az: f32, weight: f32) -> [Neighbor<'_>; 2] {
         let n = self.points.len();
         let i = self.points.partition_point(|p| p.azimuth < az);
@@ -767,6 +780,36 @@ impl Arrival {
 mod tests {
     use super::*;
     use crate::HrirDirection;
+
+    #[test]
+    fn isolated_gap_uses_a_full_step_on_both_sides_for_curvature() {
+        let mut unit = [0.; 64];
+        unit[12] = 1.;
+        let half = unit.map(|v| v * 0.5);
+        let weight = |levels: &[i32]| {
+            let mut rows = Vec::new();
+            for &degrees in levels {
+                let (y, radius) = (degrees as f32).to_radians().sin_cos();
+                for i in 0..4 {
+                    let (x, z) = (i as f32 * FRAC_PI_2).sin_cos();
+                    rows.push(HrirDirection {
+                        direction: [radius * x, y, -radius * z],
+                        left: &unit,
+                        right: if degrees.abs() == 30 { &half } else { &unit },
+                    });
+                }
+            }
+            let bank = HrirBank::new(48000, &rows).unwrap();
+            let grid = Grid::build(&bank).unwrap();
+            let lower = Ring::at(&grid.rings, (-10_f32).to_radians()).unwrap();
+            lower.points[0].treble_weight
+        };
+        let expected = weight(&[-30, -10, 10, 30]);
+        assert!(expected < 0.);
+        assert_eq!(weight(&[-30, -20, -10, 10, 20, 30]), expected);
+        assert_eq!(weight(&[-30, -20, -10, 10, 20]), 0.);
+        assert_eq!(weight(&[-30, -20, -10, 0, 10, 20, 30]), 0.);
+    }
 
     #[test]
     fn cancellation_uses_aligned_phase_and_rejects_uniform_gain_changes() {

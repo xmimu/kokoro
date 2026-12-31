@@ -188,16 +188,24 @@ def compile_bank(path, *, rate=None, max_tail_loss=0.0, normalize_l1=None, metri
     info = dict(source=source, license=license_text, source_rate=source_rate,
                 sample_rate=rate, filter_delay_frames=guard, gain=gain,
                 max_tail_energy_fraction=loss)
+    payload = encode_bank(points, out, info)
+    report = dict(info, directions=len(points), taps=out.shape[-1])
+    if metrics:
+        report.update(measure(ir, delays, source_rate, out, rate))
+    return payload, report
+
+
+def encode_bank(points, out, info):
+    """Pack prepared directions and stereo FIRs without any further scaling."""
+    count, ears, taps = out.shape
+    require(1 <= count <= MAX_DIRECTIONS and 1 <= taps <= MAX_TAPS and ears == 2
+            and points.shape == (count, 3), "invalid KHRF dimensions")
     metadata = json.dumps(info, sort_keys=True, allow_nan=False).encode()
     require(len(metadata) <= 16384, "source and license metadata exceed 16 KiB")
-    count, _, taps = out.shape
     header = struct.pack("<4sHHIII", b"KHRF", 1, 0, count, taps, len(metadata))
     records = np.column_stack((points, out.reshape(count, -1))).astype("<f4")
     payload = header + metadata + records.tobytes()
-    report = dict(info, directions=count, taps=taps)
-    if metrics:
-        report.update(measure(ir, delays, source_rate, out, rate))
-    return payload + struct.pack("<I", zlib.crc32(payload)), report
+    return payload + struct.pack("<I", zlib.crc32(payload))
 
 
 def main():
