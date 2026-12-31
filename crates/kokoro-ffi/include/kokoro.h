@@ -235,6 +235,11 @@ int kokoro_engine_instance_status(KokoroEngine* engine, uint64_t instance, uint3
 /* policy: 0 immediate, 1 skip, 2 catch up (decoded), 3 next grid (grid > 0). */
 uint64_t kokoro_engine_schedule_event_with_policy(KokoroEngine* engine, const char* name, uint64_t at, uint32_t policy, uint64_t grid);
 int kokoro_engine_set_user_volume(KokoroEngine* engine, uint32_t bus, float gain);
+/* Absolute faders. Use set_mix_weight / pop_mix_state on the returned handle. */
+uint64_t kokoro_engine_push_snapshot(KokoroEngine* engine, const char* name, int32_t priority, float weight, float fade_ms);
+/* Momentary LUFS and last-block linear interpolated peak. */
+int32_t kokoro_engine_master_levels(KokoroEngine* engine, float* lufs, float* peak);
+int32_t kokoro_engine_add_lookahead_limiter(KokoroEngine* engine, uint32_t bus, float threshold, uint16_t frames);
 uint64_t kokoro_engine_push_mix_state(KokoroEngine* engine, uint32_t bus, float db, float fade_ms);
 int kokoro_engine_set_mix_weight(KokoroEngine* engine, uint64_t state, float weight, float fade_ms);
 int kokoro_engine_pop_mix_state(KokoroEngine* engine, uint64_t state, float fade_ms);

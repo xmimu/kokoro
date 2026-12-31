@@ -30,6 +30,7 @@ impl BinauralStats {
 }
 
 pub(crate) struct Adaptive {
+    previous: usize,
     floor: usize,
     ceiling: usize,
     pub target: u8,
@@ -44,6 +45,7 @@ pub(crate) struct Adaptive {
 impl Adaptive {
     pub fn new(floor: usize, ceiling: usize, target: u8) -> Self {
         Self {
+            previous: 0,
             floor,
             ceiling,
             target,
@@ -56,6 +58,20 @@ impl Adaptive {
         }
     }
 
+    // Reserve pose-refresh headroom before the first timed window on
+    // large demand jumps. Feedback can then probe above this initial limit.
+    pub fn demand(&mut self, n: usize, limit: &mut usize) {
+        if n >= 64 && n >= self.previous.saturating_add(48) && self.target < 50 {
+            // Reserve ten percentage points for the non-HRTF mix and
+            // initially allow two moving voices per remaining point.
+            let seed = 2 * usize::from(self.target.saturating_sub(10));
+            *limit = (*limit).min(seed.max(self.floor));
+            self.cool_frames = 0;
+            self.hot_windows = 0;
+        }
+        self.previous = n;
+        self.peak_demand = self.peak_demand.max(n);
+    }
     // Sustained and intermittent pressure and half-second recovery also govern
     // automatic pose quality. The configured minimum remains usable at full
     // quality when the host requests a fixed range (floor == ceiling).
@@ -224,5 +240,25 @@ mod tests {
             render_permille: u16::MAX,
         };
         assert_eq!(BinauralStats::unpack(stats.pack()), stats);
+    }
+}
+
+#[test]
+fn burst_reserves_headroom_and_can_recover() {
+    for (target, seed) in [(25, 30), (60, 128)] {
+        let mut p = Adaptive::new(8, 128, target);
+        let mut limit = 128;
+        for n in [128, 8, 128] {
+            p.demand(n, &mut limit);
+            assert_eq!(limit, seed);
+            if n == 8 {
+                limit = 128;
+            }
+        }
+        for _ in 0..50 {
+            p.demand(128, &mut limit);
+            p.observe(480, 48000, 0.001, &mut limit);
+        }
+        assert_eq!(limit, if target == 25 { 34 } else { 128 });
     }
 }

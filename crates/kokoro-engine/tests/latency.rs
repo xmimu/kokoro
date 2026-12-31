@@ -332,3 +332,23 @@ fn removed_compensated_sends_discard_history_even_when_slots_reorder() {
         }
     }
 }
+
+#[test]
+fn real_limiter_compensates_parallel_and_bypassed_paths() {
+    for block in [1, 17, 128] {
+        let (c, mut r) = create_engine(config(block)).unwrap();
+        let wet = c.create_bus("wet", None).unwrap();
+        c.add_bus_effect(wet, Box::new(kokoro_dsp::Limiter::with_lookahead(0.5, 79)))
+            .unwrap();
+        c.set_bus_latency_compensation(BusId::MASTER, 79).unwrap();
+        for bypass in [false, true, false] {
+            c.set_bus_effect_bypass(wet, 0, bypass, 0.).unwrap();
+            impulse(&c, wet, 1.);
+            impulse(&c, BusId::MASTER, 0.25);
+            assert_eq!(
+                events(&render(&mut r, 100)),
+                [(79, if bypass { 1.25 } else { 0.75 })]
+            );
+        }
+    }
+}

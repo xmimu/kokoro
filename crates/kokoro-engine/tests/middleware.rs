@@ -1529,3 +1529,28 @@ fn scoped_queue_failure_preserves_future_object_values() {
     c.post_event("tone", actor, Default::default()).unwrap();
     assert_eq!(output(&mut r, 1), [0.5]);
 }
+
+#[test]
+fn snapshot_priority_and_independent_release_preserve_player() {
+    let (c, mut r) = engine(1);
+    let m = BusId::MASTER;
+    c.register_event(EventDefinition::new("dc", m).with_clip(clip(&c, 1., 4096)))
+        .unwrap();
+    for (name, v) in [("high", 0.), ("low", 0.5), ("base", 1.)] {
+        c.set_bus_volume(m, v).unwrap();
+        c.save_snapshot(name).unwrap();
+    }
+    c.set_user_volume(m, 0.4).unwrap();
+    let a = c.push_snapshot("high", 2, 0.5, 0.).unwrap();
+    let b = c.push_snapshot("low", 1, 1., 0.).unwrap();
+    c.play_event("dc").unwrap();
+    assert!((output(&mut r, 256)[255] - 0.1).abs() < 1e-5);
+    c.pop_mix_state(a, 5.).unwrap();
+    c.set_mix_weight(b, 0., 10.).unwrap();
+    let x = output(&mut r, 240);
+    assert!((x[239] - 0.3).abs() < 1e-4);
+    assert!(x.windows(2).all(|p| p[1] >= p[0]));
+    assert!((output(&mut r, 240)[239] - 0.4).abs() < 1e-4);
+    c.pop_mix_state(b, 0.).unwrap();
+    assert!(c.push_snapshot("bad", 0, 1., 0.).is_err());
+}

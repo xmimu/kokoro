@@ -133,7 +133,7 @@ impl PreparedBinaural {
             counts[v.priority as usize] += 1;
         }
         if let Some(policy) = &mut self.adaptive {
-            policy.peak_demand = policy.peak_demand.max(counts.iter().sum());
+            policy.demand(counts.iter().sum(), &mut self.limit);
         }
         let mut remaining = self.limit;
         for n in counts.iter_mut().rev() {

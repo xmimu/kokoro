@@ -138,6 +138,7 @@ struct BusSlot {
 pub const MAX_MIX_LAYERS: usize = u64::BITS as usize;
 
 struct LayerEnvelope {
+    snapshot: Option<(i32, u64, f32)>,
     slot: u8,
     gain: SmoothedValue,
     releasing: bool,
@@ -358,6 +359,20 @@ impl Mixer {
     /// Start or retarget one layer. `None` fades it back to unity and retires
     /// the slot. The caller owns slot assignment across all affected buses.
     pub fn set_mix_layer(&mut self, bus: BusId, slot: u8, gain: Option<f32>, fade_ms: f32) -> bool {
+        self.set_weighted_layer(None, bus, slot, gain, fade_ms)
+    }
+    /// Snapshot tuple contains priority, insertion serial and weight.
+    pub fn set_weighted_layer(
+        &mut self,
+        snapshot: Option<(i32, u64, f32)>,
+        bus: BusId,
+        slot: u8,
+        gain: Option<f32>,
+        fade_ms: f32,
+    ) -> bool {
+        if snapshot.is_some_and(|(_, _, w)| !(0.0..=1.).contains(&w)) {
+            return false;
+        }
         if usize::from(slot) >= MAX_MIX_LAYERS || gain.is_some_and(|g| !g.is_finite() || g < 0.) {
             return false;
         }
@@ -373,13 +388,25 @@ impl Mixer {
             }
             bus.layers.push(LayerEnvelope {
                 slot,
-                gain: SmoothedValue::new(1., rate, 0.),
+                snapshot: None,
+                gain: SmoothedValue::new(if snapshot.is_some() { 0. } else { 1. }, rate, 0.),
                 releasing: false,
             });
             bus.layers.last_mut().unwrap()
         };
         entry.releasing = gain.is_none();
-        entry.gain.ramp_to(gain.unwrap_or(1.), fade_ms);
+        if let Some((p, i, w)) = snapshot {
+            if let Some(value) = gain {
+                entry.snapshot = Some((p, i, value));
+            }
+            entry
+                .gain
+                .ramp_to(if gain.is_some() { w } else { 0. }, fade_ms);
+            bus.layers
+                .sort_unstable_by_key(|x| x.snapshot.map(|(p, i, _)| (p, i)));
+        } else {
+            entry.gain.ramp_to(gain.unwrap_or(1.), fade_ms);
+        }
         self.invalidate_route_cache();
         true
     }
@@ -811,10 +838,18 @@ impl Mixer {
             }
             let effective = audible[index] && !slot.muted;
             let self_gain = if effective {
-                estimate(slot.volume)
+                slot.layers
+                    .iter()
+                    .filter_map(|l| l.snapshot.map(|s| s.2))
+                    .fold(estimate(slot.volume), f32::max)
                     * estimate(slot.user_gain)
                     * estimate(slot.mix_gain)
-                    * layer_product(slot.layers.iter().map(|v| estimate(v.gain)))
+                    * layer_product(
+                        slot.layers
+                            .iter()
+                            .filter(|l| l.snapshot.is_none())
+                            .map(|v| estimate(v.gain)),
+                    )
             } else {
                 0.0
             };
@@ -912,9 +947,19 @@ impl Mixer {
                 let scratch = &mut slot.scratch;
                 let stride = scratch.frames();
                 for frame in 0..frames {
-                    let gain = volume.next()
+                    let mut base = volume.next();
+                    for layer in slot.layers.iter_mut().filter(|l| l.snapshot.is_some()) {
+                        let w = layer.gain.next();
+                        base = base * (1. - w) + layer.snapshot.unwrap().2 * w;
+                    }
+                    let gain = base
                         * slot.mix_gain.next()
-                        * layer_product(slot.layers.iter_mut().map(|v| v.gain.next()));
+                        * layer_product(
+                            slot.layers
+                                .iter_mut()
+                                .filter(|l| l.snapshot.is_none())
+                                .map(|v| v.gain.next()),
+                        );
                     if gain != 1.0 {
                         for channel in 0..channels {
                             let idx = channel * stride + frame;

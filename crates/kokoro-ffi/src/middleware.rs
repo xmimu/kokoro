@@ -866,3 +866,55 @@ unsafe fn register_event_with_policy(
         )
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_push_snapshot(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    priority: i32,
+    weight: f32,
+    fade_ms: f32,
+) -> u64 {
+    submit_handle(|| {
+        unsafe { engine_ref(engine) }
+            .ok_or(KOKORO_ERR_NULL)?
+            .control
+            .push_snapshot(unsafe { required_str(name) }?, priority, weight, fade_ms)
+            .map(|id| id.0)
+            .map_err(map_audio_error)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_master_levels(
+    engine: *mut KokoroEngine,
+    lufs: *mut f32,
+    peak: *mut f32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if lufs.is_null() || peak.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let (l, p) = e.control.master_levels();
+        unsafe {
+            *lufs = l;
+            *peak = p;
+        }
+        KOKORO_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_lookahead_limiter(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    threshold: f32,
+    frames: u16,
+) -> i32 {
+    add_bus_effect(engine, bus, || {
+        Box::new(Limiter::with_lookahead(threshold, frames))
+    })
+}

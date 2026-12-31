@@ -1131,3 +1131,23 @@ fn eight_band_eq_retarget_and_snapshot_are_allocation_free() {
     c.apply_snapshot("eq").unwrap();
     realtime(|| r.render_block(512));
 }
+
+#[test]
+fn weighted_layers_and_delayed_bypass_retire_off_thread() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let m = BusId::MASTER;
+    c.set_bus_latency_compensation(m, 96).unwrap();
+    c.add_bus_effect(m, Box::new(kokoro_dsp::Limiter::with_lookahead(0.5, 96)))
+        .unwrap();
+    c.save_snapshot("a").unwrap();
+    let mut ids = vec![];
+    for i in (0..32).rev() {
+        ids.push(c.push_snapshot("a", i, 0.7, 5.).unwrap());
+    }
+    realtime(|| r.render_block(63));
+    for id in ids {
+        c.pop_mix_state(id, 3.).unwrap();
+    }
+    c.set_bus_effect_bypass(m, 0, true, 3.).unwrap();
+    realtime(|| r.render_block(512));
+}

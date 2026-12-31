@@ -31,6 +31,10 @@ pub struct Limiter {
     release_ms: f32,
     release_coeff: f32,
     envelope: f32,
+    delay: usize,
+    ring: Vec<f32>,
+    cursor: usize,
+    hold: usize,
     sample_rate: u32,
 }
 
@@ -51,12 +55,23 @@ impl Limiter {
             release_ms: crate::finite_or(release_ms, 100.0).clamp(1., 2000.),
             release_coeff: 0.0,
             envelope: 0.0,
+            delay: 0,
+            ring: Vec::new(),
+            cursor: 0,
+            hold: 0,
             sample_rate: 48_000,
         };
         limiter.update_release();
         limiter
     }
 
+    /// Linked peak detector ahead of a fixed delay, with peak hold through arrival.
+    pub fn with_lookahead(threshold: f32, frames: u16) -> Self {
+        Self {
+            delay: frames as usize,
+            ..Self::new(threshold)
+        }
+    }
     /// Lower ceilings apply immediately for peak safety. Raising the ceiling
     /// takes 5 ms, avoiding a sudden increase in output level.
     pub fn set_threshold(&mut self, threshold: f32) {
@@ -86,6 +101,9 @@ impl AudioEffect for Limiter {
     }
 
     fn prepare(&mut self, config: &AudioConfig) {
+        self.ring = vec![0.; self.delay * config.channels as usize];
+        self.cursor = 0;
+        self.hold = 0;
         self.sample_rate = config.sample_rate;
         self.threshold = SmoothedValue::from_config(self.threshold.target(), config, 5.);
         self.update_release();
@@ -102,7 +120,24 @@ impl AudioEffect for Limiter {
             for channel in 0..channels {
                 peak = peak.max(data[channel * stride + frame].abs());
             }
-            self.envelope = peak.max(self.envelope * self.release_coeff);
+            if self.delay > 0 {
+                for c in 0..channels {
+                    std::mem::swap(
+                        &mut data[c * stride + frame],
+                        &mut self.ring[c * self.delay + self.cursor],
+                    );
+                    peak = peak.max(data[c * stride + frame].abs());
+                }
+                self.cursor = (self.cursor + 1) % self.delay;
+            }
+            if peak >= self.envelope {
+                self.envelope = peak;
+                self.hold = self.delay;
+            } else if self.hold > 0 {
+                self.hold -= 1;
+            } else {
+                self.envelope = peak.max(self.envelope * self.release_coeff);
+            }
             let threshold = self.threshold.next();
             let gain = if self.envelope > threshold {
                 threshold / self.envelope
@@ -118,6 +153,9 @@ impl AudioEffect for Limiter {
     }
 
     fn reset(&mut self) {
+        self.cursor = 0;
+        self.hold = 0;
+        self.ring.fill(0.);
         self.envelope = 0.0;
         self.threshold.set_immediate(self.threshold.target());
     }
@@ -141,10 +179,13 @@ impl AudioEffect for Limiter {
     }
 
     fn resident_bytes(&self) -> usize {
-        std::mem::size_of::<Limiter>()
+        std::mem::size_of::<Limiter>() + 4 * self.ring.capacity()
+    }
+    fn tail_frames(&self) -> usize {
+        self.delay
     }
     fn latency_frames(&self) -> usize {
-        0
+        self.delay
     }
     fn param_value(&self, param: &str) -> Option<f32> {
         match param {
@@ -179,4 +220,23 @@ mod tests {
         limiter.process(&mut buffer, frames);
         assert!(buffer.peak() <= 0.5 + 1e-5);
     }
+}
+
+#[test]
+fn detector_reduces_audio_before_the_delayed_peak() {
+    let mut l = Limiter::with_lookahead(0.5, 4);
+    l.prepare(&AudioConfig::stereo_48k());
+    let mut b = AudioBuffer::new(2, 16);
+    b.samples_mut().fill(0.25);
+    b.samples_mut()[7] = 1.;
+    l.process(&mut b, 16);
+    assert_eq!(
+        &b.samples()[..8],
+        &[0., 0., 0., 0., 0.25, 0.25, 0.25, 0.125]
+    );
+    assert_eq!(b.samples()[11], 0.5);
+    assert_eq!(b.samples()[27], 0.125);
+    l.reset();
+    l.process(&mut b, 4);
+    assert_eq!(&b.samples()[..4], &[0.; 4]);
 }

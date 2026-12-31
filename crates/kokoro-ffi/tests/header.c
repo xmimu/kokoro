@@ -100,6 +100,11 @@ int main(void) {
     assert(kokoro_engine_pop_mix_state(engine, mix, 5.0f) == KOKORO_OK);
     assert(kokoro_engine_stop_instance(engine, instance) == KOKORO_OK);
     assert(kokoro_engine_destroy_audio_object(engine, object) == KOKORO_OK);
+    float lufs, tp;
+    assert(kokoro_engine_master_levels(engine, &lufs, &tp) == KOKORO_OK);
+    assert(kokoro_engine_save_snapshot(engine, "bed") == KOKORO_OK);
+    uint64_t bed = kokoro_engine_push_snapshot(engine, "bed", 2, 0.5f, 15.f);
+    assert(bed && kokoro_engine_pop_mix_state(engine, bed, 10.f) == KOKORO_OK);
     kokoro_engine_destroy(engine);
 
     KokoroEngineConfig managed_config = config;
@@ -271,6 +276,7 @@ int main(void) {
     assert(kokoro_engine_replace_bus_sends(managed, NULL, 0) == KOKORO_OK);
     assert(kokoro_engine_set_reverb_zones(managed, wet, NULL, 0) == KOKORO_OK);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_add_lookahead_limiter(managed, 0, 0.9f, 96) == KOKORO_OK);
     kokoro_engine_destroy(managed);
 
     managed_group.reserved_real_voices = 3;

@@ -249,6 +249,7 @@ pub struct EngineRenderer {
     garbage: Producer<Garbage>,
     events: Notifications,
     mixer: Mixer,
+    meter: kokoro_dsp::MasterMeter,
     releasing_layers: u64,
     voices: Vec<Voice>,
     plan_slots: Vec<(VoiceHandle, usize)>,
@@ -369,6 +370,7 @@ impl EngineRenderer {
             route_version: 0,
             garbage,
             mixer,
+            meter: kokoro_dsp::MasterMeter::new(audio.sample_rate, audio.channels as usize),
             releasing_layers: 0,
             voices,
             plan_slots: Vec::with_capacity(total_slots),
@@ -637,6 +639,11 @@ impl EngineRenderer {
         {
             self.push_garbage(Garbage::Binaural(pool));
         }
+        let (lufs, tp) = self.meter.measure(&self.output_scratch, frames);
+        self.shared.loudness.store(
+            (u64::from(lufs.to_bits()) << 32) | u64::from(tp.to_bits()),
+            Ordering::Relaxed,
+        );
         let peak = self.output_scratch.peak_prefix(frames);
         self.shared
             .master_peak_bits
@@ -835,7 +842,8 @@ impl EngineRenderer {
             }
             AudioCommand::SetMix(update) => {
                 for &(id, gain) in &update.gains {
-                    let applied = self.mixer.set_mix_layer(
+                    let applied = self.mixer.set_weighted_layer(
+                        update.snapshot,
                         id,
                         update.slot,
                         (!update.remove).then_some(gain),

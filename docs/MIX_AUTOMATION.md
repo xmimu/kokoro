@@ -241,3 +241,11 @@ cargo clippy --locked -p kokoro-engine -p kokoro-mixer -p kokoro-dsp -p stress-t
 - `kokoro-engine/tests/resampling.rs`：三档频谱、切档前后游标、流式环回绕、短循环、分块和 EOF。`source.rs` 对照优化前的两次独立卷积，验证 Balanced 结果逐样本相等。
 - `kokoro-engine/tests/realtime.rs`：六目标批量 RTPC、旁路、快照、整批替换、回收堵塞及恢复、延迟线重编译和三档 PCM/流式切换，统计回调内分配、扩容和释放。
 - `kokoro-dsp/tests/automation.rs`：同一块取消参数变化后脉冲尾音保持一致，频率与 Q 过渡共同生效，零时长可提前结束。`kokoro-mixer/src/routing.rs`：布局不匹配时原路由和估算保持不变，重排槽位时继续原有淡化。
+
+## 0.5.3 快照叠加、前瞻与主输出测量
+
+先用 `save_snapshot` 保存基础状态。调用 `push_snapshot("quiet", 10, 0.7, 500.)` 冻结该快照已有总线的绝对推子值，返回和普通混音层共用的句柄（共 64 个槽）。每帧从当前自动化推子开始，按优先级从小到大、同级从早到晚计算 `v += (snapshot - v) * weight`。之后叠加 dB 层和效果，玩家音量仍独立生效。用 `set_mix_weight` 改目标、`pop_mix_state` 撤销，各自指定毫秒数。完整替换用 `apply_snapshot`，叠加不切换静音、独奏、Send、效果参数或拓扑。
+
+`Limiter::with_lookahead(0.9, 240)` 在 48 kHz 延迟 5 ms。检测端即时压低增益，保持至峰值到达，随后指数释放。它限制采样峰值，插值峰值可能更高。先对汇合总线设置 `set_bus_latency_compensation`，预算至少覆盖最长串联延迟，旁路也保持延迟。离线渲染记得补尾。C 对应 `kokoro_engine_add_lookahead_limiter`、`kokoro_engine_push_snapshot` 和 `kokoro_engine_master_levels`。
+
+`master_levels()` 读取最近内部块的 400 ms K 加权瞬时 LUFS（启动补零，静音下限 −120）与线性真峰值估计。单声道或左右声道能量相加，原采样与 24 抽头 Blackman 窗 sinc 的三个插值相位取最大，插值约晚 12 帧。轮询可能漏峰。未实现节目综合响度、门控或认证级真峰值。运行 `cargo run -p kokoro-dsp --example master_levels` 检查四档采样率。
