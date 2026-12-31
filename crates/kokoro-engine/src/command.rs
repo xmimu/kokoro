@@ -133,8 +133,8 @@ pub(crate) enum AudioCommand {
     DestroyObject(AudioObjectId),
     StopInstance(EventInstanceId),
     ObjectImportance(AudioObjectId, i16),
-    ObjectRtpc(AudioObjectId, ShortName, Option<f32>),
-    InstanceRtpc(EventInstanceId, ShortName, Option<f32>),
+
+    Parameters(Box<crate::instance::ParameterBatch>),
     ApplyMixPlan(Box<crate::control::routing::MixPlan>),
     SetBusAutomation(BusUpdates),
     SetBusEffectBypass {
@@ -272,10 +272,8 @@ impl AudioCommand {
 
     /// Commands that change object state observable by a logic plan.
     pub(crate) fn changes_objects(&self) -> bool {
-        matches!(
-            self,
-            Self::DestroyObject(_) | Self::ObjectImportance(..) | Self::ObjectRtpc(..)
-        )
+        matches!(self, Self::DestroyObject(_) | Self::ObjectImportance(..))
+            || matches!(self,Self::Parameters(b) if matches!(b.scope,crate::instance::ParameterScope::Object(_)))
     }
 
     /// Commands that change the bus/send graph or mix routing.

@@ -226,7 +226,7 @@ impl Default for KokoroEngineConfig {
 
 /// RTPC binding description for [`kokoro_engine_register_event`] (C ABI).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct KokoroRtpcBinding {
     /// RTPC parameter name, null-terminated UTF-8.
     pub parameter: *const c_char,
@@ -240,6 +240,14 @@ pub struct KokoroRtpcBinding {
     pub output_min: f32,
     /// Output value at upper input bound.
     pub output_max: f32,
+    pub curve: u32,
+    pub steps: u32,
+    pub exponent: f32,
+    pub start_slope: f32,
+    pub end_slope: f32,
+    pub mode: u32,
+    pub smoothing_ms: f32,
+    pub priority: i16,
 }
 
 /// Event description for [`kokoro_engine_register_event`] (C ABI).
@@ -783,14 +791,32 @@ pub(crate) unsafe fn register_event(
                     2 => RtpcTarget::Pan,
                     _ => return KOKORO_ERR_INVALID,
                 };
-                event.add_rtpc_binding(RtpcBinding::new(
-                    parameter,
-                    target,
-                    binding.input_min,
-                    binding.input_max,
-                    binding.output_min,
-                    binding.output_max,
-                ));
+                let (curve, mode) = ffi_try!(
+                    KokoroBusRtpcBinding {
+                        curve: binding.curve,
+                        mode: binding.mode,
+                        steps: binding.steps,
+                        exponent: binding.exponent,
+                        start_slope: binding.start_slope,
+                        end_slope: binding.end_slope,
+                        ..Default::default()
+                    }
+                    .shape()
+                );
+                event.add_rtpc_binding(
+                    RtpcBinding::new(
+                        parameter,
+                        target,
+                        binding.input_min,
+                        binding.input_max,
+                        binding.output_min,
+                        binding.output_max,
+                    )
+                    .with_curve(curve)
+                    .with_mode(mode)
+                    .with_priority(binding.priority)
+                    .with_smoothing_ms(binding.smoothing_ms),
+                );
             }
         }
 

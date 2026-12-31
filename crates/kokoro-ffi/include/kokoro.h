@@ -122,7 +122,15 @@ typedef struct KokoroRtpcBinding {
     float input_max;
     float output_min;
     float output_max;
+    uint32_t curve, steps;
+    float exponent, start_slope, end_slope;
+    uint32_t mode;
+    float smoothing_ms;
+    int16_t priority;
 } KokoroRtpcBinding;
+typedef struct KokoroParameterChange { const char* name; float value; bool clear; } KokoroParameterChange;
+/* Scope 0 event, 1 object, 2 instance. Curve and mode as for Bus bindings. */
+int kokoro_engine_set_parameters(KokoroEngine*, uint32_t scope, uint64_t id, const KokoroParameterChange*, uint32_t count);
 
 /* Event defaults to AUTO. INHERIT is valid only for play and voice overrides.
    Binaural processing requires a positioned voice and global enablement.

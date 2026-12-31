@@ -463,7 +463,7 @@ fn global_value_reaches_send_and_voice_together_without_local_bus_overrides() {
     .unwrap();
     let actor = c.create_audio_object().unwrap();
     c.post_event("loop", actor, Default::default()).unwrap();
-    settled(&mut r, 0.);
+    settled(&mut r, 0.625);
     c.set_rtpc("p", 0.5).unwrap();
     assert_eq!(c.stats().pending_commands, 1);
     settled(&mut r, 0.375);
@@ -472,7 +472,7 @@ fn global_value_reaches_send_and_voice_together_without_local_bus_overrides() {
     c.clear_rtpc("p").unwrap();
     settled(&mut r, 0.625);
     c.clear_object_rtpc(actor, "p").unwrap();
-    settled(&mut r, 0.);
+    settled(&mut r, 0.625);
 }
 
 #[test]

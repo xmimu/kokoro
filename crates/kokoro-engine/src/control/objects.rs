@@ -87,23 +87,81 @@ impl EngineControl {
         name: &str,
         value: Option<f32>,
     ) -> EngineResult<()> {
-        let key = validate_value(name, value)?;
-        let mut state = self.lock_state();
-        let object = state
-            .objects
-            .get_mut(&id)
-            .ok_or(EngineError::InvalidValue("unknown audio object"))?;
-        if value.is_some()
-            && !object.rtpcs.contains_key(name)
-            && object.rtpcs.len() >= self.config().max_rtpcs
-        {
-            return Err(EngineError::CapacityExceeded("object RTPCs"));
+        self.set_parameters(crate::ParameterScope::Object(id), &[(name, value)])
+    }
+    /// Apply one FIFO transaction. None removes an override.
+    pub fn set_parameters(
+        &self,
+        scope: crate::ParameterScope,
+        changes: &[(&str, Option<f32>)],
+    ) -> EngineResult<()> {
+        use crate::ParameterScope::*;
+        if changes.is_empty() {
+            return Ok(());
         }
-        self.send(AudioCommand::ObjectRtpc(id, key, value))?;
-        if let Some(value) = value {
-            object.rtpcs.insert(name.into(), value);
-        } else {
-            object.rtpcs.remove(name);
+        let limit = self.config().max_rtpcs;
+        if changes.len() > limit {
+            return Err(EngineError::CapacityExceeded("parameter batch"));
+        }
+        let changes = changes
+            .iter()
+            .map(|&(n, v)| Ok((validate_value(n, v)?, v)))
+            .collect::<EngineResult<Vec<_>>>()?;
+        let mut state = self.lock_state();
+        let mut object = None;
+        let mut event = None;
+        let invalid = EngineError::InvalidValue("unknown parameter scope or binding");
+        match scope {
+            Event(id) => {
+                let Some(e) = state.events.get(&id) else {
+                    return Err(invalid);
+                };
+                if changes
+                    .iter()
+                    .any(|(n, _)| !e.rtpc_bindings.iter().any(|b| b.parameter == n.as_str()))
+                {
+                    return Err(invalid);
+                }
+                event = Some(e.clone());
+            }
+            Object(id) => {
+                let Some(o) = state.objects.get_mut(&id) else {
+                    return Err(invalid);
+                };
+                let mut next = o.rtpcs.clone();
+                for (n, v) in &changes {
+                    if let Some(v) = v {
+                        next.insert(n.as_str().into(), *v);
+                    } else {
+                        next.remove(n.as_str());
+                    }
+                }
+                if next.len() > limit {
+                    return Err(EngineError::CapacityExceeded("object RTPCs"));
+                }
+                object = Some((o, next));
+            }
+            Instance(id) => {
+                let Some(t) = state.find_instance(id) else {
+                    return Err(invalid);
+                };
+                if t.state().is_terminal()
+                    || !state.objects.contains_key(&t.object)
+                    || changes.iter().any(|(n, _)| !t.names.contains(n))
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+        self.send(AudioCommand::Parameters(Box::new(
+            crate::instance::ParameterBatch {
+                scope,
+                event,
+                changes,
+            },
+        )))?;
+        if let Some((o, next)) = object {
+            o.rtpcs = next;
         }
         Ok(())
     }
@@ -186,14 +244,10 @@ impl EngineControl {
         name: &str,
         value: f32,
     ) -> EngineResult<()> {
-        self.send(AudioCommand::InstanceRtpc(
-            id,
-            validate_value(name, Some(value))?,
-            Some(value),
-        ))
+        self.set_parameters(crate::ParameterScope::Instance(id), &[(name, Some(value))])
     }
     pub fn clear_instance_parameter(&self, id: EventInstanceId, name: &str) -> EngineResult<()> {
-        self.send(AudioCommand::InstanceRtpc(id, checked_name(name)?, None))
+        self.set_parameters(crate::ParameterScope::Instance(id), &[(name, None)])
     }
     pub fn stop_instance(&self, id: EventInstanceId) -> EngineResult<()> {
         self.send(AudioCommand::StopInstance(id))

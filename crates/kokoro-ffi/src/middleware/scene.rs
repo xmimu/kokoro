@@ -54,28 +54,7 @@ pub struct KokoroBusRtpcBinding {
 
 impl KokoroBusRtpcBinding {
     unsafe fn parse(&self) -> Result<BusRtpcBinding, i32> {
-        let curve = match self.curve {
-            0 => BusRtpcCurve::Linear,
-            1 => BusRtpcCurve::Decibels,
-            2 => BusRtpcCurve::Logarithmic,
-            3 => BusRtpcCurve::Stepped {
-                steps: u16::try_from(self.steps).map_err(|_| KOKORO_ERR_INVALID)?,
-            },
-            4 => BusRtpcCurve::Power {
-                exponent: self.exponent,
-            },
-            5 => BusRtpcCurve::Hermite {
-                start_slope: self.start_slope,
-                end_slope: self.end_slope,
-            },
-            _ => return Err(KOKORO_ERR_INVALID),
-        };
-        let mode = match self.mode {
-            0 => BusRtpcMode::Override,
-            1 => BusRtpcMode::Add,
-            2 => BusRtpcMode::Multiply,
-            _ => return Err(KOKORO_ERR_INVALID),
-        };
+        let (curve, mode) = self.shape()?;
         Ok(BusRtpcBinding::new(
             unsafe { required_str(self.parameter) }?,
             self.target.parse()?,
@@ -658,5 +637,70 @@ pub unsafe extern "C" fn kokoro_engine_binaural_stats(
             };
         }
         KOKORO_OK
+    })
+}
+
+impl KokoroBusRtpcBinding {
+    pub(crate) fn shape(&self) -> Result<(BusRtpcCurve, BusRtpcMode), i32> {
+        let curve = match self.curve {
+            0 => BusRtpcCurve::Linear,
+            1 => BusRtpcCurve::Decibels,
+            2 => BusRtpcCurve::Logarithmic,
+            3 => BusRtpcCurve::Stepped {
+                steps: u16::try_from(self.steps).map_err(|_| KOKORO_ERR_INVALID)?,
+            },
+            4 => BusRtpcCurve::Power {
+                exponent: self.exponent,
+            },
+            5 => BusRtpcCurve::Hermite {
+                start_slope: self.start_slope,
+                end_slope: self.end_slope,
+            },
+            _ => return Err(KOKORO_ERR_INVALID),
+        };
+        let mode = match self.mode {
+            0 => BusRtpcMode::Override,
+            1 => BusRtpcMode::Add,
+            2 => BusRtpcMode::Multiply,
+            _ => return Err(KOKORO_ERR_INVALID),
+        };
+        Ok((curve, mode))
+    }
+}
+#[repr(C)]
+pub struct KokoroParameterChange {
+    pub name: *const c_char,
+    pub value: f32,
+    pub clear: bool,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_parameters(
+    engine: *mut KokoroEngine,
+    scope: u32,
+    id: u64,
+    values: *const KokoroParameterChange,
+    count: u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        use kokoro_engine::ParameterScope::*;
+        let scope = match scope {
+            0 => Event(kokoro_types::EventId(id)),
+            1 => Object(AudioObjectId(id)),
+            2 => Instance(EventInstanceId(id)),
+            _ => return KOKORO_ERR_INVALID,
+        };
+        let mut changes = Vec::new();
+        for v in ffi_try!(unsafe { input(values, count, e.control.config().max_rtpcs) }) {
+            changes.push((
+                ffi_try!(unsafe { required_str(v.name) }),
+                (!v.clear).then_some(v.value),
+            ));
+        }
+        e.control
+            .set_parameters(scope, &changes)
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
     })
 }

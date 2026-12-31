@@ -85,9 +85,9 @@ pub enum BusRtpcMode {
 
 /// A mapping from a global RTPC. Output endpoints may descend.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BusRtpcBinding {
+pub struct Mapping<T> {
     pub parameter: String,
-    pub target: BusRtpcTarget,
+    pub target: T,
     pub input_min: f32,
     pub input_max: f32,
     pub output_min: f32,
@@ -98,11 +98,12 @@ pub struct BusRtpcBinding {
     pub smoothing_ms: f32,
 }
 
-impl BusRtpcBinding {
+pub type BusRtpcBinding = Mapping<BusRtpcTarget>;
+impl<T> Mapping<T> {
     /// Creates a binding at priority zero.
     pub fn new(
         parameter: impl Into<String>,
-        target: BusRtpcTarget,
+        target: T,
         input_min: f32,
         input_max: f32,
         output_min: f32,
@@ -143,8 +144,7 @@ impl BusRtpcBinding {
         self
     }
 
-    fn validate(&self) -> EngineResult<()> {
-        let (lo, hi) = self.target.bounds();
+    pub(crate) fn validate_range(&self, (lo, hi): (f32, f32), gain: bool) -> EngineResult<()> {
         let range = match self.mode {
             BusRtpcMode::Override => lo..=hi,
             BusRtpcMode::Add => -hi..=hi,
@@ -157,9 +157,7 @@ impl BusRtpcBinding {
         };
         let valid_curve = match self.curve {
             BusRtpcCurve::Linear => true,
-            BusRtpcCurve::Decibels => {
-                self.target.filter().is_none() && self.mode != BusRtpcMode::Add
-            }
+            BusRtpcCurve::Decibels => gain && self.mode != BusRtpcMode::Add,
             BusRtpcCurve::Logarithmic => self.output_min > 0. && self.output_max > 0.,
             BusRtpcCurve::Stepped { steps } => steps > 0,
             BusRtpcCurve::Power { exponent } => exponent.is_finite() && exponent > 0.,
@@ -178,13 +176,13 @@ impl BusRtpcBinding {
             || !valid_curve
         {
             return Err(EngineError::InvalidValue(
-                "invalid bus RTPC name, curve, range or smoothing",
+                "invalid RTPC name, curve, range or smoothing",
             ));
         }
         Ok(())
     }
 
-    fn map(&self, value: f32) -> f64 {
+    pub(crate) fn map(&self, value: f32) -> f64 {
         // Even a range spanning both finite f32 extrema must not overflow.
         let t = ((f64::from(value) - f64::from(self.input_min))
             / (f64::from(self.input_max) - f64::from(self.input_min)))
@@ -213,6 +211,11 @@ impl BusRtpcBinding {
     }
 }
 
+impl BusRtpcBinding {
+    fn validate(&self) -> EngineResult<()> {
+        self.validate_range(self.target.bounds(), self.target.filter().is_none())
+    }
+}
 pub(super) type Bindings = BTreeMap<BusRtpcTarget, Vec<BusRtpcBinding>>;
 
 #[derive(Clone, Copy)]

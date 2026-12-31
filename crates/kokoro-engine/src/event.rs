@@ -117,44 +117,14 @@ pub enum RtpcTarget {
     Pan,
 }
 
-/// Maps a global RTPC value to a voice property.
-///
-/// The input value is clamped to `[input_min, input_max]` and linearly mapped
-/// to `[output_min, output_max]`. Multiple bindings targeting the same
-/// property are combined: gain and pitch multiply, pan adds.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RtpcBinding {
-    /// Global RTPC name (1..=32 bytes).
-    pub parameter: String,
-    /// Voice property to drive.
-    pub target: RtpcTarget,
-    /// Lower bound of the input RTPC range.
-    pub input_min: f32,
-    /// Upper bound of the input RTPC range.
-    pub input_max: f32,
-    /// Output value when the input is at or below `input_min`.
-    pub output_min: f32,
-    /// Output value when the input is at or above `input_max`.
-    pub output_max: f32,
-}
-
-impl RtpcBinding {
-    /// Creates a linear RTPC binding.
-    pub fn new(
-        parameter: impl Into<String>,
-        target: RtpcTarget,
-        input_min: f32,
-        input_max: f32,
-        output_min: f32,
-        output_max: f32,
-    ) -> Self {
-        Self {
-            parameter: parameter.into(),
-            target,
-            input_min,
-            input_max,
-            output_min,
-            output_max,
+/// Voice mapping. Missing inputs do not participate.
+pub type RtpcBinding = crate::control::automation::Mapping<RtpcTarget>;
+impl RtpcTarget {
+    pub(crate) fn bounds(self) -> (f32, f32) {
+        match self {
+            Self::Gain => (0., 16.),
+            Self::Pitch => (0.01, 16.),
+            Self::Pan => (-1., 1.),
         }
     }
 }
@@ -555,6 +525,7 @@ impl EventDefinition {
 
 /// A versioned runtime registration. Authoring data contains no live state.
 pub(crate) struct RegisteredEvent {
+    pub(crate) parameters: Vec<std::sync::atomic::AtomicU32>,
     pub(crate) definition: Arc<EventDefinition>,
     pub(crate) playback_state: Option<Arc<EventPlaybackState>>,
 }

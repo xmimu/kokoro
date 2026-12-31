@@ -135,12 +135,22 @@ pub(crate) struct Voice {
     pub(crate) virtualize_cause: VoiceTransitionCause,
 }
 
+fn automate(ramp: &mut SmoothedValue, target: f32, ms: Option<f32>) {
+    if let Some(duration) = ms {
+        ramp.set_smoothing_ms(duration);
+        if duration == 0. {
+            ramp.set_immediate(target);
+            return;
+        }
+    }
+    ramp.set_target(target);
+}
 impl Voice {
     /// Mirror the target the next render call will use, without advancing it.
-    pub(crate) fn gain_ramp(&self, target: f32) -> SmoothedValue {
+    pub(crate) fn gain_ramp(&self, (target, ms): (f32, Option<f32>)) -> SmoothedValue {
         let mut ramp = self.rtpc_gain;
         if self.has_started {
-            ramp.set_target(target);
+            automate(&mut ramp, target, ms);
         } else {
             ramp.set_immediate(target);
         }
@@ -338,9 +348,8 @@ impl Voice {
             return VirtualAdvance::Finished(0);
         }
         let total = self.virtual_source_end();
-        let (_, rtpc_pitch, _) =
-            eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
-        self.rtpc_pitch.set_target(rtpc_pitch);
+        let (_, rtpc_pitch, _, ms) = eval_rtpc_bindings(&event, rtpcs, self.instance.as_deref());
+        automate(&mut self.rtpc_pitch, rtpc_pitch, ms[1]);
         self.set_doppler(scene.target(self).mix.pitch);
         let mut cursor = self.source.cursor();
         if self.rtpc_pitch.is_smoothing() || self.doppler.is_smoothing() {
@@ -413,8 +422,7 @@ impl Voice {
         let event = self.event.as_ref().expect("active voice");
         // Only pitch changes source time. A linear ramp is bounded by its
         // faster endpoint, including an RTPC target queued this block.
-        let (_, target, _) =
-            eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
+        let (_, target, _, _) = eval_rtpc_bindings(event, rtpcs, self.instance.as_deref());
         self.pitch_rate(
             self.rtpc_pitch.current().max(target),
             self.doppler.current().max(scene.target(self).mix.pitch),
@@ -758,8 +766,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         voice.spatial_left.set_target(left);
         voice.spatial_right.set_target(right);
     }
-    let (gain, pitch, pan) =
-        eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, voice.instance.as_deref());
+    let (gain, pitch, pan, ms) = eval_rtpc_bindings(&event, rtpcs, voice.instance.as_deref());
     if first_frame {
         voice.rtpc_gain.set_immediate(gain);
         if !voice.pitch_initialized {
@@ -768,9 +775,9 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         }
         voice.rtpc_pan.set_immediate(pan);
     }
-    voice.rtpc_gain.set_target(gain);
-    voice.rtpc_pitch.set_target(pitch);
-    voice.rtpc_pan.set_target(pan);
+    automate(&mut voice.rtpc_gain, gain, ms[0]);
+    automate(&mut voice.rtpc_pitch, pitch, ms[1]);
+    automate(&mut voice.rtpc_pan, pan, ms[2]);
 
     let mut processed = 0;
     for frame in 0..available {

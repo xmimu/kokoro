@@ -532,6 +532,7 @@ mod tests {
         }
         voices[1].priority = 255;
         voices[1].event = Some(Arc::new(RegisteredEvent {
+            parameters: vec![],
             definition: Arc::new(
                 EventDefinition::new("pending", BusId::MASTER)
                     .with_clip(ClipDefinition::new(control.asset(id).unwrap())),

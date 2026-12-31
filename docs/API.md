@@ -307,7 +307,7 @@ control.destroy_audio_object(actor)?;
 - 票据含 `id: EventInstanceId`、`object: AudioObjectId`、`voice: VoiceHandle`。`state()` 返回 `Submitted / Scheduled / Playing / Finished / Stolen / Rejected / Cancelled`；暂停、停止淡出和尾音仍可能显示 `Playing`。票据可克隆，通知队列溢出不影响终态。通过 `voice` 调用已有 Pause/Seek/效果接口。
 - 记 `R = max_voices`、`Q = max_commands`。默认模式 `L = R`，管理模式 `L = max_logical_voices`。实例注册表容量为 `2L + Q + min(⌊Q/4⌋, L+1) + 32`，计划最多 `2L` 条；实际命令环容量为 `Q + min(⌊Q/4⌋, R+1)`。`instance_state` / `instance_reject_reason` 可按 ID 查询。非终态记录全部保留；满时按插入顺序淘汰最早终态记录，无终态可淘汰则返回 `CapacityExceeded`。
 - `tick_logic()` 由宿主或离线渲染按低频周期调用，发布带版本、对象/路由版本与生效帧的优先级计划。Renderer 每块从预分配三缓冲无锁读取最新完整计划，校验条目预算与版本，复核实例存活与非终态后才更新 Voice 优先级；版本不匹配、不完整或条目尚未到生效帧时下一块重试，过期计划不会复活已停止实例。
-- `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复全局值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
+- `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复下层值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
 - `set_emitter_positions(iter)` 接受 `(EmitterId, [f32; 3])` 批次；同 ID 取最后值。`set_attenuation_position(Some(position))` 单独指定距离参考点，传 `None` 跟随 Listener。
 
 #### 混音与资源发布
@@ -440,7 +440,7 @@ while let Some(row) = control.poll_voice_trace() {
 | `bind_bus_rtpc(BusRtpcBinding)` | 映射全局 RTPC 到 `BusRtpcTarget::Volume`、`FilterFrequency`、`FilterQ` 或 `SendGain`。对象和实例覆盖只影响 Voice |
 | `bind_bus_rtpcs(&[BusRtpcBinding])` | 原子绑定，支持六种[曲线、叠加与平滑](MIX_AUTOMATION.md)。任一参数非法或命令提交失败时整批不生效 |
 | `unbind_bus_rtpc(name, target)` | 移除指定绑定，回落到下一个有效绑定或最新基础值。手动设参与快照修改基础值 |
-| `clear_rtpc(name)` | 释放全局值槽，保留绑定。没有局部覆盖的 Voice 读到 0，Bus 按优先级回落。显式写入 0 仍参与优先级比较 |
+| `clear_rtpc(name)` | 释放全局值槽，保留绑定。没有局部覆盖的 Voice 退出该绑定，Bus 按优先级回落。显式写入 0 仍参与优先级比较 |
 | `set_switch(group, switch_value) -> Result<(), EngineError>` | 设置全局 Switch 组当前值（Play 时选择满足条件的 Clip） |
 | `set_state(group, state) -> Result<(), EngineError>` | 设置全局 State 组当前值（Play 时选择满足条件的 Clip） |
 
@@ -851,7 +851,15 @@ typedef struct KokoroRtpcBinding {
     const char* parameter;
     uint32_t target;          // 0 gain / 1 pitch / 2 pan
     float input_min, input_max, output_min, output_max;
+    uint32_t curve, steps;
+    float exponent, start_slope, end_slope;
+    uint32_t mode;
+    float smoothing_ms;
+    int16_t priority;
 } KokoroRtpcBinding;
+typedef struct KokoroParameterChange { const char* name; float value; bool clear; } KokoroParameterChange;
+/* Scope 0 event, 1 object, 2 instance. Curve and mode as for Bus bindings. */
+int kokoro_engine_set_parameters(KokoroEngine*, uint32_t scope, uint64_t id, const KokoroParameterChange*, uint32_t count);
 
 typedef struct KokoroEventDesc {
     const char* name;

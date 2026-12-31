@@ -30,6 +30,7 @@ use crate::{LatePolicy, logic};
 /// Objects that must be dropped on the control thread.
 #[allow(dead_code)]
 pub(crate) enum Garbage {
+    Parameters(Box<crate::instance::ParameterBatch>),
     Binaural(PreparedBinaural),
     Zones(Box<[ReverbZone]>),
     Mix(Box<crate::control::mix::MixUpdate>),
@@ -873,25 +874,32 @@ impl EngineRenderer {
                     }
                 }
             }
-            AudioCommand::ObjectRtpc(id, name, value) => {
-                for ctx in self
-                    .voices
-                    .iter_mut()
-                    .filter_map(|v| v.instance.as_mut())
-                    .filter(|v| v.ticket.object == id)
-                {
-                    ctx.update(name, value, false);
+            AudioCommand::Parameters(batch) => {
+                use crate::ParameterScope::*;
+                if let Some(e) = &batch.event {
+                    for (b, slot) in e.rtpc_bindings.iter().zip(&e.parameters) {
+                        if let Some((_, v)) = batch
+                            .changes
+                            .iter()
+                            .rev()
+                            .find(|(n, _)| n.as_str() == b.parameter)
+                        {
+                            slot.store(v.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    for ctx in self.voices.iter_mut().filter_map(|v| v.instance.as_mut()) {
+                        let local = match batch.scope {
+                            Object(id) if ctx.ticket.object == id => false,
+                            Instance(id) if ctx.ticket.id == id => true,
+                            _ => continue,
+                        };
+                        for &(n, v) in &batch.changes {
+                            ctx.update(n, v, local);
+                        }
+                    }
                 }
-            }
-            AudioCommand::InstanceRtpc(id, name, value) => {
-                for ctx in self
-                    .voices
-                    .iter_mut()
-                    .filter_map(|v| v.instance.as_mut())
-                    .filter(|v| v.ticket.id == id)
-                {
-                    ctx.update(name, value, true);
-                }
+                self.push_garbage(Garbage::Parameters(batch));
             }
             AudioCommand::ApplyMixPlan(mut plan) => {
                 // The control lock and FIFO preserve the validated bus layout.
@@ -1350,8 +1358,8 @@ impl EngineRenderer {
         } else {
             SpatialPosition::None
         };
-        let (rtpc_gain, rtpc_pitch, rtpc_pan) =
-            eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs, instance.as_deref());
+        let (rtpc_gain, rtpc_pitch, rtpc_pan, _) =
+            eval_rtpc_bindings(&event, &self.rtpcs, instance.as_deref());
         let (loop_start, loop_end) = if event.loop_mode == LoopMode::Loop {
             if let Some(buffer) = clip.asset.decoded_buffer() {
                 let total = buffer.frames() as u64;
@@ -2425,19 +2433,19 @@ impl EngineRenderer {
         let (base, target) = self.source_gains(voice);
         let gains = self.scene.gains(voice, true);
         (base
-            * target
+            * target.0
             * gains.direct.target()
             * gains.route(&self.mixer, voice.bus, self.scene.wet_bus(voice), 0))
         .max(0.)
     }
 
-    fn source_gains(&self, voice: &Voice) -> (f32, f32) {
+    fn source_gains(&self, voice: &Voice) -> (f32, (f32, Option<f32>)) {
         let Some(event) = &voice.event else {
-            return (0.0, 0.0);
+            return (0.0, (0.0, None));
         };
-        let (rtpc_gain, _, _) =
-            eval_rtpc_bindings(&event.rtpc_bindings, &self.rtpcs, voice.instance.as_deref());
-        (voice.base_gain.max(0.0), rtpc_gain)
+        let (rtpc_gain, _, _, ms) =
+            eval_rtpc_bindings(event, &self.rtpcs, voice.instance.as_deref());
+        (voice.base_gain.max(0.0), (rtpc_gain, ms[0]))
     }
 
     fn eligible_to_realize(&self, voice: &Voice) -> bool {
@@ -2488,7 +2496,8 @@ impl EngineRenderer {
                 // until the next command. Search only if a crossing is due.
                 let quiet_at = |offset: usize| {
                     let route = gains.route(&self.mixer, v.bus, wet, offset);
-                    if base * target * gains.direct.target() * route * v.volume.target() > threshold
+                    if base * target.0 * gains.direct.target() * route * v.volume.target()
+                        > threshold
                     {
                         return false;
                     }
@@ -2589,11 +2598,8 @@ impl EngineRenderer {
         {
             self.shared.late_plays.fetch_add(1, Ordering::Relaxed);
             if policy == LatePolicy::CatchUp {
-                let (_, pitch, _) = eval_rtpc_bindings(
-                    &event.rtpc_bindings,
-                    &self.rtpcs,
-                    self.voices[index].instance.as_deref(),
-                );
+                let (_, pitch, _, _) =
+                    eval_rtpc_bindings(&event, &self.rtpcs, self.voices[index].instance.as_deref());
                 let v = &self.voices[index];
                 cursor = Some(elapsed as f64 * v.pitch_rate(pitch, self.scene.target(v).mix.pitch));
             }

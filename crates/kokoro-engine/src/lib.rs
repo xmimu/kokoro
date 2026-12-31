@@ -48,6 +48,7 @@ pub use event::{
     RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
     VoicePolicy,
 };
+pub use instance::ParameterScope;
 pub use instance::{EventInstance, EventParameters, InstanceState};
 pub use kokoro_assets::LoadMode;
 pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};

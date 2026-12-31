@@ -475,6 +475,7 @@ fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
         input_max: 1.0,
         output_min: 0.0,
         output_max: 1.0,
+        ..Default::default()
     };
     desc.rtpc_binding_count = 1;
     desc.rtpc_bindings = &binding;

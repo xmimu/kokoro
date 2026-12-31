@@ -1,4 +1,7 @@
-use crate::event::{RtpcBinding, RtpcTarget};
+use crate::{
+    BusRtpcMode,
+    event::{RegisteredEvent, RtpcTarget},
+};
 
 const SHORT_NAME_MAX: usize = 32;
 
@@ -53,45 +56,66 @@ pub(crate) fn set_rtpc(slots: &mut [RtpcSlot], name: ShortName, value: f32) {
     }
 }
 
-pub(crate) fn rtpc_value(slots: &[RtpcSlot], name: &str) -> f32 {
-    slots
-        .iter()
-        .find(|slot| slot.active && slot.name.as_str() == name)
-        .map(|slot| slot.value)
-        .unwrap_or(0.0)
+#[derive(Default, Copy, Clone)]
+struct Accumulator {
+    owner: Option<(i16, f32)>,
+    winner: Option<(i16, f64)>,
+    sum: f64,
+    log_scale: f64,
 }
-
-/// Evaluates all RTPC bindings against the current global RTPC values.
-///
-/// Returns `(gain_multiplier, pitch_multiplier, pan_offset)`.
 pub(crate) fn eval_rtpc_bindings(
-    bindings: &[RtpcBinding],
+    event: &RegisteredEvent,
     rtpcs: &[RtpcSlot],
     instance: Option<&crate::instance::InstanceData>,
-) -> (f32, f32, f32) {
-    let mut gain = 1.0_f32;
-    let mut pitch = 1.0_f32;
-    let mut pan = 0.0_f32;
-
-    for (index, binding) in bindings.iter().enumerate() {
-        let value = instance
-            .and_then(|ctx| ctx.value(index))
-            .unwrap_or_else(|| rtpc_value(rtpcs, &binding.parameter));
-        let span = binding.input_max - binding.input_min;
-        let normalized = if span.abs() <= f32::EPSILON {
-            if value >= binding.input_max { 1.0 } else { 0.0 }
-        } else {
-            ((value - binding.input_min) / span).clamp(0.0, 1.0)
+) -> (f32, f32, f32, [Option<f32>; 3]) {
+    let mut targets = [Accumulator::default(); 3];
+    for (i, b) in event.rtpc_bindings.iter().enumerate() {
+        let Some(value) = instance
+            .and_then(|ctx| ctx.value(i))
+            .or_else(|| {
+                let v =
+                    f32::from_bits(event.parameters[i].load(std::sync::atomic::Ordering::Relaxed));
+                v.is_finite().then_some(v)
+            })
+            .or_else(|| {
+                rtpcs
+                    .iter()
+                    .find(|s| s.active && s.name.as_str() == b.parameter)
+                    .map(|s| s.value)
+            })
+        else {
+            continue;
         };
-        let mapped = binding.output_min + (binding.output_max - binding.output_min) * normalized;
-        match binding.target {
-            RtpcTarget::Gain => gain *= mapped.max(0.0),
-            RtpcTarget::Pitch => pitch *= mapped.max(0.01),
-            RtpcTarget::Pan => pan += mapped,
+        let a = &mut targets[b.target as usize];
+        if a.owner.is_none_or(|(p, _)| p <= b.priority) {
+            a.owner = Some((b.priority, b.smoothing_ms));
+        }
+        match b.mode {
+            BusRtpcMode::Override => {
+                if a.winner.is_none_or(|(p, _)| p <= b.priority) {
+                    a.winner = Some((b.priority, b.map(value)));
+                }
+            }
+            BusRtpcMode::Add => a.sum += b.map(value),
+            BusRtpcMode::Multiply => a.log_scale += b.map(value).ln(),
         }
     }
-
-    (gain, pitch.clamp(0.01, 16.0), pan.clamp(-1.0, 1.0))
+    let result = |t: RtpcTarget, base| {
+        let a = targets[t as usize];
+        let (lo, hi) = t.bounds();
+        let v = a.winner.map_or(base, |(_, v)| v) + a.sum;
+        if v == 0. {
+            lo.max(0.)
+        } else {
+            ((v * a.log_scale.exp()) as f32).clamp(lo, hi)
+        }
+    };
+    (
+        result(RtpcTarget::Gain, 1.),
+        result(RtpcTarget::Pitch, 1.),
+        result(RtpcTarget::Pan, 0.),
+        targets.map(|a| a.owner.map(|(_, ms)| ms)),
+    )
 }
 
 /// Returns a deterministic step coprime to `count` derived from `seed`.

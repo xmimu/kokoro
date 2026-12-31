@@ -1404,3 +1404,120 @@ fn paused_instance_keeps_policy_state_across_logic_ticks_and_resumes() {
     assert_eq!(output(&mut r, 4), [0.5; 4]);
     assert_eq!(c.stats().active_voices, 1);
 }
+
+#[test]
+fn scoped_transactions_follow_definition_lifetime() {
+    use ParameterScope::*;
+    let (c, mut r) = engine(3);
+    let make = || {
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_fades(0., 0.)
+            .with_clip(clip(&c, 1., 4096))
+            .with_rtpc_binding(
+                RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)
+                    .with_smoothing_ms(0.)
+                    .with_priority(2),
+            )
+            .with_rtpc_binding(
+                RtpcBinding::new("q", RtpcTarget::Gain, 0., 1., 0., 1.).with_smoothing_ms(0.),
+            )
+            .with_rtpc_binding(
+                RtpcBinding::new("scale", RtpcTarget::Gain, 0., 1., 0., 1.)
+                    .with_mode(BusRtpcMode::Multiply)
+                    .with_curve(BusRtpcCurve::Power { exponent: 2. }),
+            )
+    };
+    let id = c.register_event(make()).unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.set_rtpc("p", 0.125).unwrap();
+    c.set_parameters(
+        Event(id),
+        &[("p", Some(0.5)), ("q", Some(1.)), ("scale", Some(0.5))],
+    )
+    .unwrap();
+    let t = c.post_event("tone", actor, Default::default()).unwrap();
+    assert_eq!(output(&mut r, 1), [0.125]);
+    c.set_object_rtpc(actor, "p", 1.).unwrap();
+    c.set_parameters(Instance(t.id), &[("p", Some(0.)), ("p", Some(0.25))])
+        .unwrap();
+    assert!(
+        c.set_parameters(Instance(t.id), &[("p", None), ("bad", Some(1.))])
+            .is_err()
+    );
+    assert_eq!(output(&mut r, 1), [0.0625]);
+    c.clear_instance_parameter(t.id, "p").unwrap();
+    assert_eq!(output(&mut r, 1), [0.25]);
+    c.clear_object_rtpc(actor, "p").unwrap();
+    c.replace_event(make()).unwrap();
+    c.play_event("tone").unwrap();
+    assert_eq!(output(&mut r, 1), [0.25]);
+    c.set_parameters(Event(id), &[("p", Some(0.))]).unwrap();
+    assert_eq!(output(&mut r, 1), [0.125]);
+    c.stop_instance(t.id).unwrap();
+    output(&mut r, 256);
+    assert!(c.set_instance_parameter(t.id, "p", 1.).is_err());
+}
+#[test]
+fn scoped_smoothing_is_sample_clocked() {
+    let run = |n: usize| {
+        let (c, mut r) = engine(1);
+        let id = c
+            .register_event(
+                EventDefinition::new("tone", BusId::MASTER)
+                    .with_fades(0., 0.)
+                    .with_clip(clip(&c, 1., 4096))
+                    .with_rtpc_binding(
+                        RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)
+                            .with_smoothing_ms(2.),
+                    ),
+            )
+            .unwrap();
+        c.play_event("tone").unwrap();
+        output(&mut r, 1);
+        let mut samples = Vec::new();
+        for v in [Some(0.), None] {
+            c.set_parameters(ParameterScope::Event(id), &[("p", v)])
+                .unwrap();
+            for i in (0..101).step_by(n) {
+                samples.extend(output(&mut r, n.min(101 - i)));
+            }
+        }
+        samples
+    };
+    let a = run(1);
+    assert_eq!(a, run(37));
+    assert_eq!(a, run(101));
+    assert_eq!(a[95], 0.);
+    assert_eq!(a[196], 1.);
+}
+
+#[test]
+fn scoped_queue_failure_preserves_future_object_values() {
+    let (c, mut r) = create_engine(
+        EngineConfig::new(AudioConfig {
+            channels: 1,
+            ..Default::default()
+        })
+        .with_max_commands(1),
+    )
+    .unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.register_event(
+        EventDefinition::new("tone", BusId::MASTER)
+            .with_fades(0., 0.)
+            .with_clip(clip(&c, 1., 256))
+            .with_rtpc_binding(RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)),
+    )
+    .unwrap();
+    c.set_object_rtpc(actor, "p", 0.5).unwrap();
+    assert!(matches!(
+        c.set_parameters(
+            ParameterScope::Object(actor),
+            &[("p", None), ("q", Some(0.))]
+        ),
+        Err(EngineError::CommandQueueFull)
+    ));
+    output(&mut r, 1);
+    c.post_event("tone", actor, Default::default()).unwrap();
+    assert_eq!(output(&mut r, 1), [0.5]);
+}

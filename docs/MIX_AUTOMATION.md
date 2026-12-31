@@ -92,7 +92,7 @@ C 宿主可用 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 中的 `KokoroB
 2. `Add` 累加所有有效偏移。偏移单位与目标相同，端点的绝对值不得超过该目标的上限。
 3. `Multiply` 乘入所有有效倍率。线性倍率端点范围为 0–16。最后将总结果夹到目标范围。比如基础值 0.5，加 0.25，再乘 0.5，得到 0.375。
 
-`clear_rtpc(name)` 释放全局值槽并保留绑定，无局部覆盖的 Voice 重新读到零。`unbind_bus_rtpc(name, target)` 只移除指定绑定，未知绑定报错。两种操作都会重新合成其余有效绑定。全部失效后回到最新基础值。
+`clear_rtpc(name)` 释放全局值槽并保留绑定，无局部覆盖的 Voice 退出该绑定。`unbind_bus_rtpc(name, target)` 只移除指定绑定，未知绑定报错。两种操作都会重新合成其余有效绑定。全部失效后回到最新基础值。
 
 手动 `set_bus_volume`、`set_bus_effect_param_at`、按名设参、`set_bus_send`、批量路由和恢复快照均可更新基础值。有效绑定继续参与计算。`save_snapshot` 只记录基础值，不捕获 RTPC、绑定、玩家音量、混音层、旁路或 DSP 历史。移除 Send 或恢复缺少该边的快照时释放路由槽，原绑定休眠。再次建立同一条边时直接使用当前有效值。RTPC 更新不会创建路由。各混音层在效果前乘入，各自保留过渡时长。`set_user_volume` 在效果后作用于直达和 Send。
 
@@ -102,6 +102,18 @@ C 宿主可用 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 中的 `KokoroB
 - Bus 音量和已有 Send 按帧线性过渡，重定向从当前值出发。重复相同目标不会重启，改为零时长可立即结束。超过 2,048 帧的过渡按剩余帧数用双精度算出当前值，避免细小步长被逐帧舍入。新 Send 直接采用目标增益。
 - Biquad 在两套固定系数间交叉淡化。频率和 Q 共用一套系数，同一帧两者都变化时取较长时长。非零过渡期间仅保留最新请求，在当前淡化结束后逐帧接续。零时长可立即切换。处理前撤回同块内的参数变更不会重置滤波历史。第三方效果通过 `AudioEffect::set_param_smoothed` 可自行实现过渡，默认交给原 `set_param`。
 - 渲染端在内部块边界按 FIFO 处理命令。需避免中间状态或部分成功时用一次批量绑定。批量绑定不包含全局值写入。
+
+## 事件、对象与实例
+
+```rust
+let event = control.event_id("Engine").unwrap();
+control.set_parameters(ParameterScope::Event(event), &[("rpm", Some(0.6)), ("boost", Some(1.))])?;
+control.set_parameters(ParameterScope::Instance(ticket.id), &[("rpm", None)])?;
+```
+
+在注册事件时用 `RtpcBinding::new("rpm", RtpcTarget::Pitch, 0., 1., 0.5, 2.).with_curve(BusRtpcCurve::Logarithmic).with_smoothing_ms(30.)` 配置映射。与 Bus 同样默认覆盖、优先级 0、5 ms，按声明顺序决胜。Gain、Pitch、Pan 的基础值依次为 1、1、0，范围 0–16、0.01–16、−1–1。仅 Gain 可以用 dB。先按名称取实例、对象、事件、全局中首个显式值，再按目标执行覆盖、加、乘。不参与的绑定不影响平滑，最后一项退出沿用上次生效的时长。首次发声直接采用目标。局部写入不影响 Bus。事件替换创建空作用域，旧声部继续用旧定义。终态实例拒绝写入。
+
+每批一个作用域，数量及每个事件绑定数均受 max_rtpcs 限制。事件和实例只接受绑定名，对象可为后续播放预置值。重复键最后一次有效，非法项或队列满则整批失败。C 用 `kokoro_engine_set_parameters`，作用域 0/1/2 对应事件、对象、实例，clear 释放覆盖。C 绑定零初始化表示立即切换。
 
 ## 旁路、尾音和路由
 
@@ -170,9 +182,9 @@ cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block
 
 ## 实时边界与限制
 
-- 校验、优先级选择、目标计算与批量路由编译在控制侧。提交失败（包括 `CommandQueueFull`）不更新控制镜像，可在队列恢复后重试。每次 RTPC 写入只占一个普通命令槽，最多三个变更目标直接存入命令。更多目标和批量路由计划由控制端分配，渲染后交回垃圾队列。宿主需持续调用 `maintain()`，否则回收积压时会暂停消费命令。
+- 校验、Bus 目标计算与批量路由编译在控制侧，Voice 在渲染端按各自作用域计算。提交失败（包括 `CommandQueueFull`）不更新控制镜像，可在队列恢复后重试。每次 RTPC 写入只占一个普通命令槽，最多三个变更目标直接存入命令。更多目标和批量路由计划由控制端分配，渲染后交回垃圾队列。宿主需持续调用 `maintain()`，否则回收积压时会暂停消费命令。
 - 渲染使用预分配的旁路缓冲、增益包络和路由查表空间。内置路径不做堆操作、加锁或 I/O。自定义效果仍需遵守 `AudioEffect` 的实时契约。旁路不节省效果计算量。
-- 曲线、叠加和平滑针对全局 Bus 绑定。事件级 Voice 映射仍按已有规则工作。暂不支持按采样帧预约曲线、任意插件参数自动化或动态修改父级。
+- Bus 和 Voice 使用相同的曲线。暂不支持按采样帧预约曲线、任意插件参数自动化或动态修改父级。
 
 ## 自动验证
 

@@ -1313,6 +1313,13 @@ impl EngineControl {
         }
         let mut invalid =
             |field, message, fix| report(None, field, EngineError::InvalidValue(message), fix);
+        if event.rtpc_bindings.len() > self.config().max_rtpcs {
+            invalid(
+                "rtpc_bindings",
+                "Too many voice bindings",
+                "Increase max_rtpcs",
+            )?;
+        }
         for binding in &event.rtpc_bindings {
             if ShortName::new(&binding.parameter).is_none() {
                 invalid(
@@ -1323,7 +1330,7 @@ impl EngineControl {
             }
             if !binding.input_min.is_finite()
                 || !binding.input_max.is_finite()
-                || (binding.input_max - binding.input_min).abs() <= f32::EPSILON
+                || binding.input_max <= binding.input_min
             {
                 invalid(
                     "rtpc_bindings.input",
@@ -1331,11 +1338,17 @@ impl EngineControl {
                     "Specify distinct finite boundaries",
                 )?;
             }
-            if !binding.output_min.is_finite() || !binding.output_max.is_finite() {
+            if binding
+                .validate_range(
+                    binding.target.bounds(),
+                    binding.target == crate::RtpcTarget::Gain,
+                )
+                .is_err()
+            {
                 invalid(
                     "rtpc_bindings.output",
-                    "RTPC output range must be finite",
-                    "Specify finite boundaries",
+                    "Invalid voice mapping",
+                    "Check target range, curve and smoothing",
                 )?;
             }
         }
@@ -1408,6 +1421,11 @@ impl EngineControl {
             });
         event.id = id;
         let arc = Arc::new(RegisteredEvent {
+            parameters: event
+                .rtpc_bindings
+                .iter()
+                .map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()))
+                .collect(),
             definition: Arc::new(event),
             playback_state,
         });
@@ -2483,6 +2501,7 @@ impl EngineControl {
                         state.next_generation,
                         id,
                         handle,
+                        &event,
                     );
                     Some(Box::new(InstanceData::compile(
                         ticket, object, params, &event,
