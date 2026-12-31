@@ -1429,6 +1429,14 @@ fn scoped_transactions_follow_definition_lifetime() {
     };
     let id = c.register_event(make()).unwrap();
     let actor = c.create_audio_object().unwrap();
+    assert!(
+        c.post_event(
+            "tone",
+            actor,
+            EventParameters::default().with_rtpc("missing", 1.)
+        )
+        .is_err()
+    );
     c.set_rtpc("p", 0.125).unwrap();
     c.set_parameters(
         Event(id),

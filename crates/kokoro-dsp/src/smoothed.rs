@@ -92,6 +92,7 @@ impl SmoothedValue {
 
     /// Advances the ramp by one frame and returns the current value.
     #[allow(clippy::should_implement_trait)]
+    #[inline]
     pub fn next(&mut self) -> f32 {
         if self.frames_remaining > 0 {
             self.frames_remaining -= 1;

@@ -2477,6 +2477,14 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
         .register_event(
             EventDefinition::new(SCHEDULED_EVENT_NAME, BusId::MASTER)
                 .with_clip(ClipDefinition::new(scheduled_asset))
+                .with_rtpc_binding(RtpcBinding::new(
+                    "BenchDensity",
+                    RtpcTarget::Gain,
+                    0.,
+                    1.,
+                    0.8,
+                    1.,
+                ))
                 .with_fades(0.0, 0.0)
                 .with_priority(128),
         )

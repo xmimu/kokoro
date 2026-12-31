@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 /// Captured atomically with clip selection. Instance overrides shadow object
-/// values, which in turn shadow global values. Switches affect selection only.
+/// values, which shadow event and then global values. Switches affect selection only.
 #[derive(Default, Clone, Debug)]
 pub struct EventParameters {
     pub options: PlayOptions,

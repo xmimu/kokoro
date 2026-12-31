@@ -308,12 +308,7 @@ Voice 数组分为 R 个渲染槽和 R 个待启动槽，后者容纳预约与�
 - 名称均校验为 1..=32 字节；RTPC 命令使用内联 `ShortName`，音频线程不分配/释放字符串。
 - 容量由 `EngineConfig.max_rtpcs` / `max_switches` / `max_states`（默认各 64）决定，控制侧在提交前检查容量，超限返回 `CapacityExceeded`。
 
-**RTPC 绑定**：按实例 → 对象 → 全局解析值。`InstanceData` 的局部覆盖按定义中绑定的顺序预编译。每个 `RtpcBinding` 将值从 `[input_min, input_max]` 线性（clamp）映射到 `[output_min, output_max]`：
-
-- `RtpcTarget::Gain`：乘到 Voice 增益上；多个绑定相乘，负值按 0 处理。
-- `RtpcTarget::Pitch`：乘到播放速率上；最终 clamp `[0.01, 16.0]`。
-- `RtpcTarget::Pan`：相加后 clamp `[-1, 1]`，以立体声 balance 方式应用（`pan > 0` 衰减左声道，`pan < 0` 衰减右声道）；Mono 输出忽略 pan。
-- Voice 使用 `rtpc_gain` / `rtpc_pitch` / `rtpc_pan` 三个 `SmoothedValue`（5ms），每个 Block 根据当前 RTPC 值更新目标，逐帧平滑；新 Voice 以当前 RTPC 求值结果初始化，不会从默认值跳变。
+**RTPC 绑定** 按实例 → 对象 → 事件 → 全局解析各名称，缺失时跳过。事件级值保存在各版 RegisteredEvent 上，由渲染线程按 FIFO 写入。InstanceData 按绑定顺序预留对象和实例覆盖。增益和速率倍率、声像偏移分别解析优先级覆盖、加法和乘法。新声部立即取目标，已播放声部逐帧平滑，各目标独立配置时长。见[作用域与回落](MIX_AUTOMATION.md#事件对象与实例)。
 
 **Switch / State**：`ClipDefinition` 可带 `switch_requirements` / `state_requirements`（`with_switch` / `with_state`）：
 

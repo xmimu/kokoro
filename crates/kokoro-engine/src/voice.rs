@@ -779,6 +779,84 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     automate(&mut voice.rtpc_pitch, pitch, ms[1]);
     automate(&mut voice.rtpc_pan, pan, ms[2]);
 
+    // A unit-rate decoded span needs neither per-sample loop checks nor
+    // resampling. Keep the scalar path for pitch changes, EOF and DSP tails.
+    if stereo
+        && voice.spatial_enabled
+        && !voice.source_finished
+        && !voice.stopping
+        && !voice.virtualizing
+        && voice.quiet_tail_remaining.is_none()
+        && voice.fade_in_pos == voice.fade_in_frames
+        && !voice.volume.is_smoothing()
+        && !voice.doppler.is_smoothing()
+        && voice.pitch_rate(1., voice.doppler.current()) == 1.
+        && event.rtpc_bindings.is_empty()
+        && voice.effects.is_empty()
+        && voice.occlusion_filter.bypassed()
+        && ears.as_deref().is_none_or(Convolver::fully_panned)
+        && let kokoro_assets::AssetSource::Decoded(buffer) = &clip.asset.source
+        && voice.source.cursor().fract() == 0.
+    {
+        let limit = if voice.looping {
+            voice.loop_end as usize
+        } else {
+            buffer.frames()
+        };
+        if (voice.looping && limit > voice.loop_start as usize)
+            || (voice.source.cursor() as usize).saturating_add(available) < limit
+        {
+            let mut offset = start;
+            while offset < frames {
+                let mut from = voice.source.cursor() as usize;
+                if from >= limit {
+                    from =
+                        voice
+                            .source
+                            .wrap(voice.source.cursor(), voice.loop_start, voice.loop_end)
+                            as usize;
+                }
+                let count = (frames - offset).min(limit - from);
+                let end = from + count;
+                let left = &buffer.channel(0)[from..end];
+                let right = &buffer.channel(usize::from(buffer.channels() > 1))[from..end];
+                let gain = voice.base_gain * voice.volume.current();
+                let direct = &mut voice.spatial_gains.direct;
+                if let Some(fir) = ears.as_deref_mut() {
+                    fir.remember_pan(left, right, gain, direct);
+                } else {
+                    for _ in 0..count.min(direct.frames_remaining() as usize) {
+                        direct.next();
+                    }
+                }
+                for (ch, (src, ramp)) in [
+                    (left, &mut voice.spatial_left),
+                    (right, &mut voice.spatial_right),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let dst = &mut out.channel_mut(ch)[offset..offset + count];
+                    let moving = count.min(ramp.frames_remaining() as usize);
+                    for i in 0..moving {
+                        dst[i] = src[i] * gain * ramp.next();
+                    }
+                    let fixed = ramp.current();
+                    for i in moving..count {
+                        dst[i] = src[i] * gain * fixed;
+                    }
+                }
+                voice.source.set_decoded_cursor(end as f64);
+                offset += count;
+            }
+            voice
+                .occlusion_filter
+                .remember_dry([out.sample(0, frames - 1), out.sample(1, frames - 1)]);
+            voice.rendered_frames = available as u32;
+            voice.source_frames = available as u32;
+            return false;
+        }
+    }
     let mut processed = 0;
     for frame in 0..available {
         if voice.source_finished {

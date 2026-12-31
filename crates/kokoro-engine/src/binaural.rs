@@ -335,6 +335,32 @@ impl Convolver {
         }
     }
 
+    pub fn fully_panned(&self) -> bool {
+        self.blend.current() == 0. && !self.blend.is_smoothing()
+    }
+    /// Clock the bypassed FIR without touching the kernel. The history is
+    /// still the pre-pan mono signal, including its independent distance ramp.
+    pub fn remember_pan(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        gain: f32,
+        direct: &mut SmoothedValue,
+    ) {
+        debug_assert!(self.fully_panned());
+        self.len = 0;
+        self.remaining = 0;
+        self.valid = (self.valid + left.len()).min(MAX_HRIR_TAPS);
+        let mut cursor = self.cursor;
+        for (&l, &r) in left.iter().zip(right) {
+            let mono = (l + r) * 0.5 * gain * direct.next();
+            cursor = (cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
+            self.history[cursor] = mono;
+            self.history[cursor + MAX_HRIR_TAPS] = mono;
+        }
+        self.cursor = cursor;
+    }
+
     pub fn sample(&mut self, input: f32, dry: [f32; 2]) -> [f32; 2] {
         self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
         // Mirror the ring so every FIR reads one contiguous window. No
@@ -448,6 +474,17 @@ impl OcclusionFilter {
                 p.set_target(value);
             }
         }
+    }
+
+    pub fn bypassed(&self) -> bool {
+        !self.active
+            && self
+                .poles
+                .iter()
+                .all(|p| p.current() == 0. && !p.is_smoothing())
+    }
+    pub fn remember_dry(&mut self, last: [f32; 2]) {
+        self.last = last;
     }
 
     pub fn sample(&mut self, input: [f32; 2]) -> [f32; 2] {

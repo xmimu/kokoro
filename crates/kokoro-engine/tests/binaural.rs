@@ -999,3 +999,62 @@ fn live_changes_after_source_end_cannot_erase_the_last_fir_tap() {
     assert_eq!(tail[255], [0.; 2]);
     assert_eq!(c.stats().active_voices, 0);
 }
+
+#[test]
+fn panned_pcm_span_matches_scalar_through_wrap_filter_and_reentry() {
+    let run = |block, scalar, channels| {
+        let (c, mut r) = create_engine(config(block)).unwrap();
+        let mut kernel = [0.; 256];
+        kernel[255] = 0.7;
+        kernel[63] = 0.3;
+        c.set_binaural(bank(&kernel, &kernel)).unwrap();
+        let n = 601;
+        let samples = (0..n * channels as usize)
+            .map(|i| (i as f32 * 0.013).sin())
+            .collect();
+        let id = c
+            .register_asset_buffer(None, AudioBuffer::from_planar(channels, n, samples), SR)
+            .unwrap();
+        let mut event = EventDefinition::new("tone", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()).with_loop_region(17, Some(531)))
+            .with_loop_mode(LoopMode::Loop)
+            .with_spatial_profile(SpatialProfile::Pan)
+            .with_fades(0., 0.);
+        // An unused mapping forces the regular per-frame path with identical targets.
+        if scalar {
+            event.add_rtpc_binding(RtpcBinding::new("unused", RtpcTarget::Gain, 0., 1., 0., 1.));
+        }
+        c.register_event(event).unwrap();
+        let e = c.create_emitter().unwrap();
+        c.set_emitter_position(e, FRONT).unwrap();
+        let h = c
+            .play_event_with("tone", PlayOptions::new().on_emitter(e))
+            .unwrap();
+        let mut out = pcm(&mut r, 37);
+        c.set_emitter_position(e, [2., 0., -1.]).unwrap();
+        out.extend(pcm(&mut r, 1221));
+        c.set_voice_spatial_profile(h, Some(SpatialProfile::HrtfHigh))
+            .unwrap();
+        out.extend(pcm(&mut r, 333));
+        c.set_voice_spatial_profile(h, Some(SpatialProfile::Pan))
+            .unwrap();
+        out.extend(pcm(&mut r, 1024));
+        c.set_emitter_occlusion_filtered(
+            e,
+            0,
+            Occlusion {
+                sample_frame: c.sample_position(),
+                amount: 0.,
+            },
+            Some(1000.),
+        )
+        .unwrap();
+        out.extend(pcm(&mut r, 300));
+        out
+    };
+    for channels in [1, 2] {
+        for block in [1, 37, 256, 512] {
+            assert_eq!(run(block, false, channels), run(block, true, channels));
+        }
+    }
+}

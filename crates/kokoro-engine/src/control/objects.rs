@@ -228,6 +228,13 @@ impl EngineControl {
                 .cloned()
                 .ok_or_else(|| EngineError::EventNotFound(name.into()))?
         };
+        if parameters
+            .rtpcs
+            .keys()
+            .any(|key| !event.rtpc_bindings.iter().any(|b| b.parameter == *key))
+        {
+            return Err(EngineError::InvalidValue("unknown instance binding"));
+        }
         let (_, ticket) = self.prepare_play(
             event,
             parameters.options,
