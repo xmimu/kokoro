@@ -529,3 +529,36 @@ fn treble_correction_respects_spacing_shadow_and_ring_endpoints() {
         }
     }
 }
+
+#[test]
+fn polar_outer_sample_preserves_linear_delay_and_gain_in_both_hemispheres() {
+    let mut pulses = [[0.; 32]; 4];
+    for (i, pulse) in pulses.iter_mut().enumerate() {
+        pulse[16 - i * 2] = (i + 1) as f32;
+    }
+    for hemisphere in [-1., 1.] {
+        let mut points = Vec::new();
+        for (i, el) in [30., 50., 70., 90.].into_iter().enumerate() {
+            for az in [0., 90., 180., -90.] {
+                points.push(HrirDirection {
+                    direction: direction(az, hemisphere * el),
+                    left: &pulses[i],
+                    right: &pulses[3],
+                });
+                if el == 90. {
+                    break;
+                }
+            }
+        }
+        let mode = bilinear(&points);
+        let k = response(&mode, 0., hemisphere * 60.);
+        let gain: f32 = k.iter().map(|v| v[0]).sum();
+        let moment: f32 = k.iter().enumerate().map(|(i, v)| i as f32 * v[0]).sum();
+        assert!((gain - 2.5).abs() < 1e-5);
+        assert!((moment / gain - 13.).abs() < 1e-4);
+        for (el, expected) in [(50., pulses[1]), (70., pulses[2])] {
+            let k = response(&mode, 0., hemisphere * el);
+            assert!(k.iter().zip(expected).all(|(tap, x)| tap[0] == x));
+        }
+    }
+}

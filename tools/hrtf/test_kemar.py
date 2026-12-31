@@ -46,3 +46,24 @@ class KemarHoldout(unittest.TestCase):
                         self.assertLessEqual(timing["maximum"], 12)
                         for band in mode["ild_by_band_db"].values():
                             self.assertLessEqual(abs(band["error"]), 1.)
+
+    def test_complementary_elevation_split(self):
+        root = Path(__file__).resolve().parents[2]
+        banks = Path(os.environ["KOKORO_KEMAR_DIR"]).resolve()
+        for rate in (44100, 48000):
+            cmd = ["cargo", "run", "--locked", "--quiet", "-p", "kokoro-hrtf",
+                   "--example", "hrtf_holdout", "--", str(banks / f"kemar-{rate}.khrtf")]
+
+            def read(flag):
+                return [json.loads(line) for line in
+                        subprocess.check_output([*cmd, flag], cwd=root).splitlines()]
+
+            even = read("--elevation-even")
+            odd = read("--elevation")
+            self.assertEqual((len(even), len(odd)), (320, 333))
+            self.assertEqual(len({r["row"] for r in even + odd}), 653)
+            result = compare_holdout(even)["bilinear"]
+            self.assertLessEqual(result["itd_abs_error_us"]["p95"], 20)
+            self.assertLessEqual(result["itd_abs_error_us"]["maximum"], 32)
+            self.assertLessEqual(result["ild_abs_error_db"]["p95"], 1.70)
+            self.assertLessEqual(result["ild_abs_error_db"]["maximum"], 7.8)

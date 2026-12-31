@@ -125,6 +125,13 @@ def matched_rows(rows, subset):
     return result
 
 
+def map_worst_rows(errors, row_ids):
+    """Convert local indices to measurement IDs, including per-band summaries."""
+    for summary in (*errors.values(), *errors.get("ild_abs_error_by_band_db", {}).values()):
+        if "worst_row" in summary:
+            summary["worst_row"] = row_ids[summary["worst_row"]]
+
+
 def compare_holdout(rows, *, detail_row=None, high=False, bands=False):
     """Compare both modes to the withheld measurements, reporting original row IDs."""
     if not rows or len({row["rate"] for row in rows}) != 1:
@@ -140,9 +147,7 @@ def compare_holdout(rows, *, detail_row=None, high=False, bands=False):
         errors = measure(reference, None, rate, predicted, rate, detail_index=index, bands=bands)
         if high:
             errors.update(high_band(reference, predicted, rate))
-        for summary in (*errors.values(), *errors.get("ild_abs_error_by_band_db", {}).values()):
-            if "worst_row" in summary:
-                summary["worst_row"] = rows[summary["worst_row"]]["row"]
+        map_worst_rows(errors, [row["row"] for row in rows])
         results[mode] = errors
     if index is not None:
         results["detail_row"] = detail_row

@@ -257,7 +257,7 @@ fn prepare(bank: &HrirBank, allow_edge_shift: bool) -> Vec<Point> {
 // The midpoint residual of a quadratic is (B+C-A-D)/16. Use twice that
 // residual at the filter peak since attenuation falls off on either side.
 // Avoid extrapolating deep shadows and cap the empirical correction at 3 dB.
-fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<f32> {
+fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<f64> {
     let level =
         |q: &Point| Some(10. * (q.ears[0].as_ref()?.energy / q.ears[1].as_ref()?.energy).log10());
     let sample = |ring: &Ring| {
@@ -273,8 +273,72 @@ fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<
     if b.abs().max(c.abs()) > 15. {
         return None;
     }
-    let db = (b + c - sample(prev)? - sample(next)?) / 8.;
-    Some((db.signum() * (1. - 10f64.powf(-db.abs().min(3.) / 20.)) * 0.25) as f32)
+    Some((b + c - sample(prev)? - sample(next)?) / 8.)
+}
+
+// Sample the FIR at a single frequency using Horner's rule on the unit circle.
+fn response_at(taps: &[[f32; 2]], ear: usize, (sin, cos): (f64, f64)) -> (f64, f64) {
+    let (mut re, mut im) = (0., 0.);
+    for tap in taps.iter().rev() {
+        (re, im) = (
+            re * cos + im * sin + f64::from(tap[ear]),
+            im * cos - re * sin,
+        );
+    }
+    (re, im)
+}
+
+// Estimate excess treble loss from destructive interference after alignment.
+// A large mid-band change with more similar treble levels distinguishes this
+// case from a broadband gain change. Only the control thread evaluates spectra.
+fn cancellation_db(bank: &HrirBank, lower: &Point, upper: &Point, ear: usize, delta: f64) -> f64 {
+    let (Some(a), Some(b)) = (&lower.ears[ear], &upper.ears[ear]) else {
+        return 0.;
+    };
+    let taps = |p: &Point| {
+        let m = &bank.points[p.index];
+        &bank.taps[m.start..m.end]
+    };
+    let lag = b.time - a.time + delta;
+    let (lower, upper) = (taps(lower), taps(upper));
+    // Midpoints of 250 Hz bins. Reject negligible bands and avoid computing
+    // the upper octave unless the lower one differs by more than 6 dB.
+    let energies = |band: std::ops::Range<i32>, treble: bool| {
+        let (mut low, mut high, mut mixed) = (0., 0., 0.);
+        for k in band {
+            let omega =
+                std::f64::consts::TAU * (2125. + 250. * f64::from(k)) / f64::from(bank.sample_rate);
+            let phase = omega.sin_cos();
+            let (x, y) = response_at(lower, ear, phase);
+            let (u, v) = response_at(upper, ear, phase);
+            low += x * x + y * y;
+            high += u * u + v * v;
+            if treble {
+                // Advance the upper response by its relative lag.
+                let (s, c) = (omega * lag).sin_cos();
+                mixed += 0.25 * ((x + u * c - v * s).powi(2) + (y + v * c + u * s).powi(2));
+            }
+        }
+        (low, high, mixed)
+    };
+    let spread = |low: f64, high: f64| 10. * (low / high).log10().abs();
+    let audible = |low: f64, high: f64| low > a.energy * 1e-10 && high > b.energy * 1e-10;
+    let (low, high, _) = energies(0..8, false);
+    if !audible(low, high) {
+        return 0.;
+    }
+    let mid_change = spread(low, high);
+    if mid_change <= 6. {
+        return 0.;
+    }
+    let (low, high, mixed) = energies(8..24, true);
+    if !audible(low, high) {
+        return 0.;
+    }
+    let reference = (low * high).sqrt();
+    let loss = 10. * (reference / mixed.max(reference * 1e-10)).log10();
+    let confidence = ((mid_change - spread(low, high).max(6.)) / 2.).clamp(0., 1.);
+    confidence * ((loss - 1.) * 0.75).clamp(0., 3.)
 }
 
 impl Grid {
@@ -336,41 +400,52 @@ impl Grid {
             let (before, rest) = rings.split_at_mut(i);
             let (lower, above) = rest.split_first_mut().unwrap();
             let upper = &above[0];
-            // For interior spans up to 30°, bias gain toward the larger
-            // latitude circle. The difference of radii is bounded by one,
-            // so both adjusted gains stay convex. Delay weights stay linear.
-            if !before.is_empty()
-                && above.len() > 1
-                && upper.elevation - lower.elevation <= PI / 6. + ANGLE_EPS
-            {
+            let span = upper.elevation - lower.elevation;
+            let wide = (PI / 12. - ANGLE_EPS..=PI / 6. + ANGLE_EPS).contains(&span);
+            let spectral = long_enough && wide;
+            let outer = before.last().zip(above.get(1));
+            let uniform = outer.is_some_and(|(prev, next)| {
+                (lower.elevation - prev.elevation - span).abs() < ANGLE_EPS
+                    && (next.elevation - upper.elevation - span).abs() < ANGLE_EPS
+            });
+            // At a pole all azimuths collapse to one sample. Avoid the
+            // outer-slope and latitude biases when an entire wide step
+            // reaches that single sample on a uniform four-ring grid.
+            let polar = wide
+                && uniform
+                && outer
+                    .is_some_and(|(prev, next)| prev.points.len() == 1 || next.points.len() == 1);
+            if outer.is_some() && !polar && span <= PI / 6. + ANGLE_EPS {
                 lower.gain_skew = lower.elevation.cos() - upper.elevation.cos();
             }
-            let span = upper.elevation - lower.elevation;
-            let use_treble = long_enough
-                && (PI / 12. - ANGLE_EPS..=PI / 6. + ANGLE_EPS).contains(&span)
-                && before.last().is_some_and(|prev| {
-                    (lower.elevation - prev.elevation - span).abs() < ANGLE_EPS
-                })
-                && above.get(1).is_some_and(|next| {
-                    (next.elevation - upper.elevation - span).abs() < ANGLE_EPS
-                });
             for point in &mut lower.points {
+                let mut db = 0.;
                 for (other, w, _) in upper.pair(point.azimuth, 1.) {
-                    if w > 0. {
-                        for ear in 0..2 {
-                            point.vertical[ear] +=
-                                f64::from(w) * refine(bank, point, other, ear, true);
+                    if w == 0. {
+                        continue;
+                    }
+                    for ear in 0..2 {
+                        let delta = refine(bank, point, other, ear, true);
+                        point.vertical[ear] += f64::from(w) * delta;
+                        if spectral {
+                            let loss = cancellation_db(bank, point, other, ear, delta);
+                            db += f64::from(w) * if ear == 0 { loss } else { -loss };
                         }
                     }
                 }
-                if let (Some(prev), Some(next)) = (before.last(), above.get(1)) {
-                    if use_treble {
-                        point.treble_weight =
-                            midpoint_treble(prev, point, upper, next).unwrap_or_default();
+                if let Some((prev, next)) = outer {
+                    if spectral && uniform {
+                        db += midpoint_treble(prev, point, upper, next).unwrap_or_default();
                     }
-                    point.itd_bend = midpoint_bend(prev, point, lower.elevation, upper, next)
-                        .unwrap_or_default();
+                    if !polar {
+                        point.itd_bend = midpoint_bend(prev, point, lower.elevation, upper, next)
+                            .unwrap_or_default();
+                    }
                 }
+                // Combine in dB and apply the original limit once. The
+                // callback still uses a single nonnegative smoothing filter.
+                point.treble_weight =
+                    (db.signum() * (1. - 10f64.powf(-db.abs().min(3.) / 20.)) * 0.25) as f32;
             }
         }
         Ok(Self {
@@ -626,5 +701,53 @@ impl Arrival {
                 out[ear] += tap[ear] * (gain * frac);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HrirDirection;
+
+    #[test]
+    fn cancellation_uses_aligned_phase_and_rejects_uniform_gain_changes() {
+        // Two orthogonal frequencies on the half-bin grid. The second signal has
+        // a weaker mid band and arrives three samples later.
+        let wave = |delay: usize, mid: f32, high: f32| {
+            let mut taps = [0.; 200];
+            for i in 0..192 {
+                let phase = std::f32::consts::TAU * i as f32 / 192.;
+                taps[delay + i] = (mid * (12.5 * phase).cos() + high * (24.5 * phase).cos()) / 64.;
+            }
+            taps
+        };
+        let first = wave(0, 1., 1.);
+        let loss = |mid, high| {
+            let second = wave(3, mid, high);
+            let bank = HrirBank::new(
+                48000,
+                &[
+                    HrirDirection {
+                        direction: [0., 0., -1.],
+                        left: &first,
+                        right: &first,
+                    },
+                    HrirDirection {
+                        direction: [0., 1., 0.],
+                        left: &second,
+                        right: &second,
+                    },
+                ],
+            )
+            .unwrap();
+            let p = prepare(&bank, true);
+            let offset =
+                3. - (p[1].ears[0].as_ref().unwrap().time - p[0].ears[0].as_ref().unwrap().time);
+            cancellation_db(&bank, &p[0], &p[1], 0, offset)
+        };
+        assert_eq!(loss(0.25, -1.), 3.);
+        assert_eq!(loss(0.25, 1.), 0.);
+        assert!(loss(0.25, -0.25) < 1e-4);
+        assert_eq!(loss(0.25, 0.25), 0.);
     }
 }

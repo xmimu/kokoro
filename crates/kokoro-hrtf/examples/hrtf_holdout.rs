@@ -21,12 +21,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 split = Some("--scattered".to_owned());
             }
-            Some(flag @ ("--within-odd" | "--elevation" | "--scattered")) if split.is_none() => {
-                split = Some(flag.to_owned())
-            }
+            Some(
+                flag @ ("--within-odd" | "--within-even" | "--elevation" | "--elevation-even"
+                | "--scattered"),
+            ) if split.is_none() => split = Some(flag.to_owned()),
             _ => {
                 return Err(
-                    "usage: hrtf_holdout FILE [--elevation|--within-odd|--scattered[=0..4]] [--spherical]"
+                    "usage: hrtf_holdout FILE [--elevation|--elevation-even|--within-odd|--within-even|--scattered[=0..4]] [--spherical]"
                         .into(),
                 );
             }
@@ -65,19 +66,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let total = rings.len();
         for (ring_index, ring) in rings.into_iter().enumerate() {
-            let interior = ring_index + 1 < total;
-            if split.as_deref() == Some("--within-odd") {
-                // Retain only odd interior rings and withhold every other one,
-                // leaving both outermost odd interior rings in training.
+            if let Some(flag) = split.as_deref() {
+                let (skip, test) = ring_selection(flag, ring_index, total);
                 for &(_, _, i) in ring.iter() {
-                    excluded[i] = ring_index % 2 == 0 || !interior;
-                    held[i] = ring_index % 4 == 3 && ring_index + 3 < total;
-                }
-            } else if split.as_deref() == Some("--elevation") {
-                if ring_index % 2 == 1 && interior {
-                    for &(_, _, i) in ring.iter() {
-                        held[i] = true;
-                    }
+                    excluded[i] = skip;
+                    held[i] = test;
                 }
             } else if ring.len() >= 6 {
                 ring.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
@@ -130,4 +123,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     out.flush()?;
     Ok(())
+}
+
+// Ring numbers are zero-based. Never extrapolate beyond the training rings.
+fn ring_selection(flag: &str, index: usize, total: usize) -> (bool, bool) {
+    let interior = index > 0 && index + 1 < total;
+    match flag {
+        "--within-odd" => (
+            index.is_multiple_of(2) || !interior,
+            index % 4 == 3 && index + 3 < total,
+        ),
+        "--within-even" => (
+            !index.is_multiple_of(2),
+            index % 4 == 2 && index + 2 < total,
+        ),
+        "--elevation-even" => (false, interior && index.is_multiple_of(2)),
+        "--elevation" => (false, interior && !index.is_multiple_of(2)),
+        _ => unreachable!("validated ring split"),
+    }
+}
+
+#[test]
+fn complementary_splits_keep_support_on_both_sides() {
+    for total in 3..=24 {
+        for flag in [
+            "--within-odd",
+            "--within-even",
+            "--elevation",
+            "--elevation-even",
+        ] {
+            let train = |j| ring_selection(flag, j, total) == (false, false);
+            for i in 0..total {
+                let (excluded, held) = ring_selection(flag, i, total);
+                if held {
+                    assert!(!excluded);
+                    let step = if flag.starts_with("--within") { 2 } else { 1 };
+                    assert!(i >= step && i + step < total);
+                    assert!(train(i - step) && train(i + step));
+                }
+            }
+        }
+        for i in 1..total - 1 {
+            assert_ne!(
+                ring_selection("--elevation", i, total).1,
+                ring_selection("--elevation-even", i, total).1
+            );
+        }
+    }
 }

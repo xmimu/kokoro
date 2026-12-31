@@ -95,4 +95,16 @@ class RingTests(unittest.TestCase):
                 self.assertLessEqual(current["itd_abs_error_us"]["p95"], 24)
                 ild = current["ild_abs_error_db"]
                 self.assertLessEqual(ild["p95"], 2.09 if subject == "nh2" else 1.98)
-                self.assertLessEqual(ild["maximum"], 10.1 if subject == "nh2" else 8.45)
+                self.assertLessEqual(ild["maximum"], 9.7 if subject == "nh2" else 8.45)
+
+    def test_even_ring_group(self):
+        for subject in ("nh2", "nh4"):
+            for rate in (44100, 48000):
+                bank = Path(os.environ["KOKORO_ARI_DIR"]) / f"{subject}-{rate}.khrtf"
+                rows = holdout(bank, "--within-even")
+                self.assertEqual(len({r["row"] for r in rows}), 374)
+                current = compare_holdout(rows)["bilinear"]
+                self.assertLessEqual(current["itd_abs_error_us"]["p95"], 26)
+                ild = current["ild_abs_error_db"]
+                self.assertLessEqual(ild["p95"], 2.02 if subject == "nh2" else 1.93)
+                self.assertLessEqual(ild["maximum"], 8.2 if subject == "nh2" else 8.7)
