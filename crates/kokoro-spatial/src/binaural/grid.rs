@@ -9,6 +9,7 @@ const ANGLE_EPS: f32 = 1e-5;
 #[derive(Debug)]
 pub(super) struct Grid {
     rings: Box<[Ring]>,
+    treble_gap: usize,
 }
 
 #[derive(Debug)]
@@ -30,6 +31,8 @@ struct Point {
     vertical: [f64; 2],
     // Midpoint adjustment in samples to left minus right onset delay.
     itd_bend: f64,
+    // Signed pair weight at the elevation midpoint. Positive filters the right ear.
+    treble_weight: f32,
 }
 
 type Neighbor<'a> = (&'a Point, f32, [f64; 2]);
@@ -244,9 +247,34 @@ fn prepare(bank: &HrirBank, allow_edge_shift: bool) -> Vec<Point> {
                 correction: [0.; 2],
                 vertical: [0.; 2],
                 itd_bend: 0.,
+                treble_weight: 0.,
             }
         })
         .collect()
+}
+
+// Estimate the curvature of broadband ILD from four equally spaced rings.
+// The midpoint residual of a quadratic is (B+C-A-D)/16. Use twice that
+// residual at the filter peak since attenuation falls off on either side.
+// Avoid extrapolating deep shadows and cap the empirical correction at 3 dB.
+fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<f32> {
+    let level =
+        |q: &Point| Some(10. * (q.ears[0].as_ref()?.energy / q.ears[1].as_ref()?.energy).log10());
+    let sample = |ring: &Ring| {
+        let mut sum = 0.;
+        for (q, w, _) in ring.pair(p.azimuth, 1.) {
+            if w > 0. {
+                sum += level(q)? * f64::from(w);
+            }
+        }
+        Some(sum)
+    };
+    let (b, c) = (level(p)?, sample(upper)?);
+    if b.abs().max(c.abs()) > 15. {
+        return None;
+    }
+    let db = (b + c - sample(prev)? - sample(next)?) / 8.;
+    Some((db.signum() * (1. - 10f64.powf(-db.abs().min(3.) / 20.)) * 0.25) as f32)
 }
 
 impl Grid {
@@ -295,6 +323,13 @@ impl Grid {
         if !has_ring {
             return Err("no HRIR azimuth ring");
         }
+        // A symmetric pair at this spacing has its first attenuation
+        // maximum near 6 kHz. Skip short inputs and low sample rates.
+        let treble_gap = (bank.sample_rate as f64 / 12000.).round() as usize;
+        let long_enough = bank.sample_rate >= 32000
+            && bank
+                .measurements()
+                .all(|(_, taps)| taps.len() >= 8 * treble_gap);
         // Tabulate corrections at the lower ring's knots. Different azimuth
         // grids need no matching indices or additional callback lookups.
         for i in 0..rings.len() - 1 {
@@ -310,6 +345,15 @@ impl Grid {
             {
                 lower.gain_skew = lower.elevation.cos() - upper.elevation.cos();
             }
+            let span = upper.elevation - lower.elevation;
+            let use_treble = long_enough
+                && (PI / 12. - ANGLE_EPS..=PI / 6. + ANGLE_EPS).contains(&span)
+                && before.last().is_some_and(|prev| {
+                    (lower.elevation - prev.elevation - span).abs() < ANGLE_EPS
+                })
+                && above.get(1).is_some_and(|next| {
+                    (next.elevation - upper.elevation - span).abs() < ANGLE_EPS
+                });
             for point in &mut lower.points {
                 for (other, w, _) in upper.pair(point.azimuth, 1.) {
                     if w > 0. {
@@ -320,6 +364,10 @@ impl Grid {
                     }
                 }
                 if let (Some(prev), Some(next)) = (before.last(), above.get(1)) {
+                    if use_treble {
+                        point.treble_weight =
+                            midpoint_treble(prev, point, upper, next).unwrap_or_default();
+                    }
                     point.itd_bend = midpoint_bend(prev, point, lower.elevation, upper, next)
                         .unwrap_or_default();
                 }
@@ -327,6 +375,7 @@ impl Grid {
         }
         Ok(Self {
             rings: rings.into_boxed_slice(),
+            treble_gap,
         })
     }
 
@@ -339,7 +388,7 @@ impl Grid {
                 .sum::<usize>()
     }
 
-    fn neighbors(&self, d: Vec3) -> ([Neighbor<'_>; 4], [f32; 2]) {
+    fn neighbors(&self, d: Vec3) -> ([Neighbor<'_>; 4], [f32; 2], f32) {
         let (el, az) = angles(d);
         let i = self.rings.partition_point(|r| r.elevation < el);
         let lower = &self.rings[i.saturating_sub(1)];
@@ -367,7 +416,12 @@ impl Grid {
             }
         }
         let skew = lower.gain_skew;
-        (neighbors, [1. + t * skew, 1. - (1. - t) * skew])
+        let treble_weight = 4. * t * (1. - t) * (a.0.treble_weight * a.1 + b.0.treble_weight * b.1);
+        (
+            neighbors,
+            [1. + t * skew, 1. - (1. - t) * skew],
+            treble_weight,
+        )
     }
 
     pub(super) fn add_response(
@@ -377,14 +431,28 @@ impl Grid {
         weight: f32,
         dst: &mut [[f32; 2]; MAX_HRIR_TAPS],
     ) {
-        let (neighbors, gains) = self.neighbors(direction);
-        mix(
-            bank,
-            neighbors,
-            [gains[0], gains[0], gains[1], gains[1]],
-            weight,
-            dst,
-        );
+        let (neighbors, gains, treble_weight) = self.neighbors(direction);
+        let gains = [gains[0], gains[0], gains[1], gains[1]];
+        if treble_weight == 0. {
+            return mix(bank, neighbors, gains, weight, dst);
+        }
+        // Filter only this contribution. The caller may already have
+        // accumulated other sources in dst.
+        let mut scratch = [[0.; 2]; MAX_HRIR_TAPS];
+        mix(bank, neighbors, gains, weight, &mut scratch);
+        // Each pair exchanges equal amounts, including at the edges.
+        // Symmetric nonnegative weights preserve DC and cannot raise L1.
+        let gap = self.treble_gap;
+        let ear = usize::from(treble_weight > 0.);
+        for i in 0..bank.max_taps {
+            dst[i][0] += scratch[i][0];
+            dst[i][1] += scratch[i][1];
+            if i >= gap {
+                let diff = treble_weight.abs() * (scratch[i][ear] - scratch[i - gap][ear]);
+                dst[i][ear] -= diff;
+                dst[i - gap][ear] += diff;
+            }
+        }
     }
 }
 

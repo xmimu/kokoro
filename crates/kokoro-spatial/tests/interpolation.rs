@@ -495,3 +495,37 @@ fn latest_onset_can_delay_the_main_peak_without_losing_the_last_tap() {
         assert_eq!(&response(&mode, 0., 20.)[..40], &upper.map(|v| [v; 2]));
     }
 }
+
+#[test]
+fn treble_correction_respects_spacing_shadow_and_ring_endpoints() {
+    let mut pulse = [0.; 64];
+    pulse[32] = 1.;
+    for (span, gain, active) in [(20., 2., true), (10., 2., false), (20., 8., false)] {
+        let mut outer = pulse;
+        outer[32] = gain;
+        let mut points = Vec::new();
+        for i in [-1.5_f32, -0.5, 0.5, 1.5] {
+            for az in [0., 90., 180., -90.] {
+                let taps = if i.abs() > 1. { &outer } else { &pulse };
+                points.push(HrirDirection {
+                    direction: direction(az, i * span),
+                    left: taps,
+                    right: if gain > 5. && i.abs() < 1. {
+                        &outer
+                    } else {
+                        &pulse
+                    },
+                });
+            }
+        }
+        let mode = bilinear(&points);
+        let mid = response(&mode, 0., 0.);
+        assert_eq!(mid[28][0] > 0., active);
+        assert_eq!(mid[28][1], 0.);
+        for el in [-0.5 * span, 0.5 * span] {
+            let k = response(&mode, 0., el);
+            assert_eq!(k[32][0], 1.);
+            assert_eq!(k[28], [0., 0.]);
+        }
+    }
+}

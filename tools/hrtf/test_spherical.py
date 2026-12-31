@@ -93,3 +93,6 @@ class RingTests(unittest.TestCase):
                 self.assertEqual(len(within), 320)
                 current = compare_holdout(within)["bilinear"]
                 self.assertLessEqual(current["itd_abs_error_us"]["p95"], 24)
+                ild = current["ild_abs_error_db"]
+                self.assertLessEqual(ild["p95"], 2.09 if subject == "nh2" else 1.98)
+                self.assertLessEqual(ild["maximum"], 10.1 if subject == "nh2" else 8.45)

@@ -893,3 +893,38 @@ fn streaming_seek_and_emitter_retirement_are_allocator_free() {
     realtime(|| r.render_block(64));
     c.maintain();
 }
+
+#[test]
+fn wide_ring_treble_correction_is_additive_and_allocation_free() {
+    use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_TAPS};
+    let mut pulse = [0.; MAX_HRIR_TAPS];
+    pulse[32] = 1.;
+    let mut loud = pulse;
+    loud[32] = 4.;
+    let mut points = Vec::new();
+    for el in [-30_f32, -10., 10., 30.] {
+        let (y, r) = el.to_radians().sin_cos();
+        for (x, z) in [(0., -r), (r, 0.), (0., r), (-r, 0.)] {
+            points.push(HrirDirection {
+                direction: [x, y, z],
+                left: if el.abs() == 10. { &loud } else { &pulse },
+                right: &pulse,
+            });
+        }
+    }
+    let mut bank = HrirBank::new(48000, &points).unwrap();
+    bank.enable_bilinear_interpolation().unwrap();
+    let mode = BinauralMode::Hrir(bank);
+    let mut dst = [[0.; 2]; MAX_HRIR_TAPS];
+    dst[28][1] = 1.;
+    realtime(|| {
+        mode.add_response(48000, [0., 0., -1.], 1., &mut dst);
+    });
+    // The right ear is attenuated by 3 dB at 6 kHz. Existing taps stay intact.
+    let w = (1. - 10_f32.powf(-3. / 20.)) / 4.;
+    assert!((dst[28][1] - 1. - w).abs() < 1e-6);
+    assert!((dst[36][1] - w).abs() < 1e-6);
+    assert!((dst[32][1] - (1. - 2. * w)).abs() < 1e-6);
+    assert_eq!(dst[32][0], 4.);
+    assert!((dst.iter().map(|t| t[1]).sum::<f32>() - 2.).abs() < 1e-6);
+}

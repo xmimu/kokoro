@@ -23,7 +23,8 @@ class KemarHoldout(unittest.TestCase):
                         cmd.append("--elevation")
                     lines = subprocess.check_output(cmd, cwd=root).splitlines()
                     rows = [json.loads(line) for line in lines]
-                    report = compare_holdout(rows, detail_row=353 if vertical else None)
+                    report = compare_holdout(rows, detail_row=353 if vertical else None,
+                                             bands=vertical)
                     self.assertEqual(report["sample_rate"], rate)
                     count = 333 if vertical else 354
                     mode = report["bilinear"]
@@ -33,11 +34,13 @@ class KemarHoldout(unittest.TestCase):
                     # Regression ceilings for this fixture, not project acceptance targets.
                     self.assertLessEqual(itd["p95"], 20 if vertical else 10)
                     self.assertLessEqual(itd["maximum"], 32 if vertical else 22)
-                    self.assertLessEqual(ild["p95"], 1.65 if vertical else 0.9)
-                    self.assertLessEqual(ild["maximum"], 4.4 if vertical else 3.1)
+                    self.assertLessEqual(ild["p95"], 1.51 if vertical else 0.9)
+                    self.assertLessEqual(ild["maximum"], 3.9 if vertical else 3.1)
                     if vertical:
+                        counts = mode["ild_abs_error_by_band_db"].values()
+                        self.assertLessEqual(sum(b["above_1_db"] for b in counts), 164)
                         detail = compare_holdout(rows, detail_row=350)["bilinear"]["ild_by_band_db"]
-                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 3.0)
+                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 2.35)
                         target = [r for r in rows if r["row"] == 350]
                         timing = compare_holdout(target)["bilinear"]["itd_abs_error_us"]
                         self.assertLessEqual(timing["maximum"], 12)
