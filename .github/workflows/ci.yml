@@ -28,6 +28,7 @@ jobs:
           "$RUNNER_TEMP/sofa/bin/python" -m unittest discover -s tools/hrtf -v
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/impulses.khrtf
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/ring.khrtf --bilinear
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo doc --workspace --no-deps --locked
         env:

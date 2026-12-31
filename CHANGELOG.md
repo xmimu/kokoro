@@ -24,6 +24,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - [Offline SOFA compilation](docs/HRTF.md) for a subset of SimpleFreeFieldHRIR,
   with rate conversion, ear delays and opt-in tail loss limits. Load compiled
   banks with `kokoro_hrtf::CompiledHrtf` or `kokoro_engine_set_hrtf_bank`.
+- Opt-in time-aligned bilinear interpolation for measured elevation rings in
+  Rust and C, with nearest-neighbor reference and held-out direction checks.
 - `EngineControl::diagnose_bank_update` collects field-level errors and warns
   about tighter concurrency caps. `audio_check --batch` checks a JSON manifest,
   including selection probes, asset payloads and simultaneous stream demand.

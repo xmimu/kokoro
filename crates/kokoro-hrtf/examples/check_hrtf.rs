@@ -5,8 +5,15 @@ use kokoro_spatial::BinauralMode;
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args_os().nth(1).ok_or("expected a .khrtf file")?;
-    let CompiledHrtf { bank, metadata } = CompiledHrtf::load(path)?;
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().ok_or("expected a .khrtf file")?;
+    let CompiledHrtf { mut bank, metadata } = CompiledHrtf::load(path)?;
+    if let Some(arg) = args.next() {
+        if arg != "--bilinear" || args.next().is_some() {
+            return Err("usage: check_hrtf FILE [--bilinear]".into());
+        }
+        bank.enable_bilinear_interpolation()?;
+    }
     println!("{metadata:#?}");
     let reference: Vec<_> = bank.measurements().map(|(d, h)| (d, h.to_vec())).collect();
     let mut frames = vec![[0.; 2]; bank.max_taps() + 1];

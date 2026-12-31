@@ -119,6 +119,17 @@ pub unsafe extern "C" fn kokoro_engine_set_hrtf_bank(
     len: usize,
     tap_budget: u32,
 ) -> i32 {
+    unsafe { kokoro_engine_set_hrtf_bank_ex(engine, data, len, tap_budget, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_hrtf_bank_ex(
+    engine: *mut KokoroEngine,
+    data: *const u8,
+    len: usize,
+    tap_budget: u32,
+    interpolation: u32,
+) -> i32 {
     guard(|| {
         let Some(e) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
@@ -127,9 +138,14 @@ pub unsafe extern "C" fn kokoro_engine_set_hrtf_bank(
             return KOKORO_ERR_INVALID;
         };
         let bytes = ffi_try!(unsafe { input(data, count, kokoro_hrtf::MAX_BYTES) });
-        let Ok(compiled) = kokoro_hrtf::CompiledHrtf::from_bytes(bytes) else {
+        let Ok(mut compiled) = kokoro_hrtf::CompiledHrtf::from_bytes(bytes) else {
             return KOKORO_ERR_INVALID;
         };
+        match interpolation {
+            0 => {}
+            1 if compiled.bank.enable_bilinear_interpolation().is_ok() => {}
+            _ => return KOKORO_ERR_INVALID,
+        }
         e.control
             .set_binaural_with_budget(BinauralMode::Hrir(compiled.bank), tap_budget as usize)
             .map_or_else(map_audio_error, |_| KOKORO_OK)

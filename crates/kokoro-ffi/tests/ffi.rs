@@ -117,6 +117,13 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
         };
         assert_eq!(install(&bank, 4), KOKORO_ERR_CAPACITY);
         assert_eq!(install(&bank, 5), KOKORO_OK);
+        // This asymmetric fixture is valid in nearest mode only.
+        for mode in [1, 2, u32::MAX] {
+            assert_eq!(
+                kokoro_engine_set_hrtf_bank_ex(engine, bank.as_ptr(), bank.len(), 5, mode),
+                KOKORO_ERR_INVALID
+            );
+        }
         bank.fill(0);
         assert_eq!(install(&bank, 5), KOKORO_ERR_INVALID);
         assert_eq!(
@@ -132,6 +139,20 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
             4
         );
         assert_eq!(pcm, [0., 0.375, 0., -0.125, 0.125, 0., 0., 0.]);
+        let ring = include_bytes!("../../kokoro-hrtf/tests/ring.khrtf");
+        assert_eq!(
+            kokoro_engine_set_hrtf_bank_ex(engine, ring.as_ptr(), ring.len(), 5, 1),
+            KOKORO_OK
+        );
+        let (x, z) = std::f32::consts::FRAC_PI_8.sin_cos();
+        assert_ne!(kokoro_engine_play_event_at(engine, desc.name, x, 0., -z), 0);
+        assert_eq!(
+            kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 4),
+            4
+        );
+        for (sample, expected) in pcm.iter().zip([0.25, 0.5, 0.25, 0., 0., 0., 0., 0.]) {
+            assert!((sample - expected).abs() < 1e-5);
+        }
         kokoro_engine_destroy(engine);
     }
 }

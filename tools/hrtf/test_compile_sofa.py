@@ -8,12 +8,12 @@ import netCDF4
 import numpy as np
 
 from compile_sofa import compile_bank, process
-from metrics import measure
+from metrics import compare_holdout, measure
 
 FIXTURE = Path(__file__).resolve().parents[2] / "crates/kokoro-hrtf/tests/impulses.khrtf"
 
 
-def synthetic(path, *, spherical=False, shared_delay=False):
+def synthetic(path, *, spherical=False, shared_delay=False, ring=False):
     with netCDF4.Dataset(str(path), "w") as ds:
         ds.Conventions = "SOFA"
         ds.Version = "1.0"
@@ -23,7 +23,7 @@ def synthetic(path, *, spherical=False, shared_delay=False):
         ds.DataType = "FIR"
         ds.DatabaseName = "Kokoro synthetic"
         ds.License = "MIT"
-        for name, size in dict(M=3, N=3, I=1, E=1, R=2, C=3).items():
+        for name, size in dict(M=8 if ring else 3, N=3, I=1, E=1, R=2, C=3).items():
             ds.createDimension(name, size)
 
         def add(name, dims, data, kind=None, units=None):
@@ -40,12 +40,20 @@ def synthetic(path, *, spherical=False, shared_delay=False):
         add("EmitterPosition", "ECI", [0, 0, 0], "cartesian", "metre")
         # Deliberately put the right receiver first to catch swaps of taps or delays.
         add("ReceiverPosition", "RCI", [[0, -0.09, 0], [0, 0.09, 0]], "cartesian", "metre")
+        add("Data.SamplingRate", "I", [48000], units="hertz")
+        if ring:
+            d = np.sqrt(0.5)
+            add("SourcePosition", "MC", [[1, 0, 0], [d, -d, 0], [0, -1, 0], [-d, -d, 0],
+                                         [-1, 0, 0], [-d, d, 0], [0, 1, 0], [d, d, 0]],
+                "cartesian", "metre")
+            add("Data.Delay", "MR", [[max(-t, 0), max(t, 0)] for t in [0, 1, 2, 1, 0, -1, -2, -1]])
+            add("Data.IR", "MRN", np.tile([1, 0, 0], (8, 2, 1)))
+            return
         if spherical:
             add("SourcePosition", "MC", [[-90, 0, 2], [0, 0, 2], [0, 90, 2]],
                 "spherical", "degree, degree, metre")
         else:
             add("SourcePosition", "MC", [[0, -2, 0], [2, 0, 0], [0, 0, 2]], "cartesian", "metre")
-        add("Data.SamplingRate", "I", [48000], units="hertz")
         if shared_delay:
             add("Data.Delay", "IR", [0, 2])
         else:
@@ -78,6 +86,17 @@ class ImportTests(unittest.TestCase):
         np.testing.assert_allclose(records[:, :3], [[1, 0, 0], [0, 0, -1], [0, 1, 0]], atol=1e-6)
         np.testing.assert_array_equal(records[:, 5], [0.25, 0.5, 0.375])
         np.testing.assert_array_equal(records[:, 8], [0.75, 0.5, 0.125])
+
+    def test_ring_fixture_and_holdout_row_numbers(self):
+        synthetic(self.path, ring=True)
+        binary, _ = compile_bank(self.path)
+        self.assertEqual(binary, FIXTURE.with_name("ring.khrtf").read_bytes())
+        ref = [[1, 1], [0, 0]]
+        errors = compare_holdout([dict(row=5, rate=48000, reference=ref, bilinear=ref,
+                                       nearest=[[1, 0], [0, 1]])])
+        self.assertEqual(errors["nearest"]["itd_abs_error_us"]["worst_row"], 5)
+        self.assertGreater(errors["nearest"]["itd_abs_error_us"]["median"], 0)
+        self.assertEqual(errors["bilinear"]["itd_abs_error_us"]["maximum"], 0)
 
     def test_invalid_geometry_and_data(self):
         for name, index, value, reason in [

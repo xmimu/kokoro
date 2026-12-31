@@ -57,3 +57,26 @@ def measure(ir, delays, source_rate, output, rate):
         "itd_abs_error_us": _summary(np.abs(ref_lags - out_lags), valid_lag),
         "ild_abs_error_db": _summary(np.abs(ild(ref) - ild(out)), valid[:, 1:]),
     }
+
+
+def compare_holdout(rows):
+    """Compare both modes to the withheld measurements, reporting original row IDs."""
+    if not rows or len({row["rate"] for row in rows}) != 1:
+        raise ValueError("expected held-out measurements at one sample rate")
+    rate = rows[0]["rate"]
+    reference = np.array([row["reference"] for row in rows]).transpose(0, 2, 1)
+    results = {}
+    for mode in ("nearest", "bilinear"):
+        predicted = np.array([row[mode] for row in rows]).transpose(0, 2, 1)
+        errors = measure(reference, None, rate, predicted, rate)
+        for summary in errors.values():
+            if "worst_row" in summary:
+                summary["worst_row"] = rows[summary["worst_row"]]["row"]
+        results[mode] = errors
+    return dict(sample_rate=rate, held_out=len(rows), **results)
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+    print(json.dumps(compare_holdout([json.loads(line) for line in sys.stdin]), indent=2))

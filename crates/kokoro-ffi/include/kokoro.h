@@ -502,6 +502,11 @@ int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
    The bytes are borrowed for this call only. Failure leaves the current mode active. */
 int kokoro_engine_set_hrtf_bank(KokoroEngine* engine, const uint8_t* data,
     size_t len, uint32_t tap_budget);
+#define KOKORO_HRTF_NEAREST 0u
+#define KOKORO_HRTF_BILINEAR 1u
+/* The short form above uses NEAREST. BILINEAR requires full azimuth rings. */
+int kokoro_engine_set_hrtf_bank_ex(KokoroEngine* engine, const uint8_t* data,
+    size_t len, uint32_t tap_budget, uint32_t interpolation);
 /* 0..8 zones, one pre-bus return. Empty array fades out sends. */
 int kokoro_engine_set_reverb_zones(KokoroEngine* engine, uint32_t bus, const KokoroReverbZone* zones, uint32_t count);
 typedef struct KokoroAttenuationPoint { float distance, gain; } KokoroAttenuationPoint;

@@ -50,6 +50,59 @@ fn realtime(call: impl FnOnce()) {
 }
 
 #[test]
+fn moving_bilinear_hrir_is_allocation_free_and_bounded() {
+    use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let angles = [[0., 0., -1.], [1., 0., 0.], [0., 0., 1.], [-1., 0., 0.]];
+    let points = angles.map(|direction| HrirDirection {
+        direction,
+        left: if direction[0] > 0. {
+            &[0., 0., 1.]
+        } else {
+            &[1., 0., 0.]
+        },
+        right: &[0.5, 0., 0.],
+    });
+    let mut bank = HrirBank::new(48000, &points).unwrap();
+    bank.enable_bilinear_interpolation().unwrap();
+    let bytes = bank.resident_bytes() as u64;
+    c.set_binaural(BinauralMode::Hrir(bank)).unwrap();
+    assert!(c.voice_management_diagnostics().resident_effect_bytes >= bytes);
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 4096, vec![0.5; 4096]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("move", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    let h = c
+        .play_event_with("move", PlayOptions::new().at_position([0.5, 0., -0.5]))
+        .unwrap();
+    let mut out = [0.; 64];
+    realtime(|| {
+        r.render_interleaved(&mut out);
+    });
+    assert_eq!(out[..4], [0., 0.25, 0.5, 0.25]);
+    for i in 1..100 {
+        let (x, z) = (i as f32 * 0.21).sin_cos();
+        c.set_voice_position(h, [x, 0., -z]).unwrap();
+        realtime(|| {
+            r.render_interleaved(&mut out);
+        });
+        for pair in out.as_chunks::<2>().0 {
+            assert!((pair[0] - 0.5).abs() < 1e-5);
+            assert!((pair[1] - 0.25).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
 fn binaural_bank_switch_filter_tail_and_rebind_never_touch_allocator() {
     use kokoro_spatial::{
         BinauralMode, HrirBank, HrirDirection, MAX_HRIR_TAPS, MAX_LISTENERS, SpatialListener,

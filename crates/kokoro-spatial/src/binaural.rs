@@ -1,5 +1,7 @@
 use super::{Vec3, dot, normalize};
 
+mod grid;
+
 /// Limits for the direct FIR renderer. Responses are never silently truncated.
 pub const MAX_HRIR_TAPS: usize = 256;
 /// Maximum number of measured directions in one bank.
@@ -28,6 +30,7 @@ pub struct HrirBank {
     max_taps: usize,
     points: Box<[Measurement]>,
     taps: Box<[[f32; 2]]>,
+    grid: Option<Box<grid::Grid>>,
 }
 
 impl HrirBank {
@@ -70,6 +73,7 @@ impl HrirBank {
             max_taps,
             points: points.into_boxed_slice(),
             taps: taps.into_boxed_slice(),
+            grid: None,
         })
     }
 
@@ -83,6 +87,19 @@ impl HrirBank {
         self.points.len()
     }
 
+    /// Prepare time-aligned bilinear rendering on the control thread.
+    ///
+    /// Requires at least one full azimuth ring. Rings can have different
+    /// spacing and measured poles are optional. Elevations outside the measured
+    /// range clamp to its edge. On failure the bank remains unchanged.
+    /// [`Self::nearest`] always returns the unmodified nearest measurement.
+    pub fn enable_bilinear_interpolation(&mut self) -> Result<(), &'static str> {
+        if self.grid.is_none() {
+            self.grid = Some(Box::new(grid::Grid::build(self)?));
+        }
+        Ok(())
+    }
+
     /// Normalized directions and stereo taps in input order, for offline verification.
     pub fn measurements(&self) -> impl ExactSizeIterator<Item = (Vec3, &[[f32; 2]])> {
         self.points
@@ -92,7 +109,9 @@ impl HrirBank {
 
     /// Heap payload only, excluding the inline bank header.
     pub fn resident_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.points) + std::mem::size_of_val(&*self.taps)
+        std::mem::size_of_val(&*self.points)
+            + std::mem::size_of_val(&*self.taps)
+            + self.grid.as_ref().map_or(0, |g| g.resident_bytes())
     }
 
     /// Nearest angular measurement; input order breaks ties.
@@ -154,6 +173,10 @@ impl BinauralMode {
         match self {
             Self::Off => 0,
             Self::Hrir(bank) => {
+                if let Some(grid) = &bank.grid {
+                    grid.add_response(bank, direction, weight, dst);
+                    return limit;
+                }
                 let taps = bank.nearest(direction);
                 for (pair, h) in dst.iter_mut().zip(taps) {
                     pair[0] += h[0] * weight;
