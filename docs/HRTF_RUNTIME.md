@@ -1,6 +1,6 @@
 # 双耳渲染的负载控制与设备复测
 
-启动时双耳关闭。使用[内置 KEMAR](HRTF.md#内置-kemar-与分发)时，44.1 和 48 kHz 走实测库，其他采样率使用参数模型。默认和固定上限接口都不计时。以下策略需显式启用，适合声源数量和移动频率变化大的场景。
+启动时双耳关闭。使用[内置 Viking T](HRTF.md#内置-viking-t-与分发)时，44.1 和 48 kHz 走实测库，其他采样率使用参数模型。默认和固定上限接口都不计时。以下策略需显式启用，适合声源数量和移动频率变化大的场景。
 
 ## 接入
 
@@ -45,7 +45,48 @@ Godot 的 `stats()` 提供 `binaural_voice_limit`、`binaural_target_percent` �
 
 [控制器](../crates/kokoro-engine/src/binaural/load.rs)没有堆分配或锁。测试使用可重复的时间序列验证孤立尖峰、连续压力、离线中断和恢复，并对移动渲染跟踪分配与释放。**目标是持续负载的调节值**。单次抢占、恢复满载的前几窗、最低名额过高或其他处理已耗尽可用时间，都可能造成超时。需要可预测成本时可使用[固定上限](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。
 
-## 128 路运动声源
+## 内置 Viking T 的运动与负载
+
+Apple M5 Pro，macOS 27.2.1 arm64，Rust 1.98.0，Release。下面的命令从仓库根目录运行。计时和转头探针读取与内置入口相同的编译文件，设备探针直接调用内置入口。
+
+```sh
+cargo build --locked --release -p kokoro-hrtf --examples
+for rate in 44100 48000; do
+  bank="crates/kokoro-hrtf/assets/viking-t-$rate.khrtf"
+  target/release/examples/hrtf_motion "$bank" --bilinear 128 128
+  target/release/examples/hrtf_motion "$bank" --bilinear 128 128 15
+  target/release/examples/hrtf_motion "$bank" --bilinear 128 128 60 --four-listeners
+  target/release/examples/hrtf_turn "$bank" "/tmp/bilinear-$rate.wav" --match-rms
+  target/release/examples/hrtf_turn "$bank" "/tmp/nearest-$rate.wav" --nearest --match-rms
+  target/release/examples/hrtf_turn "$bank" "/tmp/parametric-$rate.wav" --parametric --match-rms
+done
+```
+
+### 卷积耗时
+
+原版取自 `774cdd0`，两版都加载同一份 Viking T，固定 128 个双耳声部，一个监听者。新实现把同一输入写到两个相隔 256 帧的位置，卷积窗口连续，展开为四路累加。每个真实槽多占 1 KiB，128 槽多占 128 KiB，计入效果器常驻内存。环形缓冲回绕处的浮点累加顺序与老版可能不同。已测方向的脉冲响应保持逐样本一致。
+
+每阶段预热 64 块，再计时 1,024 块，每块 256 帧。两版各跑四次，交替安排，计时期间未并行启动其他测试。表中 p99 取四次的中位数，最大耗时取全部计时块中的最大值。系统调度未隔离，48 kHz 的一次峰值变大，不能据此承诺最坏耗时下降。
+
+| 采样率 | 静止 p99 原版 → 本版 µs | 运动 p99 原版 → 本版 µs | 运动最大 原版 → 本版 µs |
+|---|---:|---:|---:|
+| 44.1 kHz | 1,129 → 939 | 1,783 → 1,692 | 2,344 → 2,324 |
+| 48 kHz | 858 → 763 | 1,492 → 1,433 | 2,141 → 4,677 |
+
+单视角目标压至 15%，按 128 路运动、暂停至 8 路、恢复 128 路的顺序，阶段末双耳名额在 44.1 kHz 为 54 / 128 / 39，在 48 kHz 为 54 / 128 / 54。四视角设为 60% 时，两档均保持 128 个名额，运动及恢复运动两段的 p99 均不超过 2.065 ms，最大 2.178 ms。两档自适应复测含预热均未超周期。另一轮与离线测试并行时，单视角两档首段运动末降至 34 / 38，轻载均恢复至 128。名额会随主机负载变化。
+
+### 快速转头
+
+6 秒宽带噪声按每段 2 秒依次测试偏航、俯仰和每 250 ms 瞬间转向 180°。试听文件统一全段双耳 RMS。独立的恒定输入测试不套用增益，用相邻样本绝对差观察过渡。
+
+| 采样率 | 最近邻 p99 × 10⁻⁶ | 双线性 p99 × 10⁻⁶ | 两者最大值 × 10⁻⁶ |
+|---|---:|---:|---:|
+| 44.1 kHz | 13.42 | 5.58 | 265.12 |
+| 48 kHz | 12.37 | 5.06 | 244.32 |
+
+插值减少常见跳变。瞬间对调左右侧的最大跳变仍高于历史 MIT KEMAR 结果。Viking T 左右侧同耳脉冲响应的系数和差异较大，5 ms 过渡仍要覆盖这段增益变化。保留原始测量与跟随速度，未引入额外低频平滑。恒定输入的台阶不等同于可闻噪声，耳机盲听尚未完成。
+
+## 历史对照用的 128 路运动声源
 
 Apple M5 Pro，macOS 27.2.1 arm64，Rust 1.98.0，Release，256 帧，单个立体声输出。44.1 / 48 kHz 用 710 方向、每耳 256 抽头 KEMAR 双线性插值。96 / 192 kHz 分别用 63 / 123 抽头参数模型。这是无设备的渲染计时，调用实时接口。另一个 32 路静音设备探针同时运行。没有隔离系统调度。
 
@@ -53,7 +94,7 @@ Apple M5 Pro，macOS 27.2.1 arm64，Rust 1.98.0，Release，256 帧，单个立�
 cargo build --locked --release -p kokoro-hrtf --examples
 for rate in 44100 48000 96000 192000; do
   case "$rate" in
-    44100|48000) bank="crates/kokoro-hrtf/assets/kemar-$rate.khrtf"; mode=--bilinear ;;
+    44100|48000) bank="tools/hrtf/fixtures/mit/kemar-$rate.khrtf"; mode=--bilinear ;;
     *) bank="parametric:$rate"; mode=--parametric ;;
   esac
   target/release/examples/hrtf_motion "$bank" "$mode" 128 128
@@ -97,7 +138,11 @@ target/release/examples/hrtf_device 60 128 128 60
 
 参数依次为秒数、运动声源数、双耳上限、可选目标百分比。统计全长 256 帧引擎块和完整设备回调两种耗时，另报回调开始时间间隔。`expected_frames` 按设备播放时间戳与标称采样率推算，受时钟漂移影响。`gap_over_1.5_period` 只统计回调间隔超过上一周期 1.5 倍的次数。检查输出中的超周期、间隔、丢测量、丢命令与设备错误，退出状态本身不能证明满足实时目标。
 
-### 32 路全开，30 分钟
+### 内置 Viking T，128 路运动，60 秒
+
+CoreAudio 48 kHz，512 帧回调，目标 60%，观测名额保持 128。5,625 次回调的 p99 / 最大耗时为 4.020 / 4.423 ms，周期 10.667 ms。11,250 个完整引擎块为 2.657 / 2.715 ms，周期 5.333 ms。回调间隔最大 10.712 ms。没有超周期、无效输出、测量丢失、丢命令、设备错误或设备报告的欠载。设备静音，测试期间主机也在执行其他检查。
+
+### MIT KEMAR 历史对照，32 路全开，30 分钟
 
 在上述 Mac 的默认 CoreAudio 输出运行。48 kHz，KEMAR 710 个方向，256 抽头，32 路循环 PCM 运动声源，固定上限 32，每回调 512 帧，分成两个 256 帧引擎块。回调与控制线程之间通过单生产者单消费者队列传递计时。无预热剔除。测试期间另有编译、离线压测和 Godot Dummy 测试在运行。
 
@@ -110,7 +155,7 @@ target/release/examples/hrtf_device 60 128 128 60
 
 长测开始时探针尚未增加自适应参数和停流后的最后一次队列读取。上述数字按实际收到的记录计算，回调、块数与 30 分钟标称帧数吻合。长测期间追加的稀疏仰角修正、等待流绑定的名额判断和离线计时重置都不在本场景的渲染路径中。
 
-### 128 路自适应，每组 60 秒
+### MIT KEMAR 历史对照，128 路自适应，每组 60 秒
 
 同一设备和采样率，最终版本的探针在停止生产者后读完队列。128 个真实声部，名额范围 8–128。控制线程按批次读取名额，短时变化可能未被采到。每次运动位置更新由一个 512 帧回调触发，两个 256 帧块之间不再次提交位置。离线压力探针则每 256 帧更新一次，且连续运行，两类耗时分开解读。
 

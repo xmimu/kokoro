@@ -11,7 +11,8 @@ from compile_sofa import compile_bank, require
 
 SOURCE_SHA256 = "e530753ca4789812e413ee0af37f81913d71891a6d9b863b4a8df42a3b3af656"
 SOURCE_BYTES = 2_821_765
-NOTICE = Path(__file__).with_name("VIKING_NOTICE.txt")
+NOTICE_NAME = "VIKING_NOTICE.txt"
+NOTICE = Path(__file__).resolve().parents[2] / "crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt"
 
 
 def package(source, destination):
@@ -29,7 +30,7 @@ def package(source, destination):
         snapshot.write_bytes(data)
         bundle = Path(tmp) / "bundle"
         bundle.mkdir()
-        (bundle / NOTICE.name).write_bytes(NOTICE.read_bytes())
+        (bundle / NOTICE_NAME).write_bytes(NOTICE.read_bytes())
         reports = {}
         for rate in (44100, 48000):
             payload, report = compile_bank(snapshot, rate=rate, normalize_l1=12, metrics=True)
@@ -37,7 +38,7 @@ def package(source, destination):
             (bundle / name).write_bytes(payload)
             reports[name] = dict(report, sha256=hashlib.sha256(payload).hexdigest())
         bundle.rename(destination)
-    return dict(source_sha256=SOURCE_SHA256, notice=NOTICE.name, banks=reports)
+    return dict(source_sha256=SOURCE_SHA256, notice=NOTICE_NAME, banks=reports)
 
 
 def main():

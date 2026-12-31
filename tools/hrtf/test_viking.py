@@ -1,4 +1,4 @@
-"""Offline packaging checks and opt-in Viking v2 subject T regressions."""
+"""Embedded Viking T regressions and optional SOFA reproduction."""
 
 import hashlib
 import json
@@ -11,6 +11,10 @@ from unittest.mock import patch
 
 from metrics import compare_holdout
 import package_viking as viking
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BANKS = ROOT / "crates/kokoro-hrtf/assets"
 
 
 class VikingPackage(unittest.TestCase):
@@ -53,15 +57,13 @@ class VikingPackage(unittest.TestCase):
             self.assertIn(text, notice)
 
 
-@unittest.skipUnless(os.getenv("KOKORO_VIKING_DIR"), "set KOKORO_VIKING_DIR to test real data")
 class VikingMeasurements(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("KOKORO_VIKING_DIR"), "set KOKORO_VIKING_DIR for source rebuild")
     def test_packaged_banks(self):
         data = Path(os.environ["KOKORO_VIKING_DIR"])
         sofa = data / "subj_T.sofa"
         if not sofa.is_file():
             sofa = data / "T.sofa"
-        root = Path(__file__).resolve().parents[2]
-        examples = root / os.getenv("CARGO_TARGET_DIR", "target") / "release" / "examples"
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "bundle"
             report = viking.package(sofa, out)
@@ -70,6 +72,7 @@ class VikingMeasurements(unittest.TestCase):
             self.assertEqual((out / "VIKING_NOTICE.txt").read_bytes(), viking.NOTICE.read_bytes())
             for rate, taps, delay in [(44100, 166, 24), (48000, 128, 0)]:
                 bank = out / f"viking-t-{rate}.khrtf"
+                self.assertEqual(bank.read_bytes(), (BANKS / bank.name).read_bytes())
                 info = report["banks"][bank.name]
                 self.assertEqual(info["sha256"], hashlib.sha256(bank.read_bytes()).hexdigest())
                 self.assertEqual(info["source"], "VIKING v2 / T")
@@ -80,29 +83,36 @@ class VikingMeasurements(unittest.TestCase):
                                  (delay, 0))
                 self.assertEqual(info["itd_abs_error_us"]["maximum"], 0)
                 self.assertLess(info["ild_abs_error_db"]["maximum"], 0.0002)
-                for mode in ([], ["--bilinear"]):
-                    with self.subTest(rate=rate, full=mode):
-                        log = subprocess.check_output([examples / "check_hrtf", bank, *mode], text=True)
-                        self.assertEqual(log.splitlines()[-1],
-                                         f"1513 directions, {taps} taps, max absolute error 0")
-                vertical = set()
-                for flags, count, max_itd, max_ild in [
-                        ([], 756, 24, 4.81), (["--elevation"], 728, 20, 3.67),
-                        (["--elevation-even"], 712, 34, 3.89)]:
-                    with self.subTest(rate=rate, split=flags):
-                        lines = subprocess.check_output([examples / "hrtf_holdout", bank, *flags])
-                        rows = [json.loads(line) for line in lines.splitlines()]
-                        if flags:
-                            vertical.update(row["row"] for row in rows)
-                        result = compare_holdout(rows, bands=True)
-                        self.assertEqual((result["sample_rate"], result["held_out"]), (rate, count))
-                        mode = result["bilinear"]
-                        itd, ild = mode["itd_abs_error_us"], mode["ild_abs_error_db"]
-                        self.assertEqual((itd["count"], ild["count"]), (count, 4 * count))
-                        self.assertLessEqual(itd["p95"], 20)
-                        self.assertLessEqual(ild["p95"], 1)
-                        self.assertLessEqual(itd["maximum"], max_itd)
-                        self.assertLessEqual(ild["maximum"], max_ild)
-                        high = mode["ild_abs_error_by_band_db"]["4000-8000"]
-                        self.assertLessEqual(high["p95"], 1.45 if flags else 1.49)
-                self.assertEqual(len(vertical), 1440)
+
+    def test_embedded_banks(self):
+        cmd = ["cargo", "run", "--quiet", "--locked", "-p", "kokoro-hrtf", "--example"]
+        for rate, taps in [(44100, 166), (48000, 128)]:
+            bank = BANKS / f"viking-t-{rate}.khrtf"
+            for mode in ([], ["--bilinear"]):
+                with self.subTest(rate=rate, full=mode):
+                    log = subprocess.check_output([*cmd, "check_hrtf", "--", bank, *mode],
+                                                  cwd=ROOT, text=True)
+                    self.assertEqual(log.splitlines()[-1],
+                                     f"1513 directions, {taps} taps, max absolute error 0")
+            vertical = set()
+            for flags, count, max_itd, max_ild in [
+                    ([], 756, 24, 4.81), (["--elevation"], 728, 20, 3.67),
+                    (["--elevation-even"], 712, 34, 3.89)]:
+                with self.subTest(rate=rate, split=flags):
+                    lines = subprocess.check_output([*cmd, "hrtf_holdout", "--", bank, *flags],
+                                                    cwd=ROOT)
+                    rows = [json.loads(line) for line in lines.splitlines()]
+                    if flags:
+                        vertical.update(row["row"] for row in rows)
+                    result = compare_holdout(rows, bands=True)
+                    self.assertEqual((result["sample_rate"], result["held_out"]), (rate, count))
+                    mode = result["bilinear"]
+                    itd, ild = mode["itd_abs_error_us"], mode["ild_abs_error_db"]
+                    self.assertEqual((itd["count"], ild["count"]), (count, 4 * count))
+                    self.assertLessEqual(itd["p95"], 20)
+                    self.assertLessEqual(ild["p95"], 1)
+                    self.assertLessEqual(itd["maximum"], max_itd)
+                    self.assertLessEqual(ild["maximum"], max_ild)
+                    high = mode["ild_abs_error_by_band_db"]["4000-8000"]
+                    self.assertLessEqual(high["p95"], 1.45 if flags else 1.49)
+            self.assertEqual(len(vertical), 1440)

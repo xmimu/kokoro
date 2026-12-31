@@ -1656,33 +1656,37 @@ fn builtin_bank_obeys_feature_and_tap_budget() {
             kokoro_engine_enable_builtin_hrtf(ptr::null_mut(), 256),
             KOKORO_ERR_NULL
         );
-        let engine = kokoro_engine_create(&KokoroEngineConfig {
-            max_voices: 1,
-            ..Default::default()
-        });
-        assert!(!engine.is_null());
-        assert_eq!(
-            kokoro_engine_enable_builtin_hrtf_limited(engine, 256, 0),
-            KOKORO_ERR_INVALID
-        );
-        if cfg!(feature = "builtin-hrtf") {
+        for (sample_rate, taps) in [(44100, 166), (48000, 128), (96000, 63)] {
+            let engine = kokoro_engine_create(&KokoroEngineConfig {
+                sample_rate,
+                max_voices: 2,
+                ..Default::default()
+            });
+            assert!(!engine.is_null());
+            let budget = taps * 2;
             assert_eq!(
-                kokoro_engine_enable_builtin_hrtf_limited(engine, 256, 1),
-                KOKORO_OK
-            );
-            assert_eq!(
-                kokoro_engine_enable_builtin_hrtf(engine, 255),
-                KOKORO_ERR_CAPACITY
-            );
-            assert_eq!(kokoro_engine_enable_builtin_hrtf(engine, 256), KOKORO_OK);
-            assert_eq!(kokoro_engine_set_binaural(engine, false, 0), KOKORO_OK);
-        } else {
-            assert_eq!(
-                kokoro_engine_enable_builtin_hrtf(engine, 256),
+                kokoro_engine_enable_builtin_hrtf_limited(engine, budget, 0),
                 KOKORO_ERR_INVALID
             );
+            if cfg!(feature = "builtin-hrtf") {
+                assert_eq!(
+                    kokoro_engine_enable_builtin_hrtf_limited(engine, budget, 1),
+                    KOKORO_OK
+                );
+                assert_eq!(
+                    kokoro_engine_enable_builtin_hrtf(engine, budget - 1),
+                    KOKORO_ERR_CAPACITY
+                );
+                assert_eq!(kokoro_engine_enable_builtin_hrtf(engine, budget), KOKORO_OK);
+                assert_eq!(kokoro_engine_set_binaural(engine, false, 0), KOKORO_OK);
+            } else {
+                assert_eq!(
+                    kokoro_engine_enable_builtin_hrtf(engine, budget),
+                    KOKORO_ERR_INVALID
+                );
+            }
+            kokoro_engine_destroy(engine);
         }
-        kokoro_engine_destroy(engine);
     }
 }
 
@@ -1702,7 +1706,7 @@ fn builtin_feedback_is_opt_in_and_rejected_updates_keep_settings() {
         assert_eq!(kokoro_engine_binaural_stats(engine, &mut stats), KOKORO_OK);
         assert_eq!(stats.voice_limit, 0);
         let choose =
-            |lo, hi, p| kokoro_engine_enable_builtin_hrtf_adaptive(engine, 1024, lo, hi, p);
+            |lo, hi, p| kokoro_engine_enable_builtin_hrtf_adaptive(engine, 4 * 128, lo, hi, p);
         for (lo, hi, p) in [
             (0, 4, 60),
             (4, 3, 60),
@@ -1721,7 +1725,7 @@ fn builtin_feedback_is_opt_in_and_rejected_updates_keep_settings() {
                 512
             );
             assert_eq!(
-                kokoro_engine_enable_builtin_hrtf_adaptive(engine, 1023, 1, 2, 40),
+                kokoro_engine_enable_builtin_hrtf_adaptive(engine, 4 * 128 - 1, 1, 2, 40),
                 KOKORO_ERR_CAPACITY
             );
             assert_eq!(

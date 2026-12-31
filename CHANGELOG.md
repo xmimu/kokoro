@@ -28,7 +28,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   Rust and C, with nearest-neighbor reference and held-out direction checks.
 - Sparse elevation interpolation now accounts for opposing octave slopes and
   the change in head shadow near a pole. Irregular banks can opt into spherical
-  interpolation. The optional MIT KEMAR banks include [attribution](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt).
+  interpolation. The built-in HRTF feature now ships [Viking T](docs/HRTF_VIKING.md)
+  with 1,513 measured directions and 166/128 taps at 44.1/48 kHz. Include the
+  [CC BY 4.0 credits](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt) with distributions.
+  A mirrored input history reduces FIR processing time for moving sources.
 - Rust and C support [fixed or adaptive binaural voice limits](docs/HRTF_RUNTIME.md)
   with priority selection, transitions to stereo panning and load statistics.
   Scheduled voices and streams waiting to bind no longer take audible slots.

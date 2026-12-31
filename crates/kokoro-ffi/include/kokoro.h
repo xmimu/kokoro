@@ -499,7 +499,8 @@ typedef struct KokoroHrirDirection {
 int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
     const KokoroHrirDirection* points, uint32_t count, uint32_t tap_budget);
 /* Requires the builtin-hrtf feature (otherwise ERR_INVALID). Uses bilinear
- * MIT KEMAR at 44100/48000 Hz, parametric at other rates. Ship the attribution
+ * Viking T at 44100/48000 Hz (166/128 taps per ear), parametric at other rates.
+ * Ship the CC BY 4.0 attribution and change notice
  * in kokoro-hrtf/THIRD_PARTY_NOTICES.txt. Disable with set_binaural(false). */
 int kokoro_engine_enable_builtin_hrtf(KokoroEngine* engine, uint32_t tap_budget);
 /* Positive priority-based limit. Overflow keeps playing with stereo panning.

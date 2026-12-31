@@ -117,21 +117,21 @@ impl CompiledHrtf {
 
 /// Attribution to include with products shipping the embedded measurements.
 #[cfg(feature = "builtin-hrtf")]
-pub const KEMAR_NOTICE: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
+pub const BUILTIN_NOTICE: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
 
-/// Prepare the headphone mode on the control thread. Other rates use synthetic
+/// Prepare Viking T at 44.1 or 48 kHz on the control thread. Other rates use synthetic
 /// binaural rendering. Invalid embedded data never triggers a silent fallback.
 #[cfg(feature = "builtin-hrtf")]
 pub fn builtin_mode(rate: u32) -> io::Result<kokoro_spatial::BinauralMode> {
     use kokoro_spatial::BinauralMode;
     let bytes: &[u8] = match rate {
-        44100 => include_bytes!("../assets/kemar-44100.khrtf"),
-        48000 => include_bytes!("../assets/kemar-48000.khrtf"),
+        44100 => include_bytes!("../assets/viking-t-44100.khrtf"),
+        48000 => include_bytes!("../assets/viking-t-48000.khrtf"),
         _ => return Ok(BinauralMode::Parametric),
     };
-    let mut bank = CompiledHrtf::from_bytes(bytes)?.bank;
-    if bank.sample_rate() != rate {
-        return Err(invalid("embedded KEMAR rate mismatch"));
+    let CompiledHrtf { mut bank, metadata } = CompiledHrtf::from_bytes(bytes)?;
+    if bank.sample_rate() != rate || metadata.source != "VIKING v2 / T" {
+        return Err(invalid("unexpected embedded Viking T bank"));
     }
     bank.enable_bilinear_interpolation().map_err(invalid)?;
     Ok(BinauralMode::Hrir(bank))
@@ -140,15 +140,29 @@ pub fn builtin_mode(rate: u32) -> io::Result<kokoro_spatial::BinauralMode> {
 #[cfg(all(test, feature = "builtin-hrtf"))]
 #[test]
 fn embedded_rates_and_fallback() {
-    use kokoro_spatial::BinauralMode;
-    for rate in [44100, 48000] {
-        let BinauralMode::Hrir(bank) = builtin_mode(rate).unwrap() else {
-            panic!()
+    use kokoro_spatial::{BinauralMode, MAX_HRIR_TAPS};
+    assert!(BUILTIN_NOTICE.contains("10.5281/zenodo.4160401"));
+    assert!(BUILTIN_NOTICE.contains("creativecommons.org/licenses/by/4.0/"));
+    for (rate, taps) in [(44100, 166), (48000, 128)] {
+        let mode = builtin_mode(rate).unwrap();
+        let BinauralMode::Hrir(bank) = &mode else {
+            panic!("missing embedded measurements at {rate} Hz")
         };
         assert_eq!(
             (bank.sample_rate(), bank.directions(), bank.max_taps()),
-            (rate, 710, 256)
+            (rate, 1513, taps)
         );
+        // Exercise the actual built-in selector, not just the external loader.
+        for (direction, expected) in bank.measurements() {
+            let mut out = [[0.; 2]; MAX_HRIR_TAPS];
+            assert_eq!(mode.add_response(rate, direction, 1., &mut out), taps);
+            assert_eq!(&out[..taps], expected);
+        }
+        let a = 2.5_f32.to_radians();
+        let between = [a.sin(), 0., -a.cos()];
+        let mut out = [[0.; 2]; MAX_HRIR_TAPS];
+        mode.add_response(rate, between, 1., &mut out);
+        assert_ne!(&out[..taps], bank.nearest(between));
     }
     assert!(matches!(
         builtin_mode(96000).unwrap(),

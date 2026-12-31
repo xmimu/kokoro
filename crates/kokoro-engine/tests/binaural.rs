@@ -661,9 +661,9 @@ fn priority_overflow_keeps_playing_and_crossfades_back() {
 }
 
 #[test]
-fn split_fir_matches_scalar_reference_at_all_wrap_offsets() {
+fn mirrored_fir_matches_scalar_reference_at_all_wrap_offsets() {
     let input: Vec<_> = (0..800).map(|i| (i as f32 * 0.123).sin() * 0.125).collect();
-    for taps in [1, 3, 4, 7, 33, 255, 256] {
+    for taps in [1, 3, 4, 7, 33, 128, 166, 255, 256] {
         let coeff: Vec<_> = (0..taps).map(|i| (i as f32 * 0.21).cos() / 32.).collect();
         let (c, mut r) = create_engine(config(73)).unwrap();
         c.set_binaural(bank(&coeff, &coeff)).unwrap();

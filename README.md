@@ -303,7 +303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 降采样与加速播放使用有限长度 FIR 抑制混叠。实时变速在首尾、刚恢复或缺少足够样本时回退到线性插值。混音层每引擎最多 64 个，退出淡化中的层仍占名额。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
 - 交互式音乐、任意 DSP Graph 和动态修改 Bus 父级尚未实现。分组补偿默认关闭，只处理 Bus 效果声明的固定处理延迟。
-- 0.5 和 0.6 在 Rust、C 和独立 Godot 适配器的开发分支接入。最多 4 个监听视角混为一份输出，最多 8 个区域共享一个返回 Bus。遮挡由宿主测量。双耳模式仅支持立体声，默认关闭。可选用[内置 MIT KEMAR 及随附署名](docs/HRTF.md#内置-kemar-与分发)，也可由宿主提供外部 HRIR。需要更密的仰角网格时，可离线制备[校准 KEMAR](docs/HRTF_CALIBRATION.md)或 [Viking T 实测库](docs/HRTF_VIKING.md)。
+- 0.5 和 0.6 在 Rust、C 和独立 Godot 适配器的开发分支接入。最多 4 个监听视角混为一份输出，最多 8 个区域共享一个返回 Bus。遮挡由宿主测量。双耳模式仅支持立体声，默认关闭。[内置 Viking T](docs/HRTF.md#内置-viking-t-与分发) 提供 1,513 个实测方向，随产品保留 CC BY 4.0 署名。也可加载[校准 KEMAR](docs/HRTF_CALIBRATION.md) 或自备 HRIR。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - 等待池与渲染槽已分开。管理模式的真实、虚拟和预约实例共享逻辑上限；永久抢占会终止播放。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
@@ -323,4 +323,4 @@ Kokoro 的游戏引擎适配层由独立仓库维护。
 
 ## 许可证
 
-MIT。详见 [LICENSE](LICENSE)。
+代码采用 [MIT](LICENSE)。内置 Viking T 测量数据采用 [CC BY 4.0](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。离线回归使用的 MIT KEMAR 数据另附[原始声明](tools/hrtf/fixtures/mit/THIRD_PARTY_NOTICES.txt)。

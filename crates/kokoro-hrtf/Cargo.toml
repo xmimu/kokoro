@@ -3,7 +3,8 @@ name = "kokoro-hrtf"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# MIT for the code, CC BY 4.0 for the bundled Viking T measurements.
+license = "MIT AND CC-BY-4.0"
 repository.workspace = true
 authors.workspace = true
 description = "Control-thread loader for Kokoro's offline-compiled binaural impulse responses."

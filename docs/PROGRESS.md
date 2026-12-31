@@ -1,14 +1,14 @@
 # Kokoro 开发进度（Progress Snapshot）
 
-## 2026-12-31 · 0.5 / 0.6 深化
+## 2027-01-01 · 0.5 / 0.6 深化
 
 按[深化计划](PLAN_05_06.md)推进。[SOFA 离线编译、Rust 和 C 加载](HRTF.md)及独立 Godot 适配器的文件和字节接口已在 macOS arm64 本地验证，尚未发布。Godot 4.7.2 导出包以 Dummy 44.1 kHz、CoreAudio 48 kHz 通过冒烟。当前 256 点上限会丢弃部分尾部，默认拒绝有损裁剪。
 
-双耳启动时关闭，外部 HRIR 默认最近邻。内置 MIT KEMAR 在 44.1 / 48 kHz 采用时间对齐双线性插值，各 710 个方向逐样本复现。分发时保留[署名和论文引用](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。水平留出 p95 达标。常规垂直 ILD p95 为 1.397 / 1.447 dB，互补垂直为 1.517 / 1.438 dB，两组仍超过 1 dB。已用 ARI、CIPIC 和 [HUTUBS](HRTF.md#hutubs-独立复测) 交叉验证，这三套数据不随产品交付。
+双耳启动时关闭，外部 HRIR 默认最近邻。[内置 Viking T](HRTF_VIKING.md) 在 44.1 / 48 kHz 使用时间对齐双线性插值，分别为 166 / 128 抽头。1,513 个方向逐样本复现，两种整圈垂直留出 ITD p95 为 13.3 / 14 µs，ILD p95 均不超过 0.924 dB。分发时保留[署名、许可与变更说明](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。MIT KEMAR 保留为[离线校准](HRTF_CALIBRATION.md)和回归参考。ARI、CIPIC 和 [HUTUBS](HRTF.md#hutubs-独立复测) 测量数据不随内置库交付。
 
 增加[双耳优先级和自适应降级](HRTF_RUNTIME.md)，覆盖 128 路运动声源、四视角和高采样率参数模型。设备回调测试与离线计时分开记录。快速转头对照样本支持匹配全段 RMS，仍需耳机盲听。
 
-本机工作区 434 项、空间渲染及接口 Release 359 项、离线工具 27 项通过。另有快速转头样本的增益检查。严格 Clippy、rustdoc、格式检查和 C 头文件程序通过。头文件与 macOS 动态库的 126 个函数名一致。远程三平台 CI 未运行。
+本机工作区 435 项、空间渲染及接口 Release 360 项、离线工具 39 项通过。另有快速转头样本的增益检查。严格 Clippy、rustdoc、格式检查和 C 头文件程序通过。头文件与 macOS 动态库的 126 个函数名一致。远程三平台 CI 未运行。
 
 ## 历史快照
 

@@ -15,7 +15,7 @@ from compile_sofa import MAX_DIRECTIONS, encode_bank, require
 from kemar_calibration import CIPIC_SHA256, correction, elevation, equalize, read_reference
 
 ROOT = Path(__file__).resolve().parents[2]
-HRTF = ROOT / "crates/kokoro-hrtf"
+MIT = Path(__file__).resolve().parent / "fixtures/mit"
 EXAMPLES = ROOT / os.getenv("CARGO_TARGET_DIR", "target") / "release/examples"
 MIT_SHA256 = {
     44100: "c3222668130e18ee027b11b8fd989a5887f6ae5b3bc99b241f24836ec6c2c6a0",
@@ -24,7 +24,7 @@ MIT_SHA256 = {
 
 
 def original(rate):
-    path = HRTF / f"assets/kemar-{rate}.khrtf"
+    path = MIT / f"kemar-{rate}.khrtf"
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == MIT_SHA256[rate],
             "calibration requires the shipped MIT KEMAR normal-pinna bank")
@@ -103,7 +103,7 @@ def package(source, destination):
     require(not destination.exists() and not destination.is_symlink(),
             f"output already exists: {destination}")
     reference = read_reference(source)
-    notice = (HRTF / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    notice = (MIT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
     notice += "\n" + Path(__file__).with_name("CIPIC_NOTICE.txt").read_text(encoding="utf-8")
     notice += "\n" + reference[2] + "\n"
     destination.parent.mkdir(parents=True, exist_ok=True)

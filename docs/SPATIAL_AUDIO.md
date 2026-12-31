@@ -63,7 +63,7 @@ Bus、效果器、区域和 Emitter 通常只需初始化一次。宿主定期�
 | `BinauralMode::Hrir(bank)` | 默认选择夹角最小的左右耳响应，同角度按输入顺序选取。可在控制侧显式[启用双线性插值](HRTF.md#可选的方向插值)，二分查找最多四个相邻方向。两种模式均使用直接 FIR 卷积。 |
 | `BinauralMode::Off` | 已在播放的声音平滑切回普通声像，新声音直接使用普通声像。 |
 
-实测数据可通过 [SOFA 离线编译与 Bank 加载](HRTF.md)准备。Rust 使用 `kokoro_hrtf::CompiledHrtf`，C 使用 `kokoro_engine_set_hrtf_bank`。宿主需确认数据许可。还可选择[内置 MIT KEMAR](HRTF.md#内置-kemar-与分发)。音频回调不打开文件。
+实测数据可通过 [SOFA 离线编译与 Bank 加载](HRTF.md)准备。Rust 使用 `kokoro_hrtf::CompiledHrtf`，C 使用 `kokoro_engine_set_hrtf_bank`。宿主需确认数据许可。还可选择[内置 Viking T](HRTF.md#内置-viking-t-与分发)。音频回调不打开文件。
 
 以下是**自制合成脉冲**通过原数组接口接线的示例。
 
@@ -98,7 +98,7 @@ fn use_custom_ears(c: &EngineControl) -> Result<(), EngineError> {
 
 **自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](HRTF_RUNTIME.md)。
 
-每个真实槽预留固定长度的输入历史、当前核和目标核。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
+每个真实槽预留固定长度的输入历史、当前核和目标核。256 帧输入历史写入两个相邻副本，每帧卷积连续读取一次，避免在回绕处拆分内循环。镜像比单份历史每槽多用 1,024 字节，128 个槽增加 128 KiB，计入效果预算。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
 
 ## 遮挡与区域边界
 

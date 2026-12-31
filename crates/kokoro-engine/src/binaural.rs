@@ -201,7 +201,7 @@ pub(crate) struct Convolver {
     owner: VoiceHandle,
     overflow: bool,
     paths: Option<Directions>,
-    history: [f32; MAX_HRIR_TAPS],
+    history: [f32; 2 * MAX_HRIR_TAPS],
     cursor: usize,
     current: Kernel,
     target: Kernel,
@@ -217,7 +217,7 @@ impl Convolver {
             owner: VoiceHandle(0),
             overflow: false,
             paths: None,
-            history: [0.; MAX_HRIR_TAPS],
+            history: [0.; 2 * MAX_HRIR_TAPS],
             cursor: 0,
             current: [[0.; 2]; MAX_HRIR_TAPS],
             target: [[0.; 2]; MAX_HRIR_TAPS],
@@ -276,25 +276,24 @@ impl Convolver {
             self.remaining -= 1;
         }
         self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
+        // Mirror the ring so every FIR reads one contiguous window. No
+        // wrap-dependent tail loop or change in accumulation order.
         self.history[self.cursor] = input;
-        // Accumulate independent lanes to avoid a single dependency chain.
-        // Split at the circular wrap so the inner loop reads contiguous data.
+        self.history[self.cursor + MAX_HRIR_TAPS] = input;
+        let samples = &self.history[self.cursor..self.cursor + self.len];
+        let (blocks, rest) = self.current[..self.len].as_chunks::<4>();
+        let (inputs, remaining) = samples.as_chunks::<4>();
         let mut lanes = [[0.; 2]; 4];
-        let first = self.len.min(MAX_HRIR_TAPS - self.cursor);
-        let (a, b) = self.current[..self.len].split_at(first);
-        for (coeff, samples) in [(a, &self.history[self.cursor..]), (b, &self.history[..])] {
-            let (blocks, rest) = coeff.as_chunks::<4>();
-            for (block, x) in blocks.iter().zip(samples.as_chunks::<4>().0) {
-                for i in 0..4 {
-                    for ear in 0..2 {
-                        lanes[i][ear] += x[i] * block[i][ear];
-                    }
+        for (block, x) in blocks.iter().zip(inputs) {
+            for i in 0..4 {
+                for ear in 0..2 {
+                    lanes[i][ear] += x[i] * block[i][ear];
                 }
             }
-            for (tap, x) in rest.iter().zip(&samples[blocks.len() * 4..]) {
-                for ear in 0..2 {
-                    lanes[0][ear] += x * tap[ear];
-                }
+        }
+        for (tap, x) in rest.iter().zip(remaining) {
+            for ear in 0..2 {
+                lanes[0][ear] += x * tap[ear];
             }
         }
         let out: [f32; 2] =

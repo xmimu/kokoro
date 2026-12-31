@@ -6,29 +6,29 @@
 
 | 方案 | 方向数 | 垂直留出 ILD p95 | 交付 |
 |---|---:|---:|---|
-| [内置 MIT KEMAR](#内置-kemar-与分发) | 710 实测 | 1.397–1.517 dB | 启用 Cargo 特性并保留 MIT 引用 |
+| [内置 Viking T](HRTF_VIKING.md) | 1,513 实测 | 0.897–0.923 dB | Godot 默认构建已包含，保留 CC BY 4.0 署名、许可和变更说明 |
+| [MIT KEMAR 对照库](#实测基线) | 710 实测 | 1.397–1.517 dB | 仅用于回归与离线制备，使用时保留 MIT 引用 |
 | [离线校准的 MIT KEMAR](HRTF_CALIBRATION.md) | 710 实测 + 725 插值 | 0.943–0.977 dB | 制备时提供 CIPIC 165，运行时只需对应采样率的外部库，分发时保留合并署名 |
-| [Viking T](HRTF_VIKING.md) | 1,513 实测 | 0.897–0.923 dB | 提供 Viking v2 T 文件制备，分发时保留 CC BY 4.0 许可、署名和改动说明 |
 
 表内为 44.1 / 48 kHz 两组交替整圈留出、四个倍频程带的汇总范围。均使用时间对齐双线性插值。Viking T 的实测圈距只有 MIT 的一半，不能把两者的分数直接当作算法对照。校准包另测了逐圈留出、同增益最小相位对照和 128 路运动负载。外部库入口默认仍为最近邻。
 
-## 内置 KEMAR 与分发
+## 内置 Viking T 与分发
 
-在 `kokoro-hrtf` 或 `kokoro-ffi` 上开启 Cargo 特性 `builtin-hrtf` 可嵌入两份共约 2.8 MiB 的[编译数据](../crates/kokoro-hrtf/assets)。核心默认关闭此特性。引擎启动仍为普通声像，已有外部 Bank 的最近邻默认值不变。控制线程上调用以下接口。
+在 `kokoro-hrtf` 或 `kokoro-ffi` 上开启 Cargo 特性 `builtin-hrtf` 可嵌入两份共约 3.4 MiB 的[编译数据](../crates/kokoro-hrtf/assets)。核心默认关闭此特性。引擎启动仍为普通声像，已有外部 Bank 的最近邻默认值不变。控制线程上调用以下接口。
 
-- Rust 使用 `control.set_binaural(kokoro_hrtf::builtin_mode(control.audio_config().sample_rate)?)?`。署名可用 `kokoro_hrtf::KEMAR_NOTICE` 读取。
+- Rust 使用 `control.set_binaural(kokoro_hrtf::builtin_mode(control.audio_config().sample_rate)?)?`。署名可用 `kokoro_hrtf::BUILTIN_NOTICE` 读取。
 - C 使用 `kokoro_engine_enable_builtin_hrtf(engine, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET)`，未编入数据时返回 `KOKORO_ERR_INVALID`。用 `kokoro_engine_set_binaural(engine, false, 0)` 关闭。
-- Godot 启用该特性的插件提供 `AudioManager.enable_hrtf(true)`。内置数据无需单独复制到 PCK。
+- Godot 默认构建直接调用 `AudioManager.enable_hrtf(true)`，无需另外配置资源。使用 `AudioManager.builtin_hrtf_notice()` 获取完整署名。
 
-44.1 和 48 kHz 各用对应的 710 方向、256 抽头数据和时间对齐双线性插值。其他采样率使用参数化双耳。准备工作在控制线程执行，仅在切换时调用。32768 抽头对预算最多支持 128 个真实声部。非立体声、预算不足或准备失败均保留原模式。两个采样率均通过全部测量点的逐样本复测。截尾与重采样造成的误差见[实测基线](#实测基线)。
+44.1 和 48 kHz 分别使用每耳 166 和 128 抽头的 [Viking T 实测数据](HRTF_VIKING.md)，时间对齐双线性插值。其他采样率使用参数化双耳。仅在控制线程切换时准备数据。128 个真实声部所需的抽头对预算分别为 21,248 和 16,384，均低于默认的 32,768。更换已启用的长核时，仍需满足[重叠期间的预算](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。非立体声、预算不足或准备失败均保留原模式。
 
-分发含数据的产品时，请在用户可见的第三方声明中保留[作者与论文引用](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。[MIT 原始条款](https://sound.media.mit.edu/resources/KEMAR.html)要求研究及商业应用引用作者。数据授权独立于代码许可。原始 SOFA、ARI、CIPIC 和 HUTUBS 均未打包。
+分发含数据的产品时，请在用户可见的第三方声明中保留[署名、来源、许可与变更说明](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，独立于代码许可。原始 SOFA、MIT KEMAR、ARI、CIPIC 和 HUTUBS 均未嵌入。MIT 参考数据保存在[离线工具目录](../tools/hrtf/fixtures/mit)。
 
 ## 垂直留出、快速转头与声部上限
 
 大量运动声源可选[按实时渲染耗时调整双耳声部数](HRTF_RUNTIME.md)。原有固定上限、无限额接口和离线导出均不需要读时钟。
 
-下文记录未使用外部校准时的基线。以 `b7fb5c4` 为对照，在控制线程估计相邻倍频程的反向变化，并根据整圈头影变化调节极区高频。细节见[大间距仰角圈的高频修正](#大间距仰角圈的高频修正)。两处只针对稀疏仰角。完整 KEMAR 的 10° 圈距不触发修正，两档采样率各 710 个实测点逐样本一致。删除整圈的结果不能代表使用完整库的主观定位精度。
+下文记录 MIT KEMAR 对照库未使用外部校准时的历史基线。以 `b7fb5c4` 为对照，在控制线程估计相邻倍频程的反向变化，并根据整圈头影变化调节极区高频。细节见[大间距仰角圈的高频修正](#大间距仰角圈的高频修正)。两处只针对稀疏仰角。完整 KEMAR 的 10° 圈距不触发修正，两档采样率各 710 个实测点逐样本一致。删除整圈的结果不能代表使用完整库的主观定位精度。
 
 下表沿用[方向留出实验](#方向留出实验)。ITD 与新版 ILD 为中位数 / p95 / 最大绝对误差。ITD 在表中精度下均不变。行号为原 Bank 的零基行号，最后一列按 ITD / ILD 排列。每个方向测 4 个 ILD 频带，未剔除静音带。
 
@@ -86,10 +86,12 @@ KOKORO_HUTUBS_DIR="$H" python -m unittest discover -s tools/hrtf -p test_spheric
 
 ### 动态复测
 
+下文为 MIT KEMAR 历史对照。内置 Viking T 的复测详见[运行负载](HRTF_RUNTIME.md)。
+
 ```sh
 cargo build --locked --release -p kokoro-hrtf --examples
 for rate in 44100 48000; do
-  bank=crates/kokoro-hrtf/assets/kemar-$rate.khrtf
+  bank=tools/hrtf/fixtures/mit/kemar-$rate.khrtf
   target/release/examples/hrtf_turn "$bank" "/tmp/turn-$rate.wav"
   target/release/examples/hrtf_turn "$bank" "/tmp/nearest-$rate.wav" --nearest
   target/release/examples/hrtf_turn "$bank" "/tmp/parametric-$rate.wav" --parametric
@@ -392,7 +394,7 @@ KOKORO_ARI_VALIDATION_DIR="$data" python -m unittest discover -s tools/hrtf
 
 下文保留 `170ced5` 及之前版本的对照记录，其中“本版”指当时的实现。复跑命令会使用当前渲染器，最新结果见[垂直留出、快速转头与声部上限](#垂直留出快速转头与声部上限)。
 
-使用 [MIT KEMAR 原始测量说明](https://sound.media.mit.edu/resources/KEMAR.html)对应的 [SOFA 数据目录](https://sofacoustics.org/data/database/mit/)中 `mit_kemar_normal_pinna.sofa`。作者为 W. G. Gardner、K. D. Martin，论文为 *HRTF measurements of a KEMAR*，JASA 97，3907–3908（1995）。该文件的 License 字段说明使用不受限制，并请求引用上述论文。内置库使用以下命令生成，原始 SOFA 留在仓库外。
+使用 [MIT KEMAR 原始测量说明](https://sound.media.mit.edu/resources/KEMAR.html)对应的 [SOFA 数据目录](https://sofacoustics.org/data/database/mit/)中 `mit_kemar_normal_pinna.sofa`。作者为 W. G. Gardner、K. D. Martin，论文为 *HRTF measurements of a KEMAR*，JASA 97，3907–3908（1995）。该文件的 License 字段说明使用不受限制，并请求引用上述论文。MIT 参考库使用以下命令生成，原始 SOFA 留在仓库外。
 
 输入文件 SHA-256 为 `e7035994f5fd754058424c061380ee92b1d5ed58fccef2887a4266916616acdf`。输入 44.1 kHz、710 个方向、每耳 512 点。以下命令为比较两个采样率显式允许最高 8% 的单耳尾部损失，项目默认值仍为 0。
 
@@ -434,7 +436,7 @@ done
 | 44.1 kHz 垂直 | 88 / 138 | 16 / 30 | 3.013 / 6.105 | 1.604 / 4.248 |
 | 48 kHz 垂直 | 88 / 140 | 16 / 30 | 3.076 / 5.852 | 1.627 / 4.199 |
 
-插值误差中位数按表中顺序为 2 / 2 / 4 / 4 µs 和 0.107 / 0.084 / 0.248 / 0.233 dB。两个采样率的水平最差 ITD、ILD 分别在原始行 700、243，垂直最差 ITD 均在 76，最差 ILD 在 44.1 kHz 为 350，48 kHz 为 349。行号从 0 开始。加 `--row` 可查看指定留出行的分带 ILD 和有符号偏差，静音带返回 null。可用 `KOKORO_KEMAR_DIR="$PWD" python -m unittest discover -s tools/hrtf` 对当前目录下的两份编译文件运行回归测试。未设置目录时使用仓库内置的 KEMAR。
+插值误差中位数按表中顺序为 2 / 2 / 4 / 4 µs 和 0.107 / 0.084 / 0.248 / 0.233 dB。两个采样率的水平最差 ITD、ILD 分别在原始行 700、243，垂直最差 ITD 均在 76，最差 ILD 在 44.1 kHz 为 350，48 kHz 为 349。行号从 0 开始。加 `--row` 可查看指定留出行的分带 ILD 和有符号偏差，静音带返回 null。可用 `KOKORO_KEMAR_DIR="$PWD" python -m unittest discover -s tools/hrtf` 对当前目录下的两份编译文件运行回归测试。未设置目录时使用仓库中的 MIT KEMAR 对照库。
 
 #### 跨圈实验与剩余误差
 

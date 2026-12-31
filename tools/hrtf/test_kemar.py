@@ -1,4 +1,4 @@
-"""Regression against the two shipped MIT KEMAR banks documented in HRTF.md."""
+"""Regression against the two MIT KEMAR regression fixtures documented in HRTF.md."""
 
 import json
 import os
@@ -9,7 +9,7 @@ import unittest
 from metrics import compare_holdout
 
 
-DEFAULT_BANKS = Path(__file__).resolve().parents[2] / "crates/kokoro-hrtf/assets"
+DEFAULT_BANKS = Path(__file__).resolve().parent / "fixtures/mit"
 
 
 class KemarHoldout(unittest.TestCase):

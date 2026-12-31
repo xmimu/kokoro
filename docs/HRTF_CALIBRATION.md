@@ -2,11 +2,11 @@
 
 **适用范围**为仓库中 44.1 / 48 kHz 的 MIT KEMAR 普通耳廓库。使用独立的 CIPIC 165 测量作频谱参考，在离线阶段给原库补仰角圈。原有 710 个方向保留全部抽头，另加 725 个估计方向，共 1,435 个方向、每耳 256 抽头。两种整圈留出和每次只删一圈的测试都达到项目的四带汇总 p95 目标。4–8 kHz 单带、最坏方向和个体听感仍需单独看。
 
-校准包是**可选外部库**。没有替换内置数据，没有修改默认最近邻。要使用完全由测量组成的 5° 网格，也可以加载独立的 [Viking T](HRTF_VIKING.md)。这两个包都能直接走原有的 Rust/C 外部库接口。
+校准包是**可选外部库**。内置 HRTF 使用全实测的 [Viking T](HRTF_VIKING.md)，无需运行校准工具。两种库均可通过 Rust/C 外部库接口加载。
 
 ## 制备与分发
 
-从 [SOFA 的 CIPIC 目录](https://sofacoustics.org/data/database/cipic/) 取得 `subject_165.sofa`，保存在仓库外。脚本会核对文件 SHA-256 `c8ca069d0a9f401aa4ac97f34933116bf5a8e342b76bbfc3386704fd221c3fb7`，同时核对两份内置 MIT 数据。其他受试者、耳廓或非对称测量不能直接沿用这组参数。Python 环境与 [SOFA 编译器](HRTF.md#快速验证)相同。无需在线服务。
+从 [SOFA 的 CIPIC 目录](https://sofacoustics.org/data/database/cipic/) 取得 `subject_165.sofa`，保存在仓库外。脚本会核对文件 SHA-256 `c8ca069d0a9f401aa4ac97f34933116bf5a8e342b76bbfc3386704fd221c3fb7`，同时核对两份 [MIT 测试数据](../tools/hrtf/fixtures/mit)。其他受试者、耳廓或非对称测量不能直接沿用这组参数。Python 环境与 [SOFA 编译器](HRTF.md#快速验证)相同。无需在线服务。
 
 ```sh
 cargo build --release --locked -p kokoro-hrtf --examples
@@ -23,7 +23,7 @@ done
 
 目标目录应尚未存在。两档均通过 Rust 重新加载、逐方向比对后，脚本一次性发布目录。按[外部库接入](HRTF.md#接入)在控制线程选择设备对应的文件，Rust 调用 `bank.enable_bilinear_interpolation()?`，C 使用 `kokoro_engine_set_hrtf_bank_ex` 和 `KOKORO_HRTF_BILINEAR`。运行时无需 Python、SOFA、CIPIC 文件或新格式。校准不会在回调中分配内存、拟合模型或做 FFT。原来 32,768 抽头对的预算仍可用于 128 个 256 抽头的声部。
 
-分发时将输出目录中的 `THIRD_PARTY_NOTICES.txt` 随数据提供，或把内容并入用户可见的第三方声明。它合并了 [MIT 的引用](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)、[CIPIC 的版权与论文信息](../tools/hrtf/CIPIC_NOTICE.txt)、加工说明和输入文件的 License 原文。CIPIC 源文件要求复制材料时保留版权声明，并请求在发表研究时致谢、开发商业产品时向所列地址发书面致谢。参见 [CIPIC 原论文](https://escholarship.org/uc/item/3d10j9jw) 和 [MIT 原始条款](https://sound.media.mit.edu/resources/KEMAR.html)。本仓库没有新增原始测量或生成的库。
+分发时将输出目录中的 `THIRD_PARTY_NOTICES.txt` 随数据提供，或把内容并入用户可见的第三方声明。它合并了 [MIT 的引用](../tools/hrtf/fixtures/mit/THIRD_PARTY_NOTICES.txt)、[CIPIC 的版权与论文信息](../tools/hrtf/CIPIC_NOTICE.txt)、加工说明和输入文件的 License 原文。CIPIC 源文件要求复制材料时保留版权声明，并请求在发表研究时致谢、开发商业产品时向所列地址发书面致谢。参见 [CIPIC 原论文](https://escholarship.org/uc/item/3d10j9jw) 和 [MIT 原始条款](https://sound.media.mit.edu/resources/KEMAR.html)。本仓库没有新增原始测量或生成的库。
 
 ## 怎样验证
 
