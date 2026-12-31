@@ -1,0 +1,19 @@
+[package]
+name = "kokoro-hrtf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Control-thread loader for Kokoro's offline-compiled binaural impulse responses."
+
+[dependencies]
+kokoro-spatial.workspace = true
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+kokoro-engine.workspace = true
+kokoro-types.workspace = true

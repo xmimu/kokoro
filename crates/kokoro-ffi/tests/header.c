@@ -196,6 +196,9 @@ int main(void) {
     assert(kokoro_engine_set_hrir(managed, 48000, &point, 1, 1) == KOKORO_ERR_CAPACITY);
     assert(kokoro_engine_set_hrir(managed, 44100, &point, 1, 100) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_set_hrir(managed, 48000, &point, 1, 100) == KOKORO_OK);
+    assert(kokoro_engine_set_hrtf_bank(managed, NULL, 1, 100) == KOKORO_ERR_NULL);
+    const uint8_t truncated[] = {'K', 'H', 'R', 'F'};
+    assert(kokoro_engine_set_hrtf_bank(managed, truncated, sizeof(truncated), 100) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
     assert(kokoro_engine_set_binaural(managed, false, 0) == KOKORO_OK);
     assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 0) == KOKORO_OK);

@@ -113,6 +113,30 @@ pub unsafe extern "C" fn kokoro_engine_set_hrir(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_hrtf_bank(
+    engine: *mut KokoroEngine,
+    data: *const u8,
+    len: usize,
+    tap_budget: u32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let Ok(count) = u32::try_from(len) else {
+            return KOKORO_ERR_INVALID;
+        };
+        let bytes = ffi_try!(unsafe { input(data, count, kokoro_hrtf::MAX_BYTES) });
+        let Ok(compiled) = kokoro_hrtf::CompiledHrtf::from_bytes(bytes) else {
+            return KOKORO_ERR_INVALID;
+        };
+        e.control
+            .set_binaural_with_budget(BinauralMode::Hrir(compiled.bank), tap_budget as usize)
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kokoro_engine_set_emitter_occlusion_filtered(
     engine: *mut KokoroEngine,
     id: u32,

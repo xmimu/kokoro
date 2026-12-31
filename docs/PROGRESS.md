@@ -1,5 +1,13 @@
 # Kokoro 开发进度（Progress Snapshot）
 
+## 2026-12-31 · 0.5 / 0.6 深化
+
+按[深化计划](PLAN_05_06.md)推进。首批 [SOFA 离线编译、Rust 和 C 加载](HRTF.md)已在 macOS arm64 本地验证，尚未发布。MIT KEMAR 710 个方向在 44.1、48 kHz 下逐样本匹配编译后的脉冲。当前 256 点上限会丢弃部分尾部，默认拒绝有损裁剪。待做 Godot 接入、方向插值、听评和设备长测。
+
+工作区 396 项、HRTF 与 C 接口 Release 18 项、离线工具 8 项通过。严格 Clippy、rustdoc、格式检查、C 头文件编译运行通过。头文件与 macOS 动态库的 121 个函数名一致。三平台 CI 已添加合成 Bank 渲染检查，远端结果待验证。
+
+## 历史快照
+
 > **快照时间**：2026-12-29
 >
 > **最新发布版本**：[v0.4.0](https://github.com/xmimu/kokoro/releases/tag/v0.4.0)（Voice 管理、虚拟化与流式预算）。10 个核心库版本统一为 `0.4.0`，27 个内部依赖约束均为 `^0.4.0`。C ABI 和 Rust 迁移要点见[变更记录](../CHANGELOG.md)。

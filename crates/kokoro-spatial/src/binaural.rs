@@ -83,6 +83,13 @@ impl HrirBank {
         self.points.len()
     }
 
+    /// Normalized directions and stereo taps in input order, for offline verification.
+    pub fn measurements(&self) -> impl ExactSizeIterator<Item = (Vec3, &[[f32; 2]])> {
+        self.points
+            .iter()
+            .map(|p| (p.direction, &self.taps[p.start..p.end]))
+    }
+
     /// Heap payload only, excluding the inline bank header.
     pub fn resident_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.points) + std::mem::size_of_val(&*self.taps)

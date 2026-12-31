@@ -498,6 +498,10 @@ typedef struct KokoroHrirDirection {
 /* Copies 1..2048 responses at engine sample rate before returning. */
 int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
     const KokoroHrirDirection* points, uint32_t count, uint32_t tap_budget);
+/* Control thread only. Supply a complete .khrtf v1 file at the engine rate.
+   The bytes are borrowed for this call only. Failure leaves the current mode active. */
+int kokoro_engine_set_hrtf_bank(KokoroEngine* engine, const uint8_t* data,
+    size_t len, uint32_t tap_budget);
 /* 0..8 zones, one pre-bus return. Empty array fades out sends. */
 int kokoro_engine_set_reverb_zones(KokoroEngine* engine, uint32_t bus, const KokoroReverbZone* zones, uint32_t count);
 typedef struct KokoroAttenuationPoint { float distance, gain; } KokoroAttenuationPoint;

@@ -54,7 +54,7 @@
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
 | 内容校验与诊断 | 0.4.x 工作树（未发布）：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
 | 动态混音与 DSP | [0.5 开发版](docs/MIX_AUTOMATION.md)：全局 RTPC 驱动滤波与 Send，按实例旁路，整批替换 Send 图，按组延迟补偿和变速质量档 |
-| 高级空间 | [0.6 开发版](docs/SPATIAL_AUDIO.md)：分屏、Doppler、自定义衰减、滤波遮挡、混响区域和可选双耳模型或外部 HRIR |
+| 高级空间 | [0.6 开发版](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、滤波遮挡、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C |
 | 音乐容器 / Bank 编译 | 分别规划在 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
@@ -98,6 +98,7 @@ kokoro/
 │   ├── kokoro-decoder/    Symphonia 解码（WAV/OGG/FLAC）、帧定位与重采样
 │   ├── kokoro-assets/     AssetManager、AudioAsset、缓存/卸载
 │   ├── kokoro-spatial/    Listener、衰减模型、等功率声像、Doppler 计算
+│   ├── kokoro-hrtf/       在控制侧校验并加载离线编译的双耳 Bank
 │   ├── kokoro-mixer/      Bus 树、音量/静音/独奏、效果链、实时混音
 │   ├── kokoro-engine/     Runtime 核心：控制/渲染拆分、Voice、Event、Command、Stats
 │   ├── kokoro-backend/    CPAL 实时输出 + 离线渲染/WAV 导出

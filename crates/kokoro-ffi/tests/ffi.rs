@@ -111,6 +111,27 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
             4
         );
         assert_eq!(pcm, [0.25, 0., 0., 0.125, 0., 0., 0., 0.]);
+        let mut bank = include_bytes!("../../kokoro-hrtf/tests/impulses.khrtf").to_vec();
+        let install = |bytes: &[u8], budget| {
+            kokoro_engine_set_hrtf_bank(engine, bytes.as_ptr(), bytes.len(), budget)
+        };
+        assert_eq!(install(&bank, 4), KOKORO_ERR_CAPACITY);
+        assert_eq!(install(&bank, 5), KOKORO_OK);
+        bank.fill(0);
+        assert_eq!(install(&bank, 5), KOKORO_ERR_INVALID);
+        assert_eq!(
+            kokoro_engine_set_hrtf_bank(engine, ptr::null(), usize::MAX, 5),
+            KOKORO_ERR_INVALID
+        );
+        assert_ne!(
+            kokoro_engine_play_event_at(engine, desc.name, 1., 0., 0.),
+            0
+        );
+        assert_eq!(
+            kokoro_engine_render_interleaved(engine, pcm.as_mut_ptr(), 4),
+            4
+        );
+        assert_eq!(pcm, [0., 0.375, 0., -0.125, 0.125, 0., 0., 0.]);
         kokoro_engine_destroy(engine);
     }
 }

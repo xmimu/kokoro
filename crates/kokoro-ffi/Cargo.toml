@@ -16,6 +16,7 @@ kokoro-types.workspace = true
 kokoro-engine.workspace = true
 kokoro-assets.workspace = true
 kokoro-spatial.workspace = true
+kokoro-hrtf.workspace = true
 kokoro-dsp.workspace = true
 
 [dev-dependencies]
