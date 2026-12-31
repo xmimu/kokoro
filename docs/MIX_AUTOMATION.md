@@ -123,6 +123,22 @@ control.set_parameters(ParameterScope::Instance(ticket.id), &[("rpm", None)])?;
 
 渲染端在块边界用 `Mixer::apply_prepared_routing` 核对 Bus 布局，再按源和目标保留原有平滑进度。底层计划要求从 Master 0 起连续编号、父级先于子级；引擎创建的 Bus 满足此约束。快照早于新增 Bus 时，保留新 Bus 和父级，但清除快照未记录的 Send。图切换不会重建效果链。
 
+## 独立侧链
+
+```rust
+control.set_sidechain(music, Some(Sidechain {
+    source: dialogue, detector: Detector::Rms { window_ms: 10. },
+    dynamics: Dynamics::Duck { depth_db: 6. }, threshold_db: -24.,
+    attack_ms: 5., hold_ms: 50., release_ms: 120.,
+}))?;
+```
+
+每个目标可接一个检测源。读取源经效果、玩家音量和 Mute/Solo 后的同帧输出，目标效果后、玩家音量前施加联动增益。检测边不传音频、不占 Send，也不做前瞻或额外时延补偿。两路效果延迟不同会反映到触发时间。源被门控时输入零，目标静音期间包络继续运行。与 Send、父级一起排拓扑序，拒绝环、Master 作源和非法参数。快照只替换音频边。相同配置重排保留历史，改配置重置包络，传 None 立即断开。
+
+Peak 取声道最大绝对值，Rms 对声道平均功率作指数平滑后开方，窗口为正时间常数。超过阈值（−120 到 +24 dB）后，Duck 固定降低 0–120 dB，Compress 按 1–100 的 ratio 压缩超过阈值的 dB 部分。启动和释放为线性增益的指数时间常数，减弱衰减前保持指定帧数。时间上限 60000 ms，零立即生效。C 用 `kokoro_engine_set_sidechain`，NULL 断开。
+
+`cargo test --locked -p kokoro-engine --test mix_automation` 覆盖 48 kHz 第 7 帧脉冲、48 帧保持、静音、Solo、环路、背压、1 ms 启动释放和跨块逐样本对照。
+
 ## 指定汇合 Bus 的延迟补偿
 
 ```rust

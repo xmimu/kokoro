@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+mod dynamics;
+pub use dynamics::{Detector, Dynamics, Sidechain};
 mod latency;
 mod routing;
 pub use latency::{LatencyBudget, MAX_GROUP_LATENCY, PreparedRouting};
@@ -114,6 +116,7 @@ impl SendSlot {
 }
 
 struct BusSlot {
+    sidechain: Option<dynamics::Envelope>,
     active: bool,
     id: BusId,
     name: Option<Arc<str>>,
@@ -158,6 +161,7 @@ impl BusSlot {
         Self {
             active: false,
             id: BusId(u32::MAX),
+            sidechain: None,
             name: None,
             parent: None,
             volume: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
@@ -501,6 +505,14 @@ impl Mixer {
                     });
                 }
                 let slot = &self.buses[i];
+                for (j, b) in self.buses.iter().enumerate() {
+                    if b.sidechain
+                        .as_ref()
+                        .is_some_and(|e| e.key.source == slot.id)
+                    {
+                        self.marked[j] = true;
+                    }
+                }
                 for dest in slot
                     .parent
                     .into_iter()
@@ -952,6 +964,21 @@ impl Mixer {
                         }
                     }
                 }
+            }
+            if let Some(source) = self.buses[index].sidechain.as_ref().map(|s| s.key.source) {
+                let [target, key] = self
+                    .buses
+                    .get_disjoint_mut([index, source.raw() as usize])
+                    .expect("validated detector edge");
+                target
+                    .sidechain
+                    .as_mut()
+                    .unwrap()
+                    .apply(&key.scratch, &mut target.scratch, frames);
+            }
+            {
+                let slot = &mut self.buses[index];
+                let scratch = &mut slot.scratch;
                 // Mute/Solo gate post-FX output. The chain and all ramps keep
                 // advancing so time-dependent effects never replay stale audio.
                 let mut peak = 0.0_f32;

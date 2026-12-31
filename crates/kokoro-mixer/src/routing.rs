@@ -7,6 +7,7 @@ use std::collections::BinaryHeap;
 pub struct RoutingPlan {
     pub(super) parents: Vec<Option<BusId>>,
     pub(super) sends: Vec<Vec<(BusId, f32, f32)>>,
+    keys: Vec<Option<super::Sidechain>>,
     pub(super) order: Vec<usize>,
 }
 
@@ -31,6 +32,14 @@ impl RoutingPlan {
         routes: impl IntoIterator<Item = (BusId, BusId, f32, f32)>,
         max_sends_per_bus: usize,
     ) -> Result<Self, MixerError> {
+        Self::compile_with_sidechains(parents, routes, max_sends_per_bus, [])
+    }
+    pub fn compile_with_sidechains(
+        parents: Vec<Option<BusId>>,
+        routes: impl IntoIterator<Item = (BusId, BusId, f32, f32)>,
+        max_sends_per_bus: usize,
+        detectors: impl IntoIterator<Item = (BusId, super::Sidechain)>,
+    ) -> Result<Self, MixerError> {
         let n = parents.len();
         if parents.first() != Some(&None) {
             return Err(MixerError::MasterBusProtected);
@@ -45,6 +54,23 @@ impl RoutingPlan {
             }
             dependents[parent.raw() as usize].push(i);
             degree[i] = 1;
+        }
+        let mut keys = vec![None; n];
+        for (target, key) in detectors {
+            let source = key.source;
+            let i = source.raw() as usize;
+            let j = target.raw() as usize;
+            if i >= n
+                || j >= n
+                || i == 0
+                || i == j
+                || !key.valid()
+                || keys[j].replace(key).is_some()
+            {
+                return Err(MixerError::InvalidSend { source, target });
+            }
+            dependents[j].push(i);
+            degree[i] += 1;
         }
         for (source, target, gain, ms) in routes {
             let i = source.raw() as usize;
@@ -87,11 +113,12 @@ impl RoutingPlan {
             // The earliest unresolved bus has its parent resolved, so at
             // least one of its sends still points into the unresolved set.
             let i = degree.iter().position(|&d| d > 0).unwrap();
-            let target = sends[i]
+            let target = dependents
                 .iter()
-                .find(|e| degree[e.0.raw() as usize] > 0)
-                .unwrap()
-                .0;
+                .enumerate()
+                .find(|(j, deps)| degree[*j] > 0 && deps.contains(&i))
+                .map(|(j, _)| BusId(j as u32))
+                .expect("unresolved dependency");
             return Err(MixerError::InvalidSend {
                 source: BusId(i as u32),
                 target,
@@ -99,6 +126,7 @@ impl RoutingPlan {
         }
         Ok(Self {
             parents,
+            keys,
             sends,
             order,
         })
@@ -125,6 +153,12 @@ impl Mixer {
             return false;
         }
         self.order.copy_from_slice(&plan.order);
+        for (bus, &key) in self.buses.iter_mut().zip(&plan.keys) {
+            if bus.sidechain.as_ref().map(|e| e.key) != key {
+                bus.sidechain =
+                    key.map(|k| super::dynamics::Envelope::new(k, self.config.audio.sample_rate));
+            }
+        }
         for (bus, edges) in self.buses.iter_mut().zip(&plan.sends) {
             // Carry forward ramps by destination, regardless of changes to
             // slot order. Clear only the lookup entries we are about to read.

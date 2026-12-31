@@ -816,3 +816,120 @@ fn same_target_zero_time_completes_only_the_requested_ramp() {
     assert!((second[0] - 0.125 * (0.75 - 0.5 / 480.)).abs() < 1e-5);
     assert_eq!(second[239], 0.0625);
 }
+
+fn duck(source: BusId) -> Sidechain {
+    Sidechain {
+        source,
+        detector: Detector::Peak,
+        dynamics: Dynamics::Duck {
+            depth_db: 20. * 2f32.log10(),
+        },
+        threshold_db: -6.,
+        attack_ms: 0.,
+        hold_ms: 1.,
+        release_ms: 0.,
+    }
+}
+#[test]
+fn sidechain_same_frame_hold_mute_and_replan() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let key = c.create_bus("key", None).unwrap();
+    let target = c.create_bus("target", None).unwrap();
+    signal(&c, "music", target, vec![0.25; 512]);
+    let mut pulse = vec![0.; 512];
+    pulse[7] = 1.;
+    signal(&c, "key", key, pulse);
+    c.set_sidechain(target, Some(duck(key))).unwrap();
+    let a = render(&mut r, 8);
+    assert_eq!(&a[..7], &[0.25; 7]);
+    assert_eq!(a[7], 1.125);
+    c.set_bus_mute(key, true).unwrap();
+    c.replace_bus_sends(&[]).unwrap();
+    assert!(render(&mut r, 48).iter().all(|v| (v - 0.125).abs() < 1e-7));
+    assert_eq!(render(&mut r, 512), vec![0.25; 512]);
+    c.set_bus_mute(key, false).unwrap();
+    c.set_bus_solo(target, true).unwrap();
+    assert_eq!(render(&mut r, 512), vec![0.25; 512]);
+}
+#[test]
+fn sidechain_rejects_cycles_and_invalid_changes() {
+    let (c, mut r) = create_engine(config()).unwrap();
+    let a = c.create_bus("a", None).unwrap();
+    let b = c.create_bus("b", None).unwrap();
+    let child = c.create_bus("c", Some(a)).unwrap();
+    c.set_sidechain(b, Some(duck(a))).unwrap();
+    for (target, key) in [(a, b), (child, a), (child, b), (a, a), (b, BusId::MASTER)] {
+        assert!(c.set_sidechain(target, Some(duck(key))).is_err());
+    }
+    assert!(
+        c.set_sidechain(
+            b,
+            Some(Sidechain {
+                attack_ms: f32::NAN,
+                ..duck(a)
+            })
+        )
+        .is_err()
+    );
+    assert!(c.set_bus_send(b, child, 1.).is_err());
+    assert!(c.replace_bus_sends(&[send(b, a, 1.)]).is_err());
+    c.set_sidechain(b, None).unwrap();
+    c.set_bus_send(b, a, 1.).unwrap();
+    assert!(c.set_sidechain(b, Some(duck(a))).is_err());
+    render(&mut r, 1);
+}
+#[test]
+fn compression_rms_and_envelope_are_block_invariant() {
+    let run = |step: usize, detector| {
+        let (c, mut r) = create_engine(config()).unwrap();
+        let key = c.create_bus("k", None).unwrap();
+        let dst = c.create_bus("d", None).unwrap();
+        signal(&c, "target", dst, vec![0.25; 1024]);
+        let mut v = vec![0.; 1024];
+        v[..480].fill(1.);
+        signal(&c, "source", key, v);
+        c.set_sidechain(
+            dst,
+            Some(Sidechain {
+                detector,
+                dynamics: Dynamics::Compress { ratio: 2. },
+                threshold_db: -20. * 4f32.log10(),
+                attack_ms: 1.,
+                release_ms: 1.,
+                ..duck(key)
+            }),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        for i in (0..1024).step_by(step) {
+            out.extend(render(&mut r, step.min(1024 - i)));
+        }
+        out
+    };
+    let p = run(1, Detector::Peak);
+    assert_eq!(p, run(257, Detector::Peak));
+    assert!((p[47] - 1.125 - 0.125 / std::f32::consts::E).abs() < 1e-5);
+    assert!((p[527] - 0.125).abs() < 1e-5);
+    assert!((p[575] - 0.25 + 0.125 / std::f32::consts::E).abs() < 1e-5);
+    let rms = Detector::Rms { window_ms: 2. };
+    let a = run(37, rms);
+    assert_eq!(a, run(512, rms));
+    assert_eq!(a[0], 1.25);
+    assert!(a[479] < 1.126);
+}
+
+#[test]
+fn sidechain_queue_failure_keeps_dependency_and_envelope() {
+    let (c, mut r) = create_engine(config().with_max_commands(1)).unwrap();
+    let a = c.create_bus("a", None).unwrap();
+    render(&mut r, 1);
+    let b = c.create_bus("b", None).unwrap();
+    render(&mut r, 1);
+    c.set_sidechain(a, Some(duck(b))).unwrap();
+    assert!(matches!(
+        c.set_sidechain(a, None),
+        Err(EngineError::CommandQueueFull)
+    ));
+    render(&mut r, 1);
+    assert!(c.set_bus_send(a, b, 1.).is_err());
+}

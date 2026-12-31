@@ -323,6 +323,14 @@ int kokoro_engine_set_bus_effect_param(KokoroEngine* engine, uint32_t bus_id,
 int kokoro_engine_set_bus_effect_param_at(KokoroEngine* engine, uint32_t bus_id,
                                           uint32_t index, const char* param_name, float value);
 
+typedef struct KokoroSidechain {
+    uint32_t source, detector; /* 0 peak, 1 exponential RMS */
+    float window_ms;
+    uint32_t mode; /* 0 compression, 1 ducking */
+    float ratio_or_depth_db, threshold_db, attack_ms, hold_ms, release_ms;
+} KokoroSidechain;
+/* NULL disconnects this target's key. */
+int kokoro_engine_set_sidechain(KokoroEngine*, uint32_t target, const KokoroSidechain* key);
 int kokoro_engine_set_rtpc(KokoroEngine* engine, const char* name, float value);
 int kokoro_engine_set_switch(KokoroEngine* engine, const char* group, const char* switch_value);
 int kokoro_engine_set_state(KokoroEngine* engine, const char* group, const char* state_name);

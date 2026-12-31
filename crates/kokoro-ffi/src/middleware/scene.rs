@@ -704,3 +704,61 @@ pub unsafe extern "C" fn kokoro_engine_set_parameters(
             .map_or_else(map_audio_error, |_| KOKORO_OK)
     })
 }
+
+#[repr(C)]
+pub struct KokoroSidechain {
+    pub source: u32,
+    pub detector: u32,
+    pub window_ms: f32,
+    pub mode: u32,
+    pub ratio_or_depth_db: f32,
+    pub threshold_db: f32,
+    pub attack_ms: f32,
+    pub hold_ms: f32,
+    pub release_ms: f32,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_set_sidechain(
+    engine: *mut KokoroEngine,
+    target: u32,
+    key: *const KokoroSidechain,
+) -> i32 {
+    use kokoro_engine::{Detector, Dynamics, Sidechain};
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        let key = if let Some(k) = unsafe { key.as_ref() } {
+            let detector = match k.detector {
+                0 => Detector::Peak,
+                1 => Detector::Rms {
+                    window_ms: k.window_ms,
+                },
+                _ => return KOKORO_ERR_INVALID,
+            };
+            let dynamics = match k.mode {
+                0 => Dynamics::Compress {
+                    ratio: k.ratio_or_depth_db,
+                },
+                1 => Dynamics::Duck {
+                    depth_db: k.ratio_or_depth_db,
+                },
+                _ => return KOKORO_ERR_INVALID,
+            };
+            Some(Sidechain {
+                source: BusId(k.source),
+                detector,
+                dynamics,
+                threshold_db: k.threshold_db,
+                attack_ms: k.attack_ms,
+                hold_ms: k.hold_ms,
+                release_ms: k.release_ms,
+            })
+        } else {
+            None
+        };
+        e.control
+            .set_sidechain(BusId(target), key)
+            .map_or_else(map_audio_error, |_| KOKORO_OK)
+    })
+}

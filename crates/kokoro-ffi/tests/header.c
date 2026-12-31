@@ -19,9 +19,16 @@ int main(void) {
     desc.volume = desc.pitch = 1.0f;
     desc.max_instances = 1;
     assert(kokoro_engine_register_event(engine, &desc, &event) == KOKORO_OK);
+    KokoroParameterChange change = {"speed", 0.2f, false};
+    assert(kokoro_engine_set_parameters(engine, 0, event, &change, 1) == KOKORO_ERR_INVALID);
+    KokoroRtpcBinding speed = {.parameter="Speed", .input_max=1, .output_max=1, .curve=4, .exponent=2, .smoothing_ms=5};
+    desc.rtpc_binding_count=1;
+    desc.rtpc_bindings=&speed;
     uint64_t replacement = 0;
     assert(kokoro_engine_replace_event(engine, &desc, &replacement) == KOKORO_OK);
     assert(replacement == event);
+    change.name="Speed";
+    assert(kokoro_engine_set_parameters(engine, 0, event, &change, 1) == KOKORO_OK);
     assert(kokoro_engine_unload_asset(engine, asset) == KOKORO_OK);
     uint64_t voice = kokoro_engine_play_event(engine, desc.name);
     assert(voice != 0 && kokoro_last_handle_error() == KOKORO_OK);
@@ -157,6 +164,10 @@ int main(void) {
     uint32_t dry = 0, wet = 0;
     assert(kokoro_engine_create_bus(managed, "dry", 0, &dry) == KOKORO_OK);
     assert(kokoro_engine_create_bus(managed, "wet", 0, &wet) == KOKORO_OK);
+    KokoroSidechain key = {dry, 1, 10, 1, 6, -24, 5, 20, 80};
+    assert(kokoro_engine_set_sidechain(managed, wet, &key) == KOKORO_OK);
+    assert(kokoro_engine_set_sidechain(managed, dry, &key) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_sidechain(managed, wet, NULL) == KOKORO_OK);
     KokoroBusSend edge = {dry, wet, 0.25f};
     assert(kokoro_engine_replace_bus_sends(managed, &edge, 1) == KOKORO_OK);
     assert(kokoro_engine_add_lowpass_effect(managed, dry, 1000.f, 0.7f) == KOKORO_OK);

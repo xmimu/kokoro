@@ -748,6 +748,19 @@ fn batched_poses_mix_and_scheduled_instances_retire_off_thread() {
     let a = c.create_bus("source", None).unwrap();
     let b = c.create_bus("return", None).unwrap();
     c.set_bus_send(a, b, 1.).unwrap();
+    c.set_sidechain(
+        b,
+        Some(kokoro_engine::Sidechain {
+            source: a,
+            detector: kokoro_engine::Detector::Rms { window_ms: 10. },
+            dynamics: kokoro_engine::Dynamics::Compress { ratio: 3. },
+            threshold_db: -12.,
+            attack_ms: 5.,
+            hold_ms: 10.,
+            release_ms: 80.,
+        }),
+    )
+    .unwrap();
     c.set_emitter_positions([(emitter, [0.; 3]), (emitter, [1.; 3])])
         .unwrap();
     c.push_mix_state(&[(a, -6.), (b, -3.)], 5.).unwrap();

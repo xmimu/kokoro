@@ -26,6 +26,34 @@ impl ControlState {
 }
 
 impl EngineControl {
+    /// Replace or disconnect an independent detector. Validate the entire graph
+    /// before publishing. Nothing flows from key to target on the audio path.
+    pub fn set_sidechain(&self, target: BusId, key: Option<crate::Sidechain>) -> EngineResult<()> {
+        let mut state = self.lock_state();
+        if !state.buses.contains_key(&target) {
+            return Err(EngineError::BusNotFound(format!("{target:?}")));
+        }
+        let mut next = state.sidechains.clone();
+        if let Some(key) = key {
+            next.insert(target, key);
+        } else {
+            next.remove(&target);
+        }
+        let routes = self.compile_routes(
+            &state,
+            &state.send_states(),
+            &state.latency_groups,
+            None,
+            &next,
+        )?;
+        self.send(AudioCommand::ApplyMixPlan(Box::new(MixPlan {
+            routes,
+            buses: Vec::new(),
+            params: Vec::new(),
+        })))?;
+        state.sidechains = next;
+        Ok(())
+    }
     /// Align direct inputs, child buses, sends and effect bypasses feeding this
     /// bus. `max_frames` bounds total declared bus-effect latency on each path,
     /// including this bus. Zero disables this group's request. Defaults to off.
@@ -45,7 +73,13 @@ impl EngineControl {
         } else {
             groups.insert(bus, max_frames);
         }
-        let routes = self.compile_routes(&state, &state.send_states(), &groups, None)?;
+        let routes = self.compile_routes(
+            &state,
+            &state.send_states(),
+            &groups,
+            None,
+            &state.sidechains,
+        )?;
         self.send(AudioCommand::ApplyMixPlan(Box::new(MixPlan {
             routes,
             buses: Vec::new(),
@@ -68,6 +102,7 @@ impl EngineControl {
             &state.send_states(),
             &state.latency_groups,
             Some(addition),
+            &state.sidechains,
         )
         .map(|p| Some(Box::new(p)))
     }
@@ -93,6 +128,7 @@ impl EngineControl {
         sends: &[BusSendState],
         groups: &HashMap<BusId, usize>,
         addition: Option<Addition>,
+        keys: &HashMap<BusId, crate::Sidechain>,
     ) -> EngineResult<PreparedRouting> {
         let mut parents = vec![None; state.buses.len()];
         let mut effects = if groups.is_empty() {
@@ -131,12 +167,17 @@ impl EngineControl {
                 (source, target, gain, ms)
             },
         );
-        let routes = RoutingPlan::compile_smoothed(parents, edges, self.config().max_sends_per_bus)
-            .map_err(|e| match e {
-                MixerError::TooManySends(_) => EngineError::CapacityExceeded("bus sends"),
-                MixerError::UnknownBus(bus) => EngineError::BusNotFound(format!("{bus:?}")),
-                _ => EngineError::InvalidValue("invalid, duplicate or cyclic send"),
-            })?;
+        let routes = RoutingPlan::compile_with_sidechains(
+            parents,
+            edges,
+            self.config().max_sends_per_bus,
+            keys.iter().map(|(&id, &key)| (id, key)),
+        )
+        .map_err(|e| match e {
+            MixerError::TooManySends(_) => EngineError::CapacityExceeded("bus sends"),
+            MixerError::UnknownBus(bus) => EngineError::BusNotFound(format!("{bus:?}")),
+            _ => EngineError::InvalidValue("invalid, duplicate or cyclic send or sidechain"),
+        })?;
         let groups: Vec<_> = groups.iter().map(|(&id, &frames)| (id, frames)).collect();
         routes
             .prepare_latency(&groups, &effects, &state.latency_budget)
@@ -150,7 +191,8 @@ impl EngineControl {
         buses: &[BusState],
         params: &[EffectParamState],
     ) -> EngineResult<()> {
-        let routes = self.compile_routes(state, sends, &state.latency_groups, None)?;
+        let routes =
+            self.compile_routes(state, sends, &state.latency_groups, None, &state.sidechains)?;
         let buses = buses
             .iter()
             .cloned()

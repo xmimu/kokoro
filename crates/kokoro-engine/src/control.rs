@@ -117,6 +117,7 @@ struct ControlState {
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
     bus_sends: HashMap<(BusId, BusId), f32>,
+    sidechains: HashMap<BusId, crate::Sidechain>,
     latency_groups: HashMap<BusId, usize>,
     latency_budget: kokoro_mixer::LatencyBudget,
     snapshots: HashMap<String, Snapshot>,
@@ -259,6 +260,7 @@ impl EngineControl {
             buses,
             bus_names,
             bus_sends: HashMap::new(),
+            sidechains: HashMap::new(),
             latency_groups: HashMap::new(),
             latency_budget: Default::default(),
             snapshots: HashMap::new(),
@@ -1597,7 +1599,9 @@ impl EngineControl {
         {
             return Err(EngineError::CapacityExceeded("bus sends"));
         }
-        if !state.latency_groups.is_empty() && !state.bus_sends.contains_key(&(source, target)) {
+        if (!state.latency_groups.is_empty() || !state.sidechains.is_empty())
+            && !state.bus_sends.contains_key(&(source, target))
+        {
             let mut sends = state.send_states();
             sends.push(BusSendState {
                 source,

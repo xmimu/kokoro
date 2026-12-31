@@ -51,6 +51,7 @@ pub use event::{
 pub use instance::ParameterScope;
 pub use instance::{EventInstance, EventParameters, InstanceState};
 pub use kokoro_assets::LoadMode;
+pub use kokoro_mixer::{Detector, Dynamics, Sidechain};
 pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};
 pub use renderer::EngineRenderer;
 pub use shared::{
