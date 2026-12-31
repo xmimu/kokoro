@@ -132,7 +132,7 @@ C 的 `KokoroEventDesc.spatial_profile` 使用 `KOKORO_SPATIAL_*` 常量。宿�
 
 **预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。全局模式所需预算为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。如果本次预算还能容纳参数模型，保留两种模式中较长的核作为预算高水位，允许单独覆盖参数模型。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
 
-**自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](HRTF_RUNTIME.md)。
+**自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标，或最近 32 窗内累计三次超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](HRTF_RUNTIME.md)。
 
 每个真实槽预留固定长度的输入历史、当前核和目标核。256 帧输入历史写入两个相邻副本，每帧卷积连续读取一次，避免在回绕处拆分内循环。镜像比单份历史每槽多用 1,024 字节，128 个槽增加 128 KiB，计入效果预算。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
 

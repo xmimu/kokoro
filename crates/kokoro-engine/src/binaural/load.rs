@@ -37,7 +37,7 @@ pub(crate) struct Adaptive {
     frames: u64,
     elapsed: f64,
     pub peak_demand: usize,
-    hot: bool,
+    hot_windows: u32,
     cool_frames: u64,
 }
 
@@ -51,12 +51,12 @@ impl Adaptive {
             frames: 0,
             elapsed: 0.,
             peak_demand: 0,
-            hot: false,
+            hot_windows: 0,
             cool_frames: 0,
         }
     }
 
-    // The existing two-window attack and half-second recovery also govern
+    // Sustained and intermittent pressure and half-second recovery also govern
     // automatic pose quality. The configured minimum remains usable at full
     // quality when the host requests a fixed range (floor == ceiling).
     pub(super) fn profile(&self, limit: usize) -> super::SpatialProfile {
@@ -88,24 +88,30 @@ impl Adaptive {
         let demand = std::mem::take(&mut self.peak_demand);
         self.load = (elapsed * f64::from(rate) * 1000. / frames as f64).round() as u16;
         let target = u16::from(self.target) * 10;
-        if self.load > target && demand > self.floor {
+        // Pose refreshes may alternate with cheap blocks. A sliding mask
+        // catches recurring spikes without treating one preemption as load.
+        // Never carry observations across an idle period or a quota change.
+        if demand <= self.floor {
+            self.hot_windows = 0;
+        }
+        let hot = self.load > target && demand > self.floor;
+        self.hot_windows = (self.hot_windows << 1) | u32::from(hot);
+        if hot {
             self.cool_frames = 0;
-            if self.hot {
-                // Skip unused headroom when only a fraction of the configured
-                // slots are active. Two hot windows reject isolated preemption.
+            let sustained = self.hot_windows & 3 == 3;
+            if sustained || self.hot_windows.count_ones() >= 3 {
                 let active = demand.min(*limit);
-                *limit = self.floor.max(active - active.div_ceil(4));
-                self.hot = false;
-            } else {
-                self.hot = true;
+                let divisor = if sustained { 4 } else { 8 };
+                *limit = self.floor.max(active - active.div_ceil(divisor));
+                self.hot_windows = 0;
             }
         } else {
-            self.hot = false;
             if self.load <= target * 7 / 10 && *limit < self.ceiling {
                 self.cool_frames += frames;
                 if self.cool_frames * 2 >= u64::from(rate) {
                     *limit = self.ceiling.min(limit.saturating_add(limit.div_ceil(8)));
                     self.cool_frames = 0;
+                    self.hot_windows = 0;
                 }
             } else {
                 self.cool_frames = 0;
@@ -170,6 +176,38 @@ mod tests {
         policy.reset_window();
         policy.observe(480, 48000, 0.003, &mut limit);
         assert_eq!(limit, 12);
+    }
+
+    #[test]
+    fn intermittent_motion_pressure_expires_and_does_not_reuse_old_spikes() {
+        let mut policy = Adaptive::new(8, 128, 25);
+        let mut limit = 128;
+        let mut window = |demand, load: u16| {
+            policy.peak_demand = demand;
+            policy.observe(
+                512,
+                48000,
+                512. / 48000. * f64::from(load) / 1000.,
+                &mut limit,
+            );
+            assert_eq!(policy.load, load);
+            limit
+        };
+        for i in 0..65 {
+            let load = if i % 32 == 0 { 275 } else { 230 };
+            assert_eq!(window(128, load), 128);
+        }
+        for _ in 0..2 {
+            assert_eq!(window(128, 230), 128);
+            assert_eq!(window(128, 265), 128);
+            assert_eq!(window(8, 260), 128);
+        }
+        for i in 0..31 {
+            assert_eq!(window(128, if i == 0 || i == 16 { 270 } else { 220 }), 128);
+        }
+        assert_eq!(window(128, 260), 112);
+        assert_eq!(window(128, 265), 112);
+        assert_eq!(window(128, 265), 84);
     }
 
     #[test]
