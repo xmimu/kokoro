@@ -37,6 +37,9 @@ type Neighbor<'a> = (&'a Point, f32, [f64; 2]);
 #[derive(Debug)]
 struct Arrival {
     time: f64,
+    peak_index: i32,
+    energy: f64,
+    cubic: f32,
     // This interval can move to any interpolated delay without clipping.
     start: usize,
     end: usize,
@@ -89,13 +92,28 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
             .sum()
     };
     let predicted = b.time - a.time;
-    let center = predicted.round() as i32;
+    let mut center = predicted.round() as i32;
     const MAX_RADIUS: usize = 16;
     // Cover the full 100 us across rings (five lags at both 44.1 and
     // 48 kHz); keep the existing rounded horizontal search unchanged.
     let span = bank.sample_rate as f64 * 0.0001;
     let radius =
         if vertical { span.ceil() } else { span.round() }.clamp(1., MAX_RADIUS as f64) as i32;
+    // A weak precursor crossing the threshold on only one side may
+    // put the main wavefront outside the onset window. Check peak lag
+    // and zero lag (nearby directions can also swap dominant peaks).
+    // Recenter only for a stronger match with normalized correlation > 0.6.
+    let scale = (a.energy * b.energy).sqrt();
+    let best = |c| (c - radius..=c + radius).map(raw).fold(0., f64::max);
+    for alternative in [b.peak_index - a.peak_index, 0] {
+        if (alternative - center).abs() <= radius {
+            continue;
+        }
+        let alt = best(alternative);
+        if alt > 0.6 * scale && alt > best(center) {
+            center = alternative;
+        }
+    }
     // At 48 kHz the three-sample difference has its first maximum at
     // 8 kHz. Cache enough lags for either filter and the parabolic fit.
     const MAX_WIDTH: usize = 8;
@@ -124,8 +142,6 @@ fn refine(bank: &HrirBank, left: &Point, right: &Point, ear: usize, vertical: bo
     let mut emphasize = false;
     let mut search = radius;
     if vertical {
-        let energy = |v: &[[f32; 2]]| v.iter().map(|t| f64::from(t[ear]).powi(2)).sum::<f64>();
-        let scale = (energy(x) * energy(y)).sqrt();
         let peak = lags[halo - reach as usize..=halo + reach as usize]
             .iter()
             .copied()
@@ -188,8 +204,27 @@ fn prepare(bank: &HrirBank) -> Vec<Point> {
         .map(|(elevation, azimuth, index, times)| {
             let ears = std::array::from_fn(|ear| {
                 let time = times[ear]?;
+                let m = &bank.points[index];
+                let taps = &bank.taps[m.start..m.end];
+                let peak_index = taps
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1[ear].abs().total_cmp(&b.1[ear].abs()))
+                    .unwrap()
+                    .0 as i32;
+                let energy = taps.iter().map(|t| f64::from(t[ear]).powi(2)).sum();
+                // Linear and four-point Lagrange delays have L1 gains of
+                // 1 and at most 1.25. Keep the per-ear bound even for a
+                // full-scale host bank. Taper cubic near the lateral axis,
+                // where restoring treble can exaggerate head-shadow ILD.
+                let l1 = taps.iter().map(|t| f64::from(t[ear]).abs()).sum::<f64>();
+                let headroom = (4. * (16. / l1 - 1.)).clamp(0., 1.) as f32;
+                let cubic = headroom.min(2. * (1. - m.direction[0].abs()).max(0.));
                 Some(Arrival {
                     time,
+                    peak_index,
+                    energy,
+                    cubic,
                     start: (time - earliest[ear]).ceil() as usize,
                     end: bank
                         .max_taps
@@ -464,10 +499,8 @@ fn fraction(start: f32, end: f32, angle: f32) -> f32 {
 
 impl Arrival {
     fn add(&self, taps: &[[f32; 2]], ear: usize, delay: f64, gain: f32, dst: &mut [[f32; 2]]) {
-        // Translate each contributor to the weighted ear arrival, splitting a
-        // fractional shift between adjacent taps. Keep pre-roll and late taps
-        // outside the common support at their original times. No gain is lost
-        // at the kernel boundaries and support never changes between cells.
+        // Translate to the weighted ear arrival. Keep pre-roll and late
+        // taps outside the common support at their original times.
         let start = self.start.min(taps.len());
         let end = self.end.min(taps.len()).max(start);
         for (out, tap) in dst[..start].iter_mut().zip(&taps[..start]) {
@@ -483,6 +516,26 @@ impl Arrival {
         let first = (start as isize + offset.floor() as isize) as usize;
         let frac = (offset - offset.floor()) as f32;
         let core = &taps[start..end];
+        // Both kernels have unit DC and the same first moment. Use the
+        // two-tap form for short responses and at the buffer edges. At an
+        // integer offset the two forms coincide, including at the boundary.
+        if first > 0
+            && first + core.len() + 1 < dst.len()
+            && frac > 0.
+            && core.len() >= 8
+            && self.cubic > 0.
+        {
+            let q = self.cubic * frac * (1. - frac) / 6.;
+            let a = q * (2. - frac);
+            let b = q * (1. + frac);
+            let coeff = [-a, 1. - frac + 2. * a - b, frac + 2. * b - a, -b];
+            for (k, w) in coeff.into_iter().enumerate() {
+                for (out, tap) in dst[first - 1 + k..].iter_mut().zip(core) {
+                    out[ear] += tap[ear] * (w * gain);
+                }
+            }
+            return;
+        }
         for (out, tap) in dst[first..].iter_mut().zip(core) {
             out[ear] += tap[ear] * (gain * (1. - frac));
         }

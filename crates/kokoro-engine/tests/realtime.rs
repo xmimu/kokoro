@@ -59,6 +59,39 @@ fn moving_spherical_hrir_is_allocation_free_and_bounded() {
     moving_hrir(true);
 }
 
+#[test]
+fn full_length_fractional_hrir_motion_never_touches_allocator() {
+    use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_TAPS};
+    let mut waves = [[0.; MAX_HRIR_TAPS]; 4];
+    for (wave, delay) in waves.iter_mut().zip([20, 21, 12, 30]) {
+        wave[delay] = 1.;
+    }
+    let points: Vec<_> = [-15_f32, 15., 120., -120.]
+        .into_iter()
+        .zip(&waves)
+        .map(|(angle, w)| {
+            let (x, z) = angle.to_radians().sin_cos();
+            HrirDirection {
+                direction: [x, 0., -z],
+                left: w,
+                right: w,
+            }
+        })
+        .collect();
+    let mut bank = HrirBank::new(48000, &points).unwrap();
+    bank.enable_bilinear_interpolation().unwrap();
+    let mode = BinauralMode::Hrir(bank);
+    let mut output = [[0.; 2]; MAX_HRIR_TAPS];
+    realtime(|| {
+        for step in -14..=0 {
+            let (x, z) = (step as f32).to_radians().sin_cos();
+            output.fill([0.; 2]);
+            mode.add_response(48000, [x, 0., -z], 1., &mut output);
+        }
+    });
+    assert!((output[19][0] + 1. / 16.).abs() < 1e-6);
+}
+
 fn moving_hrir(spherical: bool) {
     use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection};
     let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();

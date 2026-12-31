@@ -40,8 +40,8 @@ class MetricTests(unittest.TestCase):
                 matched_rows([a, b], bad)
 
 
-@unittest.skipUnless(os.getenv("KOKORO_CIPIC_DIR"), "local CIPIC 003 banks not supplied")
 class CipicTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("KOKORO_CIPIC_DIR"), "local CIPIC 003 banks not supplied")
     def test_scattered_holdout(self):
         for rate in (44100, 48000):
             bank = Path(os.environ["KOKORO_CIPIC_DIR"]) / f"cipic-{rate}.khrtf"
@@ -51,9 +51,30 @@ class CipicTests(unittest.TestCase):
             mode = report["spherical"]
             self.assertEqual(mode["ild_abs_error_db"]["count"], 1000)
             self.assertLessEqual(mode["itd_abs_error_us"]["p95"], 8)
-            self.assertLessEqual(mode["ild_abs_error_db"]["p95"], 0.6)
-            self.assertLessEqual(mode["ild_abs_error_db"]["maximum"], 5.5)
-            self.assertLessEqual(mode["high_aligned_rms_percent"]["p95"], 28.)
+            self.assertLessEqual(mode["ild_abs_error_db"]["p95"], 0.50)
+            self.assertLessEqual(mode["ild_abs_error_db"]["maximum"], 3.0)
+            self.assertLessEqual(mode["high_aligned_rms_percent"]["p95"], 25.)
+
+    @unittest.skipUnless(os.getenv("KOKORO_CIPIC_DIR"), "local CIPIC 003 banks not supplied")
+    def test_all_folds(self):
+        self.check_folds(Path(os.environ["KOKORO_CIPIC_DIR"]), "cipic", 0.53, 3.)
+
+    def check_folds(self, directory, prefix, p95, peak):
+        for rate in (44100, 48000):
+            bank = directory / f"{prefix}-{rate}.khrtf"
+            rows = []
+            for fold in range(5):
+                rows.extend(holdout(bank, f"--scattered={fold}", "--spherical"))
+            self.assertEqual(sorted(r["row"] for r in rows), list(range(1250)))
+            result = compare_holdout(rows)["spherical"]
+            self.assertEqual(result["ild_abs_error_db"]["count"], 5000)
+            self.assertLessEqual(result["itd_abs_error_us"]["p95"], 12)
+            self.assertLessEqual(result["ild_abs_error_db"]["p95"], p95)
+            self.assertLessEqual(result["ild_abs_error_db"]["maximum"], peak)
+
+    @unittest.skipUnless(os.getenv("KOKORO_CIPIC_008_DIR"), "local CIPIC 008 banks not supplied")
+    def test_second_subject(self):
+        self.check_folds(Path(os.environ["KOKORO_CIPIC_008_DIR"]), "cip8", 0.85, 6.5)
 
 
 @unittest.skipUnless(os.getenv("KOKORO_ARI_DIR"), "local ARI banks not supplied")

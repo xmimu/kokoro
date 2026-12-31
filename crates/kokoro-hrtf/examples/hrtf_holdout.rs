@@ -10,15 +10,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = args.next().ok_or("expected a .khrtf file")?;
     let mut split = None;
     let mut spherical = false;
+    let mut fold = 0;
     for arg in args {
         match arg.to_str() {
             Some("--spherical") if !spherical => spherical = true,
+            Some(flag) if flag.starts_with("--scattered=") && split.is_none() => {
+                fold = flag["--scattered=".len()..].parse::<usize>()?;
+                if fold >= 5 {
+                    return Err("expected --scattered=0..4".into());
+                }
+                split = Some("--scattered".to_owned());
+            }
             Some(flag @ ("--within-odd" | "--elevation" | "--scattered")) if split.is_none() => {
                 split = Some(flag.to_owned())
             }
             _ => {
                 return Err(
-                    "usage: hrtf_holdout FILE [--elevation|--within-odd|--scattered] [--spherical]"
+                    "usage: hrtf_holdout FILE [--elevation|--within-odd|--scattered[=0..4]] [--spherical]"
                         .into(),
                 );
             }
@@ -43,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if split.as_deref() == Some("--scattered") {
         // A reproducible 20% split independent of coordinate convention.
         order.sort_unstable_by_key(|p| (p.2 as u32).wrapping_mul(0x9e37_79b9));
-        for &(_, _, i) in &order[..order.len() / 5] {
+        for &(_, _, i) in &order[fold * order.len() / 5..(fold + 1) * order.len() / 5] {
             held[i] = true;
         }
     } else {

@@ -340,3 +340,93 @@ fn spherical_rejects_coplanar_or_one_sided_hulls_without_changing_mode() {
         assert_eq!(bytes, bank.resident_bytes());
     }
 }
+
+#[test]
+fn main_wavefront_recovers_when_a_precursor_moves_the_onset_by_twelve_samples() {
+    let mut waves = [[0.; 48]; 2];
+    waves[0][6] = 0.12;
+    waves[1][6] = 0.07;
+    for wave in &mut waves {
+        wave[18] = 1.;
+    }
+    let points = [0., 90., 180., -90.].map(|az| {
+        let taps = &waves[usize::from(az > 0.)];
+        HrirDirection {
+            direction: direction(az, 0.),
+            left: taps,
+            right: taps,
+        }
+    });
+    let k = response(&bilinear(&points), 45., 0.);
+    assert!((k[18][0] - 1.).abs() < 1e-5);
+    assert!((k[6][0] - 0.095).abs() < 1e-5);
+}
+
+#[test]
+fn fractional_lagrange_preserves_delay_dc_and_full_scale_bound() {
+    // The outer directions leave room for all four taps on both sides.
+    for gain in [1., 14., 16.] {
+        let mut waves = [[0.; 48]; 4];
+        let azimuths = [-15., 15., 120., -120.];
+        for (wave, index) in waves.iter_mut().zip([20, 21, 16, 25]) {
+            wave[index] = gain;
+        }
+        let points: Vec<_> = azimuths
+            .iter()
+            .zip(&waves)
+            .map(|(&az, w)| HrirDirection {
+                direction: direction(az, 0.),
+                left: w,
+                right: w,
+            })
+            .collect();
+        let mode = bilinear(&points);
+        for step in 0..=30 {
+            let k = response(&mode, step as f32 - 15., 0.);
+            let dc: f32 = k.iter().map(|x| x[0]).sum();
+            let norm: f32 = k.iter().map(|x| x[0].abs()).sum();
+            let time: f32 = k
+                .iter()
+                .enumerate()
+                .map(|(i, x)| i as f32 * x[0])
+                .sum::<f32>()
+                / dc;
+            assert!((dc - gain).abs() < 1e-5);
+            assert!((time - 20. - step as f32 / 30.).abs() < 1e-5);
+            assert!(norm <= 16.00001);
+        }
+        let k = response(&mode, 0., 0.);
+        if gain == 1. {
+            for (v, w) in k[19..23].iter().zip([-1., 9., 9., -1.]) {
+                assert!((v[0] - w / 16.).abs() < 1e-6);
+            }
+        } else if gain == 16. {
+            assert_eq!(k[19][0], 0.);
+            assert_eq!(k[22][0], 0.);
+        }
+    }
+}
+
+#[test]
+fn zero_lag_recovers_two_matching_reflections_when_the_dominant_peak_swaps() {
+    // Both the onset and the location of the tallest peak suggest a
+    // twelve-sample shift, but at zero lag both reflections coincide.
+    let mut waves = [[0.; 64]; 2];
+    waves[0][4] = 0.12;
+    waves[0][16] = 1.;
+    waves[0][28] = 0.9;
+    waves[1][16] = 0.9;
+    waves[1][28] = 1.;
+    let points = [0., 90., 180., -90.].map(|az| {
+        let taps = &waves[usize::from(az > 0.)];
+        HrirDirection {
+            direction: direction(az, 0.),
+            left: taps,
+            right: taps,
+        }
+    });
+    let k = response(&bilinear(&points), 45., 0.);
+    for index in [16, 28] {
+        assert!((k[index][0] - 0.95).abs() < 1e-5);
+    }
+}
