@@ -430,3 +430,41 @@ fn zero_lag_recovers_two_matching_reflections_when_the_dominant_peak_swaps() {
         assert!((k[index][0] - 0.95).abs() < 1e-5);
     }
 }
+
+#[test]
+fn spherical_cap_uses_nearby_measurement_only_for_unreliable_boundary_lag() {
+    // A 20-degree edge borders the empty southern cap. A measurement
+    // five degrees north of its midpoint is closer than either endpoint.
+    let mut base = [0.; 40];
+    base[18] = 1.;
+    let mut near = base;
+    near[18] = 2.;
+    for precursor in [0., 0.12] {
+        let mut end = base;
+        end[6] = precursor;
+        let points = [
+            (-10., 0., &base),
+            (10., 0., &end),
+            (0., 5., &near),
+            (120., 0., &base),
+            (-120., 0., &base),
+            (0., -90., &base),
+            (0., 90., &base),
+        ]
+        .map(|(az, el, taps)| HrirDirection {
+            direction: direction(az, el),
+            left: taps,
+            right: taps,
+        });
+        let mut bank = HrirBank::new(RATE, &points).unwrap();
+        bank.enable_spherical_interpolation().unwrap();
+        let mode = BinauralMode::Hrir(bank);
+        let expected = if precursor > 0. { 2. } else { 1. };
+        for az in [-0.0001, 0., 0.0001] {
+            assert!((response(&mode, az, 0.)[18][0] - expected).abs() < 0.0001);
+        }
+        for (az, el, taps) in [(-10., 0., base), (10., 0., end), (0., 5., near)] {
+            assert_eq!(&response(&mode, az, el)[..40], &taps.map(|x| [x, x]));
+        }
+    }
+}

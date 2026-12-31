@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 type V = [f64; 3];
 type Face = [usize; 3];
-// Each candidate ID fits in u16 (a triangulated hull has 2n-4 faces).
-const _: () = assert!(2 * crate::MAX_HRIR_DIRECTIONS - 4 <= u16::MAX as usize);
+// At most one mirror per measurement and 2n-4 faces per hull.
+const _: () = assert!(4 * crate::MAX_HRIR_DIRECTIONS - 4 <= u16::MAX as usize);
 const SIDE: usize = 8;
 const CELLS: usize = 6 * SIDE * SIDE;
 
@@ -87,6 +87,76 @@ fn hull(v: &[V]) -> Result<Vec<Face>, &'static str> {
     Ok(faces)
 }
 
+// A long edge bordering an empty cap can bypass closer measurements
+// just inside the sampled region. Where the two onset estimates disagree
+// with the waveform lag, extend those nearby responses across the edge.
+// Only geometry is mirrored: both vertices reference the same measured FIR.
+fn extend_boundary(
+    bank: &HrirBank,
+    points: &[Point],
+    v: &mut Vec<V>,
+    faces: &mut Vec<Face>,
+) -> Vec<usize> {
+    let count = v.len();
+    let mut sources: Vec<_> = (0..count).collect();
+    let mut mirrored = vec![false; count];
+    for &face in faces.iter() {
+        let n = normal(v, face);
+        let height = dot(n, v[face[0]]);
+        // Squared chord radius of the face's empty spherical cap.
+        let radius2 = 2. * (1. - height / norm2(n).sqrt());
+        if radius2 < 0.2 {
+            continue;
+        }
+        for k in 0..3 {
+            let (a, b) = (face[k], face[(k + 1) % 3]);
+            let width2 = norm2(sub(v[a], v[b]));
+            if radius2 < 2. * width2 {
+                continue;
+            }
+            let mid = std::array::from_fn(|i| (v[a][i] + v[b][i]) * 0.5);
+            let axis = cross(v[a], v[b]);
+            let mut checked_lag = false;
+            for c in 0..count {
+                // Opposite side of the oriented edge, closer to the
+                // midpoint than either endpoint, with a margin for noise.
+                if mirrored[c] || norm2(sub(v[c], mid)) > 0.2 * width2 || dot(axis, v[c]) >= 0. {
+                    continue;
+                }
+                if !checked_lag {
+                    if !(0..2).any(|ear| {
+                        refine(bank, &points[a], &points[b], ear, true).abs()
+                            > bank.sample_rate as f64 * 0.0001
+                    }) {
+                        break;
+                    }
+                    checked_lag = true;
+                }
+                let shift = 2. * dot(axis, v[c]) / norm2(axis);
+                let ghost = sub(v[c], axis.map(|x| x * shift));
+                if dot(n, ghost) <= height
+                    || v.iter().any(|&p| norm2(sub(p, ghost)) < 0.04 * width2)
+                {
+                    continue;
+                }
+                v.push(ghost);
+                sources.push(c);
+                mirrored[c] = true;
+            }
+        }
+    }
+    if v.len() > count {
+        // A numerically degenerate extension must not invalidate a valid bank.
+        if let Ok(extended) = hull(v) {
+            *faces = extended;
+        } else {
+            v.truncate(count);
+            sources.truncate(count);
+        }
+    }
+    sources
+}
+
 #[derive(Debug)]
 struct Triangle {
     vertices: Face,
@@ -133,7 +203,7 @@ fn cell(d: V) -> usize {
 
 impl Sphere {
     pub(crate) fn build(bank: &HrirBank) -> Result<Self, &'static str> {
-        let v: Vec<_> = bank
+        let mut v: Vec<_> = bank
             .measurements()
             .map(|(dir, _)| {
                 let x = dir.map(f64::from);
@@ -141,8 +211,9 @@ impl Sphere {
                 x.map(|c| c / length)
             })
             .collect();
-        let faces = hull(&v)?;
+        let mut faces = hull(&v)?;
         let points = prepare(bank);
+        let sources = extend_boundary(bank, &points, &mut v, &mut faces);
         let mut triangles = Vec::with_capacity(faces.len());
         let mut cells = vec![Vec::new(); CELLS];
         let mut edges = BTreeMap::new();
@@ -158,7 +229,10 @@ impl Sphere {
                 let (a, b) = (vertices[k], vertices[(k + 1) % 3]);
                 let key = (a.min(b), a.max(b));
                 let delta = edges.entry(key).or_insert_with(|| {
-                    let (x, y) = (&points[key.0], &points[key.1]);
+                    let (x, y) = (&points[sources[key.0]], &points[sources[key.1]]);
+                    if x.index == y.index {
+                        return [0.; 2];
+                    }
                     std::array::from_fn(|ear| {
                         refine(
                             bank,
@@ -172,12 +246,12 @@ impl Sphere {
                 if a < b { *delta } else { delta.map(|x| -x) }
             });
             triangles.push(Triangle {
-                vertices,
+                vertices: vertices.map(|i| sources[i]),
                 planes,
                 correction,
             });
         }
-        if edges.len() != 3 * points.len() - 6 || cells.iter().any(Vec::is_empty) {
+        if edges.len() != 3 * v.len() - 6 || cells.iter().any(Vec::is_empty) {
             return Err("incomplete spherical HRIR index");
         }
         Ok(Self {

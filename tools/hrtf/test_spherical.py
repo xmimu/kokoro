@@ -71,10 +71,14 @@ class CipicTests(unittest.TestCase):
             self.assertLessEqual(result["itd_abs_error_us"]["p95"], 12)
             self.assertLessEqual(result["ild_abs_error_db"]["p95"], p95)
             self.assertLessEqual(result["ild_abs_error_db"]["maximum"], peak)
+            if prefix == "cip8":
+                boundary = compare_holdout([r for r in rows if r["row"] == 950])["spherical"]
+                self.assertLessEqual(boundary["itd_abs_error_us"]["maximum"], 8)
+                self.assertLessEqual(boundary["ild_abs_error_db"]["maximum"], 1.6)
 
     @unittest.skipUnless(os.getenv("KOKORO_CIPIC_008_DIR"), "local CIPIC 008 banks not supplied")
     def test_second_subject(self):
-        self.check_folds(Path(os.environ["KOKORO_CIPIC_008_DIR"]), "cip8", 0.85, 6.5)
+        self.check_folds(Path(os.environ["KOKORO_CIPIC_008_DIR"]), "cip8", 0.80, 4.5)
 
 
 @unittest.skipUnless(os.getenv("KOKORO_ARI_DIR"), "local ARI banks not supplied")
