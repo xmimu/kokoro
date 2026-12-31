@@ -360,6 +360,7 @@ name = "kokoro-hrtf"
 version = "0.4.0"
 dependencies = [
  "crc32fast",
+ "hound",
  "kokoro-engine",
  "kokoro-spatial",
  "kokoro-types",

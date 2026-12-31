@@ -1661,7 +1661,15 @@ fn builtin_bank_obeys_feature_and_tap_budget() {
             ..Default::default()
         });
         assert!(!engine.is_null());
+        assert_eq!(
+            kokoro_engine_enable_builtin_hrtf_limited(engine, 256, 0),
+            KOKORO_ERR_INVALID
+        );
         if cfg!(feature = "builtin-hrtf") {
+            assert_eq!(
+                kokoro_engine_enable_builtin_hrtf_limited(engine, 256, 1),
+                KOKORO_OK
+            );
             assert_eq!(
                 kokoro_engine_enable_builtin_hrtf(engine, 255),
                 KOKORO_ERR_CAPACITY

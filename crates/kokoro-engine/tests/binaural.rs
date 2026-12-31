@@ -623,3 +623,61 @@ fn quiet_lowpass_tail_freezes_on_pause_and_restarts_after_recovery() {
     pcm(&mut r, 32);
     assert_eq!(c.stats().virtual_voices, 1);
 }
+
+#[test]
+fn priority_overflow_keeps_playing_and_crossfades_back() {
+    let (c, mut r) = create_engine(config(64).with_max_voices(2)).unwrap();
+    assert!(
+        c.set_binaural_with_voice_limit(directional(), 2, 0)
+            .is_err()
+    );
+    assert!(
+        c.set_binaural_with_voice_limit(directional(), 1, 1)
+            .is_err()
+    );
+    c.set_binaural_with_voice_limit(bank(&[1.], &[0.]), 2, 1)
+        .unwrap();
+    register(&c, "soft", vec![0.125; 16], LoopMode::Loop);
+    register(&c, "loud", vec![0.25; 16], LoopMode::Loop);
+    c.play_event_with(
+        "soft",
+        PlayOptions::new().at_position(RIGHT).with_priority(1),
+    )
+    .unwrap();
+    let high = c
+        .play_event_with(
+            "loud",
+            PlayOptions::new().at_position(RIGHT).with_priority(2),
+        )
+        .unwrap();
+    let mixed = pcm(&mut r, 256)[255];
+    near(mixed[0], 0.25);
+    near(mixed[1], 0.125);
+    c.stop(high).unwrap();
+    let frames = pcm(&mut r, 600);
+    near(frames[599][0], 0.125);
+    near(frames[599][1], 0.);
+    assert!(frames.iter().any(|x| x[1] > 0.02 && x[1] < 0.1));
+}
+
+#[test]
+fn split_fir_matches_scalar_reference_at_all_wrap_offsets() {
+    let input: Vec<_> = (0..800).map(|i| (i as f32 * 0.123).sin() * 0.125).collect();
+    for taps in [1, 3, 4, 7, 33, 255, 256] {
+        let coeff: Vec<_> = (0..taps).map(|i| (i as f32 * 0.21).cos() / 32.).collect();
+        let (c, mut r) = create_engine(config(73)).unwrap();
+        c.set_binaural(bank(&coeff, &coeff)).unwrap();
+        register(&c, "fir", input.clone(), LoopMode::Once);
+        c.play_event_with("fir", PlayOptions::new().at_position(FRONT))
+            .unwrap();
+        for (i, y) in pcm(&mut r, input.len()).iter().enumerate() {
+            let reference = coeff
+                .iter()
+                .zip(input[..=i].iter().rev())
+                .map(|(k, x)| k * x)
+                .sum::<f32>();
+            near(y[0], reference);
+            near(y[1], reference);
+        }
+    }
+}

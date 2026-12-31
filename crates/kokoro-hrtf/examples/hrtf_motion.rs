@@ -9,12 +9,11 @@ use serde_json::json;
 use std::f32::consts::TAU;
 use std::time::Instant;
 
-const VOICES: usize = 32;
 const BLOCK: usize = 256;
 const SAMPLES: usize = 1024;
 
-fn pose(voice: usize, seconds: f32) -> [f32; 3] {
-    let phase = TAU * voice as f32 / VOICES as f32;
+fn pose(voices: usize, voice: usize, seconds: f32) -> [f32; 3] {
+    let phase = TAU * voice as f32 / voices as f32;
     let (x, z) = (phase + 2. * TAU * seconds).sin_cos();
     let (y, r) = (1.2 * (phase + TAU * seconds).sin()).sin_cos();
     [r * x, y, -r * z]
@@ -25,11 +24,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = args.next().ok_or("expected a .khrtf file")?;
     let mut bank = CompiledHrtf::load(file)?.bank;
     let mode = args.next().unwrap_or_else(|| "--nearest".into());
+    let voices = args
+        .next()
+        .map_or(Ok(32), |s| s.to_string_lossy().parse::<usize>())?;
+    if !(1..=128).contains(&voices) {
+        return Err("expected 1..128 voices".into());
+    }
+    let limit = args
+        .next()
+        .map_or(Ok(voices), |s| s.to_string_lossy().parse::<usize>())?;
     match (mode.to_str(), args.next()) {
         (Some("--nearest"), None) => {}
         (Some("--bilinear"), None) => bank.enable_bilinear_interpolation()?,
         (Some("--spherical"), None) => bank.enable_spherical_interpolation()?,
-        _ => return Err("usage: hrtf_motion FILE [--nearest|--bilinear|--spherical]".into()),
+        _ => {
+            return Err(
+                "usage: hrtf_motion FILE [--nearest|--bilinear|--spherical] [voices] [limit]"
+                    .into(),
+            );
+        }
     }
     let rate = bank.sample_rate();
     let config = EngineConfig::new(AudioConfig {
@@ -37,15 +50,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_block_size: BLOCK,
         ..Default::default()
     })
-    .with_max_voices(VOICES);
+    .with_max_voices(voices);
     let (control, mut renderer) = create_engine(config)?;
     let period = BLOCK as f64 / rate as f64;
     let info = json!({
         "mode": mode.to_str(), "rate": rate, "directions": bank.directions(),
         "taps": bank.max_taps(), "bank_bytes": bank.resident_bytes(),
-        "voices": VOICES, "block_frames": BLOCK, "blocks": SAMPLES
+        "voices": voices, "limit":limit, "block_frames": BLOCK, "blocks": SAMPLES
     });
-    control.set_binaural(BinauralMode::Hrir(bank))?;
+    control.set_binaural_with_voice_limit(
+        BinauralMode::Hrir(bank),
+        kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET,
+        limit,
+    )?;
     let signal = (0..4096)
         .map(|i| (TAU * 37. * i as f32 / 4096.).sin() / 1024.)
         .collect();
@@ -58,9 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_fades(0., 0.),
     )?;
     let mut handles = Vec::new();
-    for i in 0..VOICES {
-        handles
-            .push(control.play_event_with("probe", PlayOptions::new().at_position(pose(i, 0.)))?);
+    for i in 0..voices {
+        handles.push(
+            control
+                .play_event_with("probe", PlayOptions::new().at_position(pose(voices, i, 0.)))?,
+        );
     }
     let mut out = [0.; BLOCK * 2];
     for moving in [false, true] {
@@ -69,7 +88,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for block in 0..SAMPLES + 64 {
             if moving {
                 for (i, &handle) in handles.iter().enumerate() {
-                    control.set_voice_position(handle, pose(i, (block as f64 * period) as f32))?;
+                    control.set_voice_position(
+                        handle,
+                        pose(voices, i, (block as f64 * period) as f32),
+                    )?;
                 }
             }
             let start = Instant::now();
@@ -78,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if block >= 64 {
                 times.push(elapsed);
             }
-            if control.voice_management_diagnostics().real_voices as usize != VOICES
+            if control.voice_management_diagnostics().real_voices as usize != voices
                 || !out.iter().all(|x| x.is_finite())
             {
                 return Err("unexpected voice count or non-finite output".into());

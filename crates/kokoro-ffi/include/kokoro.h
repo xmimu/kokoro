@@ -502,6 +502,10 @@ int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
  * MIT KEMAR at 44100/48000 Hz, parametric at other rates. Ship the attribution
  * in kokoro-hrtf/THIRD_PARTY_NOTICES.txt. Disable with set_binaural(false). */
 int kokoro_engine_enable_builtin_hrtf(KokoroEngine* engine, uint32_t tap_budget);
+/* Positive priority-based limit. Overflow keeps playing with stereo panning.
+   Full tap budget still required for overlapping fades and tails. */
+int kokoro_engine_enable_builtin_hrtf_limited(KokoroEngine* engine, uint32_t tap_budget,
+                                               uint32_t limit);
 
 /* Control thread only. Supply a complete .khrtf v1 file at the engine rate.
    The bytes are borrowed for this call only. Failure leaves the current mode active. */

@@ -19,6 +19,21 @@ impl EngineControl {
         mode: BinauralMode,
         tap_pairs_per_frame: usize,
     ) -> EngineResult<()> {
+        self.set_binaural_with_voice_limit(mode, tap_pairs_per_frame, usize::MAX)
+    }
+
+    /// Limit simultaneous binaural sources. Overflow retains stereo panning,
+    /// playback position and effects. Higher priorities win, then physical slot
+    /// order. The full tap and memory budgets still apply during transitions.
+    pub fn set_binaural_with_voice_limit(
+        &self,
+        mode: BinauralMode,
+        tap_pairs_per_frame: usize,
+        limit: usize,
+    ) -> EngineResult<()> {
+        if limit == 0 {
+            return Err(EngineError::InvalidValue("zero binaural voice limit"));
+        }
         let mut state = self.lock_state();
         if matches!(mode, BinauralMode::Off) {
             return self.send(AudioCommand::SetBinaural(None));
@@ -40,7 +55,7 @@ impl EngineControl {
             .checked_add(bytes)
             .filter(|&n| n <= config.max_effect_memory_bytes)
             .ok_or(EngineError::CapacityExceeded("voice effect memory"))?;
-        let prepared = PreparedBinaural::new(mode, config, bytes);
+        let prepared = PreparedBinaural::new(mode, config, bytes, limit);
         self.send(AudioCommand::SetBinaural(Some(prepared)))?;
         state.binaural_max_taps = cost;
         state.binaural_pools += 1;

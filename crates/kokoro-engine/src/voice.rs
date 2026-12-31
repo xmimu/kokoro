@@ -712,7 +712,9 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     let paths = scene.acoustic_paths(
         voice,
         stereo,
-        binaural.as_ref().is_some_and(|(pool, _)| !pool.disabling),
+        binaural
+            .as_ref()
+            .is_some_and(|(pool, index)| pool.enabled(*index)),
     );
     let mut ears = binaural.and_then(|(pool, index)| {
         pool.prepare(

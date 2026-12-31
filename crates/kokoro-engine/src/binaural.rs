@@ -14,6 +14,7 @@ type Directions = [Direction; MAX_LISTENERS];
 /// It is allocated and charged before publication and retired as one item.
 pub(crate) struct PreparedBinaural {
     mode: BinauralMode,
+    limit: usize,
     slots: Box<[Convolver]>,
     pub bytes: usize,
     pub disabling: bool,
@@ -31,13 +32,14 @@ impl PreparedBinaural {
             .saturating_add(bank)
     }
 
-    pub fn new(mode: BinauralMode, config: &EngineConfig, bytes: usize) -> Self {
+    pub fn new(mode: BinauralMode, config: &EngineConfig, bytes: usize, limit: usize) -> Self {
         let rate = config.audio.sample_rate;
         let slots = (0..config.max_voices)
             .map(|_| Convolver::new(rate))
             .collect();
         Self {
             mode,
+            limit,
             slots,
             bytes,
             disabling: false,
@@ -51,6 +53,7 @@ impl PreparedBinaural {
         std::mem::swap(&mut self.slots, &mut old.slots);
         for slot in &mut self.slots {
             slot.paths = None;
+            slot.overflow = false;
         }
     }
 
@@ -68,6 +71,34 @@ impl PreparedBinaural {
         (slot.owner == handle).then_some(slot)
     }
 
+    // One bounded histogram per block. No sorting, clock or heap in the callback.
+    pub fn select(&mut self, voices: &[Voice]) {
+        if self.disabling || self.limit >= self.slots.len() {
+            return;
+        }
+        let eligible = |v: &Voice| v.active && !v.paused && v.spatial_enabled && !v.is_draining();
+        let mut counts = [0usize; 256];
+        for v in voices.iter().filter(|v| eligible(v)) {
+            counts[v.priority as usize] += 1;
+        }
+        let mut remaining = self.limit;
+        for n in counts.iter_mut().rev() {
+            *n = (*n).min(remaining);
+            remaining -= *n;
+        }
+        for (slot, v) in self.slots.iter_mut().zip(voices) {
+            if eligible(v) {
+                let quota = &mut counts[v.priority as usize];
+                slot.overflow = *quota == 0;
+                *quota = quota.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn enabled(&self, index: usize) -> bool {
+        !self.disabling && !self.slots[index].overflow
+    }
+
     pub fn prepare(
         &mut self,
         index: usize,
@@ -76,13 +107,14 @@ impl PreparedBinaural {
         reset: bool,
         first: bool,
     ) -> Option<&mut Convolver> {
+        let bypass = !self.enabled(index);
         let slot = &mut self.slots[index];
         if !voice.spatial_enabled {
             return None;
         }
         let new_owner = slot.owner != voice.handle || reset;
         if new_owner {
-            if self.disabling || voice.is_draining() {
+            if bypass || voice.is_draining() {
                 slot.owner = VoiceHandle(0);
                 return None;
             }
@@ -93,7 +125,7 @@ impl PreparedBinaural {
             slot.blend
                 .set_immediate(if first || reset { 1. } else { 0. });
         }
-        if self.disabling {
+        if bypass {
             slot.blend.set_target(0.);
             if slot.blend.current() == 0. {
                 return None;
@@ -128,6 +160,7 @@ impl PreparedBinaural {
 
 pub(crate) struct Convolver {
     owner: VoiceHandle,
+    overflow: bool,
     paths: Option<Directions>,
     history: [f32; MAX_HRIR_TAPS],
     cursor: usize,
@@ -143,6 +176,7 @@ impl Convolver {
     fn new(rate: u32) -> Self {
         Self {
             owner: VoiceHandle(0),
+            overflow: false,
             paths: None,
             history: [0.; MAX_HRIR_TAPS],
             cursor: 0,
@@ -204,12 +238,28 @@ impl Convolver {
         }
         self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
         self.history[self.cursor] = input;
-        let mut out = [0.; 2];
-        for (i, tap) in self.current[..self.len].iter().enumerate() {
-            let x = self.history[(self.cursor + i) % MAX_HRIR_TAPS];
-            out[0] += x * tap[0];
-            out[1] += x * tap[1];
+        // Accumulate independent lanes to avoid a single dependency chain.
+        // Split at the circular wrap so the inner loop reads contiguous data.
+        let mut lanes = [[0.; 2]; 4];
+        let first = self.len.min(MAX_HRIR_TAPS - self.cursor);
+        let (a, b) = self.current[..self.len].split_at(first);
+        for (coeff, samples) in [(a, &self.history[self.cursor..]), (b, &self.history[..])] {
+            let (blocks, rest) = coeff.as_chunks::<4>();
+            for (block, x) in blocks.iter().zip(samples.as_chunks::<4>().0) {
+                for i in 0..4 {
+                    for ear in 0..2 {
+                        lanes[i][ear] += x[i] * block[i][ear];
+                    }
+                }
+            }
+            for (tap, x) in rest.iter().zip(&samples[blocks.len() * 4..]) {
+                for ear in 0..2 {
+                    lanes[0][ear] += x * tap[ear];
+                }
+            }
         }
+        let out: [f32; 2] =
+            std::array::from_fn(|c| (lanes[0][c] + lanes[1][c]) + (lanes[2][c] + lanes[3][c]));
         if blend == 1. {
             return out;
         }

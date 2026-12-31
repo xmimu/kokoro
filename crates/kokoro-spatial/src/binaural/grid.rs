@@ -273,7 +273,17 @@ fn midpoint_treble(prev: &Ring, p: &Point, upper: &Ring, next: &Ring) -> Option<
     if b.abs().max(c.abs()) > 15. {
         return None;
     }
-    Some((b + c - sample(prev)? - sample(next)?) / 8.)
+    let (a, d) = (sample(prev)?, sample(next)?);
+    let bend = (b + c - a - d) / 8.;
+    // When both rings put the same ear in shadow and the outer slopes
+    // predict a shallower shadow, the smoothing filter under-corrects.
+    // Ramp the extra weight from 6 to 10 dB. Never deepen a shadow here.
+    let shadow = if b * c > 0. && b * (a - b) > 0. && c * (d - c) > 0. {
+        ((b.abs().min(c.abs()) - 6.) / 4.).clamp(0., 1.)
+    } else {
+        0.
+    };
+    Some(bend * (1. + 0.6 * shadow))
 }
 
 // Sample the FIR at a single frequency using Horner's rule on the unit circle.

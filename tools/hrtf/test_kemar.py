@@ -1,4 +1,4 @@
-"""Optional regression against the two local MIT KEMAR banks documented in HRTF.md."""
+"""Regression against the two shipped MIT KEMAR banks documented in HRTF.md."""
 
 import json
 import os
@@ -9,11 +9,13 @@ import unittest
 from metrics import compare_holdout
 
 
-@unittest.skipUnless(os.getenv("KOKORO_KEMAR_DIR"), "local KEMAR banks not supplied")
+DEFAULT_BANKS = Path(__file__).resolve().parents[2] / "crates/kokoro-hrtf/assets"
+
+
 class KemarHoldout(unittest.TestCase):
     def test_directional_errors(self):
         root = Path(__file__).resolve().parents[2]
-        banks = Path(os.environ["KOKORO_KEMAR_DIR"]).resolve()
+        banks = Path(os.getenv("KOKORO_KEMAR_DIR", DEFAULT_BANKS)).resolve()
         for rate in (44100, 48000):
             for vertical in (False, True):
                 with self.subTest(rate=rate, vertical=vertical):
@@ -34,13 +36,13 @@ class KemarHoldout(unittest.TestCase):
                     # Regression ceilings for this fixture, not project acceptance targets.
                     self.assertLessEqual(itd["p95"], 20 if vertical else 10)
                     self.assertLessEqual(itd["maximum"], 32 if vertical else 22)
-                    self.assertLessEqual(ild["p95"], 1.51 if vertical else 0.9)
+                    self.assertLessEqual(ild["p95"], 1.45 if vertical else 0.9)
                     self.assertLessEqual(ild["maximum"], 3.9 if vertical else 3.1)
                     if vertical:
                         counts = mode["ild_abs_error_by_band_db"].values()
                         self.assertLessEqual(sum(b["above_1_db"] for b in counts), 164)
                         detail = compare_holdout(rows, detail_row=350)["bilinear"]["ild_by_band_db"]
-                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 2.35)
+                        self.assertLessEqual(abs(detail["4000-8000"]["error"]), 2.0)
                         target = [r for r in rows if r["row"] == 350]
                         timing = compare_holdout(target)["bilinear"]["itd_abs_error_us"]
                         self.assertLessEqual(timing["maximum"], 12)
@@ -49,7 +51,7 @@ class KemarHoldout(unittest.TestCase):
 
     def test_complementary_elevation_split(self):
         root = Path(__file__).resolve().parents[2]
-        banks = Path(os.environ["KOKORO_KEMAR_DIR"]).resolve()
+        banks = Path(os.getenv("KOKORO_KEMAR_DIR", DEFAULT_BANKS)).resolve()
         for rate in (44100, 48000):
             cmd = ["cargo", "run", "--locked", "--quiet", "-p", "kokoro-hrtf",
                    "--example", "hrtf_holdout", "--", str(banks / f"kemar-{rate}.khrtf")]

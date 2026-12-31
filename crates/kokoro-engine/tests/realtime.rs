@@ -928,3 +928,42 @@ fn wide_ring_treble_correction_is_additive_and_allocation_free() {
     assert_eq!(dst[32][0], 4.);
     assert!((dst.iter().map(|t| t[1]).sum::<f32>() - 2.).abs() < 1e-6);
 }
+
+#[test]
+fn priority_overflow_and_recovery_are_allocation_free() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(3)).unwrap();
+    c.set_binaural_with_voice_limit(kokoro_spatial::BinauralMode::Parametric, 32768, 1)
+        .unwrap();
+    let asset = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 4096, vec![0.1; 4096]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("cap", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+    )
+    .unwrap();
+    let mut out = [0.; 1024];
+    for i in 1..=3 {
+        let h = c
+            .play_event_with(
+                "cap",
+                PlayOptions::new()
+                    .at_position([1., 0., 0.])
+                    .with_priority(i),
+            )
+            .unwrap();
+        realtime(|| {
+            r.render_interleaved(&mut out);
+        });
+        if i == 3 {
+            c.stop(h).unwrap();
+            realtime(|| {
+                r.render_interleaved(&mut out);
+            });
+        }
+    }
+}

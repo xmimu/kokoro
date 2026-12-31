@@ -63,7 +63,7 @@ Bus、效果器、区域和 Emitter 通常只需初始化一次。宿主定期�
 | `BinauralMode::Hrir(bank)` | 默认选择夹角最小的左右耳响应，同角度按输入顺序选取。可在控制侧显式[启用双线性插值](HRTF.md#可选的方向插值)，二分查找最多四个相邻方向。两种模式均使用直接 FIR 卷积。 |
 | `BinauralMode::Off` | 已在播放的声音平滑切回普通声像，新声音直接使用普通声像。 |
 
-实测数据可通过 [SOFA 离线编译与 Bank 加载](HRTF.md)准备。Rust 使用 `kokoro_hrtf::CompiledHrtf`，C 使用 `kokoro_engine_set_hrtf_bank`。宿主需确认数据许可。核心不包含第三方 HRIR 数据，也不在回调中打开文件。
+实测数据可通过 [SOFA 离线编译与 Bank 加载](HRTF.md)准备。Rust 使用 `kokoro_hrtf::CompiledHrtf`，C 使用 `kokoro_engine_set_hrtf_bank`。宿主需确认数据许可。还可选择[内置 MIT KEMAR](HRTF.md#内置-kemar-与分发)。音频回调不打开文件。
 
 以下是**自制合成脉冲**通过原数组接口接线的示例。
 
@@ -91,6 +91,8 @@ fn use_custom_ears(c: &EngineControl) -> Result<(), EngineError> {
 `HrirBank::new` 在控制侧验证并复制借用切片。`direction` 从头部指向声源，使用相机局部坐标（+X 右、+Y 上、−Z 前），可用 `Listener::local_direction` 查看。方向需有限、可归一化且不重复（单位向量点积 ≥ `1 - 1e-6` 视为重复）。支持 1–2048 个方向（`MAX_HRIR_DIRECTIONS`），每个方向左右等长、各 1–256 抽头（`MAX_HRIR_TAPS`），不同方向允许不同长度。每耳系数绝对值之和至多 16，两耳不能同时全零。保留负系数和前导零。采样率必须与引擎匹配；超长、非有限、错误采样率或超预算的输入会被拒绝。`sample_rate()`、`max_taps()`、`directions()`、`resident_bytes()` 和 `nearest(direction)` 可供宿主自检。
 
 **方向与分屏。** 双耳输入使用原有声像前增益。最多四个视角按 `weight × (距离增益 × 透射增益)²` 的相对占比线性合成脉冲响应，每个真实 Voice 只读一次音源、执行一次双耳卷积。零权重或完全遮挡的视角不参与合成。多个方向的延时、相位可能互相干涉，输出仍是一份立体声。首次发声直接用目标响应；转头、切换数据集时按样本在 5 ms 内插值 FIR 系数，中途改向从当前系数继续，相同目标不重启。动态开启或关闭时在普通声像与双耳输出间过渡 5 ms。
+
+**运动声源降级。** Rust 的 `set_binaural_with_voice_limit(mode, tap_pairs_per_frame, limit)` 和 C 的 `kokoro_engine_enable_builtin_hrtf_limited(engine, tap_budget, limit)` 接受正整数上限。每块用固定大小的优先级计数表，在活跃、未暂停且未进入尾音的定位声部中优先保留高优先级，同级按物理槽顺序。超出名额的声部继续普通声像播放，名额恢复时重新进入双耳。已发声的声部过渡 5 ms，尾音自然结束。默认接口不限额。这里按声部数主动降级，未按时钟测量动态调整。渐变和尾音期间卷积数可能暂时超过上限，完整抽头和内存预算仍然生效。
 
 **预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。需求为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
 

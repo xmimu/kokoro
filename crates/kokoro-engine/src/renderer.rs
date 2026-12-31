@@ -2762,6 +2762,9 @@ impl EngineRenderer {
         let mut active_count = (self.pending_count + self.virtual_count) as u32;
 
         let mut finished_count = (virtual_at_start - self.virtual_count) as u32;
+        if let Some(pool) = &mut self.binaural {
+            pool.select(&self.voices);
+        }
         let mut real_used = 0u32;
         for index in 0..self.config.max_voices {
             let voice = &mut self.voices[index];

@@ -451,10 +451,22 @@ pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf(
     engine: *mut KokoroEngine,
     tap_budget: u32,
 ) -> i32 {
+    unsafe { kokoro_engine_enable_builtin_hrtf_limited(engine, tap_budget, u32::MAX) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf_limited(
+    engine: *mut KokoroEngine,
+    tap_budget: u32,
+    limit: u32,
+) -> i32 {
     guard(|| {
         let Some(e) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
+        if limit == 0 {
+            return KOKORO_ERR_INVALID;
+        }
         #[cfg(not(feature = "builtin-hrtf"))]
         {
             let _ = (e, tap_budget);
@@ -466,7 +478,7 @@ pub unsafe extern "C" fn kokoro_engine_enable_builtin_hrtf(
                 return KOKORO_ERR_INVALID;
             };
             e.control
-                .set_binaural_with_budget(mode, tap_budget as usize)
+                .set_binaural_with_voice_limit(mode, tap_budget as usize, limit as usize)
                 .map_or_else(map_audio_error, |_| KOKORO_OK)
         }
     })
