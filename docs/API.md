@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文对应 0.7 前置 A 开发版。与 0.6.1 的接口差异见[命名对照](NAMING_PLAN.md)。
+本文对应 0.7 开发版。与 0.6.1 的接口差异见[命名对照](NAMING_PLAN.md)和[诊断设计](DIAGNOSTICS_PLAN.md)。
 
 本文介绍 Kokoro 的 Rust API 和 C ABI。[动态混音](mixing/MIX_AUTOMATION.md)和[空间音频](SPATIAL_AUDIO.md)分别说明总线自动化、监听者配置与声源路由。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
@@ -120,6 +120,7 @@ Planar f32 缓冲，`data.len() == channels * frames`，通道优先存储。
 ```rust
 pub struct EngineConfig {
     pub audio: AudioConfig,
+    pub log_filter: LogFilter,      // 默认 Warn，全部分类
     pub max_voices: usize,          // 默认 128
     pub max_buses: usize,           // 默认 64
     pub max_effects_per_bus: usize,  // 默认 8
@@ -280,10 +281,10 @@ impl EventDefinition {
 | `config(&self) -> &EngineConfig` | 引擎配置 |
 | `audio_config(&self) -> AudioConfig` | 音频格式 |
 | `maintain(&self)` | 控制线程回收已退休对象、归还流许可并推进托管流预读、重试和交接；每帧调用 |
-| `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；队列溢出见 `dropped_notifications` |
-| `poll_voice_event_with_instance() -> Option<(VoiceEvent, Option<EventInstanceId>)>` | 从同一队列取出一条通知，附带已知的实例 ID。旧播放接口无实例 ID |
-| `poll_voice_trace() -> Option<VoiceTrace>` | 同一通知队列的完整记录：`event`、`instance`、`object`、`event_id`、`bus`、`asset_id`、`asset_revision`、`requested_sample`。原始目标帧与 `event.sample_position` 可以不同，热重载后保留原素材版本 |
-| `set_playback_diagnostics(enabled: bool)` | 0.4.x：下个内部块采样开关，默认关闭。开启后，同一通知环额外报告流和路由状态变化，见[播放诊断](#播放诊断) |
+| `poll_voice_event() -> Option<VoiceEvent>` | 读取播放/效果器执行结果与拒绝原因；源环溢出见 `dropped_notifications`，游戏游标丢失见 `trace_stats(0)` |
+| `poll_voice_event_with_instance() -> Option<(VoiceEvent, Option<EventInstanceId>)>` | 从游戏游标取出一条通知，附带已知的实例 ID。旧播放接口无实例 ID |
+| `poll_voice_trace() -> Option<VoiceTrace>` | 游戏游标的完整记录，包含 `session_id`、`sequence`、`event`、`instance`、`object`、`event_id`、`bus`、`asset_id`、`asset_revision`、`requested_sample`。原始目标帧与 `event.sample_position` 可以不同，热重载后保留原素材版本 |
+| `set_playback_diagnostics(enabled: bool)` | 下个内部块采样开关，默认关闭。开启后，独立的详细追踪环报告流和路由状态变化，见[播放诊断](#播放诊断) |
 | `stats(&self) -> EngineStats` | 返回最近完整内部块的统计；主循环仍须单独调用 `maintain()`。`pending_commands` 实时计入生产者已预留、消费者尚未领取的命令，受物理队列容量限制；C `KokoroStats` 布局不变 |
 | `sample_position(&self) -> u64` | 音频时钟（帧） |
 | `audio_time_seconds(&self) -> f64` | 音频时钟（秒） |
@@ -354,18 +355,66 @@ cargo run --locked -p kokoro --no-default-features --example audio_check -- --ba
 
 检查使用独立引擎，不提交 Bank。正式源项目和依赖图见 [Authoring 规划](AUTHORING.md)。
 
-#### 播放诊断
+#### 结构化日志
+
+在创建引擎前可设置 `EngineConfig.log_filter`。默认接收所有分类的 Error 和 Warn。运行中用 `control.set_log_filter(filter)` 调整未来的记录。日志不改变操作返回值，也不启用流和路由追踪。
 
 ```rust
-control.set_playback_diagnostics(true);
-// 在宿主线程定期执行；多种 poll 方法共享同一队列。
-control.maintain();
-while let Some(row) = control.poll_voice_trace() {
-    row.write_json_line(&mut writer)?;
+let filter = LogFilter {
+    level: LogLevel::Info,
+    categories: LogCategory::Engine as u32 | LogCategory::Bank as u32,
+};
+control.set_log_filter(filter);
+for row in control.read_logs(32) {
+    eprintln!("{row}");
 }
 ```
 
-`VoiceTrace::write_json_line` 接受 `std::io::Write`，仅在回调外调用。记录含 `object_id`、`instance_id`、`handle`、`event_id`、`asset_id`、`asset_revision`、`bus_id`、`requested_sample`、`sample_position`、`kind`、`reason`、`transition`。可选值缺失为 `null`，预约 0 帧会保留数字 0。按实例或 Voice 关联，跨 Voice 不保证按时间排序。`Started` 表示已接纳；同帧仍可能虚拟化、被抢占或没有可听路由。
+级别从 0 到 5 依次为 Off、Error、Warn、Info、Debug、Trace，选定值是允许的最大详细程度。分类是位掩码，全部分类为 `LogFilter::ALL`。应用可在取出记录后转发给自己的日志库。每个引擎有独立的日志队列，多个输出可复用同一批数据。
+
+| 分类 | 位值 | 诊断码 |
+| --- | ---: | --- |
+| Engine | 1 | 1001 启动、1002 关闭、1003 命令满、1004 追踪导出失败、1005 宿主操作失败 |
+| Device | 2 | 2001 音频设备失败 |
+| Asset | 4 | 3001 素材加载失败、3002 素材就绪 |
+| Bank | 8 | 4001 定义或预检失败、4002 提交失败、4003 发布成功、4004 并发上限收紧 |
+| Streaming | 16 | 5001 流欠载、5002 播放期间流失败 |
+| Mixing | 32 | 6001 混音层推入、改权重或撤销 |
+| Spatial | 64 | 7001 宿主观察到自适应双耳声部上限下降 |
+
+- `LogRecord` 提供 `session_id`、宿主单调时间 `elapsed_ms`、`code`、`resource`、`field`、`clip`、`message`、`count` 和 `summary`。级别和分类由 `code.level()` 与 `code.category()` 取得。三个文本字段分别保留至多 192 字节的完整 UTF-8 字符。以诊断码和字段判断故障，文本供人阅读。
+- 错误与警告按码、资源、字段和 Clip 聚合。首次立即入队，一秒内重复的次数在窗口结束后的读取消费时单独报告。`flush_logs()` 提前结束窗口，随后仍需读取。`count` 仅包含本条代表的次数。设备与播放流错误按两次观测之间的计数差报告。CPAL 与自定义后端都可用 `renderer.device_errors()` 取得计数器，设备回调只调用其 `report()` 方法。
+- `diagnostic_stats()` 可查 `pending_logs`、`filtered_logs`、`merged_logs`。队列满、聚合键满、控制端写入遇到竞争分别计入 `dropped_logs`、`full_log_keys`、`busy_logs`。上限为 128 条待取日志、64 个聚合键。日志丢失不会再次生成日志。
+- `diagnose_bank_update` 直接返回完整问题列表，调用方自行展示。需要补充资源路径或原始索引时，可在暂存前调用 `update.set_staging_logging(false)`，再用 `control.report_diagnostic` 报告暂存错误。调用 `validate_bank_update` 或 `commit_bank_update` 失败时核心会记录一次。批量 `audio_check` 输出 JSONL 的 `diagnostic_code` 字段保留数值码，`code` 仍定位到字段。
+
+#### 播放诊断
+
+```rust
+// 播放前分别创建录制和分析器订阅。
+let recorder = control.subscribe_trace(1024)?;
+let profiler = control.subscribe_trace(256)?;
+control.set_playback_diagnostics(true);
+
+// 由宿主按帧调用，维护工作独立执行。
+control.maintain();
+control.dispatch_traces(256);
+while let Some(event) = control.poll_voice_event() {
+    handle_game_event(event);
+}
+let rows = control.read_trace(profiler, 64).unwrap();
+control.write_trace_jsonl(recorder, 256, &mut writer)?;
+
+// 录制和分析结束后释放缓冲。
+control.unsubscribe_trace(recorder);
+control.unsubscribe_trace(profiler);
+```
+
+- `poll_voice_event`、`poll_voice_event_with_instance` 和 `poll_voice_trace` 共用游戏游标。游戏游标为空时，一次轮询最多分发 64 条。只使用订阅时需主动 `dispatch_traces(budget)`，返回分发的源记录数。
+- 每引擎最多 8 个显式订阅，从创建后产生的通知开始。基础容量 1–65536 条，详细容量为基础容量与 256 的较小值。`read_trace(id, limit)` 取走该订阅的记录，未知 ID 返回 `None`。只给同一 ID 配置一个消费者。
+- `write_trace_jsonl(id, limit, writer)` 在锁外写入和刷新。成功后才移除这批记录。失败时换新文件重试，原文件可能留下部分内容。核心不管理文件路径、轮转或网络上传。
+- 源环的丢失量见 `diagnostic_stats().dropped_notifications` 和 `dropped_details`。各订阅的待取量和独立丢失量见 `trace_stats(id)` 的 `pending`、`dropped`、`dropped_details`。查询游戏游标传 0。满时丢弃新记录，后续恢复不会回放丢失的内容。
+
+`VoiceTrace::write_json_line` 接受 `std::io::Write`，仅在回调外调用。记录含进程内的引擎会话 `session_id`、渲染器发出顺序 `sequence`、`object_id`、`instance_id`、`handle`、`event_id`、`asset_id`、`asset_revision`、`bus_id`、`requested_sample`、`sample_position`、`kind`、`reason`、`transition`。可选值缺失为 `null`，预约 0 帧会保留数字 0。按实例或 Voice 关联，跨 Voice 不保证按时间排序。`Started` 表示已接纳；同帧仍可能虚拟化、被抢占或没有可听路由。
 
 | 排查方向 | 通知与判断 |
 | --- | --- |
@@ -843,7 +892,7 @@ impl CpalStream {
 
 `kokoro_engine_block_stats(engine, &block)` 一次读取 `KokoroBlockStats`，包含兼容的 `stats` 及 `block_number`、`scheduled_voices`、`late_plays`。`kokoro_engine_clear_object_selector`、`kokoro_engine_clear_object_parameter`、`kokoro_engine_clear_instance_parameter` 可解除对应的局部覆盖。
 
-**0.7 前置 A 改变了 C ABI。** `KokoroEngineConfig`、`KokoroEventDesc` 的布局和实例提交签名均已更新。用匹配的 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 重编宿主并更新语言绑定。完整调用及错误处理见 [header.c](../crates/kokoro-ffi/tests/header.c)。
+**0.7 开发版改变了 C ABI。** `KokoroEngineConfig`、`KokoroEventDesc`、`KokoroVoiceEvent`、`KokoroDiagnostics` 的布局和实例提交签名均已更新。用匹配的 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 重编宿主并更新语言绑定。完整调用及错误处理见 [header.c](../crates/kokoro-ffi/tests/header.c)。
 
 `kokoro_engine_post_event(engine, name, object, emitter, inputs, out_voice)` 和预约接口都在 `out_voice` 前接收可空的 `const KokoroEventParameters*`。单次输入的 `selectors` 与 `parameters` 分别是 `KokoroSelectorValue` 和 `KokoroParameterValue` 数组。每组名称唯一，长度分别由 `selector_count` 和 `parameter_count` 指定。所有数组和字符串只需在调用期间有效。非法输入使整个请求失败。
 
@@ -864,6 +913,8 @@ typedef struct KokoroEngineConfig {
     uint32_t max_parameters;       // 64
     uint32_t max_selectors;    // 64
     uint32_t max_event_states;// 2048
+    uint32_t log_level;       // KOKORO_LOG_WARN
+    uint32_t log_categories;  // KOKORO_LOG_ALL
 } KokoroEngineConfig;
 
 typedef struct KokoroSelectorRequirement {
@@ -936,7 +987,20 @@ typedef struct KokoroEventDesc {
 
 **预约和追踪**：`kokoro_engine_schedule_instance(engine, name, object, emitter, at, policy, grid, inputs, out_voice)` 沿用迟到策略编号，返回可查询的实例 ID；`emitter=0` 表示无发声点，`out_voice` 可为空。`kokoro_engine_poll_voice_event(engine, &trace)` 成功返回 1 并写入一条 `KokoroVoiceEvent`，空队列返回 0，出错返回负值。直接读取 `trace.handle`、`trace.kind`、`trace.reason`、实例和对象、事件与素材 ID、素材版本、Bus、原始预约帧和实际通知帧。`transition` 使用 `KOKORO_TRANSITION_*` 原因码；`has_requested_sample` 区分第 0 帧预约和即时请求；未知 Bus 为 `UINT32_MAX`。通知仍可能丢失，实例终态查 `kokoro_engine_instance_status`。
 
-0.4.x 新增 `kokoro_engine_set_playback_diagnostics(engine, true)`，成功返回 `KOKORO_OK`。`KokoroVoiceEvent` 保持 0.4.0 布局，原有 kind 0–10 不变。新 kind 11–16 依次为 `KOKORO_VOICE_STREAM_WAITING`、`STREAM_STARVED`、`STREAM_READY`、`STREAM_WAIT_CANCELLED`、`ROUTE_MUTED`、`ROUTE_RESTORED`（均带 `KOKORO_VOICE_` 前缀）。关闭后已入队的记录仍可读。
+`kokoro_engine_set_playback_diagnostics(engine, true)` 成功返回 `KOKORO_OK`。`KokoroVoiceEvent` 新增 `session_id` 和 `sequence`，kind 0–10 不变。详细 kind 11–16 依次为 `KOKORO_VOICE_STREAM_WAITING`、`STREAM_STARVED`、`STREAM_READY`、`STREAM_WAIT_CANCELLED`、`ROUTE_MUTED`、`ROUTE_RESTORED`（均带 `KOKORO_VOICE_` 前缀）。关闭后已入队的记录仍可读。
+
+#### C 日志与追踪订阅
+
+建议用 `kokoro_engine_config_default()` 取得默认配置。以下接口名均带 `kokoro_engine_` 前缀，示例与生命周期检查见 [header.c](../crates/kokoro-ffi/tests/header.c)。
+
+| 接口 | 用法 |
+| --- | --- |
+| `set_log_filter`、`flush_logs`、`read_logs` | 过滤、结束限频窗口、读取 `KokoroLogRecord` 数组。返回条数或负错误码。行内字符串为 NUL 结尾的 UTF-8，未知 Clip 为 `UINT32_MAX` |
+| `set_log_callback`、`process_logs` | 可选回调仅在显式处理时同步接收一批记录和用户上下文。回调返回后借用的数组失效，需要留存请复制。没有回调时返回 0 并保留记录。回调与手动读取共用一个日志队列 |
+| `subscribe_trace`、`dispatch_traces`、`read_trace` | 播放前订阅，宿主按预算分发，再读取该 ID 的 `KokoroVoiceEvent` 数组。批量读取成功返回条数，容量为零可传空指针 |
+| `trace_stats`、`diagnostics`、`unsubscribe_trace` | 分别查询单个游标、引擎计数和释放订阅。关闭之前可主动取消订阅 |
+
+处理日志期间重入处理、替换或注销回调返回 `KOKORO_ERR_BUSY`。应先停掉所有处理调用，成功注册空回调后再释放上下文。所有渲染和控制调用结束后才可销毁引擎，禁止在回调内销毁引擎或跨 ABI 抛异常。
 
 #### 混音和空间控制接口
 

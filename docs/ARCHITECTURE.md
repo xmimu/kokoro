@@ -111,13 +111,13 @@ let (control, renderer) = kokoro::create_engine(config)?;
   - 持有预分配的 Voice 池、Mixer、Emitter 表、Scratch Buffer、RNG。
   - `render_planar` / `render_interleaved` / `render_block` 均可实时安全调用。
   - `render_planar_offline` 仅用于离线导出，可等待流式数据。销毁 Renderer 时在回调外与命令生产者同步，关闭入口后再排空队列。正常回调无需获取生产者锁。
-- `EngineShared`：`Arc` 共享，内部为原子统计与存活标记。执行通知由独立环形队列传递。
+- `EngineShared`：`Arc` 共享，内部为原子统计与存活标记。播放通知和可选的流、路由变化各用一个预分配的单生产者环形队列。设备回调只增加错误计数。
 
 **拒绝** `Arc<Mutex<AudioEngine>>` 形式：音频线程不能等待控制线程，控制线程也不能在音频回调期间持有任何会阻塞的锁。
 
 ### 3.3 命令队列
 
-命令、回收和通知分别使用 `rtrb` SPSC 环。普通命令容量为 `C=max_commands`，同一 FIFO 另为停止、暂停/恢复和销毁预留 `P=min(C/4, max_voices+1)`。控制端分别串行访问三个端点，音频端独占对应端点。以下为命令示意，完整类型见 [command.rs](../crates/kokoro-engine/src/command.rs)。
+命令、回收、基础通知和详细追踪分别使用 `rtrb` SPSC 环。普通命令容量为 `C=max_commands`，同一 FIFO 另为停止、暂停/恢复和销毁预留 `P=min(C/4, max_voices+1)`。控制端串行访问各自的端点，音频端独占对应端点。以下为命令示意，完整类型见 [command.rs](../crates/kokoro-engine/src/command.rs)。
 
 ```rust
 enum AudioCommand {
@@ -143,6 +143,10 @@ enum AudioCommand {
 - `EngineControl` 通过 `Producer::push` 入队；每个 Block 最多处理开始时观察到的命令数，上限 `C+P`。垃圾余量不足时暂停消费命令，继续渲染。生命周期命令不越过 Play，仍可能因队列满而失败。
 - 队列满时 `push` 返回 `Err`，控制侧增加 `dropped_commands` 并返回 `EngineError::CommandQueueFull`。
 - 命令顺序在单生产者下天然 FIFO，因此 `create_bus` 先于引用该 Bus 的 `Play` 到达。
+
+基础通知环有 `C + L + 16` 条，`L` 是逻辑声部上限，未启用虚拟化时取真实声部上限。详细环最多 256 条。Renderer 只复制固定大小的记录，每个会话内按产生顺序分配序号。两个环都不会等待消费者。
+
+宿主[分发器](../crates/kokoro-engine/src/control/trace.rs)按序号合并记录，给游戏和显式订阅者各留一份。内部锁只保护队列与游标。文件写入、格式化、Godot 字典和 C 回调都在锁外进行。[日志](../crates/kokoro-engine/src/control/diagnostics.rs)独立过滤和合并错误。控制侧生产者遇到竞争只计数，设备和音频线程不访问日志锁。详见[诊断接口](API.md#结构化日志)。
 
 ### 3.4 Garbage 回收
 

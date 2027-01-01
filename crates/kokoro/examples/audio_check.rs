@@ -67,7 +67,11 @@ fn check(
     let config = EngineConfig::new(AudioConfig::stereo_48k()).with_max_voices(1);
     let rate = config.audio.sample_rate;
     let (c, mut r) = create_engine_with_voice_management(config, VoiceManagementConfig::new(2))?;
-    let id = c.load_asset_file_with_mode(path, mode)?;
+    let id = c.load_asset_file_with_mode(path, mode).map_err(|e| {
+        c.read_logs(1)
+            .first()
+            .map_or_else(|| e.to_string(), ToString::to_string)
+    })?;
     let asset = c.asset(id).ok_or("missing asset")?;
     let frames = asset.frames();
     let mut clip = ClipDefinition::new(asset);
@@ -78,8 +82,13 @@ fn check(
     }
     let mut bank = c.begin_bank_update();
     bank.add_event(event.with_clip(clip))?;
-    c.validate_bank_update(&bank)
-        .map_err(|e| format!("frames={frames} loop={region:?}: {e}"))?;
+    c.validate_bank_update(&bank).map_err(|e| {
+        let error = c
+            .read_logs(1)
+            .first()
+            .map_or_else(|| e.to_string(), ToString::to_string);
+        format!("frames={frames} loop={region:?}: {error}")
+    })?;
     if let Some(cap) = bandwidth {
         if mode != LoadMode::Streaming {
             return Err("--bandwidth requires --stream".into());

@@ -310,3 +310,19 @@ fn pending_loads_are_bounded_and_can_be_cancelled() {
         control.cancel_asset_load(handle);
     }
 }
+
+#[test]
+fn failed_background_decode_reports_once_when_collected() {
+    let (control, _renderer) = create_engine(EngineConfig::default()).unwrap();
+    let handle = control
+        .load_asset_bytes_async("bad-audio", b"invalid", Some("wav"))
+        .unwrap();
+    assert!(matches!(
+        wait_load(&control, handle),
+        Err(EngineError::Asset(_))
+    ));
+    let rows = control.read_logs(8);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].code, kokoro_engine::LogCode::AssetLoadFailed);
+    assert_eq!(rows[0].resource, "bad-audio");
+}

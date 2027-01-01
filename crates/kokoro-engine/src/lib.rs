@@ -47,6 +47,10 @@ pub use config::{EngineConfig, default_engine_config};
 pub use control::automation::{
     BusParameterMapping, BusParameterTarget, ParameterCurve, ParameterOperation,
 };
+pub use control::diagnostics::{
+    DiagnosticStats, LOG_TEXT_BYTES, LogCategory, LogCode, LogFilter, LogLevel, LogRecord,
+};
+pub use control::trace::{MAX_TRACE_CAPACITY, TraceStats};
 pub use control::{AssetLoadHandle, BankDiagnostic, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{
@@ -61,8 +65,8 @@ pub use kokoro_mixer::{Detector, Dynamics, Sidechain};
 pub use kokoro_types::{AudioObjectId, EventInstanceId, MixLayerId};
 pub use renderer::EngineRenderer;
 pub use shared::{
-    EngineStats, VoiceEvent, VoiceEventKind, VoiceManagementDiagnostics, VoiceRejectReason,
-    VoiceTrace, VoiceTransitionCause,
+    DeviceErrors, EngineStats, VoiceEvent, VoiceEventKind, VoiceManagementDiagnostics,
+    VoiceRejectReason, VoiceTrace, VoiceTransitionCause,
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 pub use source::ResamplingQuality;
@@ -226,7 +230,7 @@ fn build_engine(
     // Keep room for all effects + event + stream of each active voice, twice:
     // StopAll may retire a full pool, then rendering may finish the next pool.
     let (garbage, collect) = RingBuffer::new(pools.garbage_capacity());
-    let (events, receive) = RingBuffer::new(capacity);
+    let (events, receive) = control::trace::trace_queues(capacity);
     let shared = Arc::new(shared::EngineShared::new(config.max_buses, management));
     let logic_plan = Arc::new(plan::LogicPlanMailbox::new(slots * 2));
     let control = EngineControl::new(

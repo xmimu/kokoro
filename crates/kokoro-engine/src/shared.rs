@@ -1,6 +1,6 @@
 use crate::VoiceManagementConfig;
+use crate::control::trace::TraceWriter;
 use kokoro_types::{AssetId, AudioObjectId, BusId, EventId, EventInstanceId, VoiceHandle};
-use rtrb::Producer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -73,9 +73,27 @@ pub enum VoiceEventKind {
 
 /// Shared statistics and clock between control thread and audio thread.
 ///
+/// Clone once during backend setup. A device error callback only calls
+/// [Self::report], never the logger or a host callback.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceErrors(Arc<AtomicU64>);
+
+impl DeviceErrors {
+    pub fn report(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// Only atomics live here. No locks, no heap allocations on the audio thread.
 #[derive(Debug)]
 pub(crate) struct EngineShared {
+    pub(crate) session_id: u64,
+    pub(crate) dropped_details: AtomicU64,
+    pub(crate) stream_failures: AtomicU64,
+    pub(crate) device_errors: DeviceErrors,
     pub(crate) management: Option<VoiceManagementConfig>,
     pub(crate) meters: Vec<AtomicU64>,
     pub(crate) renderer_alive: AtomicBool,
@@ -206,7 +224,12 @@ pub struct VoiceManagementDiagnostics {
 
 impl EngineShared {
     pub(crate) fn new(max_buses: usize, management: Option<VoiceManagementConfig>) -> Self {
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
         Self {
+            session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            dropped_details: AtomicU64::new(0),
+            stream_failures: AtomicU64::new(0),
+            device_errors: DeviceErrors::default(),
             management,
             meters: (0..max_buses).map(|_| AtomicU64::new(0)).collect(),
             renderer_alive: AtomicBool::new(true),
@@ -282,6 +305,9 @@ impl EngineShared {
 /// Unknown handles have no origin. Conditions can reject before a clip is selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceTrace {
+    /// Process-local engine session and renderer order (including dropped rows).
+    pub session_id: u64,
+    pub sequence: u64,
     pub event: VoiceEvent,
     pub instance: Option<EventInstanceId>,
     pub object: Option<AudioObjectId>,
@@ -308,10 +334,12 @@ impl VoiceTrace {
         writeln!(
             out,
             concat!(
-                "{{\"kind\":\"{:?}\",\"reason\":{},\"transition\":{},\"handle\":{},",
+                "{{\"session_id\":{},\"sequence\":{},\"kind\":\"{:?}\",\"reason\":{},\"transition\":{},\"handle\":{},",
                 "\"instance_id\":{},\"object_id\":{},\"event_id\":{},\"bus_id\":{},",
                 "\"asset_id\":{},\"asset_revision\":{},\"requested_sample\":{},\"sample_position\":{}}}"
             ),
+            self.session_id,
+            self.sequence,
             e.kind,
             reason,
             cause,
@@ -328,8 +356,6 @@ impl VoiceTrace {
     }
 }
 
-pub(crate) type Notification = VoiceTrace;
-
 #[derive(Clone, Copy)]
 pub(crate) struct TraceSource {
     pub clip: Option<usize>,
@@ -340,7 +366,7 @@ pub(crate) struct TraceSource {
 pub(crate) struct Notifications {
     pub(crate) sample_position: u64,
     pub(crate) detailed: bool,
-    pub(crate) notifications: Producer<Notification>,
+    pub(crate) notifications: TraceWriter,
     pub(crate) shared: Arc<EngineShared>,
 }
 
@@ -423,6 +449,8 @@ impl Notifications {
         let asset =
             source.and_then(|(event, origin)| event.clips.get(origin.clip?).map(|c| &c.asset));
         let trace = VoiceTrace {
+            session_id: self.shared.session_id,
+            sequence: 0,
             event: VoiceEvent {
                 handle,
                 kind,
@@ -438,11 +466,10 @@ impl Notifications {
             asset_revision: asset.map_or(0, |a| a.revision),
             requested_sample: source.and_then(|(_, s)| s.requested_sample),
         };
-        if self.notifications.push(trace).is_err() {
-            self.shared
-                .dropped_notifications
-                .fetch_add(1, Ordering::Relaxed);
+        if kind == VoiceEventKind::StreamFailed {
+            self.shared.stream_failures.fetch_add(1, Ordering::Relaxed);
         }
+        self.notifications.push(trace, &self.shared);
     }
 }
 

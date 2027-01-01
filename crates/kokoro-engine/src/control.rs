@@ -22,11 +22,14 @@ use crate::{
 };
 pub(crate) mod automation;
 mod bank;
+pub(crate) mod diagnostics;
+use crate::LogCode;
 mod convolution;
 pub(crate) mod mix;
 mod objects;
 pub(crate) mod routing;
 mod spatial;
+pub(crate) mod trace;
 use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
@@ -201,7 +204,8 @@ struct ControlInner {
     // Renderer teardown shares the command lock to close the producer.
     commands: Mutex<Producer<AudioCommand>>,
     garbage: Mutex<Consumer<Garbage>>,
-    notifications: Mutex<Consumer<crate::shared::Notification>>,
+    notifications: Mutex<trace::TraceHub>,
+    logs: diagnostics::Logs,
     shared: Arc<EngineShared>,
     logic_plan: Arc<LogicPlanMailbox>,
     object_version: AtomicU64,
@@ -252,7 +256,7 @@ impl EngineControl {
         shared: Arc<EngineShared>,
         logic_plan: Arc<LogicPlanMailbox>,
         garbage: Consumer<Garbage>,
-        notifications: Consumer<crate::shared::Notification>,
+        notifications: trace::TraceHub,
     ) -> Self {
         let mut buses = HashMap::new();
         let mut bus_names = HashMap::new();
@@ -313,6 +317,7 @@ impl EngineControl {
             inner: Arc::new(ControlInner {
                 stream_manager: OnceLock::new(),
                 stream_init: Mutex::new(()),
+                logs: diagnostics::Logs::new(shared.session_id, config.log_filter),
                 config,
                 commands: Mutex::new(commands),
                 garbage: Mutex::new(garbage),
@@ -361,6 +366,13 @@ impl EngineControl {
                 .shared
                 .dropped_commands
                 .fetch_add(1, Ordering::Relaxed);
+            self.report_diagnostic(
+                LogCode::CommandQueueFull,
+                "",
+                "max_commands",
+                None,
+                "command rejected",
+            );
             return Err((EngineError::CommandQueueFull, command));
         }
         // This producer is serialized. A concurrent pop can only increase space.
@@ -504,7 +516,7 @@ impl EngineControl {
         }
     }
 
-    /// Enable stream and route transitions in the existing notification ring.
+    /// Enable stream and route transitions on the independent detail ring.
     /// Off by default; sampled at the beginning of each internal block.
     pub fn set_playback_diagnostics(&self, enabled: bool) {
         self.inner
@@ -527,17 +539,6 @@ impl EngineControl {
     ) -> Option<(crate::VoiceEvent, Option<EventInstanceId>)> {
         self.poll_voice_trace()
             .map(|trace| (trace.event, trace.instance))
-    }
-
-    /// Consume one record from the same bounded notification queue, including
-    /// the original schedule and asset revision even after a reload or unload.
-    pub fn poll_voice_trace(&self) -> Option<crate::VoiceTrace> {
-        self.inner
-            .notifications
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .ok()
     }
 
     fn drain_garbage(&self) {
@@ -807,6 +808,26 @@ impl EngineControl {
     // Assets
     // ------------------------------------------------------------------
 
+    fn asset_result(
+        &self,
+        resource: &str,
+        result: Result<AssetId, AssetError>,
+    ) -> EngineResult<AssetId> {
+        match &result {
+            Ok(_) => {
+                self.report_diagnostic(LogCode::AssetLoaded, resource, "", None, "asset ready")
+            }
+            Err(err) => self.report_diagnostic(
+                LogCode::AssetLoadFailed,
+                resource,
+                "",
+                None,
+                &err.to_string(),
+            ),
+        }
+        result.map_err(Into::into)
+    }
+
     /// Loads an asset file using the requested [`LoadMode`].
     pub fn load_asset_file_with_mode(
         &self,
@@ -835,14 +856,20 @@ impl EngineControl {
 
     /// Loads and decodes an audio file, caching by path.
     pub fn load_asset_file(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
-        let mut state = self.lock_state();
-        Ok(state.with_assets(|assets| assets.load_file(path))?)
+        let path = path.as_ref();
+        let result = self
+            .lock_state()
+            .with_assets(|assets| assets.load_file(path));
+        self.asset_result(&path.to_string_lossy(), result)
     }
 
     /// Registers a streaming audio asset from a file path, caching by path.
     pub fn load_asset_file_streaming(&self, path: impl AsRef<Path>) -> EngineResult<AssetId> {
-        let mut state = self.lock_state();
-        Ok(state.with_assets(|assets| assets.load_file_streaming(path))?)
+        let path = path.as_ref();
+        let result = self
+            .lock_state()
+            .with_assets(|assets| assets.load_file_streaming(path));
+        self.asset_result(&path.to_string_lossy(), result)
     }
 
     /// Registers a streaming audio asset from memory, caching by `key`.
@@ -852,8 +879,10 @@ impl EngineControl {
         bytes: &[u8],
         extension: Option<&str>,
     ) -> EngineResult<AssetId> {
-        let mut state = self.lock_state();
-        Ok(state.with_assets(|assets| assets.load_bytes_streaming(key, bytes, extension))?)
+        let result = self
+            .lock_state()
+            .with_assets(|assets| assets.load_bytes_streaming(key, bytes, extension));
+        self.asset_result(key, result)
     }
 
     /// Starts decoding a file on a background thread.
@@ -983,15 +1012,19 @@ impl EngineControl {
                         assets.set_memory_budget(
                             budget.map(|limit| limit.saturating_sub(loading.used)),
                         );
-                        let inserted =
-                            assets.insert_resampled(entry.name, entry.path, buffer, original_rate);
+                        let inserted = assets.insert_resampled(
+                            entry.name.clone(),
+                            entry.path,
+                            buffer,
+                            original_rate,
+                        );
                         assets.set_memory_budget(budget);
                         loading.limit = budget.map_or(usize::MAX, |limit| {
                             limit.saturating_sub(assets.memory_usage_bytes())
                         });
-                        Some(inserted.map_err(EngineError::from))
+                        Some(self.asset_result(&entry.name, inserted))
                     }
-                    Err(err) => Some(Err(EngineError::Asset(err))),
+                    Err(err) => Some(self.asset_result(&entry.name, Err(err))),
                 }
             }
             Err(TryRecvError::Empty) => None,
@@ -1027,8 +1060,10 @@ impl EngineControl {
         bytes: &[u8],
         extension: Option<&str>,
     ) -> EngineResult<AssetId> {
-        let mut state = self.lock_state();
-        Ok(state.with_assets(|assets| assets.load_bytes(key, bytes, extension))?)
+        let result = self
+            .lock_state()
+            .with_assets(|assets| assets.load_bytes(key, bytes, extension));
+        self.asset_result(key, result)
     }
 
     /// Registers an already-decoded buffer. Non-finite samples become silence
@@ -1084,11 +1119,32 @@ impl EngineControl {
         replace: bool,
     ) -> EngineResult<EventId> {
         let mut state = self.lock_state();
-        self.check_event_capacity(&state, std::slice::from_ref(&event))?;
-        event.on_realize =
-            self.validate_definition(&state, &state.assets, &event, replace, |_, _, err, _| {
-                Err(err)
+        self.check_event_capacity(&state, std::slice::from_ref(&event))
+            .inspect_err(|e| {
+                self.report_diagnostic(
+                    LogCode::BankInvalid,
+                    &event.name,
+                    "max_event_states",
+                    None,
+                    &e.to_string(),
+                );
             })?;
+        event.on_realize = self.validate_definition(
+            &state,
+            &state.assets,
+            &event,
+            replace,
+            |clip, field, err, _| {
+                self.report_diagnostic(
+                    LogCode::BankInvalid,
+                    &event.name,
+                    field,
+                    clip,
+                    &err.to_string(),
+                );
+                Err(err)
+            },
+        )?;
         Ok(Self::publish_definition(&mut state, event))
     }
 

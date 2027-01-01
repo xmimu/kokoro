@@ -206,6 +206,20 @@ impl EngineControl {
             gains,
             fade_ms,
         })))?;
+        let action = if next.is_none() {
+            "pop"
+        } else if mix.layers.contains_key(&id) {
+            "weight"
+        } else {
+            "push"
+        };
+        self.report_diagnostic(
+            LogCode::MixLayerChanged,
+            &id.0.to_string(),
+            "mix_layer",
+            None,
+            action,
+        );
         if let Some(layer) = next {
             mix.layers.insert(id, layer);
         } else {

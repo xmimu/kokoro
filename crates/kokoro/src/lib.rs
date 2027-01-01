@@ -65,15 +65,17 @@ pub mod prelude {
     pub use crate::engine::{
         AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusParameterMapping,
         BusParameterTarget, BusSendState, ClipDefinition, ConcurrencyMode, ConcurrencySettings,
-        DEFAULT_BINAURAL_TAP_BUDGET, Detector, Directivity, Dynamics, EngineConfig, EngineControl,
-        EngineError, EngineRenderer, EngineStats, EventDefinition, EventInstance, EventInstanceId,
-        EventParameters, InstanceState, LatePolicy, LoopMode, MAX_REVERB_ZONES, MaxWithinRadius,
+        DEFAULT_BINAURAL_TAP_BUDGET, Detector, DiagnosticStats, Directivity, Dynamics,
+        EngineConfig, EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition,
+        EventInstance, EventInstanceId, EventParameters, InstanceState, LatePolicy, LogCategory,
+        LogCode, LogFilter, LogLevel, LogRecord, LoopMode, MAX_REVERB_ZONES, MaxWithinRadius,
         MixLayerId, Occlusion, ParameterCurve, ParameterMapping, ParameterOperation,
         ParameterScope, PlayOptions, Propagation, RealizePolicy, ResamplingQuality, SelectionMode,
-        SelectorRequirement, SelectorScope, Sidechain, SpatialProfile, SpatialSettings, VoiceEvent,
-        VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig, VoiceManagementDiagnostics,
-        VoiceParameterTarget, VoicePolicy, VoiceRejectReason, VoiceTrace, VoiceTransitionCause,
-        create_engine, create_engine_with_voice_management, default_engine_config,
+        SelectorRequirement, SelectorScope, Sidechain, SpatialProfile, SpatialSettings, TraceStats,
+        VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
+        VoiceManagementDiagnostics, VoiceParameterTarget, VoicePolicy, VoiceRejectReason,
+        VoiceTrace, VoiceTransitionCause, create_engine, create_engine_with_voice_management,
+        default_engine_config,
     };
     pub use crate::mixer::{BusMeter, MAX_GROUP_LATENCY, RoutingPlan};
     pub use crate::spatial::{

@@ -1,6 +1,6 @@
 # 0.7 前置 A · 游戏输入与混音命名计划
 
-**已在 0.7 开发版完成本地联调，尚未发版。** 下表以 0.6.1 为对照。实现见 [API](API.md) 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h)，验收记录见[测试与验证](TESTING.md)。[日志与诊断](DIAGNOSTICS_PLAN.md)在下一阶段实施。
+**已在 0.7 开发版完成本地联调，尚未发版。** 下表以 0.6.1 为对照。实现见 [API](API.md) 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h)，验收记录见[测试与验证](TESTING.md)。后续的[日志与诊断](DIAGNOSTICS_PLAN.md)也已接入开发版。
 
 ## 设计决定
 

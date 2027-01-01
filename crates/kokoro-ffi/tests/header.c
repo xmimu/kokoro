@@ -36,6 +36,57 @@ static void check_nonfinite_pcm(bool streaming) {
     kokoro_engine_destroy(engine);
 }
 
+typedef struct {
+    KokoroEngine* engine;
+    uint32_t calls;
+    uint64_t session;
+} LogContext;
+
+static void receive_logs(void* raw, const KokoroLogRecord* rows, uint32_t count) {
+    LogContext* ctx = (LogContext*)raw;
+    assert(ctx && count == 2 && rows[0].session_id == ctx->session);
+    assert(rows[0].code == KOKORO_LOG_ASSET_LOAD_FAILED && !rows[0].summary);
+    assert(rows[0].level == KOKORO_LOG_ERROR && rows[0].category == KOKORO_LOG_ASSET);
+    assert(!strcmp(rows[0].resource, "broken.wav") && strlen(rows[0].message) > 0);
+    assert(rows[1].code == rows[0].code && rows[1].summary && rows[1].count == 2);
+    assert(kokoro_engine_process_logs(ctx->engine, 1) == KOKORO_ERR_BUSY);
+    assert(kokoro_engine_set_log_callback(ctx->engine, NULL, NULL) == KOKORO_ERR_BUSY);
+    KokoroDiagnostics stats;
+    assert(kokoro_engine_diagnostics(ctx->engine, &stats) == 0 && stats.merged_logs == 2);
+    ++ctx->calls;
+}
+
+static void check_logging(void) {
+    KokoroEngineConfig config = kokoro_engine_config_default();
+    assert(config.log_level == KOKORO_LOG_WARN && config.log_categories == KOKORO_LOG_ALL);
+    config.log_level = KOKORO_LOG_INFO;
+    KokoroEngine* engine = kokoro_engine_create(&config);
+    KokoroLogRecord logs[2];
+    assert(engine && kokoro_engine_read_logs(engine, NULL, 1) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_read_logs(engine, NULL, 0) == 0);
+    assert(kokoro_engine_process_logs(engine, 1) == 0);
+    assert(kokoro_engine_read_logs(engine, logs, 2) == 1);
+    assert(logs[0].code == KOKORO_LOG_ENGINE_STARTED && logs[0].count == 1);
+    LogContext ctx = {engine, 0, logs[0].session_id};
+    assert(ctx.session && kokoro_engine_set_log_callback(engine, receive_logs, &ctx) == 0);
+    assert(kokoro_engine_set_log_filter(engine, 6, KOKORO_LOG_ALL) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_log_filter(engine, 1, 128) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_log_filter(engine, KOKORO_LOG_WARN, KOKORO_LOG_ASSET) == 0);
+    const uint8_t invalid[] = {1, 2, 3};
+    uint64_t id = 0;
+    for (int i=0; i<3; ++i)
+        assert(kokoro_engine_load_asset_bytes(engine, "broken.wav", invalid, sizeof(invalid), "wav", &id) < 0);
+    float pcm[128];
+    assert(kokoro_engine_render_interleaved(engine, pcm, 64) == 64 && ctx.calls == 0);
+    assert(kokoro_engine_flush_logs(engine) == 0 && ctx.calls == 0);
+    assert(kokoro_engine_process_logs(engine, 8) == 2 && ctx.calls == 1);
+    assert(kokoro_engine_set_log_callback(engine, NULL, NULL) == 0);
+    assert(kokoro_engine_load_asset_bytes(engine, "again", invalid, sizeof(invalid), "wav", &id) < 0);
+    assert(kokoro_engine_process_logs(engine, 8) == 0 && ctx.calls == 1);
+    assert(kokoro_engine_read_logs(engine, logs, 2) == 1 && !strcmp(logs[0].resource, "again"));
+    kokoro_engine_destroy(engine);
+}
+
 static void check_selectors(void) {
     KokoroEngineConfig config = kokoro_engine_config_default();
     KokoroEngine* engine = kokoro_engine_create(&config);
@@ -76,14 +127,47 @@ static void check_selectors(void) {
     assert(!kokoro_engine_post_event(engine, desc.name, actor, 0, &inputs, &voice));
     assert(kokoro_last_handle_error() == KOKORO_ERR_INVALID && voice == 0);
     initial.value = 0.0f;
+    uint64_t capture = 0, profiler = 0, stalled = 0;
+    assert(kokoro_engine_subscribe_trace(engine, 16, &capture) == 0 && capture);
+    assert(kokoro_engine_subscribe_trace(engine, 16, &profiler) == 0 && capture != profiler);
+    assert(kokoro_engine_subscribe_trace(engine, 1, &stalled) == 0);
+    assert(kokoro_engine_subscribe_trace(engine, 0, &stalled) == KOKORO_ERR_INVALID);
     uint64_t scheduled = kokoro_engine_schedule_instance(engine, desc.name, actor, 0, 8, 1, 0, &inputs, &voice);
     assert(scheduled && voice);
-    uint64_t denied = kokoro_engine_post_event(engine, desc.name, actor, 0, NULL, NULL);
+    uint64_t other_actor = kokoro_engine_create_audio_object(engine);
+    assert(other_actor && other_actor != actor);
+    uint64_t denied = kokoro_engine_schedule_instance(engine, desc.name, other_actor, 0, 8, 1, 0, NULL, NULL);
     assert(kokoro_engine_clear_selector(engine, "Gameplay") == KOKORO_OK);
     overrides[1].value = "Combat";
     uint64_t missing = kokoro_engine_post_event(engine, desc.name, actor, 0, &inputs, NULL);
     float pcm[1024];
     assert(kokoro_engine_render_interleaved(engine, pcm, 512) == 512);
+    KokoroVoiceEvent game, exported[16], analyzed[16];
+    assert(kokoro_engine_dispatch_traces(engine, 1) == 1);
+    assert(kokoro_engine_dispatch_traces(engine, 64) == 3);
+    assert(kokoro_engine_read_trace(engine, capture, NULL, 16) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_read_trace(engine, capture, exported, 16) == 4);
+    assert(kokoro_engine_read_trace(engine, profiler, analyzed, 16) == 4);
+    for (int i = 0; i < 4; ++i) {
+        assert(kokoro_engine_poll_voice_event(engine, &game) == 1);
+        assert(game.session_id && game.session_id == exported[i].session_id);
+        assert(game.sequence == exported[i].sequence && game.sequence == analyzed[i].sequence);
+        assert(game.instance_id == exported[i].instance_id && game.kind == analyzed[i].kind);
+        assert(game.sample_position == exported[i].sample_position && game.reason == analyzed[i].reason);
+        if (game.instance_id == denied) {
+            assert(game.object_id == other_actor && game.reason == 1);
+            assert(game.has_requested_sample && game.requested_sample == 8);
+        } else if (game.instance_id == scheduled) {
+            assert(game.object_id == actor && game.requested_sample == 8);
+        }
+    }
+    KokoroTraceStats stats;
+    assert(kokoro_engine_trace_stats(engine, stalled, &stats) == 0 && stats.dropped == 3);
+    assert(kokoro_engine_trace_stats(engine, 0, &stats) == 0 && !stats.dropped);
+    assert(kokoro_engine_unsubscribe_trace(engine, stalled) == 0);
+    assert(kokoro_engine_read_trace(engine, stalled, exported, 16) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_unsubscribe_trace(engine, capture) == 0);
+    assert(kokoro_engine_unsubscribe_trace(engine, profiler) == 0);
     uint32_t state, reason;
     assert(kokoro_engine_instance_status(engine, scheduled, &state, &reason) == KOKORO_OK);
     assert(state == KOKORO_INSTANCE_PLAYING);
@@ -100,6 +184,7 @@ static void check_selectors(void) {
 }
 
 int main(void) {
+    check_logging();
     check_selectors();
     check_nonfinite_pcm(false);
     check_nonfinite_pcm(true);

@@ -23,7 +23,7 @@
 
 ## 当前开发版
 
-0.7 前置 A 统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)。下文示例使用开发版接口。C 宿主需要使用同版本头文件和动态库重新编译。Godot 需匹配开发版插件、脚本与资源。使用已发布版本时请查阅 [0.6.1 API](https://github.com/xmimu/kokoro/blob/v0.6.1/docs/API.md)。
+0.7 前置 A 统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)。前置 B 增加了[结构化日志和独立追踪订阅](docs/API.md#结构化日志)。下文示例使用开发版接口。C 宿主需要使用同版本头文件和动态库重新编译。Godot 需匹配开发版插件、脚本与资源。使用已发布版本时请查阅 [0.6.1 API](https://github.com/xmimu/kokoro/blob/v0.6.1/docs/API.md)。
 
 ## Kokoro 0.6.1
 

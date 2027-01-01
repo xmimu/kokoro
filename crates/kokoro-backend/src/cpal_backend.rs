@@ -1,11 +1,8 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
+use kokoro_engine::DeviceErrors;
 use kokoro_engine::EngineRenderer;
 use kokoro_types::AudioConfig;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
 
 use crate::BackendError;
 
@@ -34,6 +31,11 @@ impl CpalBackend {
     /// The renderer is moved into the audio callback. The returned
     /// [`CpalStream`] must be kept alive for audio to keep playing.
     pub fn start(renderer: EngineRenderer) -> Result<CpalStream, BackendError> {
+        let errors = renderer.device_errors();
+        Self::start_inner(renderer).inspect_err(|_| errors.report())
+    }
+
+    fn start_inner(renderer: EngineRenderer) -> Result<CpalStream, BackendError> {
         let audio = renderer.audio_config();
         let device = default_output_device()?;
         let supported = find_output_config(&device, audio)?;
@@ -68,13 +70,13 @@ impl CpalBackend {
 pub struct CpalStream {
     stream: cpal::Stream,
     audio: AudioConfig,
-    errors: Arc<AtomicU64>,
+    errors: DeviceErrors,
 }
 
 impl CpalStream {
     /// Backend error callbacks since this stream was created. Poll on the host thread.
     pub fn error_count(&self) -> u64 {
-        self.errors.load(Ordering::Relaxed)
+        self.errors.count()
     }
 
     /// Starts or resumes playback.
@@ -138,7 +140,7 @@ fn build_stream<T>(
     stream_config: StreamConfig,
     mut renderer: EngineRenderer,
     audio: AudioConfig,
-) -> Result<(cpal::Stream, Arc<AtomicU64>), BackendError>
+) -> Result<(cpal::Stream, DeviceErrors), BackendError>
 where
     T: SizedSample + FromSample<f32> + 'static,
 {
@@ -146,7 +148,7 @@ where
     let max_block = audio.max_block_size.max(1);
     // Preallocated once on the control thread. The audio callback never allocates.
     let mut scratch = vec![0.0_f32; max_block * channels];
-    let errors = Arc::new(AtomicU64::new(0));
+    let errors = renderer.device_errors();
     let counter = errors.clone();
     let stream = device.build_output_stream(
         stream_config,
@@ -166,7 +168,7 @@ where
             }
         },
         move |_err| {
-            counter.fetch_add(1, Ordering::Relaxed);
+            counter.report();
         },
         None,
     )?;

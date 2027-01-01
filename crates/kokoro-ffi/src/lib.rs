@@ -81,6 +81,8 @@ macro_rules! ffi_try {
     };
 }
 
+mod diagnostics;
+pub use diagnostics::*;
 mod programme;
 pub use programme::*;
 mod rooms;
@@ -132,6 +134,8 @@ pub struct KokoroVoiceEvent {
     pub bus_id: u32,
     pub transition: u32,
     pub has_requested_sample: u32,
+    pub session_id: u64,
+    pub sequence: u64,
 }
 
 impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
@@ -181,6 +185,8 @@ impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
             bus_id: trace.bus.map_or(u32::MAX, |x| x.0),
             transition,
             has_requested_sample: u32::from(trace.requested_sample.is_some()),
+            session_id: trace.session_id,
+            sequence: trace.sequence,
         }
     }
 }
@@ -190,6 +196,14 @@ impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
 pub struct KokoroDiagnostics {
     pub dropped_notifications: u64,
     pub stream_underruns: u64,
+    pub session_id: u64,
+    pub dropped_details: u64,
+    pub filtered_logs: u64,
+    pub merged_logs: u64,
+    pub dropped_logs: u64,
+    pub full_log_keys: u64,
+    pub busy_logs: u64,
+    pub pending_logs: u64,
 }
 
 /// Special parent value used to attach a bus to the master bus.
@@ -221,6 +235,8 @@ pub struct KokoroEngineConfig {
     pub max_selectors: u32,
     /// Maximum per-event runtime state slots.
     pub max_event_states: u32,
+    pub log_level: u32,
+    pub log_categories: u32,
 }
 
 impl Default for KokoroEngineConfig {
@@ -237,6 +253,8 @@ impl Default for KokoroEngineConfig {
             max_parameters: 64,
             max_selectors: 64,
             max_event_states: 2048,
+            log_level: kokoro_engine::LogLevel::Warn as u32,
+            log_categories: kokoro_engine::LogFilter::ALL,
         }
     }
 }
@@ -371,6 +389,7 @@ pub struct KokoroEngine {
     control: EngineControl,
     renderer: UnsafeCell<EngineRenderer>,
     rendering: AtomicBool,
+    logs: diagnostics::Callback,
     audio: AudioConfig,
 }
 
@@ -464,11 +483,16 @@ pub unsafe extern "C" fn kokoro_engine_create_with_effect_limits(
         engine_config.max_parameters = cfg.max_parameters as usize;
         engine_config.max_selectors = cfg.max_selectors as usize;
         engine_config.max_event_states = cfg.max_event_states as usize;
+        let Some(filter) = kokoro_engine::LogFilter::new(cfg.log_level, cfg.log_categories) else {
+            return ptr::null_mut();
+        };
+        engine_config.log_filter = filter;
         match create_engine(engine_config) {
             Ok((control, renderer)) => Box::into_raw(Box::new(KokoroEngine {
                 control,
                 renderer: UnsafeCell::new(renderer),
                 rendering: AtomicBool::new(false),
+                logs: Default::default(),
                 audio,
             })),
             Err(_) => ptr::null_mut(),
@@ -1387,7 +1411,7 @@ pub unsafe extern "C" fn kokoro_engine_set_playback_diagnostics(
 ///
 /// # Safety
 /// `engine` must be a live engine or null. A non-null `out` must be aligned
-/// and writable for the full `KokoroVoiceEvent` introduced in 0.4.
+/// and writable for the current `KokoroVoiceEvent` layout.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kokoro_engine_poll_voice_event(
     engine: *mut KokoroEngine,
@@ -1421,11 +1445,19 @@ pub unsafe extern "C" fn kokoro_engine_diagnostics(
         if out.is_null() {
             return KOKORO_ERR_NULL;
         }
-        let stats = engine.control.stats();
+        let stats = engine.control.diagnostic_stats();
         unsafe {
             *out = KokoroDiagnostics {
                 dropped_notifications: stats.dropped_notifications,
-                stream_underruns: stats.stream_underruns,
+                stream_underruns: engine.control.stats().stream_underruns,
+                session_id: stats.session_id,
+                dropped_details: stats.dropped_details,
+                filtered_logs: stats.filtered_logs,
+                merged_logs: stats.merged_logs,
+                dropped_logs: stats.dropped_logs,
+                full_log_keys: stats.full_log_keys,
+                busy_logs: stats.busy_logs,
+                pending_logs: stats.pending_logs,
             };
         }
         KOKORO_OK

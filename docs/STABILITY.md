@@ -21,20 +21,19 @@ insertion results. Rejections include a reason. The notification queue is bounde
 render segments. Decoder failures during playback produce `StreamFailed`;
 preparation failure can reject an instance with `SourceUnavailable`.
 
-Rust `poll_voice_trace()` shares a queue with the other Rust polling methods.
+Rust `poll_voice_trace()` shares the game cursor with the two simpler polling methods.
 C `kokoro_engine_poll_voice_event` returns the full trace: IDs, asset revision,
 bus, original requested frame, notification frame and transition cause.
-**C ABI change in 0.4:** rebuild callers with the matching header. The previous
-`KokoroVoiceEvent` buffer is too small for the current function to write safely.
+**C ABI change in 0.7.** Rebuild callers with the matching header. Older
+`KokoroVoiceEvent`, `KokoroDiagnostics` and configuration layouts are unsafe
+to use with this library. Initialize with `kokoro_engine_config_default()`.
 `kokoro_engine_schedule_instance` returns an instance ID that can be queried
 even when the corresponding notification was lost. Rust exhaustive matches
 must account for `RadiusBudget` in
 `VoiceRejectReason` and `VoiceTransitionCause`.
 
-In the unreleased 0.4.x worktree, `set_playback_diagnostics(true)` (C:
-`kokoro_engine_set_playback_diagnostics`) opts into six new `VoiceEventKind`
-values, C kinds 11–16, without changing the 0.4.0 C event layout. Update Rust
-exhaustive matches. The renderer samples the flag once per internal block and
+`set_playback_diagnostics(true)` (C `kokoro_engine_set_playback_diagnostics`)
+enables the six optional event kinds 11–16. The renderer samples the flag once per internal block and
 tracks changes in preallocated voice slots. A due stream waiting for prefill or
 a restore reports `StreamWaiting`; starvation during mixing reports
 `StreamStarved`. `StreamReady`, `StreamWaitCancelled` or termination end a wait.
@@ -43,11 +42,21 @@ paths at admission or render boundaries. Positive gain cannot prove audible PCM.
 The switch does not flush queued records. A new observation period may report
 an existing mute or wait again.
 
-The same `Q + L + 16` notification slots serve every polling method. A full
-ring drops the new record and increments `dropped_notifications`; there is no
-retry or replay. Records for different voices need not be timestamp ordered.
-Call `VoiceTrace::write_json_line` on a host thread after polling. File writes,
-formatting and slow consumers stay outside rendering. Keep servicing `maintain()`
+Basic notifications have `Q + L + 16` slots. Optional transitions have a
+separate ring with up to 256 slots. A full ring drops new records and increments
+`dropped_notifications` or `dropped_details`. The host merges the two streams
+in renderer sequence order. Sequence numbers are local to one session, include
+dropped rows and need not follow sample timestamps. Each enabled subscription
+has independent overflow counts. Only future events are eligible. A stalled
+subscriber cannot delay rendering or reclaiming voices.
+
+The host calls `dispatch_traces` with a bounded budget. Game polls can also
+dispatch up to 64 rows when their cursor is empty. Use one reader per
+subscription. `write_trace_jsonl` acknowledges a snapshot only after flush.
+Retry on a fresh file after any failure. C callbacks run only during explicit
+`kokoro_engine_process_logs` calls and receive a borrowed batch. Stop pumping,
+unregister the callback, release its context, then destroy the engine.
+No diagnostics output runs in the audio callback. Keep servicing `maintain()`
 independently of trace export.
 
 Rust `post_event` and `schedule_instance` return a cloneable ticket with an

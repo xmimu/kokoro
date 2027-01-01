@@ -2,7 +2,7 @@
 
 本文记录运行时契约，以及下一步如何扩展。具体入口见 [API](API.md)，线程与数据结构见 [架构](ARCHITECTURE.md)，虚拟化单独见 [0.4 设计](VOICE_MANAGEMENT.md)。[五卷复查](history/MIDDLEWARE_REVIEW_0_4.md)记录修改前的实测。
 
-当前开发版已[统一游戏输入与混音命名](NAMING_PLAN.md)。第 4 节说明当前的通知消费方式，后续工作见[日志与诊断计划](DIAGNOSTICS_PLAN.md)。
+当前开发版已[统一游戏输入与混音命名](NAMING_PLAN.md)。第 4 节说明通知消费方式和[日志与诊断](DIAGNOSTICS_PLAN.md)。
 
 ## 1. 从三个游戏场景确定边界
 
@@ -62,9 +62,9 @@ Renderer 每块处理命令后尝试一次原子交换；与发布冲突时保�
 
 **诊断**：`stats()` 双缓冲发布最后一个完整内部块，`dropped_commands` 来自控制端实时计数。`total_plays = completed_voices + stolen_voices + active_voices - scheduled_voices`。拒播和取消不计入起播。Bus 电平按子段长度合并 RMS，峰值取最大；每条 Bus 独立原子发布。通知队列可丢，`dropped_notifications` 可查；实例状态和资源回收均不依赖轮询。宿主每帧调用 `maintain()`，单读 `stats()` 不回收。CPAL 设备错误另查 `CpalStream::error_count()`。
 
-Rust 的 `poll_voice_trace()` 与两种简化轮询方法消费同一个通知环。每条记录携带原预约帧、通知发生帧、对象、实例、事件、Bus、素材 ID 及 revision，不依赖仍能查到同名定义。选片失败时素材为空；直接播放没有对象、实例。C 侧使用 `kokoro_engine_schedule_instance` 预约并保留实例 ID，使用 `kokoro_engine_poll_voice_event` 取出相同信息。
+Rust 的 `poll_voice_trace()` 与两种简化轮询方法共用游戏游标。录制和分析器在播放前分别调用 `subscribe_trace`，按帧调用 `dispatch_traces`。通过 `session_id` 和 `sequence` 对照多方收到的同一条记录。每条记录携带原预约帧、通知发生帧、对象、实例、事件、Bus、素材 ID 及 revision，不依赖仍能查到同名定义。选片失败时素材为空；直接播放没有对象、实例。C 侧使用 `kokoro_engine_schedule_instance` 预约并保留实例 ID，使用 `kokoro_engine_poll_voice_event` 取出相同信息。
 
-启用 `set_playback_diagnostics(true)` 后，Renderer 在到期、交接和渲染时报告流等待、欠载、恢复和零增益路由的变化。同一状态持续多个块只报一次。JSONL 写入在宿主取出记录后进行，示例见 [footstep_trace](../crates/kokoro/examples/footstep_trace.rs)。
+启用 `set_playback_diagnostics(true)` 后，Renderer 在到期、交接和渲染时报告流等待、欠载、恢复和零增益路由的变化。同一状态持续多个块只报一次。宿主在锁外写 JSONL，刷新成功后才移除对应订阅中的数据。结构化日志默认接收错误与警告，独立于追踪开关。详见[接口](API.md#结构化日志)和 [footstep_trace](../crates/kokoro/examples/footstep_trace.rs)。
 
 ## 5. 资源和流式预算（已实现）
 

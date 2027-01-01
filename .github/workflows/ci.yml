@@ -27,6 +27,7 @@ jobs:
           "$RUNNER_TEMP/sofa/bin/python" -m pip install -r tools/hrtf/requirements.txt
           "$RUNNER_TEMP/sofa/bin/python" -m unittest discover -s tools/hrtf -v
       - run: cargo test --workspace --locked
+      - run: cargo test --locked -p kokoro --no-default-features --examples
       - run: cargo check --locked -p stress-test --features device-probe --example hrtf_device
       - run: cargo test --locked -p kokoro-hrtf --example hrtf_turn
       - run: cargo test --locked -p kokoro-hrtf -p kokoro-ffi --features builtin-hrtf

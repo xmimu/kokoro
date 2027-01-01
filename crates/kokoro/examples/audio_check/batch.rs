@@ -111,9 +111,10 @@ pub(super) fn run(file: &Path) -> ExitCode {
         } else {
             "batch"
         };
+        let diagnostic = d.diagnostic_code() as u32;
         println!(
             "{}",
-            json!({"source": file, "code":format!("{scope}.{}", d.field), "severity": if d.warning {"warning"} else {"error"},
+            json!({"source": file, "diagnostic_code":diagnostic, "code":format!("{scope}.{}", d.field), "severity": if d.warning {"warning"} else {"error"},
             "event":d.event, "clip":d.clip, "asset":d.asset, "field":d.field,
             "reason":d.reason, "suggestion":d.suggestion})
         );
@@ -184,6 +185,7 @@ fn check(batch: &Batch, root: &Path) -> Result<Vec<BankDiagnostic>, Box<dyn std:
         }
     }
     let mut bank = control.begin_bank_update();
+    bank.set_staging_logging(false);
     let mut assets = HashMap::new();
     for a in &batch.assets {
         if a.key.trim().is_empty() || assets.contains_key(&a.key) {
@@ -464,6 +466,15 @@ mod tests {
             );
         }
         let region = rows.iter().find(|r| r.field == "loop_end_frames").unwrap();
+        assert_eq!(region.diagnostic_code() as u32, 4001);
+        assert!(
+            rows.iter()
+                .any(|r| r.diagnostic_code() as u32 == 3001 && r.field == "path")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.diagnostic_code() as u32 == 4004 && r.warning)
+        );
         assert_eq!(region.clip, Some(1));
         assert_eq!(region.asset.as_deref(), Some("tone"));
         assert_eq!(region.event.as_deref(), Some("Footstep"));

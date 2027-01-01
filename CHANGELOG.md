@@ -9,6 +9,16 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added per-engine structured logs, category filters, repeat summaries and
+  loss counters. C hosts can read batches or pump an optional callback.
+- Game events, JSONL recordings and profiler subscriptions have independent
+  queues. Stream and route detail has its own render ring. Records carry a
+  session ID and sequence number. Failed writes preserve the recording.
+- Rebuild C hosts with the new `KokoroEngineConfig`, `KokoroVoiceEvent`
+  and `KokoroDiagnostics` layouts. See [diagnostics](docs/DIAGNOSTICS_PLAN.md).
+
 ### Changed
 
 - Unified continuous inputs as parameters and clip conditions as selectors.

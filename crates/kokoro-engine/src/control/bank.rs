@@ -16,6 +16,20 @@ pub struct BankDiagnostic {
 }
 
 impl BankDiagnostic {
+    /// Stable code for preflight output. Keep the field and original clip
+    /// alongside this code so an editor can locate the offending resource.
+    pub fn diagnostic_code(&self) -> LogCode {
+        if self.warning {
+            LogCode::ConcurrencyTightened
+        } else if self.field == "clips"
+            || (self.asset.is_some() && self.event.is_none() && self.field == "path")
+        {
+            LogCode::AssetLoadFailed
+        } else {
+            LogCode::BankInvalid
+        }
+    }
+
     fn error(
         event: Option<&EventDefinition>,
         clip: Option<usize>,
@@ -65,6 +79,7 @@ impl BankDiagnostic {
 
 pub struct BankUpdate {
     owner: std::sync::Weak<ControlInner>,
+    report_staging_errors: bool,
     base: AssetManager,
     staged: AssetManager,
     refreshed: HashMap<String, LoadMode>,
@@ -93,6 +108,21 @@ impl BankUpdate {
             .cached_bytes(key, mode)?
             .and_then(|id| self.staged.get(id)))
     }
+    /// Disable automatic staging errors when an adapter collects them for a
+    /// preflight report or supplies original file and clip locations itself.
+    /// Validation and publication still report their own failures.
+    pub fn set_staging_logging(&mut self, enabled: bool) {
+        self.report_staging_errors = enabled;
+    }
+
+    fn staging_error(&self, code: LogCode, resource: &str, message: &str) {
+        if self.report_staging_errors
+            && let Some(owner) = self.owner.upgrade()
+        {
+            owner.logs.emit(code, resource, "", None, message);
+        }
+    }
+
     /// Repeated references within a bank share one decoded/probed version.
     pub fn load_bytes(
         &mut self,
@@ -102,9 +132,17 @@ impl BankUpdate {
         mode: LoadMode,
     ) -> EngineResult<Arc<AudioAsset>> {
         let id = if self.refreshed.contains_key(key) {
-            self.staged.cached_bytes(key, mode)?.expect("staged key")
+            self.staged
+                .cached_bytes(key, mode)
+                .inspect_err(|e| self.staging_error(LogCode::AssetLoadFailed, key, &e.to_string()))?
+                .expect("staged key")
         } else {
-            let id = self.staged.reload_bytes(key, bytes, extension, mode)?;
+            let id = self
+                .staged
+                .reload_bytes(key, bytes, extension, mode)
+                .inspect_err(|e| {
+                    self.staging_error(LogCode::AssetLoadFailed, key, &e.to_string())
+                })?;
             self.refreshed.insert(key.to_owned(), mode);
             id
         };
@@ -113,6 +151,7 @@ impl BankUpdate {
 
     pub fn add_event(&mut self, definition: EventDefinition) -> EngineResult<()> {
         if self.definitions.iter().any(|d| d.name == definition.name) {
+            self.staging_error(LogCode::BankInvalid, &definition.name, "duplicate event");
             return Err(EngineError::DuplicateEvent(definition.name));
         }
         self.definitions.push(definition);
@@ -125,6 +164,7 @@ impl EngineControl {
         let state = self.lock_state();
         BankUpdate {
             owner: Arc::downgrade(&self.inner),
+            report_staging_errors: true,
             base: state.assets.clone(),
             staged: state.assets.clone(),
             refreshed: HashMap::new(),
@@ -142,10 +182,20 @@ impl EngineControl {
         state: &ControlState,
         update: &BankUpdate,
         mut diagnostics: Option<&mut Vec<BankDiagnostic>>,
+        code: LogCode,
     ) -> EngineResult<Vec<RealizePolicy>> {
         if !update.owner.ptr_eq(&Arc::downgrade(&self.inner))
             || !state.assets.same_registry(&update.base)
         {
+            if diagnostics.is_none() {
+                self.report_diagnostic(
+                    code,
+                    "",
+                    "assets",
+                    None,
+                    "asset registry changed during bank build",
+                );
+            }
             return Err(EngineError::InvalidValue(
                 "asset registry changed during bank build",
             ));
@@ -163,8 +213,9 @@ impl EngineControl {
                     old.concurrency.max_instances,
                 ));
             }
-            let mut report = |clip, field, error, suggestion| {
+            let mut report = |clip, field, error: EngineError, suggestion| {
                 let Some(rows) = diagnostics.as_deref_mut() else {
+                    self.report_diagnostic(code, &event.name, field, clip, &error.to_string());
                     return Err(error);
                 };
                 rows.push(BankDiagnostic::error(
@@ -186,7 +237,12 @@ impl EngineControl {
             }
             policies.push(self.validate_definition(state, &update.staged, event, true, report)?);
         }
-        self.check_event_capacity(state, &update.definitions)?;
+        self.check_event_capacity(state, &update.definitions)
+            .inspect_err(|e| {
+                if diagnostics.is_none() {
+                    self.report_diagnostic(code, "", "max_event_states", None, &e.to_string());
+                }
+            })?;
         Ok(policies)
     }
 
@@ -208,8 +264,18 @@ impl EngineControl {
     /// selection or consuming IDs. A subsequent commit always rechecks its inputs.
     pub fn validate_bank_update(&self, update: &BankUpdate) -> EngineResult<()> {
         let mut state = self.lock_state();
-        self.check_bank(&state, update, None)?;
-        state.with_assets(|assets| Self::check_payload(assets, &update.staged))?;
+        self.check_bank(&state, update, None, LogCode::BankInvalid)?;
+        state
+            .with_assets(|assets| Self::check_payload(assets, &update.staged))
+            .inspect_err(|e| {
+                self.report_diagnostic(
+                    LogCode::BankInvalid,
+                    "",
+                    "memory_bytes",
+                    None,
+                    &e.to_string(),
+                )
+            })?;
         Ok(())
     }
 
@@ -218,7 +284,7 @@ impl EngineControl {
     pub fn diagnose_bank_update(&self, update: &BankUpdate) -> Vec<BankDiagnostic> {
         let mut state = self.lock_state();
         let mut rows = Vec::new();
-        if let Err(error) = self.check_bank(&state, update, Some(&mut rows)) {
+        if let Err(error) = self.check_bank(&state, update, Some(&mut rows), LogCode::BankInvalid) {
             let (field, fix) = match error {
                 EngineError::CapacityExceeded(_) => (
                     "max_event_states",
@@ -246,15 +312,25 @@ impl EngineControl {
 
     pub fn commit_bank_update(&self, update: BankUpdate) -> EngineResult<Vec<EventId>> {
         let mut state = self.lock_state();
-        let policies = self.check_bank(&state, &update, None)?;
+        let policies = self.check_bank(&state, &update, None, LogCode::BankCommitFailed)?;
         // Finish all fallible checks (including pending loader reservations)
         // before touching either registry. The same lock protects both updates.
-        state.with_assets(|assets| {
-            Self::check_payload(assets, &update.staged)?;
-            *assets = update.staged;
-            Ok(())
-        })?;
-        Ok(update
+        state
+            .with_assets(|assets| {
+                Self::check_payload(assets, &update.staged)?;
+                *assets = update.staged;
+                Ok(())
+            })
+            .inspect_err(|e| {
+                self.report_diagnostic(
+                    LogCode::BankCommitFailed,
+                    "",
+                    "memory_bytes",
+                    None,
+                    &e.to_string(),
+                )
+            })?;
+        let ids: Vec<_> = update
             .definitions
             .into_iter()
             .zip(policies)
@@ -262,7 +338,16 @@ impl EngineControl {
                 event.on_realize = policy;
                 Self::publish_definition(&mut state, event)
             })
-            .collect())
+            .collect();
+        drop(state);
+        self.report_diagnostic(
+            LogCode::BankPublished,
+            "",
+            "events",
+            None,
+            &format!("published {} events", ids.len()),
+        );
+        Ok(ids)
     }
 
     /// Explicit content reload; ordinary loads remain cache lookups.

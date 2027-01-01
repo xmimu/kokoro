@@ -32,6 +32,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
+### 0.7 前置 B 本地联调
+
+macOS arm64，Rust 1.98.0。工作区默认、全部特性和 Release 分别通过 **557、558、557** 项，另有 3 项无默认特性的门面示例测试。格式、全目标严格 Clippy 和严格 rustdoc 通过。[诊断计划](DIAGNOSTICS_PLAN.md)记录级别、容量与后续范围。
+
+- [诊断回归](../crates/kokoro-engine/tests/diagnostics.rs)覆盖级别、分类、限频窗口、键数与队列容量、设备错误增量、Bank 位置、三方读取、停读、源环满和失败重试。写入器在回调中读取统计并再次分发，刷新失败后原有记录和新到记录均可读取。异步解码失败在获取结果时只报告一次。
+- [实时回归](../crates/kokoro-engine/tests/realtime.rs)对照关闭、默认、详细、订阅者停读四档。回调内零分配与释放，PCM、预约帧、终态和完成数一致。回调耗时、超时和追踪载荷见[三轮复测](BENCHMARKS.md#07-诊断回调复测)。
+- [C 程序](../crates/kokoro-ffi/tests/header.c)以 `-Wall -Wextra -Werror` 编译、链接并运行。验证回调只在主动处理时触发，注销、递归处理、空指针、双角色同帧、三个游标和容量不足。头文件与 macOS 动态库的 158 个函数名一致。
+- `audio_check` 合法和错误清单分别退出 0 和 1，机器输出依旧为 JSONL。五组 `footstep_trace` 场景均验证了游戏、录制与模拟分析器读取。CI 增加 `cargo test --locked -p kokoro --no-default-features --examples`。
+- 独立 Godot 适配器在 Godot 4.7.2、Dummy 44.1 kHz 的 Demo 通过冒烟与八场景切换。坏条件首次记录 4001，再次失败合并为 2 次。导出遇到已存在的文件时保留原记录，重启后旧订阅失效。未执行跨平台 CI 或真实设备长测。
+
 ### 0.7 前置 A 本地联调
 
 在 macOS arm64 上验证了[命名调整](NAMING_PLAN.md)。工作区默认配置通过 546 项测试，启用全部特性通过 547 项。另有 3 项无默认特性的门面示例测试通过。格式检查、全目标全特性严格 Clippy 和严格 rustdoc 通过。
@@ -91,13 +101,14 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 | 空间 | `crates/kokoro-spatial` | 11 | 声像、衰减、Doppler、多视角、区域边界、HRIR 校验与内置模型 |
 | Mixer | `crates/kokoro-mixer/src` | 10 | Bus 路由、Mute/Solo、快照权重与淡化预测、Send/Return 与整批规划 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 5 | 离线流式、调度、暂停/Seek、WAV 往返、跨内部块驱动与多声道错误 |
-| 引擎内部 | `crates/kokoro-engine/src` | 40 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试、变速等价性 |
+| 引擎内部 | `crates/kokoro-engine/src` | 41 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试、变速等价性 |
 | 接纳 | `crates/kokoro-engine/tests/admission.rs` | 9 | 并发、抢占、保留槽、淡出与虚拟化接纳 |
-| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 10 | 取消、缓存隔离、非有限样本与重载、预算、重采样一致性 |
+| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 11 | 取消、缓存隔离、非有限样本与重载、预算、重采样一致性 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | Parameter、Selector、选择、调度、效果与空间音频 |
 | 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 49 | 选择器作用域与容量、对象/实例、快照、Bank 多条诊断与并发收紧、跨引擎与过期素材校验、独立层包络与容量、路由追踪及状态查询 |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 28 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角、区域、双耳与补偿切换 |
+| 诊断 | `crates/kokoro-engine/tests/diagnostics.rs` | 8 | 日志限频、结构化位置、独立订阅、溢出与失败重试 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 29 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角、区域、双耳与补偿切换 |
 | 双耳 | `crates/kokoro-engine/tests/binaural.rs` | 30 | 方向平滑、遮挡、尾音、暂停、Seek、槽位复用和预算 |
 | 补偿 | `crates/kokoro-engine/tests/latency.rs` | 9 | 分组对齐、旁路、耳间时差、重排与预算 |
 | 变速 | `crates/kokoro-engine/tests/resampling.rs` | 7 | PCM 和流式频谱、切档、短循环、背压 |

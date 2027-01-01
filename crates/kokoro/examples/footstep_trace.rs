@@ -13,6 +13,8 @@ fn reproduce(case: &str, mut out: impl Write) -> Result<(), Box<dyn Error>> {
     let config = EngineConfig::default().with_max_voices(if case == "virtual" { 1 } else { 2 });
     let (c, mut r) = create_engine_with_voice_management(config, VoiceManagementConfig::new(2))?;
     c.set_playback_diagnostics(true);
+    let recorder = c.subscribe_trace(32)?;
+    let profiler = c.subscribe_trace(32)?;
     let pcm = c.register_asset_buffer(
         Some("stone".into()),
         AudioBuffer::from_planar(1, 512, vec![0.25; 512]),
@@ -64,15 +66,26 @@ fn reproduce(case: &str, mut out: impl Write) -> Result<(), Box<dyn Error>> {
     assert!(samples[..74].iter().all(|&v| v == 0.));
     assert!(samples[74..].iter().all(|&v| v == 0.25));
     assert_eq!(first.state(), InstanceState::Playing);
-    while let Some(row) = c.poll_voice_trace() {
-        row.write_json_line(&mut out)?;
+    c.dispatch_traces(64);
+    let events: Vec<_> = std::iter::from_fn(|| c.poll_voice_trace()).collect();
+    let count = c.write_trace_jsonl(recorder, 32, &mut out)?;
+    assert_eq!(count, events.len());
+    assert_eq!(c.read_trace(profiler, 32).unwrap(), events);
+    for row in c.read_logs(16) {
+        eprintln!("{row}");
     }
+    let stats = c.diagnostic_stats();
     eprintln!(
-        "first={:?} second={:?} dropped={}",
+        "first={:?} second={:?} dropped={} details={} recorder={} profiler={}",
         first.state(),
         second.state(),
-        c.stats().dropped_notifications
+        stats.dropped_notifications,
+        stats.dropped_details,
+        c.trace_stats(recorder).unwrap().dropped,
+        c.trace_stats(profiler).unwrap().dropped
     );
+    c.unsubscribe_trace(recorder);
+    c.unsubscribe_trace(profiler);
     Ok(())
 }
 
@@ -93,6 +106,11 @@ fn same_frame_trace_explains_the_missing_footstep() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        assert!(rows.iter().all(|r| r["session_id"].as_u64().unwrap() > 0));
+        assert!(
+            rows.windows(2)
+                .all(|w| w[0]["sequence"].as_u64() < w[1]["sequence"].as_u64())
+        );
         let first = rows.iter().find(|r| r["kind"] == "Started").unwrap();
         assert_eq!(first["sample_position"], 37);
         assert_eq!(first["requested_sample"], 37);

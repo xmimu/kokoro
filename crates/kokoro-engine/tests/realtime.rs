@@ -1356,3 +1356,71 @@ fn true_peak_detection_and_bypass_do_not_touch_allocator() {
         );
     }
 }
+
+#[test]
+fn diagnostics_modes_preserve_pcm_scheduling_and_retirement_without_allocator_traffic() {
+    let mut baseline = None;
+    for mode in 0..4 {
+        let config = EngineConfig {
+            log_filter: LogFilter::new([0, 2, 5, 5][mode], LogFilter::ALL).unwrap(),
+            ..EngineConfig::default()
+                .with_max_voices(1)
+                .with_max_commands(8)
+        };
+        let (c, mut r) = create_engine(config).unwrap();
+        let errors = r.device_errors();
+        let asset = c
+            .register_asset_buffer(None, AudioBuffer::from_planar(1, 48, vec![0.25; 48]), 48000)
+            .unwrap();
+        c.register_event(
+            EventDefinition::new("clip", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(asset).unwrap())),
+        )
+        .unwrap();
+        let actor = c.create_audio_object().unwrap();
+        c.set_playback_diagnostics(mode >= 2);
+        let reader = (mode >= 2).then(|| c.subscribe_trace(4).unwrap());
+        let mut pcm = vec![0.; 128 * 32];
+        let mut outcomes = Vec::new();
+        for (block, out) in pcm.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            c.set_bus_mute(BusId::MASTER, block % 2 == 1).unwrap();
+            let frame = c.sample_position() + 7;
+            let ticket = c
+                .schedule_instance("clip", actor, Default::default(), frame, LatePolicy::Skip)
+                .unwrap();
+            realtime(|| {
+                errors.report();
+                r.render_interleaved(out);
+            });
+            c.maintain();
+            assert_eq!(ticket.state(), InstanceState::Finished);
+            let game: Vec<_> = std::iter::from_fn(|| c.poll_voice_trace()).collect();
+            let start = game
+                .iter()
+                .find(|t| t.event.kind == VoiceEventKind::Started)
+                .unwrap();
+            assert_eq!(start.requested_sample, Some(frame));
+            assert_eq!(start.event.sample_position, frame);
+            outcomes.push((frame, start.event.sample_position, ticket.state()));
+            if mode == 2 {
+                assert_eq!(c.read_trace(reader.unwrap(), 8).unwrap(), game);
+            }
+            if mode != 3 {
+                let _ = c.read_logs(8);
+            }
+        }
+        if mode == 3 {
+            assert!(c.trace_stats(reader.unwrap()).unwrap().dropped > 0);
+        }
+        assert_eq!(c.stats().active_voices, 0);
+        assert_eq!(c.diagnostic_stats().dropped_notifications, 0);
+        assert_eq!(c.trace_stats(0).unwrap().dropped, 0);
+        assert!(pcm.iter().any(|&x| x != 0.));
+        let result = (pcm, outcomes, c.stats().completed_voices);
+        if let Some(expected) = &baseline {
+            assert_eq!(&result, expected);
+        } else {
+            baseline = Some(result);
+        }
+    }
+}

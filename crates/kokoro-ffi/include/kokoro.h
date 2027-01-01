@@ -83,7 +83,7 @@ typedef struct KokoroEngine KokoroEngine;
 #define KOKORO_VOICE_ROUTE_MUTED 15u
 #define KOKORO_VOICE_ROUTE_RESTORED 16u
 
-/* Enlarged in 0.4. Rebuild all callers with this header before polling. */
+/* Enlarged in 0.7. Rebuild all callers with this header before polling. */
 typedef struct KokoroVoiceEvent {
     uint64_t handle;
     /* 0 started, 1 rejected, 2 finished, 3 stolen, 4 effect added,
@@ -105,12 +105,58 @@ typedef struct KokoroVoiceEvent {
     uint32_t bus_id; /* UINT32_MAX if unknown. */
     uint32_t transition; /* KOKORO_TRANSITION_* */
     uint32_t has_requested_sample; /* 1 for scheduled starts, including frame 0. */
+    uint64_t session_id, sequence; /* Correlate copies across subscribers. */
 } KokoroVoiceEvent;
 
 typedef struct KokoroDiagnostics {
     uint64_t dropped_notifications;
     uint64_t stream_underruns;
+    uint64_t session_id, dropped_details, filtered_logs, merged_logs;
+    uint64_t dropped_logs, full_log_keys, busy_logs, pending_logs;
 } KokoroDiagnostics;
+
+#define KOKORO_LOG_OFF 0u
+#define KOKORO_LOG_ERROR 1u
+#define KOKORO_LOG_WARN 2u
+#define KOKORO_LOG_INFO 3u
+#define KOKORO_LOG_DEBUG 4u
+#define KOKORO_LOG_TRACE 5u
+#define KOKORO_LOG_ENGINE 1u
+#define KOKORO_LOG_DEVICE 2u
+#define KOKORO_LOG_ASSET 4u
+#define KOKORO_LOG_BANK 8u
+#define KOKORO_LOG_STREAMING 16u
+#define KOKORO_LOG_MIXING 32u
+#define KOKORO_LOG_SPATIAL 64u
+#define KOKORO_LOG_ALL 127u
+
+#define KOKORO_LOG_ENGINE_STARTED 1001u
+#define KOKORO_LOG_ENGINE_STOPPED 1002u
+#define KOKORO_LOG_COMMAND_QUEUE_FULL 1003u
+#define KOKORO_LOG_TRACE_EXPORT_FAILED 1004u
+#define KOKORO_LOG_HOST_OPERATION_FAILED 1005u
+#define KOKORO_LOG_DEVICE_FAILED 2001u
+#define KOKORO_LOG_ASSET_LOAD_FAILED 3001u
+#define KOKORO_LOG_ASSET_LOADED 3002u
+#define KOKORO_LOG_BANK_INVALID 4001u
+#define KOKORO_LOG_BANK_COMMIT_FAILED 4002u
+#define KOKORO_LOG_BANK_PUBLISHED 4003u
+#define KOKORO_LOG_CONCURRENCY_TIGHTENED 4004u
+#define KOKORO_LOG_STREAM_UNDERRUN 5001u
+#define KOKORO_LOG_STREAM_FAILED 5002u
+#define KOKORO_LOG_MIX_LAYER_CHANGED 6001u
+#define KOKORO_LOG_SPATIAL_FALLBACK 7001u
+
+typedef struct KokoroLogRecord {
+    uint64_t session_id, elapsed_ms, count; /* Host time, occurrences in this row. */
+    uint32_t code, level, category, clip, summary; /* UINT32_MAX if clip unknown. */
+    char resource[193], field[193], message[193]; /* Inline, NUL-terminated UTF-8. */
+} KokoroLogRecord;
+
+typedef void (*KokoroLogCallback)(void* context, const KokoroLogRecord* rows, uint32_t count);
+typedef struct KokoroTraceStats {
+    uint64_t pending, dropped, dropped_details, capacity, detail_capacity;
+} KokoroTraceStats;
 
 typedef struct KokoroEngineConfig {
     uint32_t sample_rate;     /* Output sample rate in Hz (e.g. 48000). */
@@ -124,6 +170,7 @@ typedef struct KokoroEngineConfig {
     uint32_t max_parameters;   /* Maximum global parameter slots. */
     uint32_t max_selectors;    /* Selector keys per global, object or submission scope. */
     uint32_t max_event_states;/* Maximum per-event runtime states. */
+    uint32_t log_level, log_categories; /* Defaults: WARN, ALL. */
 } KokoroEngineConfig;
 
 #define KOKORO_SELECTOR_INHERITED 0u
@@ -446,9 +493,33 @@ int kokoro_engine_stats(KokoroEngine* engine, KokoroStats* out_stats);
 /* Poll: 1 = event, 0 = empty, negative = error. Only writes on success.
    out_event must point to writable storage for the full KokoroVoiceEvent. */
 int kokoro_engine_poll_voice_event(KokoroEngine* engine, KokoroVoiceEvent* out_event);
-/* Off by default. Adds stream and route transitions to the same bounded queue. */
+/* Off by default. Stream and route details have a separate bounded source ring. */
 int kokoro_engine_set_playback_diagnostics(KokoroEngine* engine, bool enabled);
 int kokoro_engine_diagnostics(KokoroEngine* engine, KokoroDiagnostics* out_diagnostics);
+/* Host thread only. Use config_default before creation. Changing filters only
+   affects future records. Flush closes rate-limit windows without invoking user code.
+   read_logs and process_logs drain the same log queue. Returns count or negative
+   error. A zero-capacity output may be NULL. All other outputs must be aligned,
+   writable for the requested count and must not overlap the engine. */
+int kokoro_engine_set_log_filter(KokoroEngine*, uint32_t level, uint32_t categories);
+int kokoro_engine_flush_logs(KokoroEngine*);
+int kokoro_engine_read_logs(KokoroEngine*, KokoroLogRecord* out, uint32_t capacity);
+/* Only process_logs calls the callback, synchronously on its caller. The batch
+   expires on return. Copy records to retain. No callback means no consumption.
+   Do not unwind or destroy the engine inside the callback. Recursive processing
+   or registration changes during delivery return KOKORO_ERR_BUSY. Stop pumps,
+   unregister with NULL, then release context and finally destroy the engine. */
+int kokoro_engine_set_log_callback(KokoroEngine*, KokoroLogCallback, void* context);
+int kokoro_engine_process_logs(KokoroEngine*, uint32_t budget);
+/* Up to 8 independent subscriptions, capacity 1..65536 plus up to 256 detail
+   records each. Start before playback. dispatch_traces returns rows distributed,
+   read_trace returns rows copied to out. Both may return negative errors.
+   Game polling also dispatches. ID 0 is valid only for game trace_stats. */
+int kokoro_engine_subscribe_trace(KokoroEngine*, uint32_t capacity, uint64_t* id);
+int kokoro_engine_unsubscribe_trace(KokoroEngine*, uint64_t id);
+int kokoro_engine_dispatch_traces(KokoroEngine*, uint32_t budget);
+int kokoro_engine_read_trace(KokoroEngine*, uint64_t id, KokoroVoiceEvent* out, uint32_t capacity);
+int kokoro_engine_trace_stats(KokoroEngine*, uint64_t id, KokoroTraceStats* out);
 void kokoro_engine_maintain(KokoroEngine* engine);
 double kokoro_engine_audio_time_seconds(KokoroEngine* engine);
 

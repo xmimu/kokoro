@@ -642,6 +642,10 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
         engine_config.max_parameters = cfg.max_parameters as usize;
         engine_config.max_selectors = cfg.max_selectors as usize;
         engine_config.max_event_states = cfg.max_event_states as usize;
+        let Some(filter) = kokoro_engine::LogFilter::new(cfg.log_level, cfg.log_categories) else {
+            return ptr::null_mut();
+        };
+        engine_config.log_filter = filter;
         if vm.max_effect_memory_bytes > 0 {
             engine_config.max_effect_memory_bytes = vm.max_effect_memory_bytes as usize;
         }
@@ -650,6 +654,7 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
                 control,
                 renderer: UnsafeCell::new(renderer),
                 rendering: AtomicBool::new(false),
+                logs: Default::default(),
                 audio,
             })),
             Err(_) => ptr::null_mut(),

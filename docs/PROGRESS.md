@@ -1,5 +1,9 @@
 # Kokoro 开发进度（Progress Snapshot）
 
+## 0.7 前置 B · 开发版
+
+[结构化日志和独立追踪订阅](API.md#结构化日志)已接入核心、C 和 Godot。基础通知、详细追踪和不同订阅者各自统计丢失。JSONL 写入或刷新失败后，可换新文件重试。见[本地联调](TESTING.md#07-前置-b-本地联调)及[回调基准](BENCHMARKS.md#07-诊断回调复测)。下一步按[路线图](ROADMAP.md)推进音乐与容器。
+
 ## 0.7 前置 A · 开发版
 
 Rust、C、Godot 和离线检查工具已统一使用 Parameter、Selector 和 Mix Layer。选片在提交时完成，混音层通过独立句柄控制。详见[接口对照](NAMING_PLAN.md)、[本地联调](TESTING.md#07-前置-a-本地联调)与[后续诊断计划](DIAGNOSTICS_PLAN.md)。

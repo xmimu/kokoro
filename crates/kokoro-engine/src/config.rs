@@ -7,6 +7,8 @@ use crate::EngineError;
 pub struct EngineConfig {
     /// Audio format. Must match the backend output format.
     pub audio: AudioConfig,
+    /// Initial host log filter, independent of detailed playback capture.
+    pub log_filter: crate::LogFilter,
     /// Maximum simultaneous render slots. Pending capacity defaults to this
     /// value and uses `max_logical_voices` in managed mode.
     pub max_voices: usize,
@@ -64,6 +66,7 @@ impl EngineConfig {
     pub fn new(audio: AudioConfig) -> Self {
         Self {
             audio,
+            log_filter: Default::default(),
             max_voices: 128,
             max_buses: 64,
             max_effects_per_bus: 8,

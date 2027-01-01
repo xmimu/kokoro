@@ -16,7 +16,7 @@ use crate::parameters::{ParameterSlot, eval_parameter_mappings, set_parameter};
 use crate::plan::LogicPlanMailbox;
 use crate::rng::XorShift64;
 use crate::shared::{
-    EngineShared, Notification, Notifications, TraceSource, VoiceEventKind, VoiceRejectReason,
+    EngineShared, Notifications, TraceSource, VoiceEventKind, VoiceRejectReason,
     VoiceTransitionCause,
 };
 use crate::spatial::{Listeners, SpatialScene};
@@ -286,6 +286,11 @@ pub struct EngineRenderer {
 }
 
 impl EngineRenderer {
+    /// Obtain the session's error counter before handing the renderer to a device.
+    pub fn device_errors(&self) -> crate::DeviceErrors {
+        self.shared.device_errors.clone()
+    }
+
     pub(crate) fn new(
         config: EngineConfig,
         commands: Consumer<AudioCommand>,
@@ -293,7 +298,7 @@ impl EngineRenderer {
         shared: Arc<EngineShared>,
         logic_plan: Arc<LogicPlanMailbox>,
         garbage: Producer<Garbage>,
-        notifications: Producer<Notification>,
+        notifications: crate::control::trace::TraceWriter,
     ) -> Self {
         let audio = config.audio;
         let mixer = Mixer::new(MixerConfig {
@@ -3157,6 +3162,7 @@ mod tests {
                 VoiceEventKind::Finished
             ]
         );
+        assert_eq!(c.read_logs(1)[0].code, crate::LogCode::StreamFailed);
     }
 
     // Feed only an interpolation pair. The decoder neither refills the ring
@@ -3264,6 +3270,11 @@ mod tests {
         renderer.render_block(1);
         assert_eq!(control.stats().active_voices, 0);
         assert_eq!(control.stats().stream_underruns, 2);
+        let logs = control.read_logs(10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].code, crate::LogCode::StreamUnderrun);
+        assert_eq!(logs[0].count, 2);
+        assert!(control.read_logs(10).is_empty());
         let waits: Vec<_> = std::iter::from_fn(|| control.poll_voice_trace())
             .filter(|row| row.event.kind == VoiceEventKind::StreamStarved)
             .map(|row| row.event.sample_position)
