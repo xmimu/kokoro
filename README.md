@@ -59,8 +59,8 @@
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
 | 内容校验与诊断 | 0.6.0 包含 0.4.x 开发成果：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
-| 动态混音与 DSP | [0.5 开发版](docs/mixing/MIX_AUTOMATION.md)：总线、事件、对象与实例自动化，独立侧链压缩与闪避，1–8 段参数均衡，按组延迟补偿、[真峰值限幅](docs/mixing/TRUE_PEAK.md)与[三档变速](docs/mixing/RESAMPLING_VALIDATION.md) |
-| 高级空间 | [0.6 开发版](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、三频段材质透射、指向性、空气吸收、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，支持[事件与声部选档](docs/SPATIAL_AUDIO.md#事件与声部的空间档位)及[动态双耳上限](docs/hrtf/HRTF_RUNTIME.md) |
+| 动态混音与 DSP | [混音与自动化](docs/mixing/MIX_AUTOMATION.md)：总线、事件、对象与实例自动化，独立侧链压缩与闪避，1–8 段参数均衡，按组延迟补偿、[真峰值限幅](docs/mixing/TRUE_PEAK.md)与[三档变速](docs/mixing/RESAMPLING_VALIDATION.md) |
+| 高级空间 | [空间音频](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、三频段材质透射、指向性、空气吸收、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，支持[事件与声部选档](docs/SPATIAL_AUDIO.md#事件与声部的空间档位)及[动态双耳上限](docs/hrtf/HRTF_RUNTIME.md) |
 | 音乐容器 / Bank 编译 | 分别规划在 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
