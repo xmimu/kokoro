@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 /// A bus fader, existing filter instance or post-fader send. Effect indices are
 /// returned by [`EngineControl::add_bus_effect_with_id`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BusRtpcTarget {
+pub enum BusParameterTarget {
     /// Linear bus fader before effects and independent user gain.
     Volume { bus: BusId },
     /// Low-pass or high-pass cutoff in Hz.
@@ -17,7 +17,7 @@ pub enum BusRtpcTarget {
     SendGain { source: BusId, target: BusId },
 }
 
-impl BusRtpcTarget {
+impl BusParameterTarget {
     fn filter(self) -> Option<(BusId, usize, &'static str)> {
         match self {
             Self::FilterFrequency { bus, index } => Some((bus, index, "frequency")),
@@ -56,9 +56,9 @@ impl BusRtpcTarget {
     }
 }
 
-/// Shape of a clamped global bus automation mapping.
+/// Shape of a clamped voice or bus parameter mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum BusRtpcCurve {
+pub enum ParameterCurve {
     #[default]
     Linear,
     /// Interpolate dB endpoints, then convert to amplitude. Gains only.
@@ -75,7 +75,7 @@ pub enum BusRtpcCurve {
 
 /// Per-target combination. All active offsets precede all active scales.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BusRtpcMode {
+pub enum ParameterOperation {
     /// Highest priority wins. Ties favor the most recently bound parameter.
     #[default]
     Override,
@@ -83,7 +83,7 @@ pub enum BusRtpcMode {
     Multiply,
 }
 
-/// A mapping from a global RTPC. Output endpoints may descend.
+/// A continuous parameter mapped to a voice or bus target. Output endpoints may descend.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mapping<T> {
     pub parameter: String,
@@ -93,14 +93,14 @@ pub struct Mapping<T> {
     pub output_min: f32,
     pub output_max: f32,
     pub priority: i16,
-    pub curve: BusRtpcCurve,
-    pub mode: BusRtpcMode,
+    pub curve: ParameterCurve,
+    pub mode: ParameterOperation,
     pub smoothing_ms: f32,
 }
 
-pub type BusRtpcBinding = Mapping<BusRtpcTarget>;
+pub type BusParameterMapping = Mapping<BusParameterTarget>;
 impl<T> Mapping<T> {
-    /// Creates a binding at priority zero.
+    /// Creates a mapping at priority zero.
     pub fn new(
         parameter: impl Into<String>,
         target: T,
@@ -117,8 +117,8 @@ impl<T> Mapping<T> {
             output_min,
             output_max,
             priority: 0,
-            curve: BusRtpcCurve::Linear,
-            mode: BusRtpcMode::Override,
+            curve: ParameterCurve::Linear,
+            mode: ParameterOperation::Override,
             smoothing_ms: 5.,
         }
     }
@@ -128,12 +128,12 @@ impl<T> Mapping<T> {
         self
     }
 
-    pub fn with_curve(mut self, curve: BusRtpcCurve) -> Self {
+    pub fn with_curve(mut self, curve: ParameterCurve) -> Self {
         self.curve = curve;
         self
     }
 
-    pub fn with_mode(mut self, mode: BusRtpcMode) -> Self {
+    pub fn with_mode(mut self, mode: ParameterOperation) -> Self {
         self.mode = mode;
         self
     }
@@ -146,22 +146,22 @@ impl<T> Mapping<T> {
 
     pub(crate) fn validate_range(&self, (lo, hi): (f32, f32), gain: bool) -> EngineResult<()> {
         let range = match self.mode {
-            BusRtpcMode::Override => lo..=hi,
-            BusRtpcMode::Add => -hi..=hi,
-            BusRtpcMode::Multiply => 0.0..=16.0,
+            ParameterOperation::Override => lo..=hi,
+            ParameterOperation::Add => -hi..=hi,
+            ParameterOperation::Multiply => 0.0..=16.0,
         };
-        let range = if self.curve == BusRtpcCurve::Decibels {
+        let range = if self.curve == ParameterCurve::Decibels {
             -120.0..=24.0
         } else {
             range
         };
         let valid_curve = match self.curve {
-            BusRtpcCurve::Linear => true,
-            BusRtpcCurve::Decibels => gain && self.mode != BusRtpcMode::Add,
-            BusRtpcCurve::Logarithmic => self.output_min > 0. && self.output_max > 0.,
-            BusRtpcCurve::Stepped { steps } => steps > 0,
-            BusRtpcCurve::Power { exponent } => exponent.is_finite() && exponent > 0.,
-            BusRtpcCurve::Hermite {
+            ParameterCurve::Linear => true,
+            ParameterCurve::Decibels => gain && self.mode != ParameterOperation::Add,
+            ParameterCurve::Logarithmic => self.output_min > 0. && self.output_max > 0.,
+            ParameterCurve::Stepped { steps } => steps > 0,
+            ParameterCurve::Power { exponent } => exponent.is_finite() && exponent > 0.,
+            ParameterCurve::Hermite {
                 start_slope,
                 end_slope,
             } => (0.0..=3.0).contains(&start_slope) && (0.0..=3.0).contains(&end_slope),
@@ -176,7 +176,7 @@ impl<T> Mapping<T> {
             || !valid_curve
         {
             return Err(EngineError::InvalidValue(
-                "invalid RTPC name, curve, range or smoothing",
+                "invalid parameter name, curve, range or smoothing",
             ));
         }
         Ok(())
@@ -191,15 +191,15 @@ impl<T> Mapping<T> {
         let b = f64::from(self.output_max);
         let blend = |u: f64| a * (1. - u) + b * u;
         match self.curve {
-            BusRtpcCurve::Linear => blend(t),
-            BusRtpcCurve::Decibels => 10f64.powf(blend(t) / 20.),
-            BusRtpcCurve::Logarithmic => ((1. - t) * a.ln() + t * b.ln()).exp(),
-            BusRtpcCurve::Stepped { steps } => {
+            ParameterCurve::Linear => blend(t),
+            ParameterCurve::Decibels => 10f64.powf(blend(t) / 20.),
+            ParameterCurve::Logarithmic => ((1. - t) * a.ln() + t * b.ln()).exp(),
+            ParameterCurve::Stepped { steps } => {
                 let n = f64::from(steps);
                 blend((t * n).floor() / n)
             }
-            BusRtpcCurve::Power { exponent } => blend(t.powf(f64::from(exponent))),
-            BusRtpcCurve::Hermite {
+            ParameterCurve::Power { exponent } => blend(t.powf(f64::from(exponent))),
+            ParameterCurve::Hermite {
                 start_slope,
                 end_slope,
             } => {
@@ -211,15 +211,15 @@ impl<T> Mapping<T> {
     }
 }
 
-impl BusRtpcBinding {
+impl BusParameterMapping {
     fn validate(&self) -> EngineResult<()> {
         self.validate_range(self.target.bounds(), self.target.filter().is_none())
     }
 }
-pub(super) type Bindings = BTreeMap<BusRtpcTarget, Vec<BusRtpcBinding>>;
+pub(super) type Bindings = BTreeMap<BusParameterTarget, Vec<BusParameterMapping>>;
 
 #[derive(Clone, Copy)]
-pub(crate) struct BusUpdate(BusRtpcTarget, f32, f32);
+pub(crate) struct BusUpdate(BusParameterTarget, f32, f32);
 
 /// The common case (frequency, Q and one send) fits inside the command.
 /// Larger fan-outs still consume just one FIFO entry and one retirement.
@@ -260,9 +260,9 @@ impl BusUpdate {
         let Self(target, value, ms) = self;
         if let Some((bus, index, param)) = target.filter() {
             mixer.set_effect_param_at_smoothed(bus, index, param, value, ms);
-        } else if let BusRtpcTarget::SendGain { source, target } = target {
+        } else if let BusParameterTarget::SendGain { source, target } = target {
             mixer.set_send_gain_smoothed(source, target, value, ms);
-        } else if let BusRtpcTarget::Volume { bus } = target {
+        } else if let BusParameterTarget::Volume { bus } = target {
             let _ = mixer.set_bus_volume_smoothed(bus, value, ms);
         }
     }
@@ -274,10 +274,10 @@ impl ControlState {
     fn resolve(
         &self,
         base: f32,
-        bindings: &[BusRtpcBinding],
+        bindings: &[BusParameterMapping],
         change: Option<(&str, Option<f32>)>,
     ) -> Option<(f32, f32)> {
-        let mut owner: Option<&BusRtpcBinding> = None;
+        let mut owner: Option<&BusParameterMapping> = None;
         let mut winner: Option<(i16, f64)> = None;
         let mut sum = 0.;
         // Summing logs keeps a long chain of multipliers from overflowing
@@ -286,7 +286,7 @@ impl ControlState {
         for binding in bindings {
             let Some(value) = (match change {
                 Some((name, next)) if binding.parameter == name => next,
-                _ => self.rtpcs.get(&binding.parameter).copied(),
+                _ => self.parameters.get(&binding.parameter).copied(),
             }) else {
                 continue;
             };
@@ -294,13 +294,13 @@ impl ControlState {
                 owner = Some(binding);
             }
             match binding.mode {
-                BusRtpcMode::Override => {
+                ParameterOperation::Override => {
                     if winner.is_none_or(|(priority, _)| binding.priority >= priority) {
                         winner = Some((binding.priority, binding.map(value)));
                     }
                 }
-                BusRtpcMode::Add => sum += binding.map(value),
-                BusRtpcMode::Multiply => log_scale += binding.map(value).ln(),
+                ParameterOperation::Add => sum += binding.map(value),
+                ParameterOperation::Multiply => log_scale += binding.map(value).ln(),
             }
         }
         let owner = owner?;
@@ -314,7 +314,7 @@ impl ControlState {
         Some((value.clamp(lo, hi), owner.smoothing_ms))
     }
 
-    pub(super) fn automated(&self, target: BusRtpcTarget, base: f32) -> (f32, f32) {
+    pub(super) fn automated(&self, target: BusParameterTarget, base: f32) -> (f32, f32) {
         self.bindings
             .get(&target)
             .and_then(|bindings| self.resolve(base, bindings, None))
@@ -329,8 +329,8 @@ impl ControlState {
         base: f32,
     ) -> (f32, f32) {
         let target = match param {
-            "frequency" => BusRtpcTarget::FilterFrequency { bus, index },
-            "q" => BusRtpcTarget::FilterQ { bus, index },
+            "frequency" => BusParameterTarget::FilterFrequency { bus, index },
+            "q" => BusParameterTarget::FilterQ { bus, index },
             _ => return (base, 5.),
         };
         self.automated(target, base)
@@ -338,8 +338,8 @@ impl ControlState {
 
     fn binding_update(
         &self,
-        target: BusRtpcTarget,
-        bindings: &[BusRtpcBinding],
+        target: BusParameterTarget,
+        bindings: &[BusParameterMapping],
         change: Option<(&str, Option<f32>)>,
     ) -> Option<BusUpdate> {
         // A removed send remains dormant until its route is restored.
@@ -360,13 +360,13 @@ impl ControlState {
 
 impl EngineControl {
     /// Bind or replace a single (parameter, target) pair.
-    pub fn bind_bus_rtpc(&self, binding: BusRtpcBinding) -> EngineResult<()> {
-        self.bind_bus_rtpcs(std::slice::from_ref(&binding))
+    pub fn bind_bus_parameter(&self, binding: BusParameterMapping) -> EngineResult<()> {
+        self.bind_bus_parameters(std::slice::from_ref(&binding))
     }
 
-    /// Bind a batch atomically in slice order, keeping unrelated bindings.
+    /// Bind a batch atomically in slice order, keeping unrelated mappings.
     /// Repeated pairs use the last mapping. An empty batch is a no-op.
-    pub fn bind_bus_rtpcs(&self, bindings: &[BusRtpcBinding]) -> EngineResult<()> {
+    pub fn bind_bus_parameters(&self, bindings: &[BusParameterMapping]) -> EngineResult<()> {
         if bindings.is_empty() {
             return Ok(());
         }
@@ -382,20 +382,24 @@ impl EngineControl {
                 .entry(target)
                 .or_insert_with(|| state.bindings.get(&target).cloned().unwrap_or_default());
             next.retain(|b| b.parameter != binding.parameter);
-            if next.len() >= self.config().max_rtpcs {
-                return Err(EngineError::CapacityExceeded("bus RTPC bindings"));
+            if next.len() >= self.config().max_parameters {
+                return Err(EngineError::CapacityExceeded("bus parameter mappings"));
             }
             next.push(binding.clone());
         }
         self.submit_bindings(&mut state, pending)
     }
 
-    /// Remove a binding, restoring the next active binding or latest base.
-    pub fn unbind_bus_rtpc(&self, parameter: &str, target: BusRtpcTarget) -> EngineResult<()> {
+    /// Remove a mapping, restoring the next active mapping or latest base.
+    pub fn unbind_bus_parameter(
+        &self,
+        parameter: &str,
+        target: BusParameterTarget,
+    ) -> EngineResult<()> {
         let mut state = self.lock_state();
         let mut next = state.bindings.get(&target).cloned().unwrap_or_default();
         let Some(i) = next.iter().position(|b| b.parameter == parameter) else {
-            return Err(EngineError::InvalidValue("unknown bus RTPC binding"));
+            return Err(EngineError::InvalidValue("unknown bus parameter mapping"));
         };
         next.remove(i);
         self.submit_bindings(&mut state, Bindings::from([(target, next)]))
@@ -419,30 +423,32 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Set a finite global RTPC value for voices and all bound bus targets in
+    /// Set a finite global parameter value for voices and all bound bus targets in
     /// one command. Names must contain 1..=32 bytes.
-    pub fn set_rtpc(&self, name: &str, value: f32) -> EngineResult<()> {
-        self.change_rtpc(name, Some(value))
+    pub fn set_parameter(&self, name: &str, value: f32) -> EngineResult<()> {
+        self.change_parameter(name, Some(value))
     }
 
-    /// Release a global RTPC slot. Bus bindings become inactive; voice
-    /// bindings without local overrides read their usual unset value (zero).
-    pub fn clear_rtpc(&self, name: &str) -> EngineResult<()> {
-        self.change_rtpc(name, None)
+    /// Release a global parameter slot. Bus mappings for it become inactive.
+    /// Voice mappings still use any instance, object or event value.
+    /// With no value at any scope the mapping is skipped. Zero is a valid input.
+    pub fn clear_parameter(&self, name: &str) -> EngineResult<()> {
+        self.change_parameter(name, None)
     }
 
-    fn change_rtpc(&self, name: &str, value: Option<f32>) -> EngineResult<()> {
+    fn change_parameter(&self, name: &str, value: Option<f32>) -> EngineResult<()> {
         if value.is_some_and(|v| !v.is_finite()) {
-            return Err(EngineError::InvalidValue("RTPC value must be finite"));
+            return Err(EngineError::InvalidValue("parameter value must be finite"));
         }
-        let key = ShortName::new(name)
-            .ok_or(EngineError::InvalidValue("RTPC name must be 1..=32 bytes"))?;
+        let key = ShortName::new(name).ok_or(EngineError::InvalidValue(
+            "parameter name must be 1..=32 bytes",
+        ))?;
         let mut state = self.lock_state();
         if value.is_some()
-            && !state.rtpcs.contains_key(name)
-            && state.rtpcs.len() >= self.config().max_rtpcs
+            && !state.parameters.contains_key(name)
+            && state.parameters.len() >= self.config().max_parameters
         {
-            return Err(EngineError::CapacityExceeded("RTPC parameters"));
+            return Err(EngineError::CapacityExceeded("parameters"));
         }
         let mut updates = BusUpdates::default();
         for (&target, bindings) in &state.bindings {
@@ -453,19 +459,19 @@ impl EngineControl {
                 updates.push(update);
             }
         }
-        self.send(AudioCommand::SetRtpc {
+        self.send(AudioCommand::SetParameter {
             name: key,
             value,
             updates,
         })?;
         if let Some(value) = value {
-            if let Some(current) = state.rtpcs.get_mut(name) {
+            if let Some(current) = state.parameters.get_mut(name) {
                 *current = value;
             } else {
-                state.rtpcs.insert(name.to_owned(), value);
+                state.parameters.insert(name.to_owned(), value);
             }
         } else {
-            state.rtpcs.remove(name);
+            state.parameters.remove(name);
         }
         Ok(())
     }

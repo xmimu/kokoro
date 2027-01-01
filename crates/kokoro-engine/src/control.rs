@@ -34,7 +34,7 @@ use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats, VoiceManagementDiagnostics};
 use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 use crate::stream::{StreamControl, StreamHandle, StreamManager};
-use automation::BusRtpcTarget;
+use automation::BusParameterTarget;
 pub use bank::{BankDiagnostic, BankUpdate};
 
 #[allow(dead_code)]
@@ -104,7 +104,7 @@ struct InstanceRecord {
 }
 
 struct ControlState {
-    mix: mix::MixStates,
+    mix: mix::MixLayers,
     positions: HashMap<EmitterId, ([f32; 3], [f32; 3])>,
     last_listener: Option<(Listener, [f32; 3])>,
     assets: AssetManager,
@@ -123,9 +123,8 @@ struct ControlState {
     latency_budget: kokoro_mixer::LatencyBudget,
     snapshots: HashMap<String, Snapshot>,
     effect_params: HashMap<(BusId, usize, String), f32>,
-    switches: HashMap<String, String>,
-    states: HashMap<String, String>,
-    rtpcs: HashMap<String, f32>,
+    selectors: HashMap<String, String>,
+    parameters: HashMap<String, f32>,
     bindings: automation::Bindings,
     selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
@@ -290,9 +289,8 @@ impl EngineControl {
             latency_budget: Default::default(),
             snapshots: HashMap::new(),
             effect_params: HashMap::new(),
-            switches: HashMap::new(),
-            states: HashMap::new(),
-            rtpcs: HashMap::new(),
+            selectors: HashMap::new(),
+            parameters: HashMap::new(),
             bindings: Default::default(),
             selection_states: HashMap::new(),
             streams: HashMap::new(),
@@ -1265,28 +1263,6 @@ impl EngineControl {
                     "Use the current asset from this engine or bank update",
                 )?;
             }
-            if clip.switch_requirements.iter().enumerate().any(|(i, r)| {
-                clip.switch_requirements[..i]
-                    .iter()
-                    .any(|p| p.group == r.group && p.switch != r.switch)
-            }) {
-                invalid(
-                    "switches",
-                    "contradictory clip switch/state requirements",
-                    "Keep one value per switch group",
-                )?;
-            }
-            if clip.state_requirements.iter().enumerate().any(|(i, r)| {
-                clip.state_requirements[..i]
-                    .iter()
-                    .any(|p| p.group == r.group && p.state != r.state)
-            }) {
-                invalid(
-                    "states",
-                    "contradictory clip switch/state requirements",
-                    "Keep one value per state group",
-                )?;
-            }
             if !clip.weight.is_finite() || clip.weight < 0.0 {
                 invalid(
                     "weight",
@@ -1308,40 +1284,15 @@ impl EngineControl {
                     "Use a positive rate, e.g. 1",
                 )?;
             }
-            for requirement in &clip.switch_requirements {
-                if ShortName::new(&requirement.group).is_none() {
-                    invalid(
-                        "switches",
-                        "switch group must be 1..=32 bytes",
-                        "Use a short nonempty group name",
-                    )?;
-                }
-                if ShortName::new(&requirement.switch).is_none() {
-                    invalid(
-                        "switches",
-                        "switch value must be 1..=32 bytes",
-                        "Use a short nonempty switch value",
-                    )?;
-                }
+            if let Err((_, reason)) =
+                crate::SelectorRequirement::validate_all(&clip.selector_requirements)
+            {
+                invalid(
+                    "selector_requirements",
+                    reason,
+                    "Check the selector name, value and scope",
+                )?;
             }
-            for requirement in &clip.state_requirements {
-                if ShortName::new(&requirement.group).is_none() {
-                    invalid(
-                        "states",
-                        "state group must be 1..=32 bytes",
-                        "Use a short nonempty group name",
-                    )?;
-                }
-                if ShortName::new(&requirement.state).is_none() {
-                    invalid(
-                        "states",
-                        "state value must be 1..=32 bytes",
-                        "Use a short nonempty state value",
-                    )?;
-                }
-            }
-            // Both modes use engine-rate frame coordinates. A streaming source
-            // with no reported duration is checked by the worker at EOF.
             let frames = clip.asset.frames() as u64;
             if let Err((field, reason)) = clip.validate_loop_region((frames > 0).then_some(frames))
             {
@@ -1354,18 +1305,18 @@ impl EngineControl {
         }
         let mut invalid =
             |field, message, fix| report(None, field, EngineError::InvalidValue(message), fix);
-        if event.rtpc_bindings.len() > self.config().max_rtpcs {
+        if event.parameter_mappings.len() > self.config().max_parameters {
             invalid(
-                "rtpc_bindings",
-                "Too many voice bindings",
-                "Increase max_rtpcs",
+                "parameter_mappings",
+                "Too many voice parameter mappings",
+                "Increase max_parameters",
             )?;
         }
-        for binding in &event.rtpc_bindings {
+        for binding in &event.parameter_mappings {
             if ShortName::new(&binding.parameter).is_none() {
                 invalid(
-                    "rtpc_bindings.parameter",
-                    "RTPC parameter name must be 1..=32 bytes",
+                    "parameter_mappings.parameter",
+                    "parameter name must be 1..=32 bytes",
                     "Use a short nonempty parameter name",
                 )?;
             }
@@ -1374,20 +1325,20 @@ impl EngineControl {
                 || binding.input_max <= binding.input_min
             {
                 invalid(
-                    "rtpc_bindings.input",
-                    "RTPC input range must be finite and non-empty",
+                    "parameter_mappings.input",
+                    "parameter input range must be finite and non-empty",
                     "Specify distinct finite boundaries",
                 )?;
             }
             if binding
                 .validate_range(
                     binding.target.bounds(),
-                    binding.target == crate::RtpcTarget::Gain,
+                    binding.target == crate::VoiceParameterTarget::Gain,
                 )
                 .is_err()
             {
                 invalid(
-                    "rtpc_bindings.output",
+                    "parameter_mappings.output",
                     "Invalid voice mapping",
                     "Check target range, curve and smoothing",
                 )?;
@@ -1463,7 +1414,7 @@ impl EngineControl {
         event.id = id;
         let arc = Arc::new(RegisteredEvent {
             parameters: event
-                .rtpc_bindings
+                .parameter_mappings
                 .iter()
                 .map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()))
                 .collect(),
@@ -1567,7 +1518,7 @@ impl EngineControl {
         if !state.buses.contains_key(&bus) {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
-        let (value, smoothing_ms) = state.automated(BusRtpcTarget::Volume { bus }, volume);
+        let (value, smoothing_ms) = state.automated(BusParameterTarget::Volume { bus }, volume);
         self.send(AudioCommand::SetBusVolume {
             bus,
             volume: value,
@@ -1650,7 +1601,7 @@ impl EngineControl {
             self.submit_routing_plan(&state, &sends, &[], &[])?;
         } else {
             let (value, smoothing_ms) =
-                state.automated(BusRtpcTarget::SendGain { source, target }, gain);
+                state.automated(BusParameterTarget::SendGain { source, target }, gain);
             self.send(AudioCommand::SetBusSend {
                 bus: source,
                 target,
@@ -1967,71 +1918,13 @@ impl EngineControl {
     }
 
     // ------------------------------------------------------------------
-    // RTPC / Switch / State
+    // Resampling
     // ------------------------------------------------------------------
 
     /// Change pitch quality for existing and new voices at the next internal
     /// block boundary. Preserves fractional cursors and stream history.
     pub fn set_resampling_quality(&self, quality: crate::ResamplingQuality) -> EngineResult<()> {
         self.send(AudioCommand::SetResamplingQuality(quality.prepare()))
-    }
-
-    /// Sets the active value of a global switch group.
-    ///
-    /// Switches are evaluated when an event is played and select clips with
-    /// matching [`crate::SwitchRequirement`]s.
-    pub fn set_switch(&self, group: &str, switch_name: &str) -> EngineResult<()> {
-        if ShortName::new(group).is_none() {
-            return Err(EngineError::InvalidValue(
-                "switch group must be 1..=32 bytes",
-            ));
-        };
-        if ShortName::new(switch_name).is_none() {
-            return Err(EngineError::InvalidValue(
-                "switch value must be 1..=32 bytes",
-            ));
-        };
-        let mut state = self.lock_state();
-        if !state.switches.contains_key(group)
-            && state.switches.len() >= self.inner.config.max_switches
-        {
-            return Err(EngineError::CapacityExceeded("switch groups"));
-        }
-        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
-            return Err(EngineError::Closed);
-        }
-        state
-            .switches
-            .insert(group.to_string(), switch_name.to_string());
-        Ok(())
-    }
-
-    /// Sets the active value of a global state group.
-    ///
-    /// States are evaluated when an event is played and select clips with
-    /// matching [`crate::StateRequirement`]s.
-    pub fn set_state(&self, group: &str, state_name: &str) -> EngineResult<()> {
-        if ShortName::new(group).is_none() {
-            return Err(EngineError::InvalidValue(
-                "state group must be 1..=32 bytes",
-            ));
-        };
-        if ShortName::new(state_name).is_none() {
-            return Err(EngineError::InvalidValue(
-                "state value must be 1..=32 bytes",
-            ));
-        };
-        let mut guard = self.lock_state();
-        if !guard.states.contains_key(group) && guard.states.len() >= self.inner.config.max_states {
-            return Err(EngineError::CapacityExceeded("state groups"));
-        }
-        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
-            return Err(EngineError::Closed);
-        }
-        guard
-            .states
-            .insert(group.to_string(), state_name.to_string());
-        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -2479,14 +2372,9 @@ impl EngineControl {
                 .transpose()?;
             let matches = |clip: &crate::ClipDefinition| {
                 clip.matches_conditions(
-                    |group| {
-                        scope
-                            .and_then(|(_, p)| p.switches.get(group))
-                            .or_else(|| object.and_then(|o| o.switches.get(group)))
-                            .or_else(|| state.switches.get(group))
-                            .map(String::as_str)
-                    },
-                    |group| state.states.get(group).map(String::as_str),
+                    &state.selectors,
+                    object.map(|o| &o.selectors),
+                    scope.map(|(_, p)| &p.selectors),
                 )
             };
             let index = Self::select_clip_for_play(&event, &mut rng, &mut selection, matches);
@@ -2508,7 +2396,7 @@ impl EngineControl {
             if let (Some(i), Some(source), None) = (index, source.as_ref(), prepared.as_ref())
                 && deferred != Some(i)
             {
-                // Continuous switch changes or other concurrent submissions must
+                // Continuous selector changes or other concurrent submissions must
                 // not keep the caller opening streams forever.
                 if attempts == 3 {
                     return Err(EngineError::Stream(

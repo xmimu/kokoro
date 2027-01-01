@@ -7,8 +7,8 @@
   ],
   "events": [
     {"name":"Footstep","clips":[{"asset":"missing"},{"asset":"tone","loop_end_frames":48001}],"max_instances":1,"previous_max_instances":0},
-    {"name":"Rain","pitch":2,"clips":[{"asset":"tone","states":[["weather","rain"]]}],"probes":[{"states":{"weather":"clear"}}]},
-    {"name":"Hit","selection":"weighted","clips":[{"asset":"tone","weight":0,"switches":[["a","1"],["a","2"]]}]},
+    {"name":"Rain","pitch":2,"clips":[{"asset":"tone","selector_requirements":[{"name":"weather","value":"rain","scope":"GlobalOnly"}]}],"probes":[{"global":{"weather":"clear"},"submission":{"weather":"rain"}}]},
+    {"name":"Hit","selection":"weighted","clips":[{"asset":"tone","weight":0,"selector_requirements":[{"name":"a","value":"1"},{"name":"a","value":"2"}]}]},
     {"name":"Lost","bus":"missing","clips":[{"asset":"broken"}]},
     {"name":"Hit","clips":[]}
   ]

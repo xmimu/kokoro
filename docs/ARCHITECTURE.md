@@ -122,9 +122,9 @@ let (control, renderer) = kokoro::create_engine(config)?;
 ```rust
 enum AudioCommand {
     Play { handle, event: Arc<RegisteredEvent>, instance, options, stream, preselected_clip, scheduled_at, late },
-    ObjectRtpc / InstanceRtpc / ObjectImportance / StopInstance / DestroyObject,
+    ObjectParameter / InstanceParameter / ObjectImportance / StopInstance / DestroyObject,
     EmitterBatch / SetAttenuationPosition / SetUserGain / SetMix / ApplyMixPlan,
-    SetRtpc / SetBusAutomation / SetBusEffectBypass,
+    SetParameter / SetBusAutomation / SetBusEffectBypass,
     SetListeners / SetOcclusion / SetReverbZones / SetBinaural / SetResamplingQuality,
     Stop { handle, fade_ms: Option<f32> },
     SetPaused { handle, paused },
@@ -191,7 +191,7 @@ pub struct AssetId(pub u64);
 pub struct EventId(pub u64);
 pub struct AudioObjectId(pub u64);
 pub struct EventInstanceId(pub u64);
-pub struct MixStateId(pub u64);
+pub struct MixLayerId(pub u64);
 pub struct BusId(pub u32);          // BusId::MASTER = 0
 pub struct EmitterId(pub u32);
 pub struct VoiceHandle(pub u64);    // 单调递增，从 1 开始，永不重用
@@ -299,23 +299,22 @@ Voice 数组分为 R 个渲染槽和 R 个待启动槽，后者容纳预约与�
 
 `stats()` 读取上个完整块，跨发布重试，渲染线程无需等待。`block_number` 标明版本，控制端 `dropped_commands` 独立实时读取。各 Bus 的 Peak/RMS 按整块统计、成对原子发布。
 
-### 4.6 RTPC / Switch / State 参数系统
+### 4.6 Parameter / Selector 参数系统
 
 连续参数在 Renderer 内使用固定容量、无分配的槽位表保存（位于 `parameters.rs`）：
 
-- `RtpcSlot { active, name: ShortName, value: f32 }`：全局连续参数，默认值 0.0。
-- Switch 与 State 只在控制侧选片时读取，更新不占用音频命令队列。
-- 名称均校验为 1..=32 字节；RTPC 命令使用内联 `ShortName`，音频线程不分配/释放字符串。
-- 容量由 `EngineConfig.max_rtpcs` / `max_switches` / `max_states`（默认各 64）决定，控制侧在提交前检查容量，超限返回 `CapacityExceeded`。
+- `ParameterSlot { active, name: ShortName, value: f32 }`：全局连续参数。未设置的槽不参与合成，0 是有效输入。
+- Selector 只在控制侧选片时读取，更新不占用音频命令队列。
+- 名称均校验为 1..=32 字节；Parameter 命令使用内联 `ShortName`，音频线程不分配/释放字符串。
+- 容量由 `EngineConfig.max_parameters` / `max_selectors`（默认各 64）决定，控制侧在提交前检查容量，超限返回 `CapacityExceeded`。
 
-**RTPC 绑定** 按实例 → 对象 → 事件 → 全局解析各名称，缺失时跳过。事件级值保存在各版 RegisteredEvent 上，由渲染线程按 FIFO 写入。InstanceData 按绑定顺序预留对象和实例覆盖。增益和速率倍率、声像偏移分别解析优先级覆盖、加法和乘法。新声部立即取目标，已播放声部逐帧平滑，各目标独立配置时长。见[作用域与回落](mixing/MIX_AUTOMATION.md#事件对象与实例)。
+**Parameter Mapping** 按实例 → 对象 → 事件 → 全局解析各名称，缺失时跳过。事件级值保存在各版 RegisteredEvent 上，由渲染线程按 FIFO 写入。InstanceData 按绑定顺序预留对象和实例覆盖。增益和速率倍率、声像偏移分别解析优先级覆盖、加法和乘法。新声部立即取目标，已播放声部逐帧平滑，各目标独立配置时长。见[作用域与回落](mixing/MIX_AUTOMATION.md#事件对象与实例)。
 
-**Switch / State**：`ClipDefinition` 可带 `switch_requirements` / `state_requirements`（`with_switch` / `with_state`）：
+**Selector** 在控制侧通过 `ClipDefinition::matches_conditions` 匹配 `selector_requirements`。每项包含名称、值及读取作用域。
 
-- 播放 Event 时，只考虑所有要求都匹配当前全局 Switch/State 的 Clip。
-- `SelectionMode::Single` 取第一个匹配 Clip；`Random` / `WeightedRandom` 在匹配 Clip 中按原策略选择。
-- 没有任何匹配 Clip 时，本次播放被拒绝并计入 `rejected_plays`。
-- Switch / State 在 **Play 时**求值，不改变已经播放中的 Voice；RTPC 则对存量 Voice 实时生效。
+- `Inherited` 依次查单次触发、对象、全局，首个值决定比较结果。`GlobalOnly` 跳过局部覆盖。各表的容量独立计算。
+- 同一 Clip 的所有条件都须满足，再按 `SelectionMode` 选片。无合格 Clip 时拒播并记录 `Conditions`。
+- 预约在提交时选片，之后修改选择器不影响预约与正在播放的 Voice。数值参数在渲染时仍可更新。
 
 ---
 
@@ -370,7 +369,7 @@ Game Thread                                   Audio Thread
 
 ### Voice 渲染细节
 
-- **播放速率**：`rate = (base_pitch * pitch_factor * rtpc_pitch_smoothed).clamp(0.01, 16.0)`。
+- **播放速率**：`rate = (base_pitch * pitch_factor * parameter_pitch_smoothed).clamp(0.01, 16.0)`。
   - 因为 Asset 已重采样到 Engine 采样率，`rate = 1.0` 即原速。
   - `Balanced` 默认在 `rate > 1` 且有完整窗口时以 33–257 抽头低通 FIR 过滤相邻采样再插值。`High` 用 64–512 抽头窗函数 sinc；`Linear` 只用线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘或预读不足时回退到线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
 - **声道映射**：
@@ -379,8 +378,8 @@ Game Thread                                   Audio Thread
   - 源 stereo → 输出 mono：`(L+R) * 0.5`。
 - **循环**：内存源与流式源都按半开区间 `[loop_start, loop_end)` 回绕；未设置循环终点时流式源在 EOF 后回到循环起点（整段循环）。`LoopMode::Once` 到达末尾后停止读源，有尾音时继续排尾。
 - **增益**：
-  `sample_out = sample_in * base_gain * user_volume_smoothed * fade_in * fade_out * rtpc_gain_smoothed * spatial_gain * rtpc_pan_balance`
-  （`rtpc_pan_balance` 仅立体声；Mono 忽略）
+  `sample_out = sample_in * base_gain * user_volume_smoothed * fade_in * fade_out * parameter_gain_smoothed * spatial_gain * parameter_pan_balance`
+  （`parameter_pan_balance` 仅立体声；Mono 忽略）
 - **Fade-in**：前 `fade_in_frames` 帧线性 0→1；`fade_in_ms = 0` 时无淡入。
 - **Fade-out**：`stopping` 时剩余淡出帧线性 1→0。
 - **空间化**：每个 Block 根据 Listener / Emitter 位置计算目标左右增益，通过 `SmoothedValue`（5ms）逐帧平滑，避免移动声源时出现 click。
@@ -451,7 +450,7 @@ Game Thread                                   Audio Thread
 ### 6.5 音量平滑
 
 - Bus 音量使用 `SmoothedValue`（线性、5ms），初始 1.0。
-- `set_bus_volume` 控制快照内的基础推子；`set_user_volume` 独立于快照。`push_mix_state` 预留单个层号，一条命令携带各 Bus 的目标。各层按自己的时长过渡，乘积统一限幅。Pop 让该层回到单位增益；所有关联 Bus 退出完毕，Renderer 才清除 64 位占用掩码中的对应位。队列满时撤销预留。详见 [信号路径](MIDDLEWARE.md)。
+- `set_bus_volume` 控制快照内的基础推子；`set_user_volume` 独立于快照。`push_mix_layer` 预留单个层号，一条命令携带各 Bus 的目标。各层按自己的时长过渡，乘积统一限幅。Pop 让该层回到单位增益；所有关联 Bus 退出完毕，Renderer 才清除 64 位占用掩码中的对应位。队列满时撤销预留。详见 [信号路径](MIDDLEWARE.md)。
 - `set_voice_volume` 同样使用 5ms 平滑。
 
 ---
@@ -515,7 +514,7 @@ for frame in 0..frames { let g = gain.next(); ... }
 - 支持每 Voice 效果链，源结束后进入独立的零输入尾音阶段，按实际结束帧计时。
 - 不支持效果器移除（避免音频线程 drop）。
 - 没有动态 DSP Graph；Master/Bus 的 Effect Chain 是固定顺序。
-- Voice Gain/Pitch/Pan 支持分层 RTPC。Bus 滤波与 Send 使用全局值，Control 侧选择优先级并计算目标。效果旁路使用预分配干声缓冲，湿声历史持续推进，见[动态混音](mixing/MIX_AUTOMATION.md)。
+- Voice Gain/Pitch/Pan 支持分层 Parameter。Bus 滤波与 Send 使用全局值，Control 侧选择优先级并计算目标。效果旁路使用预分配干声缓冲，湿声历史持续推进，见[动态混音](mixing/MIX_AUTOMATION.md)。
 
 ---
 
@@ -608,7 +607,7 @@ pub enum AttenuationModel {
 - `KokoroAudioEmitter3D` 每帧调用 `set_emitter_position`；只更新位置时速度归零。
 - Voice 渲染时每个 Block 计算目标左右增益，通过 `SmoothedValue` 逐帧过渡，避免更新步进造成 click。
 - `spatialize_listeners` 按每个视角的可听功率加权合成 Doppler，真实和按时间推进的虚拟声共用源时钟。区域混响、遮挡和分屏合成见[空间音频](SPATIAL_AUDIO.md)。
-- 双耳模式的卷积历史按真实槽预留，内置模型与外部脉冲共用直接 FIR。空间音源在双耳处理后依次经过遮挡低通、RTPC 声像、Voice 效果和区域发送。外部数据由宿主解析。
+- 双耳模式的卷积历史按真实槽预留，内置模型与外部脉冲共用直接 FIR。空间音源在双耳处理后依次经过遮挡低通、Parameter 声像、Voice 效果和区域发送。外部数据由宿主解析。
 
 ---
 

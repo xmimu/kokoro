@@ -10,9 +10,12 @@
     "name":"Footstep", "bus":"SFX", "selection":"weighted",
     "max_instances":2, "voices":2,
     "clips":[
-      {"asset":"stone", "switches":[["floor","stone"]]},
-      {"asset":"wood", "switches":[["floor","wood"]]}
+      {"asset":"stone", "selector_requirements":[{"name":"floor","value":"stone"},{"name":"weather","value":"rain","scope":"GlobalOnly"}]},
+      {"asset":"wood", "selector_requirements":[{"name":"floor","value":"wood"}]}
     ],
-    "probes":[{"switches":{"floor":"stone"}}, {"switches":{"floor":"wood"}}]
+    "probes":[
+      {"global":{"weather":"rain"}, "object":{"floor":"stone","weather":"clear"}},
+      {"global":{"floor":"stone"}, "submission":{"floor":"wood"}}
+    ]
   }]
 }

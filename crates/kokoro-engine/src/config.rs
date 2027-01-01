@@ -24,12 +24,10 @@ pub struct EngineConfig {
     pub max_commands: usize,
     /// Maximum number of spatial emitters tracked by the renderer.
     pub max_emitters: usize,
-    /// Maximum number of global RTPC parameters.
-    pub max_rtpcs: usize,
-    /// Maximum number of global switch groups.
-    pub max_switches: usize,
-    /// Maximum number of global state groups.
-    pub max_states: usize,
+    /// Maximum number of global parameters.
+    pub max_parameters: usize,
+    /// Maximum selector keys in each scope (global, per object, per submission).
+    pub max_selectors: usize,
     /// Maximum number of registered stateful events (sequential/shuffle/cooldown).
     pub max_event_states: usize,
 }
@@ -62,7 +60,7 @@ impl EngineConfig {
     /// Creates a configuration with sensible defaults for `audio`.
     ///
     /// Defaults: 128 voices, 64 buses, 8 effects and 4 sends per bus, 4 effects per voice, 1024 queued
-    /// commands, 256 emitters, 64 each for RTPC / switch / state slots, 2048 event state slots.
+    /// commands, 256 emitters, 64 each for parameters and selectors, 2048 event state slots.
     pub fn new(audio: AudioConfig) -> Self {
         Self {
             audio,
@@ -74,9 +72,8 @@ impl EngineConfig {
             max_effect_memory_bytes: 16 * 1024 * 1024,
             max_commands: 1024,
             max_emitters: 256,
-            max_rtpcs: 64,
-            max_switches: 64,
-            max_states: 64,
+            max_parameters: 64,
+            max_selectors: 64,
             max_event_states: 2048,
         }
     }

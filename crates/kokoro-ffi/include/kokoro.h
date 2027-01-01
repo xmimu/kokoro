@@ -121,14 +121,22 @@ typedef struct KokoroEngineConfig {
     uint32_t max_emitters;    /* Maximum spatial emitters. */
     uint32_t max_commands;    /* Ordinary capacity, excluding lifecycle reserve. */
     uint32_t max_sends_per_bus; /* Maximum send routes per bus. */
-    uint32_t max_rtpcs;       /* Maximum global RTPC slots. */
-    uint32_t max_switches;    /* Maximum global switch slots. */
-    uint32_t max_states;      /* Maximum global state slots. */
+    uint32_t max_parameters;   /* Maximum global parameter slots. */
+    uint32_t max_selectors;    /* Selector keys per global, object or submission scope. */
     uint32_t max_event_states;/* Maximum per-event runtime states. */
 } KokoroEngineConfig;
 
-typedef struct KokoroRtpcBinding {
-    const char* parameter;    /* RTPC name, UTF-8. */
+#define KOKORO_SELECTOR_INHERITED 0u
+#define KOKORO_SELECTOR_GLOBAL_ONLY 1u
+/* All conditions on a clip must match. Names and values are 1..32 UTF-8 bytes. */
+typedef struct KokoroSelectorRequirement {
+    uint32_t clip_index; /* zero based */
+    uint32_t scope;      /* KOKORO_SELECTOR_* */
+    const char* name;
+    const char* value;
+} KokoroSelectorRequirement;
+typedef struct KokoroParameterMapping {
+    const char* parameter;    /* parameter name, UTF-8. */
     uint32_t target;          /* 0 = gain, 1 = pitch, 2 = pan. */
     float input_min;
     float input_max;
@@ -139,9 +147,9 @@ typedef struct KokoroRtpcBinding {
     uint32_t mode;
     float smoothing_ms;
     int16_t priority;
-} KokoroRtpcBinding;
+} KokoroParameterMapping;
 typedef struct KokoroParameterChange { const char* name; float value; bool clear; } KokoroParameterChange;
-/* Scope 0 event, 1 object, 2 instance. Curve and mode as for Bus bindings. */
+/* Scope 0 event, 1 object, 2 instance. Curve and mode as for bus parameter mappings. */
 int kokoro_engine_set_parameters(KokoroEngine*, uint32_t scope, uint64_t id, const KokoroParameterChange*, uint32_t count);
 
 /* Event defaults to AUTO. INHERIT is valid only for play and voice overrides.
@@ -183,12 +191,10 @@ typedef struct KokoroEventDesc {
     float cooldown_ms;         /* Minimum time between accepted plays. */
     const uint64_t* clip_loop_starts; /* Optional per-clip loop starts. */
     const uint64_t* clip_loop_ends;   /* Optional per-clip loop ends (0 = end). */
-    uint32_t rtpc_binding_count;
-    const KokoroRtpcBinding* rtpc_bindings;
-    const char* const* clip_switch_groups; /* Optional per-clip switch groups. */
-    const char* const* clip_switch_values; /* Optional per-clip switch values. */
-    const char* const* clip_state_groups;  /* Optional per-clip state groups. */
-    const char* const* clip_state_values;  /* Optional per-clip state values. */
+    uint32_t parameter_mapping_count;
+    const KokoroParameterMapping* parameter_mappings;
+    uint32_t selector_requirement_count;
+    const KokoroSelectorRequirement* selector_requirements;
 } KokoroEventDesc;
 
 typedef struct KokoroStats {
@@ -228,16 +234,29 @@ void kokoro_engine_destroy(KokoroEngine* engine);
 /* New handle-returning calls below set kokoro_last_handle_error as well. */
 uint64_t kokoro_engine_create_audio_object(KokoroEngine* engine);
 int kokoro_engine_destroy_audio_object(KokoroEngine* engine, uint64_t object);
-int kokoro_engine_set_object_switch(KokoroEngine* engine, uint64_t object, const char* group, const char* value);
+int kokoro_engine_set_object_selector(KokoroEngine* engine, uint64_t object, const char* name, const char* value);
 int kokoro_engine_set_object_importance(KokoroEngine* engine, uint64_t object, int16_t bias);
-int kokoro_engine_set_object_rtpc(KokoroEngine* engine, uint64_t object, const char* name, float value);
-int kokoro_engine_clear_object_switch(KokoroEngine* engine, uint64_t object, const char* group);
-int kokoro_engine_clear_object_rtpc(KokoroEngine* engine, uint64_t object, const char* name);
-/* Returns an instance ID. emitter=0 for non-spatial, out_voice may be NULL. */
-uint64_t kokoro_engine_post_event(KokoroEngine* engine, const char* name, uint64_t object, uint32_t emitter, uint64_t* out_voice);
+int kokoro_engine_set_object_parameter(KokoroEngine* engine, uint64_t object, const char* name, float value);
+int kokoro_engine_clear_object_selector(KokoroEngine* engine, uint64_t object, const char* name);
+int kokoro_engine_clear_object_parameter(KokoroEngine* engine, uint64_t object, const char* name);
+typedef struct KokoroSelectorValue { const char* name; const char* value; } KokoroSelectorValue;
+typedef struct KokoroParameterValue { const char* name; float value; } KokoroParameterValue;
+typedef struct KokoroEventParameters {
+    uint32_t selector_count;
+    const KokoroSelectorValue* selectors;
+    uint32_t parameter_count;
+    const KokoroParameterValue* parameters;
+} KokoroEventParameters;
+/* Inputs are optional for both calls. Each array must hold count entries with unique
+   names. Pointers and UTF-8 strings are borrowed only for the duration of the call.
+   Selectors are resolved at submission. Parameters initialize instance overrides.
+   Returns an instance ID. emitter=0 for non-spatial, out_voice may be NULL. */
+uint64_t kokoro_engine_post_event(KokoroEngine* engine, const char* name, uint64_t object, uint32_t emitter,
+    const KokoroEventParameters* inputs, uint64_t* out_voice);
 /* Returns a queryable instance ID, 0 on error. Uses the same policy numbers as schedule_event_with_policy. */
 uint64_t kokoro_engine_schedule_instance(KokoroEngine* engine, const char* name, uint64_t object,
-    uint32_t emitter, uint64_t at, uint32_t policy, uint64_t grid, uint64_t* out_voice);
+    uint32_t emitter, uint64_t at, uint32_t policy, uint64_t grid,
+    const KokoroEventParameters* inputs, uint64_t* out_voice);
 int kokoro_engine_set_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name, float value);
 int kokoro_engine_clear_instance_parameter(KokoroEngine* engine, uint64_t instance, const char* name);
 int kokoro_engine_stop_instance(KokoroEngine* engine, uint64_t instance);
@@ -247,7 +266,7 @@ int kokoro_engine_instance_status(KokoroEngine* engine, uint64_t instance, uint3
 /* policy: 0 immediate, 1 skip, 2 catch up (decoded), 3 next grid (grid > 0). */
 uint64_t kokoro_engine_schedule_event_with_policy(KokoroEngine* engine, const char* name, uint64_t at, uint32_t policy, uint64_t grid);
 int kokoro_engine_set_user_volume(KokoroEngine* engine, uint32_t bus, float gain);
-/* Absolute faders. Use set_mix_weight / pop_mix_state on the returned handle. */
+/* Absolute faders. Use set_mix_layer_weight / pop_mix_layer on the returned handle. */
 uint64_t kokoro_engine_push_snapshot(KokoroEngine* engine, const char* name, int32_t priority, float weight, float fade_ms);
 /* Momentary LUFS and last-block linear interpolated peak. */
 int32_t kokoro_engine_master_levels(KokoroEngine* engine, float* lufs, float* peak);
@@ -257,9 +276,9 @@ int32_t kokoro_engine_add_lookahead_limiter(KokoroEngine* engine, uint32_t bus, 
 #define KOKORO_MIN_TRUE_PEAK_FRAMES 70u
 int32_t kokoro_engine_add_true_peak_limiter(KokoroEngine* engine, uint32_t bus,
         float ceiling, uint16_t frames, uint32_t* out_index);
-uint64_t kokoro_engine_push_mix_state(KokoroEngine* engine, uint32_t bus, float db, float fade_ms);
-int kokoro_engine_set_mix_weight(KokoroEngine* engine, uint64_t state, float weight, float fade_ms);
-int kokoro_engine_pop_mix_state(KokoroEngine* engine, uint64_t state, float fade_ms);
+uint64_t kokoro_engine_push_mix_layer(KokoroEngine* engine, uint32_t bus, float db, float fade_ms);
+int kokoro_engine_set_mix_layer_weight(KokoroEngine* engine, uint64_t layer, float weight, float fade_ms);
+int kokoro_engine_pop_mix_layer(KokoroEngine* engine, uint64_t layer, float fade_ms);
 int kokoro_engine_bus_meter(KokoroEngine* engine, uint32_t bus, float* peak, float* rms);
 int kokoro_engine_set_attenuation_position(KokoroEngine* engine, bool enabled, float x, float y, float z);
 /* File caches use canonical paths. Byte loads and reloads use a separate key
@@ -364,9 +383,9 @@ typedef struct KokoroSidechain {
 } KokoroSidechain;
 /* NULL disconnects this target's key. */
 int kokoro_engine_set_sidechain(KokoroEngine*, uint32_t target, const KokoroSidechain* key);
-int kokoro_engine_set_rtpc(KokoroEngine* engine, const char* name, float value);
-int kokoro_engine_set_switch(KokoroEngine* engine, const char* group, const char* switch_value);
-int kokoro_engine_set_state(KokoroEngine* engine, const char* group, const char* state_name);
+int kokoro_engine_set_parameter(KokoroEngine* engine, const char* name, float value);
+int kokoro_engine_set_selector(KokoroEngine* engine, const char* name, const char* value);
+int kokoro_engine_clear_selector(KokoroEngine* engine, const char* name);
 
 int kokoro_engine_set_bus_send(KokoroEngine* engine, uint32_t source_bus,
                                uint32_t target_bus, float gain);
@@ -523,27 +542,27 @@ int kokoro_engine_replace_event_with_voice_group_and_policy(
 #define KOKORO_BUS_FILTER_Q 1u
 #define KOKORO_BUS_SEND_GAIN 2u
 #define KOKORO_BUS_VOLUME 3u
-typedef struct KokoroBusRtpcTarget {
+typedef struct KokoroBusParameterTarget {
     uint32_t kind, bus, index_or_target; /* effect index, destination bus ID or 0 for volume */
-} KokoroBusRtpcTarget;
-#define KOKORO_RTPC_LINEAR 0u
-#define KOKORO_RTPC_DECIBELS 1u
-#define KOKORO_RTPC_LOGARITHMIC 2u
-#define KOKORO_RTPC_STEPPED 3u
-#define KOKORO_RTPC_POWER 4u
-#define KOKORO_RTPC_HERMITE 5u
-#define KOKORO_RTPC_OVERRIDE 0u
-#define KOKORO_RTPC_ADD 1u
-#define KOKORO_RTPC_MULTIPLY 2u
+} KokoroBusParameterTarget;
+#define KOKORO_PARAMETER_LINEAR 0u
+#define KOKORO_PARAMETER_DECIBELS 1u
+#define KOKORO_PARAMETER_LOGARITHMIC 2u
+#define KOKORO_PARAMETER_STEPPED 3u
+#define KOKORO_PARAMETER_POWER 4u
+#define KOKORO_PARAMETER_HERMITE 5u
+#define KOKORO_PARAMETER_OVERRIDE 0u
+#define KOKORO_PARAMETER_ADD 1u
+#define KOKORO_PARAMETER_MULTIPLY 2u
 /* Active global mappings resolve as (override or base + sum of offsets)
    times the product of multipliers. Clamp the final value to the target range:
    frequency 20..20000 Hz, Q 0.1..20, volume and send gain 0..16.
    OVERRIDE uses that range, ADD allows +/- its upper bound, MULTIPLY 0..16.
    The highest priority wins for override and, across modes, for smoothing.
    Ties favor the newest binding. Clearing the final mapping fades to base. */
-typedef struct KokoroBusRtpcBinding {
-    const char* parameter; /* Global RTPC name, 1..32 UTF-8 bytes. */
-    KokoroBusRtpcTarget target;
+typedef struct KokoroBusParameterMapping {
+    const char* parameter; /* Global parameter name, 1..32 UTF-8 bytes. */
+    KokoroBusParameterTarget target;
     float input_min, input_max; /* Finite, strictly increasing. */
     float output_min, output_max; /* May descend. LOGARITHMIC requires both positive. */
     uint32_t curve; /* DECIBELS: -120..24 dB for volume/send OVERRIDE or MULTIPLY. */
@@ -553,20 +572,20 @@ typedef struct KokoroBusRtpcBinding {
     uint32_t mode; /* OVERRIDE, ADD or MULTIPLY. */
     float smoothing_ms; /* 0..60000, 0 applies immediately. */
     int16_t priority;
-} KokoroBusRtpcBinding;
+} KokoroBusParameterMapping;
 typedef struct KokoroBusSend {
     uint32_t source, target;
     float gain;
 } KokoroBusSend;
 /* Linear override with 5 ms smoothing. */
-int kokoro_engine_bind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target,
+int kokoro_engine_bind_bus_parameter(KokoroEngine* engine, const char* name, KokoroBusParameterTarget target,
     float input_min, float input_max, float output_min, float output_max, int16_t priority);
 /* Add or replace (parameter,target) pairs in order, atomically. Last duplicate
    wins. A count of zero is a no-op. The array and names are borrowed only here.
-   Count limit: max_rtpcs * max_buses * (1 + 2*max_effects_per_bus + max_sends_per_bus). */
-int kokoro_engine_bind_bus_rtpcs(KokoroEngine* engine, const KokoroBusRtpcBinding* bindings, uint32_t count);
-int kokoro_engine_unbind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target);
-int kokoro_engine_clear_rtpc(KokoroEngine* engine, const char* name);
+   Count limit: max_parameters * max_buses * (1 + 2*max_effects_per_bus + max_sends_per_bus). */
+int kokoro_engine_bind_bus_parameters(KokoroEngine* engine, const KokoroBusParameterMapping* bindings, uint32_t count);
+int kokoro_engine_unbind_bus_parameter(KokoroEngine* engine, const char* name, KokoroBusParameterTarget target);
+int kokoro_engine_clear_parameter(KokoroEngine* engine, const char* name);
 int kokoro_engine_set_bus_effect_bypass(KokoroEngine* engine, uint32_t bus, uint32_t index, bool bypass, float fade_ms);
 /* Align inputs and bypass paths of this group. 0 disables; max 65536 frames. */
 int kokoro_engine_set_bus_latency_compensation(KokoroEngine* engine, uint32_t bus, uint32_t max_frames);

@@ -314,21 +314,21 @@ fn streaming_loop_region_wraps_at_clip_bounds() {
 }
 
 #[test]
-fn streaming_clip_selection_uses_switch_state() {
+fn streaming_clip_selection_uses_selectors() {
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let bytes = wav_bytes(1, 4_800, 550.0, 0.5);
     let asset_id = control
-        .load_asset_bytes_streaming("stream_switch.wav", &bytes, Some("wav"))
+        .load_asset_bytes_streaming("stream_selector.wav", &bytes, Some("wav"))
         .unwrap();
     let asset = control.asset(asset_id).unwrap();
-    let event = EventDefinition::new("Stream.Switch", BusId::MASTER)
-        .with_clip(ClipDefinition::new(asset).with_switch("Surface", "Metal"))
+    let event = EventDefinition::new("Stream.Selector", BusId::MASTER)
+        .with_clip(ClipDefinition::new(asset).with_selector("Surface", "Metal"))
         .with_selection(SelectionMode::Single)
         .with_fades(0.0, 0.0);
     control.register_event(event).unwrap();
 
-    control.set_switch("Surface", "Wood").unwrap();
-    let _ = control.play_event("Stream.Switch").unwrap();
+    control.set_selector("Surface", "Wood").unwrap();
+    let _ = control.play_event("Stream.Selector").unwrap();
     let mut out = AudioBuffer::new(2, 256);
     renderer.render_planar(&mut out);
     control.maintain();
@@ -336,8 +336,8 @@ fn streaming_clip_selection_uses_switch_state() {
     assert_eq!(stats.rejected_plays, 1);
     assert_eq!(stats.active_voices, 0);
 
-    control.set_switch("Surface", "Metal").unwrap();
-    let _ = control.play_event("Stream.Switch").unwrap();
+    control.set_selector("Surface", "Metal").unwrap();
+    let _ = control.play_event("Stream.Selector").unwrap();
     let mut peak = 0.0_f32;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -351,7 +351,7 @@ fn streaming_clip_selection_uses_switch_state() {
         }
         assert!(
             Instant::now() < deadline,
-            "switch streaming voice did not finish"
+            "selector streaming voice did not finish"
         );
         std::thread::sleep(Duration::from_millis(1));
     }

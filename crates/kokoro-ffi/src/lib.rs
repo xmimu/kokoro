@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, EngineConfig, EngineControl, EngineRenderer, EventDefinition,
-    LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, SpatialProfile, create_engine,
+    LoopMode, ParameterMapping, PlayOptions, SelectionMode, SpatialProfile, VoiceParameterTarget,
+    create_engine,
 };
 use kokoro_spatial::{AttenuationModel, Listener, SpatialConfig};
 use kokoro_types::{AudioConfig, BusId, EmitterId, VoiceHandle};
@@ -91,6 +92,21 @@ pub use middleware::*;
 fn valid_slice_len<T>(len: usize) -> bool {
     let element_size = std::mem::size_of::<T>();
     element_size == 0 || len <= isize::MAX as usize / element_size
+}
+
+// SAFETY: for a nonzero count the caller provides that many initialized
+// elements in one allocation, readable for the duration of the call.
+unsafe fn input_slice<'a, T>(ptr: *const T, count: u32) -> Result<&'a [T], i32> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(KOKORO_ERR_NULL);
+    }
+    if !ptr.is_aligned() || !valid_slice_len::<T>(count as usize) {
+        return Err(KOKORO_ERR_INVALID);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, count as usize) })
 }
 
 fn valid_byte_len(len: usize) -> bool {
@@ -199,12 +215,10 @@ pub struct KokoroEngineConfig {
     pub max_commands: u32,
     /// Maximum send routes per bus.
     pub max_sends_per_bus: u32,
-    /// Maximum global RTPC slots.
-    pub max_rtpcs: u32,
-    /// Maximum global switch slots.
-    pub max_switches: u32,
-    /// Maximum global state slots.
-    pub max_states: u32,
+    /// Global parameter slots and maximum mappings per event.
+    pub max_parameters: u32,
+    /// Maximum selector keys per scope.
+    pub max_selectors: u32,
     /// Maximum per-event runtime state slots.
     pub max_event_states: u32,
 }
@@ -220,19 +234,28 @@ impl Default for KokoroEngineConfig {
             max_emitters: 256,
             max_commands: 1024,
             max_sends_per_bus: 4,
-            max_rtpcs: 64,
-            max_switches: 64,
-            max_states: 64,
+            max_parameters: 64,
+            max_selectors: 64,
             max_event_states: 2048,
         }
     }
 }
 
-/// RTPC binding description for [`kokoro_engine_register_event`] (C ABI).
+/// One selector condition targeting a zero-based clip index.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct KokoroRtpcBinding {
-    /// RTPC parameter name, null-terminated UTF-8.
+pub struct KokoroSelectorRequirement {
+    pub clip_index: u32,
+    pub scope: u32,
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+/// Parameter mapping description for [`kokoro_engine_register_event`] (C ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KokoroParameterMapping {
+    /// Parameter name, null-terminated UTF-8.
     pub parameter: *const c_char,
     /// Target: 0 = gain, 1 = pitch, 2 = pan.
     pub target: u32,
@@ -305,18 +328,12 @@ pub struct KokoroEventDesc {
     pub clip_loop_starts: *const u64,
     /// Optional per-clip loop end frames (null or 0 = asset end).
     pub clip_loop_ends: *const u64,
-    /// Number of RTPC bindings.
-    pub rtpc_binding_count: u32,
-    /// Optional array of RTPC bindings.
-    pub rtpc_bindings: *const KokoroRtpcBinding,
-    /// Optional per-clip switch group C strings (aligned with clips).
-    pub clip_switch_groups: *const *const c_char,
-    /// Optional per-clip switch value C strings (aligned with clips).
-    pub clip_switch_values: *const *const c_char,
-    /// Optional per-clip state group C strings (aligned with clips).
-    pub clip_state_groups: *const *const c_char,
-    /// Optional per-clip state value C strings (aligned with clips).
-    pub clip_state_values: *const *const c_char,
+    /// Number of parameter mappings.
+    pub parameter_mapping_count: u32,
+    /// Optional array of parameter mappings.
+    pub parameter_mappings: *const KokoroParameterMapping,
+    pub selector_requirement_count: u32,
+    pub selector_requirements: *const KokoroSelectorRequirement,
 }
 
 /// Engine statistics snapshot (C ABI).
@@ -444,9 +461,8 @@ pub unsafe extern "C" fn kokoro_engine_create_with_effect_limits(
         engine_config.max_emitters = cfg.max_emitters as usize;
         engine_config.max_commands = cfg.max_commands as usize;
         engine_config.max_sends_per_bus = cfg.max_sends_per_bus as usize;
-        engine_config.max_rtpcs = cfg.max_rtpcs as usize;
-        engine_config.max_switches = cfg.max_switches as usize;
-        engine_config.max_states = cfg.max_states as usize;
+        engine_config.max_parameters = cfg.max_parameters as usize;
+        engine_config.max_selectors = cfg.max_selectors as usize;
         engine_config.max_event_states = cfg.max_event_states as usize;
         match create_engine(engine_config) {
             Ok((control, renderer)) => Box::into_raw(Box::new(KokoroEngine {
@@ -664,27 +680,6 @@ pub(crate) unsafe fn register_event(
         } else {
             Some(unsafe { std::slice::from_raw_parts(desc.clip_loop_ends, count) })
         };
-        let switch_groups = if desc.clip_switch_groups.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(desc.clip_switch_groups, count) })
-        };
-        let switch_values = if desc.clip_switch_values.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(desc.clip_switch_values, count) })
-        };
-        let state_groups = if desc.clip_state_groups.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(desc.clip_state_groups, count) })
-        };
-        let state_values = if desc.clip_state_values.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(desc.clip_state_values, count) })
-        };
-
         let mut event = EventDefinition::new(name, BusId(desc.bus_id))
             .with_spatial_profile(ffi_try!(parse_spatial_profile(desc.spatial_profile)));
         for (index, raw_id) in asset_ids.iter().enumerate() {
@@ -707,23 +702,24 @@ pub(crate) unsafe fn register_event(
                 clip = clip
                     .with_loop_region(loop_start, if loop_end > 0 { Some(loop_end) } else { None });
             }
-            if let (Some(groups), Some(values)) = (switch_groups, switch_values)
-                && !groups[index].is_null()
-                && !values[index].is_null()
-            {
-                let group = ffi_try!(unsafe { required_str(groups[index]) });
-                let value = ffi_try!(unsafe { required_str(values[index]) });
-                clip = clip.with_switch(group, value);
-            }
-            if let (Some(groups), Some(values)) = (state_groups, state_values)
-                && !groups[index].is_null()
-                && !values[index].is_null()
-            {
-                let group = ffi_try!(unsafe { required_str(groups[index]) });
-                let value = ffi_try!(unsafe { required_str(values[index]) });
-                clip = clip.with_state(group, value);
-            }
             event.add_clip(clip);
+        }
+        let requirements = ffi_try!(unsafe {
+            input_slice(desc.selector_requirements, desc.selector_requirement_count)
+        });
+        for condition in requirements {
+            let Some(clip) = event.clips.get_mut(condition.clip_index as usize) else {
+                return KOKORO_ERR_INVALID;
+            };
+            let scope = match condition.scope {
+                0 => kokoro_engine::SelectorScope::Inherited,
+                1 => kokoro_engine::SelectorScope::GlobalOnly,
+                _ => return KOKORO_ERR_INVALID,
+            };
+            let key = ffi_try!(unsafe { required_str(condition.name) });
+            let value = ffi_try!(unsafe { required_str(condition.value) });
+            clip.selector_requirements
+                .push(kokoro_engine::SelectorRequirement::new(key, value, scope));
         }
         event.volume = desc.volume;
         event.pitch = desc.pitch;
@@ -777,51 +773,45 @@ pub(crate) unsafe fn register_event(
             }
             event.max_virtual_ms = max_virtual_ms;
         }
-        if desc.rtpc_binding_count > 0 {
-            if desc.rtpc_bindings.is_null() {
-                return KOKORO_ERR_NULL;
-            }
-            if !valid_slice_len::<KokoroRtpcBinding>(desc.rtpc_binding_count as usize) {
-                return KOKORO_ERR_INVALID;
-            }
-            let bindings = unsafe {
-                std::slice::from_raw_parts(desc.rtpc_bindings, desc.rtpc_binding_count as usize)
+        if desc.parameter_mapping_count as usize > engine.control.config().max_parameters {
+            return KOKORO_ERR_CAPACITY;
+        }
+        let mappings =
+            ffi_try!(unsafe { input_slice(desc.parameter_mappings, desc.parameter_mapping_count) });
+        for binding in mappings {
+            let parameter = ffi_try!(unsafe { required_str(binding.parameter) });
+            let target = match binding.target {
+                0 => VoiceParameterTarget::Gain,
+                1 => VoiceParameterTarget::Pitch,
+                2 => VoiceParameterTarget::Pan,
+                _ => return KOKORO_ERR_INVALID,
             };
-            for binding in bindings {
-                let parameter = ffi_try!(unsafe { required_str(binding.parameter) });
-                let target = match binding.target {
-                    0 => RtpcTarget::Gain,
-                    1 => RtpcTarget::Pitch,
-                    2 => RtpcTarget::Pan,
-                    _ => return KOKORO_ERR_INVALID,
-                };
-                let (curve, mode) = ffi_try!(
-                    KokoroBusRtpcBinding {
-                        curve: binding.curve,
-                        mode: binding.mode,
-                        steps: binding.steps,
-                        exponent: binding.exponent,
-                        start_slope: binding.start_slope,
-                        end_slope: binding.end_slope,
-                        ..Default::default()
-                    }
-                    .shape()
-                );
-                event.add_rtpc_binding(
-                    RtpcBinding::new(
-                        parameter,
-                        target,
-                        binding.input_min,
-                        binding.input_max,
-                        binding.output_min,
-                        binding.output_max,
-                    )
-                    .with_curve(curve)
-                    .with_mode(mode)
-                    .with_priority(binding.priority)
-                    .with_smoothing_ms(binding.smoothing_ms),
-                );
-            }
+            let (curve, mode) = ffi_try!(
+                KokoroBusParameterMapping {
+                    curve: binding.curve,
+                    mode: binding.mode,
+                    steps: binding.steps,
+                    exponent: binding.exponent,
+                    start_slope: binding.start_slope,
+                    end_slope: binding.end_slope,
+                    ..Default::default()
+                }
+                .shape()
+            );
+            event.add_parameter_mapping(
+                ParameterMapping::new(
+                    parameter,
+                    target,
+                    binding.input_min,
+                    binding.input_max,
+                    binding.output_min,
+                    binding.output_max,
+                )
+                .with_curve(curve)
+                .with_mode(mode)
+                .with_priority(binding.priority)
+                .with_smoothing_ms(binding.smoothing_ms),
+            );
         }
 
         let result = if replace {
@@ -1652,9 +1642,9 @@ pub unsafe extern "C" fn kokoro_engine_set_bus_effect_param(
     })
 }
 
-/// Sets a global RTPC value.
+/// Sets a global parameter value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_set_rtpc(
+pub unsafe extern "C" fn kokoro_engine_set_parameter(
     engine: *mut KokoroEngine,
     name: *const c_char,
     value: f32,
@@ -1664,47 +1654,45 @@ pub unsafe extern "C" fn kokoro_engine_set_rtpc(
             return KOKORO_ERR_NULL;
         };
         let name = ffi_try!(unsafe { required_str(name) });
-        match engine.control.set_rtpc(name, value) {
+        match engine.control.set_parameter(name, value) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
         }
     })
 }
 
-/// Sets a global switch group value.
+/// Sets a global selector value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_set_switch(
+pub unsafe extern "C" fn kokoro_engine_set_selector(
     engine: *mut KokoroEngine,
-    group: *const c_char,
-    switch_value: *const c_char,
+    name: *const c_char,
+    value: *const c_char,
 ) -> i32 {
     guard(|| {
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let group = ffi_try!(unsafe { required_str(group) });
-        let switch_value = ffi_try!(unsafe { required_str(switch_value) });
-        match engine.control.set_switch(group, switch_value) {
+        let name = ffi_try!(unsafe { required_str(name) });
+        let value = ffi_try!(unsafe { required_str(value) });
+        match engine.control.set_selector(name, value) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
         }
     })
 }
 
-/// Sets a global state group value.
+/// Clears the global value for subsequent submissions.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_set_state(
+pub unsafe extern "C" fn kokoro_engine_clear_selector(
     engine: *mut KokoroEngine,
-    group: *const c_char,
-    state_name: *const c_char,
+    name: *const c_char,
 ) -> i32 {
     guard(|| {
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             return KOKORO_ERR_NULL;
         };
-        let group = ffi_try!(unsafe { required_str(group) });
-        let state_name = ffi_try!(unsafe { required_str(state_name) });
-        match engine.control.set_state(group, state_name) {
+        let name = ffi_try!(unsafe { required_str(name) });
+        match engine.control.clear_selector(name) {
             Ok(()) => KOKORO_OK,
             Err(error) => map_audio_error(error),
         }

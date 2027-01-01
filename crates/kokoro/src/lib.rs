@@ -63,18 +63,17 @@ pub mod prelude {
         Gain, Limiter, Pan, ParametricEq, Reverb, TruePeakLimiter,
     };
     pub use crate::engine::{
-        AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusRtpcBinding, BusRtpcCurve,
-        BusRtpcMode, BusRtpcTarget, BusSendState, ClipDefinition, ConcurrencyMode,
-        ConcurrencySettings, DEFAULT_BINAURAL_TAP_BUDGET, Detector, Directivity, Dynamics,
-        EngineConfig, EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition,
-        EventInstance, EventInstanceId, EventParameters, InstanceState, LatePolicy, LoopMode,
-        MAX_REVERB_ZONES, MaxWithinRadius, MixStateId, Occlusion, ParameterScope, PlayOptions,
-        Propagation, RealizePolicy, ResamplingQuality, RtpcBinding, RtpcTarget, SelectionMode,
-        Sidechain, SpatialProfile, SpatialSettings, StateRequirement, SwitchRequirement,
-        VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
-        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTrace,
-        VoiceTransitionCause, create_engine, create_engine_with_voice_management,
-        default_engine_config,
+        AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusParameterMapping,
+        BusParameterTarget, BusSendState, ClipDefinition, ConcurrencyMode, ConcurrencySettings,
+        DEFAULT_BINAURAL_TAP_BUDGET, Detector, Directivity, Dynamics, EngineConfig, EngineControl,
+        EngineError, EngineRenderer, EngineStats, EventDefinition, EventInstance, EventInstanceId,
+        EventParameters, InstanceState, LatePolicy, LoopMode, MAX_REVERB_ZONES, MaxWithinRadius,
+        MixLayerId, Occlusion, ParameterCurve, ParameterMapping, ParameterOperation,
+        ParameterScope, PlayOptions, Propagation, RealizePolicy, ResamplingQuality, SelectionMode,
+        SelectorRequirement, SelectorScope, Sidechain, SpatialProfile, SpatialSettings, VoiceEvent,
+        VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig, VoiceManagementDiagnostics,
+        VoiceParameterTarget, VoicePolicy, VoiceRejectReason, VoiceTrace, VoiceTransitionCause,
+        create_engine, create_engine_with_voice_management, default_engine_config,
     };
     pub use crate::mixer::{BusMeter, MAX_GROUP_LATENCY, RoutingPlan};
     pub use crate::spatial::{

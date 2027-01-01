@@ -1,5 +1,5 @@
 use crate::binaural::{Convolver, FIR_GROUP, OcclusionFilter, PreparedBinaural};
-use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
+use crate::parameters::{ParameterSlot, eval_parameter_mappings};
 use crate::source::{ReadResult, SourceReader};
 use crate::stream::StreamHandle;
 use crate::{
@@ -41,9 +41,9 @@ pub(crate) struct VoiceInit {
     pub(crate) initial_volume: f32,
     pub(crate) base_pitch: f32,
     pub(crate) pitch_factor: f32,
-    pub(crate) rtpc_gain: f32,
-    pub(crate) rtpc_pitch: f32,
-    pub(crate) rtpc_pan: f32,
+    pub(crate) parameter_gain: f32,
+    pub(crate) parameter_pitch: f32,
+    pub(crate) parameter_pan: f32,
     pub(crate) looping: bool,
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
@@ -78,10 +78,10 @@ pub(crate) struct Voice {
     pub(crate) volume: SmoothedValue,
     pub(crate) base_pitch: f32,
     pub(crate) pitch_factor: f32,
-    rtpc_gain: SmoothedValue,
-    rtpc_pitch: SmoothedValue,
+    parameter_gain: SmoothedValue,
+    parameter_pitch: SmoothedValue,
     pitch_initialized: bool,
-    rtpc_pan: SmoothedValue,
+    parameter_pan: SmoothedValue,
     looping: bool,
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
@@ -148,7 +148,7 @@ fn automate(ramp: &mut SmoothedValue, target: f32, ms: Option<f32>) {
 impl Voice {
     /// Mirror the target the next render call will use, without advancing it.
     pub(crate) fn gain_ramp(&self, (target, ms): (f32, Option<f32>)) -> SmoothedValue {
-        let mut ramp = self.rtpc_gain;
+        let mut ramp = self.parameter_gain;
         if self.has_started {
             automate(&mut ramp, target, ms);
         } else {
@@ -308,8 +308,8 @@ impl Voice {
         }
     }
 
-    pub(crate) fn pitch_rate(&self, rtpc_pitch: f32, doppler: f32) -> f64 {
-        (self.base_pitch * self.pitch_factor * rtpc_pitch * doppler).clamp(0.01, 16.0) as f64
+    pub(crate) fn pitch_rate(&self, parameter_pitch: f32, doppler: f32) -> f64 {
+        (self.base_pitch * self.pitch_factor * parameter_pitch * doppler).clamp(0.01, 16.0) as f64
     }
 
     fn set_doppler(&mut self, factor: f32) {
@@ -324,7 +324,7 @@ impl Voice {
     pub(crate) fn advance_virtual_time(
         &mut self,
         frames: usize,
-        rtpcs: &[RtpcSlot],
+        parameters: &[ParameterSlot],
         scene: &SpatialScene,
     ) -> VirtualAdvance {
         let Some(event) = self.event.clone() else {
@@ -348,15 +348,16 @@ impl Voice {
             return VirtualAdvance::Finished(0);
         }
         let total = self.virtual_source_end();
-        let (_, rtpc_pitch, _, ms) = eval_rtpc_bindings(&event, rtpcs, self.instance.as_deref());
-        automate(&mut self.rtpc_pitch, rtpc_pitch, ms[1]);
+        let (_, parameter_pitch, _, ms) =
+            eval_parameter_mappings(&event, parameters, self.instance.as_deref());
+        automate(&mut self.parameter_pitch, parameter_pitch, ms[1]);
         self.set_doppler(scene.target(self).mix.pitch);
         let mut cursor = self.source.cursor();
-        if self.rtpc_pitch.is_smoothing() || self.doppler.is_smoothing() {
+        if self.parameter_pitch.is_smoothing() || self.doppler.is_smoothing() {
             for frame in 0..frames {
-                let rate = self.pitch_rate(self.rtpc_pitch.current(), self.doppler.current());
+                let rate = self.pitch_rate(self.parameter_pitch.current(), self.doppler.current());
                 cursor += rate;
-                self.rtpc_pitch.next();
+                self.parameter_pitch.next();
                 self.doppler.next();
                 if !self.wrap_or_finish_cursor(cursor, total) {
                     self.source.set_decoded_cursor(cursor);
@@ -368,7 +369,7 @@ impl Voice {
                 }
             }
         } else {
-            let rate = self.pitch_rate(self.rtpc_pitch.current(), self.doppler.current());
+            let rate = self.pitch_rate(self.parameter_pitch.current(), self.doppler.current());
             cursor += rate * frames as f64;
             if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64 {
                 cursor = self.source.wrap(cursor, self.loop_start, self.loop_end);
@@ -398,7 +399,7 @@ impl Voice {
     pub(crate) fn virtual_span(
         &self,
         mut frames: usize,
-        rtpcs: &[RtpcSlot],
+        parameters: &[ParameterSlot],
         scene: &SpatialScene,
     ) -> usize {
         let event = self.event.as_ref().expect("active challenger");
@@ -409,7 +410,10 @@ impl Voice {
         }
         if !self.looping && self.realize_policy() == RealizePolicy::PlayFromElapsedTime {
             let end = self.virtual_source_end();
-            frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs, scene)));
+            frames = frames.min(
+                self.source
+                    .decoded_span(end, self.max_rate(parameters, scene)),
+            );
         }
         frames
     }
@@ -418,13 +422,14 @@ impl Voice {
         ((ms as f64 / 1000. * self.sample_rate as f64).ceil() as u64).max(1)
     }
 
-    fn max_rate(&self, rtpcs: &[RtpcSlot], scene: &SpatialScene) -> f64 {
+    fn max_rate(&self, parameters: &[ParameterSlot], scene: &SpatialScene) -> f64 {
         let event = self.event.as_ref().expect("active voice");
         // Only pitch changes source time. A linear ramp is bounded by its
-        // faster endpoint, including an RTPC target queued this block.
-        let (_, target, _, _) = eval_rtpc_bindings(event, rtpcs, self.instance.as_deref());
+        // faster endpoint, including a parameter target queued this block.
+        let (_, target, _, _) =
+            eval_parameter_mappings(event, parameters, self.instance.as_deref());
         self.pitch_rate(
-            self.rtpc_pitch.current().max(target),
+            self.parameter_pitch.current().max(target),
             self.doppler.current().max(scene.target(self).mix.pitch),
         )
     }
@@ -433,7 +438,7 @@ impl Voice {
     pub(crate) fn render_span<const OFFLINE: bool>(
         &self,
         frames: usize,
-        rtpcs: &[RtpcSlot],
+        parameters: &[ParameterSlot],
         scene: &SpatialScene,
     ) -> usize {
         if !self.active || self.paused {
@@ -458,7 +463,7 @@ impl Voice {
             return frames;
         }
         let event = self.event.as_ref().expect("active voice");
-        let rate = self.max_rate(rtpcs, scene);
+        let rate = self.max_rate(parameters, scene);
         if let Some(stream) = &self.stream {
             return self.source.stream_span::<OFFLINE>(stream, rate, frames);
         }
@@ -496,10 +501,10 @@ impl Voice {
             volume: smooth(1.0),
             base_pitch: 1.0,
             pitch_factor: 1.0,
-            rtpc_gain: smooth(1.0),
-            rtpc_pitch: smooth(1.0),
+            parameter_gain: smooth(1.0),
+            parameter_pitch: smooth(1.0),
             pitch_initialized: false,
-            rtpc_pan: smooth(0.0),
+            parameter_pan: smooth(0.0),
             looping: false,
             bus: BusId::MASTER,
             priority: 0,
@@ -568,10 +573,10 @@ impl Voice {
         self.volume = smooth(init.initial_volume);
         self.base_pitch = init.base_pitch;
         self.pitch_factor = init.pitch_factor;
-        self.rtpc_gain = smooth(init.rtpc_gain);
-        self.rtpc_pitch = smooth(init.rtpc_pitch);
+        self.parameter_gain = smooth(init.parameter_gain);
+        self.parameter_pitch = smooth(init.parameter_pitch);
         self.pitch_initialized = false;
-        self.rtpc_pan = smooth(init.rtpc_pan);
+        self.parameter_pan = smooth(init.parameter_pan);
         self.looping = init.looping;
         self.bus = init.bus;
         self.priority = init.priority;
@@ -663,7 +668,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     scene: &SpatialScene,
     binaural: Option<(&mut PreparedBinaural, usize)>,
     filters: &mut crate::source::PitchFilters,
-    rtpcs: &[RtpcSlot],
+    parameters: &[ParameterSlot],
     block_start: u64,
     out: &mut AudioBuffer,
     mut room: Option<&mut [f32]>,
@@ -697,7 +702,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         && !voice.stopping
         && voice.fade_in_pos == voice.fade_in_frames
         && !voice.spatial_enabled
-        && event.rtpc_bindings.is_empty()
+        && event.parameter_mappings.is_empty()
         && voice.effects.is_empty()
         && !voice.virtualizing
         && !voice.volume.is_smoothing()
@@ -764,18 +769,19 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         voice.spatial_left.set_target(left);
         voice.spatial_right.set_target(right);
     }
-    let (gain, pitch, pan, ms) = eval_rtpc_bindings(&event, rtpcs, voice.instance.as_deref());
+    let (gain, pitch, pan, ms) =
+        eval_parameter_mappings(&event, parameters, voice.instance.as_deref());
     if first_frame {
-        voice.rtpc_gain.set_immediate(gain);
+        voice.parameter_gain.set_immediate(gain);
         if !voice.pitch_initialized {
-            voice.rtpc_pitch.set_immediate(pitch);
+            voice.parameter_pitch.set_immediate(pitch);
             voice.pitch_initialized = true;
         }
-        voice.rtpc_pan.set_immediate(pan);
+        voice.parameter_pan.set_immediate(pan);
     }
-    automate(&mut voice.rtpc_gain, gain, ms[0]);
-    automate(&mut voice.rtpc_pitch, pitch, ms[1]);
-    automate(&mut voice.rtpc_pan, pan, ms[2]);
+    automate(&mut voice.parameter_gain, gain, ms[0]);
+    automate(&mut voice.parameter_pitch, pitch, ms[1]);
+    automate(&mut voice.parameter_pan, pan, ms[2]);
 
     // A unit-rate decoded span needs neither per-sample loop checks nor
     // resampling. Keep the scalar path for pitch changes, EOF and DSP tails.
@@ -789,7 +795,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         && !voice.volume.is_smoothing()
         && !voice.doppler.is_smoothing()
         && voice.pitch_rate(1., voice.doppler.current()) == 1.
-        && event.rtpc_bindings.is_empty()
+        && event.parameter_mappings.is_empty()
         && voice.effects.is_empty()
         && voice.occlusion_filter.bypassed()
         && let kokoro_assets::AssetSource::Decoded(buffer) = &clip.asset.source
@@ -909,7 +915,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             processed = frame + 1;
             continue;
         }
-        let rate = voice.pitch_rate(voice.rtpc_pitch.current(), voice.doppler.current());
+        let rate = voice.pitch_rate(voice.parameter_pitch.current(), voice.doppler.current());
         let region = voice.looping.then_some((voice.loop_start, voice.loop_end));
         if OFFLINE && let Some(stream) = &voice.stream {
             voice.source.wait_for_stream_input(stream, rate);
@@ -991,18 +997,18 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         };
         let gain = voice.base_gain
             * voice.volume.next()
-            * voice.rtpc_gain.next()
+            * voice.parameter_gain.next()
             * fade_in
             * fade_out
             * virtual_fade;
-        voice.rtpc_pitch.next();
+        voice.parameter_pitch.next();
         voice.doppler.next();
         if let Some(stem) = room.as_deref_mut() {
             stem[start + frame] +=
                 (sample[0] + sample[1]) * 0.5 * gain * voice.spatial_gains.reflection.next();
         }
         let direct = voice.spatial_gains.direct.next();
-        let pan = voice.rtpc_pan.next();
+        let pan = voice.parameter_pan.next();
         let left = voice.spatial_left.next();
         let right = voice.spatial_right.next();
         let dry = if stereo {
@@ -1029,7 +1035,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             .as_deref_mut()
             .map_or([0.; 2], |ears| ears.sample(0., [0.; 2]));
         let filtered = voice.occlusion_filter.sample(delayed);
-        write_frame(out, frame, filtered, voice.rtpc_pan.current());
+        write_frame(out, frame, filtered, voice.parameter_pan.current());
     }
     voice.rendered_frames = processed as u32;
     if let Some(remaining) = &mut voice.quiet_tail_remaining {

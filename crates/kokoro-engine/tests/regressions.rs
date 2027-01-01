@@ -36,7 +36,9 @@ fn rejecting_an_ineligible_play_preserves_existing_voice() {
         .register_event(event(&control, "existing", vec![0.5; 1024]).with_loop_mode(LoopMode::Loop))
         .unwrap();
     let mut ineligible = event(&control, "ineligible", vec![1.0; 1024]);
-    ineligible.clips[0] = ineligible.clips[0].clone().with_switch("surface", "metal");
+    ineligible.clips[0] = ineligible.clips[0]
+        .clone()
+        .with_selector("surface", "metal");
     control.register_event(ineligible).unwrap();
     control.play_event("existing").unwrap();
     render(&mut renderer, 32);
@@ -143,17 +145,19 @@ fn distant_spatial_voice_is_silent_from_first_sample() {
 }
 
 #[test]
-fn rtpc_ramp_is_sample_identical_for_different_callback_sizes() {
+fn parameter_ramp_is_sample_identical_for_different_callback_sizes() {
     let run = |chunk: usize| {
         let (control, mut renderer) = create_engine(config()).unwrap();
         control
-            .register_event(event(&control, "rtpc", vec![1.0; 4096]).with_rtpc_binding(
-                RtpcBinding::new("volume", RtpcTarget::Gain, 0.0, 1.0, 0.0, 1.0),
-            ))
+            .register_event(
+                event(&control, "parameter", vec![1.0; 4096]).with_parameter_mapping(
+                    ParameterMapping::new("volume", VoiceParameterTarget::Gain, 0.0, 1.0, 0.0, 1.0),
+                ),
+            )
             .unwrap();
-        control.play_event("rtpc").unwrap();
+        control.play_event("parameter").unwrap();
         render(&mut renderer, 1);
-        control.set_rtpc("volume", 1.0).unwrap();
+        control.set_parameter("volume", 1.0).unwrap();
         let mut output = Vec::new();
         while output.len() < 512 {
             output.extend(render(&mut renderer, chunk.min(512 - output.len())));
@@ -201,9 +205,8 @@ fn capacity_failures_are_reported_and_snapshot_releases_sends() {
     let mut cfg = config();
     cfg.max_sends_per_bus = 1;
     cfg.max_effects_per_bus = 1;
-    cfg.max_rtpcs = 1;
-    cfg.max_switches = 1;
-    cfg.max_states = 1;
+    cfg.max_parameters = 1;
+    cfg.max_selectors = 1;
     let (control, mut renderer) = create_engine(cfg).unwrap();
     let a = control.create_bus("a", None).unwrap();
     let b = control.create_bus("b", None).unwrap();
@@ -224,12 +227,13 @@ fn capacity_failures_are_reported_and_snapshot_releases_sends() {
             .add_bus_effect(source, Box::new(Gain::new(1.0)))
             .is_err()
     );
-    control.set_rtpc("a", 1.0).unwrap();
-    assert!(control.set_rtpc("b", 1.0).is_err());
-    control.set_switch("a", "x").unwrap();
-    assert!(control.set_switch("b", "x").is_err());
-    control.set_state("a", "x").unwrap();
-    assert!(control.set_state("b", "x").is_err());
+    control.set_parameter("a", 1.0).unwrap();
+    assert!(control.set_parameter("b", 1.0).is_err());
+    control.set_selector("a", "x").unwrap();
+    assert!(control.set_selector("b", "x").is_err());
+    control.set_selector("a", "y").unwrap();
+    control.clear_selector("a").unwrap();
+    control.set_selector("b", "x").unwrap();
     let mut definition = event(&control, "dc", vec![0.25; 512]);
     definition.bus = source;
     control.register_event(definition).unwrap();

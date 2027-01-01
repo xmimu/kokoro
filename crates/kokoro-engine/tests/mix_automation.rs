@@ -1,5 +1,5 @@
 use kokoro_dsp::{Biquad, Delay, Gain, Reverb};
-use kokoro_engine::BusRtpcTarget::*;
+use kokoro_engine::BusParameterTarget::*;
 use kokoro_engine::*;
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 
@@ -54,37 +54,39 @@ fn send_priority_ties_clear_unbind_and_dormant_routes_restore_the_latest_base() 
     c.set_bus_send(source, target, 0.25).unwrap();
     c.save_snapshot("base").unwrap();
     signal(&c, "loop", source, vec![0.5; 8]);
-    c.set_rtpc("a", 0.5).unwrap();
+    c.set_parameter("a", 0.5).unwrap();
     for (name, priority) in [("a", 0), ("b", 10), ("c", 0)] {
-        c.bind_bus_rtpc(BusRtpcBinding::new(name, edge, 0., 1., 0., 1.).with_priority(priority))
-            .unwrap();
+        c.bind_bus_parameter(
+            BusParameterMapping::new(name, edge, 0., 1., 0., 1.).with_priority(priority),
+        )
+        .unwrap();
     }
     settled(&mut r, 0.75); // unset bindings do not mask a
-    c.set_rtpc("c", 4.).unwrap();
-    c.set_rtpc("a", 0.75).unwrap();
+    c.set_parameter("c", 4.).unwrap();
+    c.set_parameter("a", 0.75).unwrap();
     settled(&mut r, 1.); // newest bind, not newest value
-    c.set_rtpc("b", -2.).unwrap();
+    c.set_parameter("b", -2.).unwrap();
     c.set_bus_send(source, target, 0.125).unwrap();
     c.save_snapshot("edited").unwrap();
     assert_eq!(c.snapshot("edited").unwrap().sends[0].gain, 0.125);
     settled(&mut r, 0.5);
-    c.clear_rtpc("b").unwrap();
+    c.clear_parameter("b").unwrap();
     let ramp = render(&mut r, 240);
     assert!((ramp[119] - 0.75).abs() < 1e-5);
     assert_eq!(ramp[239], 1.);
-    c.unbind_bus_rtpc("c", edge).unwrap();
+    c.unbind_bus_parameter("c", edge).unwrap();
     settled(&mut r, 0.875);
     c.apply_snapshot("dry").unwrap();
-    c.set_rtpc("a", 0.5).unwrap();
+    c.set_parameter("a", 0.5).unwrap();
     settled(&mut r, 0.5); // absent send stays absent
     c.apply_snapshot("base").unwrap();
     assert_eq!(render(&mut r, 1), [0.75]);
-    c.unbind_bus_rtpc("a", edge).unwrap();
+    c.unbind_bus_parameter("a", edge).unwrap();
     settled(&mut r, 0.625);
-    c.set_rtpc("b", 0.5).unwrap();
+    c.set_parameter("b", 0.5).unwrap();
     c.set_bus_send(source, target, 0.125).unwrap();
     settled(&mut r, 0.75);
-    c.unbind_bus_rtpc("b", edge).unwrap();
+    c.unbind_bus_parameter("b", edge).unwrap();
     settled(&mut r, 0.5625);
 }
 
@@ -127,7 +129,7 @@ fn sweep_matches_manual_filter_instances_and_send_at_every_sample() {
                 } else {
                     FilterFrequency { bus, index }
                 };
-                c.bind_bus_rtpc(BusRtpcBinding::new(
+                c.bind_bus_parameter(BusParameterMapping::new(
                     "depth",
                     target,
                     -f32::MAX,
@@ -137,7 +139,7 @@ fn sweep_matches_manual_filter_instances_and_send_at_every_sample() {
                 ))
                 .unwrap();
             }
-            c.bind_bus_rtpc(BusRtpcBinding::new(
+            c.bind_bus_parameter(BusParameterMapping::new(
                 "depth",
                 SendGain {
                     source: bus,
@@ -154,7 +156,7 @@ fn sweep_matches_manual_filter_instances_and_send_at_every_sample() {
         for step in 0..150 {
             let v = [-f32::MAX, 0., f32::MAX][step % 3];
             if automated {
-                c.set_rtpc("depth", v).unwrap();
+                c.set_parameter("depth", v).unwrap();
             } else {
                 let t = (step % 3) as f32 / 2.;
                 for (index, param, start, end) in filters {
@@ -182,7 +184,7 @@ fn sweep_matches_manual_filter_instances_and_send_at_every_sample() {
             c.maintain();
         }
         if automated {
-            c.clear_rtpc("depth").unwrap();
+            c.clear_parameter("depth").unwrap();
         } else {
             c.apply_snapshot("initial").unwrap();
         }
@@ -222,7 +224,7 @@ fn water_combat_dialogue_enter_and_leave_in_all_orders_with_user_settings() {
             c.set_bus_send(bus, wet, 0.).unwrap();
             c.save_snapshot("base").unwrap();
             c.set_user_volume(bus, 0.5).unwrap();
-            c.bind_bus_rtpc(BusRtpcBinding::new(
+            c.bind_bus_parameter(BusParameterMapping::new(
                 "water",
                 FilterFrequency { bus, index: 0 },
                 0.,
@@ -231,7 +233,7 @@ fn water_combat_dialogue_enter_and_leave_in_all_orders_with_user_settings() {
                 800.,
             ))
             .unwrap();
-            c.bind_bus_rtpc(BusRtpcBinding::new(
+            c.bind_bus_parameter(BusParameterMapping::new(
                 "water",
                 SendGain {
                     source: bus,
@@ -250,18 +252,18 @@ fn water_combat_dialogue_enter_and_leave_in_all_orders_with_user_settings() {
                 let on = step < 3;
                 active[scene] = on;
                 match (scene, on) {
-                    (0, true) => c.set_rtpc("water", 1.).unwrap(),
-                    (0, false) => c.clear_rtpc("water").unwrap(),
+                    (0, true) => c.set_parameter("water", 1.).unwrap(),
+                    (0, false) => c.clear_parameter("water").unwrap(),
                     (_, true) => {
                         ids[scene] = Some(
-                            c.push_mix_state(
+                            c.push_mix_layer(
                                 &[(bus, if scene == 1 { 6. } else { -12. })],
                                 if scene == 1 { 2. } else { 7. },
                             )
                             .unwrap(),
                         )
                     }
-                    (_, false) => c.pop_mix_state(ids[scene].take().unwrap(), 4.).unwrap(),
+                    (_, false) => c.pop_mix_layer(ids[scene].take().unwrap(), 4.).unwrap(),
                 }
                 c.apply_snapshot("base").unwrap();
                 assert!(render(&mut r, 2048).iter().all(|s| s.is_finite()));
@@ -363,30 +365,30 @@ fn routing_reverses_full_slots_atomically_and_rejects_bad_plans() {
 #[test]
 fn queue_failure_keeps_bindings_global_slots_and_base_in_sync() {
     let mut cfg = config().with_max_commands(1);
-    cfg.max_rtpcs = 1;
+    cfg.max_parameters = 1;
     let (c, mut r) = create_engine(cfg).unwrap();
     let source = c.create_bus("source", None).unwrap();
     let target = BusId::MASTER;
     let edge = SendGain { source, target };
-    let binding = BusRtpcBinding::new("depth", edge, 0., 1., 0., 1.);
+    let binding = BusParameterMapping::new("depth", edge, 0., 1., 0., 1.);
     r.render_block(1);
     c.set_bus_send(source, target, 0.25).unwrap();
     assert!(matches!(
-        c.bind_bus_rtpc(binding.clone()),
+        c.bind_bus_parameter(binding.clone()),
         Err(EngineError::CommandQueueFull)
     ));
     r.render_block(1);
-    c.set_rtpc("depth", 1.).unwrap();
+    c.set_parameter("depth", 1.).unwrap();
     r.render_block(1);
     signal(&c, "loop", source, vec![0.5; 8]);
     settled(&mut r, 0.625);
-    c.bind_bus_rtpc(binding).unwrap();
+    c.bind_bus_parameter(binding).unwrap();
     assert!(matches!(
-        c.unbind_bus_rtpc("depth", edge),
+        c.unbind_bus_parameter("depth", edge),
         Err(EngineError::CommandQueueFull)
     ));
     assert!(matches!(
-        c.set_rtpc("depth", 0.),
+        c.set_parameter("depth", 0.),
         Err(EngineError::CommandQueueFull)
     ));
     assert!(matches!(
@@ -394,19 +396,19 @@ fn queue_failure_keeps_bindings_global_slots_and_base_in_sync() {
         Err(EngineError::CommandQueueFull)
     ));
     assert!(matches!(
-        c.clear_rtpc("depth"),
+        c.clear_parameter("depth"),
         Err(EngineError::CommandQueueFull)
     ));
     settled(&mut r, 1.);
     assert!(matches!(
-        c.set_rtpc("other", 0.),
+        c.set_parameter("other", 0.),
         Err(EngineError::CapacityExceeded(_))
     ));
-    c.set_rtpc("depth", 0.).unwrap();
+    c.set_parameter("depth", 0.).unwrap();
     settled(&mut r, 0.5);
-    c.clear_rtpc("depth").unwrap();
+    c.clear_parameter("depth").unwrap();
     settled(&mut r, 0.625);
-    c.set_rtpc("other", 1.).unwrap();
+    c.set_parameter("other", 1.).unwrap();
     settled(&mut r, 0.625);
 }
 
@@ -438,7 +440,7 @@ fn global_value_reaches_send_and_voice_together_without_local_bus_overrides() {
     let target = BusId::MASTER;
     c.set_bus_send(bus, target, 0.25).unwrap();
     r.render_block(1);
-    c.bind_bus_rtpc(BusRtpcBinding::new(
+    c.bind_bus_parameter(BusParameterMapping::new(
         "p",
         SendGain {
             source: bus,
@@ -458,20 +460,27 @@ fn global_value_reaches_send_and_voice_together_without_local_bus_overrides() {
         EventDefinition::new("loop", bus)
             .with_loop_mode(LoopMode::Loop)
             .with_clip(ClipDefinition::new(c.asset(asset).unwrap()))
-            .with_rtpc_binding(RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)),
+            .with_parameter_mapping(ParameterMapping::new(
+                "p",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                0.,
+                1.,
+            )),
     )
     .unwrap();
     let actor = c.create_audio_object().unwrap();
     c.post_event("loop", actor, Default::default()).unwrap();
     settled(&mut r, 0.625);
-    c.set_rtpc("p", 0.5).unwrap();
+    c.set_parameter("p", 0.5).unwrap();
     assert_eq!(c.stats().pending_commands, 1);
     settled(&mut r, 0.375);
-    c.set_object_rtpc(actor, "p", 1.).unwrap();
+    c.set_object_parameter(actor, "p", 1.).unwrap();
     settled(&mut r, 0.75);
-    c.clear_rtpc("p").unwrap();
+    c.clear_parameter("p").unwrap();
     settled(&mut r, 0.625);
-    c.clear_object_rtpc(actor, "p").unwrap();
+    c.clear_object_parameter(actor, "p").unwrap();
     settled(&mut r, 0.625);
 }
 
@@ -485,9 +494,9 @@ fn invalid_targets_ranges_and_fades_never_queue() {
     r.render_block(1);
     let q = FilterQ { bus, index: 1 };
     for binding in [
-        BusRtpcBinding::new("a", FilterQ { bus, index: 0 }, 0., 1., 1., 2.),
-        BusRtpcBinding::new("a", FilterFrequency { bus, index: 2 }, 0., 1., 20., 200.),
-        BusRtpcBinding::new(
+        BusParameterMapping::new("a", FilterQ { bus, index: 0 }, 0., 1., 1., 2.),
+        BusParameterMapping::new("a", FilterFrequency { bus, index: 2 }, 0., 1., 20., 200.),
+        BusParameterMapping::new(
             "a",
             SendGain {
                 source: BusId(1),
@@ -498,12 +507,12 @@ fn invalid_targets_ranges_and_fades_never_queue() {
             0.,
             1.,
         ),
-        BusRtpcBinding::new("", q, 0., 1., 1., 2.),
-        BusRtpcBinding::new("a", q, 1., 1., 1., 2.),
-        BusRtpcBinding::new("a", q, 0., 1., 0., 2.),
-        BusRtpcBinding::new("a", q, 0., 1., 1., f32::INFINITY),
+        BusParameterMapping::new("", q, 0., 1., 1., 2.),
+        BusParameterMapping::new("a", q, 1., 1., 1., 2.),
+        BusParameterMapping::new("a", q, 0., 1., 0., 2.),
+        BusParameterMapping::new("a", q, 0., 1., 1., f32::INFINITY),
     ] {
-        assert!(c.bind_bus_rtpc(binding).is_err());
+        assert!(c.bind_bus_parameter(binding).is_err());
     }
     assert!(c.set_bus_effect_bypass(bus, 1, true, f32::NAN).is_err());
     assert!(c.set_bus_effect_bypass(bus, 2, true, 1.).is_err());
@@ -512,7 +521,7 @@ fn invalid_targets_ranges_and_fades_never_queue() {
 
 #[test]
 fn bus_curves_reach_exact_endpoints_and_expected_interior_levels() {
-    use BusRtpcCurve::*;
+    use ParameterCurve::*;
     let (c, mut r) = create_engine(config()).unwrap();
     let bus = BusId::MASTER;
     signal(&c, "constant", bus, vec![0.25; 8]);
@@ -547,8 +556,8 @@ fn bus_curves_reach_exact_endpoints_and_expected_interior_levels() {
             0.875,
         ),
     ] {
-        c.bind_bus_rtpc(
-            BusRtpcBinding::new("p", Volume { bus }, 0., 1., from, to)
+        c.bind_bus_parameter(
+            BusParameterMapping::new("p", Volume { bus }, 0., 1., from, to)
                 .with_curve(curve)
                 .with_smoothing_ms(0.),
         )
@@ -565,7 +574,7 @@ fn bus_curves_reach_exact_endpoints_and_expected_interior_levels() {
             (t, expected),
             (f32::MAX, endpoint(to)),
         ] {
-            c.set_rtpc("p", input).unwrap();
+            c.set_parameter("p", input).unwrap();
             let actual = render(&mut r, 1)[0];
             assert!(
                 (actual - 0.25 * gain).abs() < 1e-6,
@@ -577,7 +586,7 @@ fn bus_curves_reach_exact_endpoints_and_expected_interior_levels() {
 
 #[test]
 fn volume_layers_resolve_once_per_batch_and_follow_base_snapshot_and_clear() {
-    use BusRtpcMode::*;
+    use ParameterOperation::*;
     let (c, mut r) = create_engine(config()).unwrap();
     let bus = c.create_bus("mix", None).unwrap();
     let volume = Volume { bus };
@@ -585,15 +594,15 @@ fn volume_layers_resolve_once_per_batch_and_follow_base_snapshot_and_clear() {
     c.set_bus_volume(bus, 0.25).unwrap();
     c.save_snapshot("quarter").unwrap();
     for p in ["other", "scale", "offset", "base"] {
-        c.set_rtpc(p, 1.).unwrap();
+        c.set_parameter(p, 1.).unwrap();
     }
     settled(&mut r, 0.0625);
     let b = |name, mode, value| {
-        BusRtpcBinding::new(name, volume, 0., 1., 0., value)
+        BusParameterMapping::new(name, volume, 0., 1., 0., value)
             .with_mode(mode)
             .with_smoothing_ms(0.)
     };
-    c.bind_bus_rtpcs(&[
+    c.bind_bus_parameters(&[
         b("scale", Multiply, 2.),
         b("base", Override, 0.75),
         b("offset", Add, -0.125),
@@ -606,17 +615,17 @@ fn volume_layers_resolve_once_per_batch_and_follow_base_snapshot_and_clear() {
     c.set_bus_volume(bus, 0.625).unwrap();
     c.save_snapshot("edited-volume").unwrap();
     assert_eq!(render(&mut r, 1), [0.4375]);
-    c.clear_rtpc("base").unwrap();
+    c.clear_parameter("base").unwrap();
     assert_eq!(render(&mut r, 1), [0.1875]);
-    c.unbind_bus_rtpc("other", volume).unwrap();
+    c.unbind_bus_parameter("other", volume).unwrap();
     assert_eq!(render(&mut r, 1), [0.25]);
     c.apply_snapshot("quarter").unwrap();
     assert_eq!(render(&mut r, 1), [0.0625]);
     c.apply_snapshot("edited-volume").unwrap();
-    c.set_rtpc("scale", 0.).unwrap();
+    c.set_parameter("scale", 0.).unwrap();
     assert_eq!(render(&mut r, 1), [0.]);
-    c.clear_rtpc("scale").unwrap();
-    c.clear_rtpc("offset").unwrap();
+    c.clear_parameter("scale").unwrap();
+    c.clear_parameter("offset").unwrap();
     assert_eq!(render(&mut r, 1), [0.15625]);
     c.set_bus_volume(bus, 1.).unwrap();
     let fade = render(&mut r, 240);
@@ -626,17 +635,17 @@ fn volume_layers_resolve_once_per_batch_and_follow_base_snapshot_and_clear() {
 
 #[test]
 fn bindings_roll_back_on_invalid_curve_target_capacity_or_full_queue() {
-    use BusRtpcCurve::*;
+    use ParameterCurve::*;
     let mut cfg = config().with_max_commands(1);
-    cfg.max_rtpcs = 1;
+    cfg.max_parameters = 1;
     let (c, mut r) = create_engine(cfg).unwrap();
     let bus = BusId::MASTER;
     let v = Volume { bus };
     signal(&c, "one", bus, vec![0.25; 8]);
     settled(&mut r, 0.25);
-    c.set_rtpc("a", 1.).unwrap();
+    c.set_parameter("a", 1.).unwrap();
     r.render_block(1);
-    let b = BusRtpcBinding::new("a", v, 0., 1., 0., 0.5).with_smoothing_ms(0.);
+    let b = BusParameterMapping::new("a", v, 0., 1., 0., 0.5).with_smoothing_ms(0.);
     let replacement = b.clone().with_curve(Power { exponent: 0.25 });
     for curve in [
         Stepped { steps: 0 },
@@ -660,37 +669,39 @@ fn bindings_roll_back_on_invalid_curve_target_capacity_or_full_queue() {
         Logarithmic,
     ] {
         assert!(
-            c.bind_bus_rtpcs(&[b.clone(), b.clone().with_curve(curve)])
+            c.bind_bus_parameters(&[b.clone(), b.clone().with_curve(curve)])
                 .is_err()
         );
     }
     for ms in [f32::NAN, -1., 60_001., f32::INFINITY] {
         assert!(
-            c.bind_bus_rtpcs(&[b.clone(), b.clone().with_smoothing_ms(ms)])
+            c.bind_bus_parameters(&[b.clone(), b.clone().with_smoothing_ms(ms)])
                 .is_err()
         );
     }
     for bad in [
-        BusRtpcBinding::new("b", v, 0., 1., 0., 1.),
-        BusRtpcBinding::new("a", Volume { bus: BusId(99) }, 0., 1., 0., 1.),
-        BusRtpcBinding::new("a", v, 0., 1., -121., 0.).with_curve(Decibels),
-        BusRtpcBinding::new("a", v, 0., 1., 0., 25.).with_curve(Decibels),
-        b.clone().with_curve(Decibels).with_mode(BusRtpcMode::Add),
-        BusRtpcBinding::new("a", v, 0., 1., -0.1, 2.).with_mode(BusRtpcMode::Multiply),
-        BusRtpcBinding::new("a", v, 0., 1., -17., 0.).with_mode(BusRtpcMode::Add),
+        BusParameterMapping::new("b", v, 0., 1., 0., 1.),
+        BusParameterMapping::new("a", Volume { bus: BusId(99) }, 0., 1., 0., 1.),
+        BusParameterMapping::new("a", v, 0., 1., -121., 0.).with_curve(Decibels),
+        BusParameterMapping::new("a", v, 0., 1., 0., 25.).with_curve(Decibels),
+        b.clone()
+            .with_curve(Decibels)
+            .with_mode(ParameterOperation::Add),
+        BusParameterMapping::new("a", v, 0., 1., -0.1, 2.).with_mode(ParameterOperation::Multiply),
+        BusParameterMapping::new("a", v, 0., 1., -17., 0.).with_mode(ParameterOperation::Add),
     ] {
-        assert!(c.bind_bus_rtpcs(&[b.clone(), bad]).is_err());
+        assert!(c.bind_bus_parameters(&[b.clone(), bad]).is_err());
     }
-    c.bind_bus_rtpcs(&[]).unwrap();
+    c.bind_bus_parameters(&[]).unwrap();
     assert_eq!(c.stats().pending_commands, 0);
-    c.set_rtpc("a", 0.5).unwrap();
+    c.set_parameter("a", 0.5).unwrap();
     assert!(matches!(
-        c.bind_bus_rtpcs(&[b.clone(), replacement]),
+        c.bind_bus_parameters(&[b.clone(), replacement]),
         Err(EngineError::CommandQueueFull)
     ));
     assert_eq!(render(&mut r, 1), [0.25]);
-    assert!(c.unbind_bus_rtpc("a", v).is_err());
-    c.bind_bus_rtpcs(&[b.clone(), b]).unwrap();
+    assert!(c.unbind_bus_parameter("a", v).is_err());
+    c.bind_bus_parameters(&[b.clone(), b]).unwrap();
     assert_eq!(render(&mut r, 1), [0.0625]);
 }
 
@@ -707,13 +718,13 @@ fn send_modulation_applies_to_rebuilt_routes_and_does_not_retime_existing_ramps(
     c.save_snapshot("half").unwrap();
     signal(&c, "src", bus, vec![0.25; 8]);
     settled(&mut r, 0.375);
-    c.bind_bus_rtpc(
-        BusRtpcBinding::new("factor", edge, 0., 1., 0., 2.)
-            .with_mode(BusRtpcMode::Multiply)
+    c.bind_bus_parameter(
+        BusParameterMapping::new("factor", edge, 0., 1., 0., 2.)
+            .with_mode(ParameterOperation::Multiply)
             .with_smoothing_ms(10.),
     )
     .unwrap();
-    c.set_rtpc("factor", 1.).unwrap();
+    c.set_parameter("factor", 1.).unwrap();
     assert!((render(&mut r, 240)[239] - 0.4375).abs() < 1e-5);
     c.apply_snapshot("half").unwrap();
     assert_eq!(render(&mut r, 240)[239], 0.5);
@@ -724,7 +735,7 @@ fn send_modulation_applies_to_rebuilt_routes_and_does_not_retime_existing_ramps(
     c.remove_bus_send(bus, target).unwrap();
     c.apply_snapshot("half").unwrap();
     assert_eq!(render(&mut r, 1), [0.5]);
-    c.clear_rtpc("factor").unwrap();
+    c.clear_parameter("factor").unwrap();
     assert!((render(&mut r, 240)[239] - 0.4375).abs() < 1e-5);
     assert_eq!(render(&mut r, 240)[239], 0.375);
 }
@@ -745,8 +756,8 @@ fn custom_transitions_are_sample_identical_across_block_sizes_and_retargeting() 
             bus,
             (0..128).map(|i| 0.1 * (i as f32 * 0.35).sin()).collect(),
         );
-        c.bind_bus_rtpcs(&[
-            BusRtpcBinding::new(
+        c.bind_bus_parameters(&[
+            BusParameterMapping::new(
                 "p",
                 FilterFrequency { bus, index: 0 },
                 0.,
@@ -754,12 +765,12 @@ fn custom_transitions_are_sample_identical_across_block_sizes_and_retargeting() 
                 200.,
                 15_000.,
             )
-            .with_curve(BusRtpcCurve::Logarithmic)
+            .with_curve(ParameterCurve::Logarithmic)
             .with_smoothing_ms(9.),
-            BusRtpcBinding::new("p", FilterQ { bus, index: 0 }, 0., 1., 1., 4.)
-                .with_curve(BusRtpcCurve::Power { exponent: 2. })
+            BusParameterMapping::new("p", FilterQ { bus, index: 0 }, 0., 1., 1., 4.)
+                .with_curve(ParameterCurve::Power { exponent: 2. })
                 .with_smoothing_ms(2.),
-            BusRtpcBinding::new(
+            BusParameterMapping::new(
                 "p",
                 SendGain {
                     source: bus,
@@ -770,10 +781,10 @@ fn custom_transitions_are_sample_identical_across_block_sizes_and_retargeting() 
                 -40.,
                 -6.,
             )
-            .with_curve(BusRtpcCurve::Decibels)
+            .with_curve(ParameterCurve::Decibels)
             .with_smoothing_ms(1.),
-            BusRtpcBinding::new("p", Volume { bus }, 0., 1., 0.5, 1.)
-                .with_curve(BusRtpcCurve::Hermite {
+            BusParameterMapping::new("p", Volume { bus }, 0., 1., 0.5, 1.)
+                .with_curve(ParameterCurve::Hermite {
                     start_slope: 0.,
                     end_slope: 0.,
                 })
@@ -782,10 +793,10 @@ fn custom_transitions_are_sample_identical_across_block_sizes_and_retargeting() 
         .unwrap();
         let mut output = Vec::new();
         for (v, n) in [(1., 57), (0.8, 177), (0., 295), (0.6, 1), (0.25, 600)] {
-            c.set_rtpc("p", v).unwrap();
+            c.set_parameter("p", v).unwrap();
             output.extend(render(&mut r, n));
         }
-        c.clear_rtpc("p").unwrap();
+        c.clear_parameter("p").unwrap();
         output.extend(render(&mut r, 1000));
         output
     }
@@ -802,15 +813,17 @@ fn same_target_zero_time_completes_only_the_requested_ramp() {
     let bus = c.create_bus("source", None).unwrap();
     signal(&c, "loop", bus, vec![0.25; 8]);
     settled(&mut r, 0.25);
-    let binding =
-        |name, target| BusRtpcBinding::new(name, target, 0., 1., 1., 0.5).with_smoothing_ms(10.);
+    let binding = |name, target| {
+        BusParameterMapping::new(name, target, 0., 1., 1., 0.5).with_smoothing_ms(10.)
+    };
     let dry = binding("dry", Volume { bus });
     let master = binding("out", Volume { bus: BusId::MASTER });
-    c.bind_bus_rtpcs(&[dry.clone(), master.clone()]).unwrap();
-    c.set_rtpc("dry", 1.).unwrap();
-    c.set_rtpc("out", 1.).unwrap();
+    c.bind_bus_parameters(&[dry.clone(), master.clone()])
+        .unwrap();
+    c.set_parameter("dry", 1.).unwrap();
+    c.set_parameter("out", 1.).unwrap();
     assert!((render(&mut r, 240)[239] - 0.25 * 0.75 * 0.75).abs() < 1e-5);
-    c.bind_bus_rtpcs(&[dry.with_smoothing_ms(0.), master])
+    c.bind_bus_parameters(&[dry.with_smoothing_ms(0.), master])
         .unwrap();
     let second = render(&mut r, 240);
     assert!((second[0] - 0.125 * (0.75 - 0.5 / 480.)).abs() < 1e-5);

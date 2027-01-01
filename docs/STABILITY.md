@@ -138,7 +138,7 @@ prefetch unchanged. Seek reports a failure of the old session before replacing i
 
 `tests/realtime.rs` detects allocation, reallocation and deallocation on the
 rendering thread, including bus creation, snapshots, streaming, seek, batched poses,
-mix states, dense scheduled starts, object destruction, effect retirement and a
+mix layers, dense scheduled starts, object destruction, effect retirement and a
 deliberately stalled garbage consumer. This verifies the covered built-in paths;
 custom effects remain responsible for their own realtime behavior.
 
@@ -170,7 +170,7 @@ Biquad uses a dominant-pole decay estimate. Appending an effect during draining
 extends the remaining drain time by that effect's tail.
 
 All clip selection now occurs on the control side under the same registry lock,
-for both loading modes. Switch/State conditions are captured at submission time.
+for both loading modes. Selector conditions are captured at submission time.
 Sequential/Shuffle advance for submitted requests, including requests subsequently
 rejected by the renderer. Selection and RNG changes commit only on enqueue.
 Opening a stream and waiting for prefill happen outside the registry lock. The
@@ -250,9 +250,9 @@ Each mix layer has its own linear gain envelope on each affected bus. Their
 product is clamped once to the range −144 to +24 dB. The engine reserves 64
 layer slots including pending commands and releases. Failed submissions return
 their slot. A popped layer retires only after its last bus reaches unity.
-Managed voices track falling RTPC gain through its ramp before threshold action.
+Managed voices track falling parameter gain through its ramp before threshold action.
 
-In the Rust development branch, a global RTPC write carries resolved bus
+In the Rust development branch, a global parameter write carries resolved bus
 filter and send updates in the same command. Local overrides affect voices
 only. Snapshot recall restores base values under active bindings. Whole-graph
 send replacement and recall validate the final topology on the control side;
@@ -295,7 +295,7 @@ must cover overlapping payloads at commit. Staging and decoder scratch can raise
 peak RSS before publication. Godot can create empty buses outside this transaction.
 
 `validate_bank_update(&update)` runs the commit checks without publishing.
-Commit rechecks under the registry lock. Contradictory Switch or State conditions
+Commit rechecks under the registry lock. Contradictory selector conditions within one scope
 on one clip and loop ranges outside a known asset length are rejected. If the
 actual stream ends before the loop is reachable, the worker reports failure.
 

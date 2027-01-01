@@ -1,6 +1,6 @@
 use crate::{
-    BusRtpcMode,
-    event::{RegisteredEvent, RtpcTarget},
+    ParameterOperation,
+    event::{RegisteredEvent, VoiceParameterTarget},
 };
 
 const SHORT_NAME_MAX: usize = 32;
@@ -33,13 +33,13 @@ impl ShortName {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RtpcSlot {
+pub(crate) struct ParameterSlot {
     pub(crate) active: bool,
     pub(crate) name: ShortName,
     pub(crate) value: f32,
 }
 
-pub(crate) fn set_rtpc(slots: &mut [RtpcSlot], name: ShortName, value: f32) {
+pub(crate) fn set_parameter(slots: &mut [ParameterSlot], name: ShortName, value: f32) {
     for slot in slots.iter_mut() {
         if slot.active && slot.name == name {
             slot.value = value;
@@ -63,13 +63,13 @@ struct Accumulator {
     sum: f64,
     log_scale: f64,
 }
-pub(crate) fn eval_rtpc_bindings(
+pub(crate) fn eval_parameter_mappings(
     event: &RegisteredEvent,
-    rtpcs: &[RtpcSlot],
+    parameters: &[ParameterSlot],
     instance: Option<&crate::instance::InstanceData>,
 ) -> (f32, f32, f32, [Option<f32>; 3]) {
     let mut targets = [Accumulator::default(); 3];
-    for (i, b) in event.rtpc_bindings.iter().enumerate() {
+    for (i, b) in event.parameter_mappings.iter().enumerate() {
         let Some(value) = instance
             .and_then(|ctx| ctx.value(i))
             .or_else(|| {
@@ -78,7 +78,7 @@ pub(crate) fn eval_rtpc_bindings(
                 v.is_finite().then_some(v)
             })
             .or_else(|| {
-                rtpcs
+                parameters
                     .iter()
                     .find(|s| s.active && s.name.as_str() == b.parameter)
                     .map(|s| s.value)
@@ -91,16 +91,16 @@ pub(crate) fn eval_rtpc_bindings(
             a.owner = Some((b.priority, b.smoothing_ms));
         }
         match b.mode {
-            BusRtpcMode::Override => {
+            ParameterOperation::Override => {
                 if a.winner.is_none_or(|(p, _)| p <= b.priority) {
                     a.winner = Some((b.priority, b.map(value)));
                 }
             }
-            BusRtpcMode::Add => a.sum += b.map(value),
-            BusRtpcMode::Multiply => a.log_scale += b.map(value).ln(),
+            ParameterOperation::Add => a.sum += b.map(value),
+            ParameterOperation::Multiply => a.log_scale += b.map(value).ln(),
         }
     }
-    let result = |t: RtpcTarget, base| {
+    let result = |t: VoiceParameterTarget, base| {
         let a = targets[t as usize];
         let (lo, hi) = t.bounds();
         let v = a.winner.map_or(base, |(_, v)| v) + a.sum;
@@ -111,9 +111,9 @@ pub(crate) fn eval_rtpc_bindings(
         }
     };
     (
-        result(RtpcTarget::Gain, 1.),
-        result(RtpcTarget::Pitch, 1.),
-        result(RtpcTarget::Pan, 0.),
+        result(VoiceParameterTarget::Gain, 1.),
+        result(VoiceParameterTarget::Pitch, 1.),
+        result(VoiceParameterTarget::Pan, 0.),
         targets.map(|a| a.owner.map(|(_, ms)| ms)),
     )
 }

@@ -218,7 +218,7 @@ impl PitchFilters {
         if self.quality.mode != ResamplingQuality::High {
             return false;
         }
-        // A moving Doppler/RTPC ramp can change on every sample. Only
+        // A moving Doppler/parameter ramp can change on every sample. Only
         // prepare the full phase bank after observing a repeated rate.
         if std::mem::replace(&mut self.previous_rate, rate) != rate || self.cached_rate == rate {
             return true;

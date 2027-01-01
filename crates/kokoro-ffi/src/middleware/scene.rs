@@ -1,8 +1,8 @@
 //! Additive control calls. All host arrays are borrowed only for the call.
 use super::*;
 use kokoro_engine::{
-    BusRtpcBinding, BusRtpcCurve, BusRtpcMode, BusRtpcTarget, BusSendState, MAX_REVERB_ZONES,
-    Occlusion,
+    BusParameterMapping, BusParameterTarget, BusSendState, MAX_REVERB_ZONES, Occlusion,
+    ParameterCurve, ParameterOperation,
 };
 use kokoro_spatial::{
     AttenuationCurve, BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS,
@@ -11,22 +11,15 @@ use kokoro_spatial::{
 
 // The caller provides initialized elements in a single, aligned allocation.
 unsafe fn input<'a, T>(data: *const T, count: u32, limit: usize) -> Result<&'a [T], i32> {
-    let n = count as usize;
-    if n == 0 {
-        return Ok(&[]);
-    }
-    if n > limit || !valid_slice_len::<T>(n) || !data.is_aligned() {
+    if count as usize > limit {
         return Err(KOKORO_ERR_INVALID);
     }
-    if data.is_null() {
-        return Err(KOKORO_ERR_NULL);
-    }
-    Ok(unsafe { std::slice::from_raw_parts(data, n) })
+    unsafe { input_slice(data, count) }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct KokoroBusRtpcTarget {
+pub struct KokoroBusParameterTarget {
     pub kind: u32,
     pub bus: u32,
     pub index_or_target: u32,
@@ -35,9 +28,9 @@ pub struct KokoroBusRtpcTarget {
 /// One mapping for an atomic batch. Only the selected curve's arguments are read.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct KokoroBusRtpcBinding {
+pub struct KokoroBusParameterMapping {
     pub parameter: *const c_char,
-    pub target: KokoroBusRtpcTarget,
+    pub target: KokoroBusParameterTarget,
     pub input_min: f32,
     pub input_max: f32,
     pub output_min: f32,
@@ -52,10 +45,10 @@ pub struct KokoroBusRtpcBinding {
     pub priority: i16,
 }
 
-impl KokoroBusRtpcBinding {
-    unsafe fn parse(&self) -> Result<BusRtpcBinding, i32> {
+impl KokoroBusParameterMapping {
+    unsafe fn parse(&self) -> Result<BusParameterMapping, i32> {
         let (curve, mode) = self.shape()?;
-        Ok(BusRtpcBinding::new(
+        Ok(BusParameterMapping::new(
             unsafe { required_str(self.parameter) }?,
             self.target.parse()?,
             self.input_min,
@@ -232,28 +225,28 @@ pub unsafe extern "C" fn kokoro_engine_set_emitter_occlusion_filtered(
     })
 }
 
-impl KokoroBusRtpcTarget {
-    fn parse(self) -> Result<BusRtpcTarget, i32> {
+impl KokoroBusParameterTarget {
+    fn parse(self) -> Result<BusParameterTarget, i32> {
         let bus = BusId(self.bus);
         let index = self.index_or_target as usize;
         match self.kind {
-            0 => Ok(BusRtpcTarget::FilterFrequency { bus, index }),
-            1 => Ok(BusRtpcTarget::FilterQ { bus, index }),
-            2 => Ok(BusRtpcTarget::SendGain {
+            0 => Ok(BusParameterTarget::FilterFrequency { bus, index }),
+            1 => Ok(BusParameterTarget::FilterQ { bus, index }),
+            2 => Ok(BusParameterTarget::SendGain {
                 source: bus,
                 target: BusId(self.index_or_target),
             }),
-            3 if self.index_or_target == 0 => Ok(BusRtpcTarget::Volume { bus }),
+            3 if self.index_or_target == 0 => Ok(BusParameterTarget::Volume { bus }),
             _ => Err(KOKORO_ERR_INVALID),
         }
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpc(
+pub unsafe extern "C" fn kokoro_engine_bind_bus_parameter(
     engine: *mut KokoroEngine,
     name: *const c_char,
-    target: KokoroBusRtpcTarget,
+    target: KokoroBusParameterTarget,
     input_min: f32,
     input_max: f32,
     output_min: f32,
@@ -263,8 +256,8 @@ pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpc(
     let name = ffi_try!(unsafe { required_str(name) });
     let target = ffi_try!(target.parse());
     submit(engine, |c| {
-        c.bind_bus_rtpc(
-            BusRtpcBinding::new(name, target, input_min, input_max, output_min, output_max)
+        c.bind_bus_parameter(
+            BusParameterMapping::new(name, target, input_min, input_max, output_min, output_max)
                 .with_priority(priority),
         )
     })
@@ -272,9 +265,9 @@ pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpc(
 
 /// Parse all descriptors before submitting one command. Empty batches are no-ops.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpcs(
+pub unsafe extern "C" fn kokoro_engine_bind_bus_parameters(
     engine: *mut KokoroEngine,
-    bindings: *const KokoroBusRtpcBinding,
+    bindings: *const KokoroBusParameterMapping,
     count: u32,
 ) -> i32 {
     guard(|| {
@@ -291,36 +284,36 @@ pub unsafe extern "C" fn kokoro_engine_bind_bus_rtpcs(
         let limit = cfg
             .max_buses
             .saturating_mul(per_bus)
-            .saturating_mul(cfg.max_rtpcs);
+            .saturating_mul(cfg.max_parameters);
         let bindings = ffi_try!(unsafe { input(bindings, count, limit) });
         let mut parsed = Vec::with_capacity(bindings.len());
         for binding in bindings {
             parsed.push(ffi_try!(unsafe { binding.parse() }));
         }
         e.control
-            .bind_bus_rtpcs(&parsed)
+            .bind_bus_parameters(&parsed)
             .map_or_else(map_audio_error, |_| KOKORO_OK)
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_unbind_bus_rtpc(
+pub unsafe extern "C" fn kokoro_engine_unbind_bus_parameter(
     engine: *mut KokoroEngine,
     name: *const c_char,
-    target: KokoroBusRtpcTarget,
+    target: KokoroBusParameterTarget,
 ) -> i32 {
     let name = ffi_try!(unsafe { required_str(name) });
     let target = ffi_try!(target.parse());
-    submit(engine, |c| c.unbind_bus_rtpc(name, target))
+    submit(engine, |c| c.unbind_bus_parameter(name, target))
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_clear_rtpc(
+pub unsafe extern "C" fn kokoro_engine_clear_parameter(
     engine: *mut KokoroEngine,
     name: *const c_char,
 ) -> i32 {
     let name = ffi_try!(unsafe { required_str(name) });
-    submit(engine, |c| c.clear_rtpc(name))
+    submit(engine, |c| c.clear_parameter(name))
 }
 
 #[unsafe(no_mangle)]
@@ -640,28 +633,28 @@ pub unsafe extern "C" fn kokoro_engine_binaural_stats(
     })
 }
 
-impl KokoroBusRtpcBinding {
-    pub(crate) fn shape(&self) -> Result<(BusRtpcCurve, BusRtpcMode), i32> {
+impl KokoroBusParameterMapping {
+    pub(crate) fn shape(&self) -> Result<(ParameterCurve, ParameterOperation), i32> {
         let curve = match self.curve {
-            0 => BusRtpcCurve::Linear,
-            1 => BusRtpcCurve::Decibels,
-            2 => BusRtpcCurve::Logarithmic,
-            3 => BusRtpcCurve::Stepped {
+            0 => ParameterCurve::Linear,
+            1 => ParameterCurve::Decibels,
+            2 => ParameterCurve::Logarithmic,
+            3 => ParameterCurve::Stepped {
                 steps: u16::try_from(self.steps).map_err(|_| KOKORO_ERR_INVALID)?,
             },
-            4 => BusRtpcCurve::Power {
+            4 => ParameterCurve::Power {
                 exponent: self.exponent,
             },
-            5 => BusRtpcCurve::Hermite {
+            5 => ParameterCurve::Hermite {
                 start_slope: self.start_slope,
                 end_slope: self.end_slope,
             },
             _ => return Err(KOKORO_ERR_INVALID),
         };
         let mode = match self.mode {
-            0 => BusRtpcMode::Override,
-            1 => BusRtpcMode::Add,
-            2 => BusRtpcMode::Multiply,
+            0 => ParameterOperation::Override,
+            1 => ParameterOperation::Add,
+            2 => ParameterOperation::Multiply,
             _ => return Err(KOKORO_ERR_INVALID),
         };
         Ok((curve, mode))
@@ -693,7 +686,7 @@ pub unsafe extern "C" fn kokoro_engine_set_parameters(
             _ => return KOKORO_ERR_INVALID,
         };
         let mut changes = Vec::new();
-        for v in ffi_try!(unsafe { input(values, count, e.control.config().max_rtpcs) }) {
+        for v in ffi_try!(unsafe { input(values, count, e.control.config().max_parameters) }) {
             changes.push((
                 ffi_try!(unsafe { required_str(v.name) }),
                 (!v.clear).then_some(v.value),

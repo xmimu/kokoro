@@ -108,7 +108,7 @@ impl EngineControl {
     }
 
     /// Atomically replace all sends at a block boundary, keeping bus parents,
-    /// effects, mix layers, user settings and global RTPC bindings intact.
+    /// effects, mix layers, user settings and global parameter mappings intact.
     /// Existing edges retain smoothing; new edges start at the resolved gain.
     pub fn replace_bus_sends(&self, sends: &[BusSendState]) -> EngineResult<()> {
         let mut state = self.lock_state();
@@ -162,8 +162,10 @@ impl EngineControl {
                  target,
                  gain,
              }| {
-                let (gain, ms) =
-                    state.automated(BusRtpcTarget::SendGain { source, target }, gain.min(16.));
+                let (gain, ms) = state.automated(
+                    BusParameterTarget::SendGain { source, target },
+                    gain.min(16.),
+                );
                 (source, target, gain, ms)
             },
         );
@@ -198,7 +200,7 @@ impl EngineControl {
             .cloned()
             .map(|mut entry| {
                 let (volume, ms) =
-                    state.automated(BusRtpcTarget::Volume { bus: entry.bus }, entry.volume);
+                    state.automated(BusParameterTarget::Volume { bus: entry.bus }, entry.volume);
                 entry.volume = volume;
                 (entry, ms)
             })

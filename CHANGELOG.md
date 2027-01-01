@@ -7,6 +7,20 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Unified continuous inputs as parameters and clip conditions as selectors.
+  Inherited selectors resolve at submission. Global-only conditions ignore
+  both object and one-shot overrides. Mix layers and snapshots share a layer ID.
+- Rebuild C hosts with the matching header. Engine configuration, event
+  descriptors and object submission signatures changed. Both immediate and
+  scheduled instances accept optional per-call inputs. See the
+  [API guide](docs/API.md) and [naming table](docs/NAMING_PLAN.md).
+- Updated the offline checker and its JSON fixtures to use the same selector
+  conditions and lookup order as the runtime.
+
 ## [0.6.1] — 2027-01-01
 
 ### Fixed

@@ -253,7 +253,7 @@ pub(crate) enum AudioCommand {
         target_frame: u64,
         stream: StreamHandle,
     },
-    SetRtpc {
+    SetParameter {
         name: ShortName,
         value: Option<f32>,
         updates: BusUpdates,
@@ -307,6 +307,6 @@ impl AudioCommand {
                 | Self::ApplyMixPlan(_)
                 | Self::SetBusAutomation(_)
                 | Self::SetBusEffectBypass { .. }
-        ) || matches!(self, Self::SetRtpc { updates, .. } if !updates.is_empty())
+        ) || matches!(self, Self::SetParameter { updates, .. } if !updates.is_empty())
     }
 }

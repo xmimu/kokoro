@@ -44,19 +44,21 @@ mod voice;
 pub use binaural::{BinauralStats, DEFAULT_BINAURAL_TAP_BUDGET, SpatialProfile};
 pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
-pub use control::automation::{BusRtpcBinding, BusRtpcCurve, BusRtpcMode, BusRtpcTarget};
+pub use control::automation::{
+    BusParameterMapping, BusParameterTarget, ParameterCurve, ParameterOperation,
+};
 pub use control::{AssetLoadHandle, BankDiagnostic, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{
-    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode, RealizePolicy,
-    RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
-    VoicePolicy,
+    ClipDefinition, ConcurrencyMode, ConcurrencySettings, EventDefinition, LoopMode,
+    ParameterMapping, RealizePolicy, SelectionMode, SelectorRequirement, SelectorScope,
+    SpatialSettings, VoiceParameterTarget, VoicePolicy,
 };
 pub use instance::ParameterScope;
 pub use instance::{EventInstance, EventParameters, InstanceState};
 pub use kokoro_assets::LoadMode;
 pub use kokoro_mixer::{Detector, Dynamics, Sidechain};
-pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};
+pub use kokoro_types::{AudioObjectId, EventInstanceId, MixLayerId};
 pub use renderer::EngineRenderer;
 pub use shared::{
     EngineStats, VoiceEvent, VoiceEventKind, VoiceManagementDiagnostics, VoiceRejectReason,

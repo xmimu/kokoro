@@ -276,12 +276,10 @@ fn ffi_end_to_end_offline() {
         cooldown_ms: 0.0,
         clip_loop_starts: ptr::null(),
         clip_loop_ends: ptr::null(),
-        rtpc_binding_count: 0,
-        rtpc_bindings: ptr::null(),
-        clip_switch_groups: ptr::null(),
-        clip_switch_values: ptr::null(),
-        clip_state_groups: ptr::null(),
-        clip_state_values: ptr::null(),
+        parameter_mapping_count: 0,
+        parameter_mappings: ptr::null(),
+        selector_requirement_count: 0,
+        selector_requirements: ptr::null(),
     };
     let mut event_id = 0u64;
     let rc = unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) };
@@ -440,12 +438,10 @@ fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
         cooldown_ms: 0.0,
         clip_loop_starts: ptr::null(),
         clip_loop_ends: ptr::null(),
-        rtpc_binding_count: 0,
-        rtpc_bindings: ptr::null(),
-        clip_switch_groups: ptr::null(),
-        clip_switch_values: ptr::null(),
-        clip_state_groups: ptr::null(),
-        clip_state_values: ptr::null(),
+        parameter_mapping_count: 0,
+        parameter_mappings: ptr::null(),
+        selector_requirement_count: 0,
+        selector_requirements: ptr::null(),
     };
     let mut event_id = 0u64;
 
@@ -468,7 +464,7 @@ fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
     );
     desc.concurrency_mode = 0;
     let parameter = CString::new("invalid-target").unwrap();
-    let binding = KokoroRtpcBinding {
+    let binding = KokoroParameterMapping {
         parameter: parameter.as_ptr(),
         target: 99,
         input_min: 0.0,
@@ -477,8 +473,8 @@ fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
         output_max: 1.0,
         ..Default::default()
     };
-    desc.rtpc_binding_count = 1;
-    desc.rtpc_bindings = &binding;
+    desc.parameter_mapping_count = 1;
+    desc.parameter_mappings = &binding;
     assert_eq!(
         unsafe { kokoro_engine_register_event(engine, &desc, &mut event_id) },
         KOKORO_ERR_INVALID
@@ -543,21 +539,21 @@ fn ffi_extended_features() {
         KOKORO_OK
     );
 
-    let rtpc = CString::new("Speed").unwrap();
+    let parameter = CString::new("Speed").unwrap();
     let group = CString::new("Surface").unwrap();
-    let switch_value = CString::new("Metal").unwrap();
-    let state_group = CString::new("Mode").unwrap();
-    let state_value = CString::new("Idle").unwrap();
+    let selector_value = CString::new("Metal").unwrap();
+    let gameplay = CString::new("Mode").unwrap();
+    let phase = CString::new("Idle").unwrap();
     assert_eq!(
-        unsafe { kokoro_engine_set_rtpc(engine, rtpc.as_ptr(), 0.5) },
+        unsafe { kokoro_engine_set_parameter(engine, parameter.as_ptr(), 0.5) },
         KOKORO_OK
     );
     assert_eq!(
-        unsafe { kokoro_engine_set_switch(engine, group.as_ptr(), switch_value.as_ptr()) },
+        unsafe { kokoro_engine_set_selector(engine, group.as_ptr(), selector_value.as_ptr()) },
         KOKORO_OK
     );
     assert_eq!(
-        unsafe { kokoro_engine_set_state(engine, state_group.as_ptr(), state_value.as_ptr()) },
+        unsafe { kokoro_engine_set_selector(engine, gameplay.as_ptr(), phase.as_ptr()) },
         KOKORO_OK
     );
 
@@ -637,12 +633,10 @@ fn ffi_extended_features() {
         cooldown_ms: 0.0,
         clip_loop_starts: ptr::null(),
         clip_loop_ends: ptr::null(),
-        rtpc_binding_count: 0,
-        rtpc_bindings: ptr::null(),
-        clip_switch_groups: ptr::null(),
-        clip_switch_values: ptr::null(),
-        clip_state_groups: ptr::null(),
-        clip_state_values: ptr::null(),
+        parameter_mapping_count: 0,
+        parameter_mappings: ptr::null(),
+        selector_requirement_count: 0,
+        selector_requirements: ptr::null(),
     };
     let mut event_id = 0u64;
     assert_eq!(
@@ -884,12 +878,10 @@ fn ffi_voice_management_config_diagnostics_and_control() {
         cooldown_ms: 0.0,
         clip_loop_starts: ptr::null(),
         clip_loop_ends: ptr::null(),
-        rtpc_binding_count: 0,
-        rtpc_bindings: ptr::null(),
-        clip_switch_groups: ptr::null(),
-        clip_switch_values: ptr::null(),
-        clip_state_groups: ptr::null(),
-        clip_state_values: ptr::null(),
+        parameter_mapping_count: 0,
+        parameter_mappings: ptr::null(),
+        selector_requirement_count: 0,
+        selector_requirements: ptr::null(),
     };
     let mut event = 0u64;
     assert_eq!(
@@ -1100,12 +1092,10 @@ fn event_desc<'a>(
         cooldown_ms: 0.0,
         clip_loop_starts: ptr::null(),
         clip_loop_ends: ptr::null(),
-        rtpc_binding_count: 0,
-        rtpc_bindings: ptr::null(),
-        clip_switch_groups: ptr::null(),
-        clip_switch_values: ptr::null(),
-        clip_state_groups: ptr::null(),
-        clip_state_values: ptr::null(),
+        parameter_mapping_count: 0,
+        parameter_mappings: ptr::null(),
+        selector_requirement_count: 0,
+        selector_requirements: ptr::null(),
     }
 }
 
@@ -1201,7 +1191,7 @@ fn spatial_profile_inherits_overrides_and_restores_the_event() {
 }
 
 #[test]
-fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
+fn bus_parameter_batch_validates_before_submission_and_drives_master_volume() {
     unsafe {
         let engine = kokoro_engine_create(ptr::null());
         assert!(!engine.is_null());
@@ -1217,12 +1207,12 @@ fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
         let unity = render_frames(engine, 1)[0];
         assert!(unity > 0.);
         let gain = || render_frames(engine, 1)[0] / unity;
-        let bind = |batch: &[KokoroBusRtpcBinding]| {
-            kokoro_engine_bind_bus_rtpcs(engine, batch.as_ptr(), batch.len() as u32)
+        let bind = |batch: &[KokoroBusParameterMapping]| {
+            kokoro_engine_bind_bus_parameters(engine, batch.as_ptr(), batch.len() as u32)
         };
-        let level = KokoroBusRtpcBinding {
+        let level = KokoroBusParameterMapping {
             parameter: c"level".as_ptr(),
-            target: KokoroBusRtpcTarget {
+            target: KokoroBusParameterTarget {
                 kind: 3,
                 bus: 0,
                 index_or_target: 0,
@@ -1232,23 +1222,23 @@ fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
             ..Default::default()
         };
         assert_eq!(
-            kokoro_engine_bind_bus_rtpcs(ptr::null_mut(), &level, 1),
+            kokoro_engine_bind_bus_parameters(ptr::null_mut(), &level, 1),
             KOKORO_ERR_NULL
         );
         assert_eq!(
-            kokoro_engine_bind_bus_rtpcs(engine, ptr::null(), 0),
+            kokoro_engine_bind_bus_parameters(engine, ptr::null(), 0),
             KOKORO_OK
         );
         assert_eq!(
-            kokoro_engine_bind_bus_rtpcs(engine, ptr::null(), 1),
+            kokoro_engine_bind_bus_parameters(engine, ptr::null(), 1),
             KOKORO_ERR_NULL
         );
         assert_eq!(
-            kokoro_engine_bind_bus_rtpcs(engine, &level, u32::MAX),
+            kokoro_engine_bind_bus_parameters(engine, &level, u32::MAX),
             KOKORO_ERR_INVALID
         );
         assert_eq!(
-            kokoro_engine_set_rtpc(engine, level.parameter, 0.25),
+            kokoro_engine_set_parameter(engine, level.parameter, 0.25),
             KOKORO_OK
         );
         for (parameter, error) in [
@@ -1256,34 +1246,34 @@ fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
             (c"\xff".as_ptr(), KOKORO_ERR_UTF8),
         ] {
             assert_eq!(
-                bind(&[level, KokoroBusRtpcBinding { parameter, ..level }]),
+                bind(&[level, KokoroBusParameterMapping { parameter, ..level }]),
                 error
             );
         }
         for bad in [
-            KokoroBusRtpcBinding { curve: 6, ..level },
-            KokoroBusRtpcBinding { mode: 3, ..level },
-            KokoroBusRtpcBinding {
+            KokoroBusParameterMapping { curve: 6, ..level },
+            KokoroBusParameterMapping { mode: 3, ..level },
+            KokoroBusParameterMapping {
                 smoothing_ms: f32::NAN,
                 ..level
             },
-            KokoroBusRtpcBinding {
+            KokoroBusParameterMapping {
                 curve: 3,
                 steps: 65537,
                 ..level
             },
-            KokoroBusRtpcBinding {
+            KokoroBusParameterMapping {
                 curve: 4,
                 exponent: -1.,
                 ..level
             },
-            KokoroBusRtpcBinding {
+            KokoroBusParameterMapping {
                 curve: 5,
                 end_slope: 3.1,
                 ..level
             },
-            KokoroBusRtpcBinding {
-                target: KokoroBusRtpcTarget {
+            KokoroBusParameterMapping {
+                target: KokoroBusParameterTarget {
                     index_or_target: 1,
                     ..level.target
                 },
@@ -1294,7 +1284,7 @@ fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
         }
         assert_eq!(gain(), 1.);
         assert_eq!(
-            kokoro_engine_unbind_bus_rtpc(engine, level.parameter, level.target),
+            kokoro_engine_unbind_bus_parameter(engine, level.parameter, level.target),
             KOKORO_ERR_INVALID
         );
         for (curve, lo, hi, expected) in [
@@ -1305,7 +1295,7 @@ fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
             (4, 0., 1., 0.0625),
             (5, 0., 1., 0.15625),
         ] {
-            let item = KokoroBusRtpcBinding {
+            let item = KokoroBusParameterMapping {
                 curve,
                 output_min: lo,
                 output_max: hi,
@@ -1316,29 +1306,32 @@ fn bus_rtpc_batch_validates_before_submission_and_drives_master_volume() {
             assert_eq!(bind(&[item]), KOKORO_OK);
             assert!((gain() - expected).abs() < 1e-5, "curve {curve}");
         }
-        let add = KokoroBusRtpcBinding {
+        let add = KokoroBusParameterMapping {
             parameter: c"add".as_ptr(),
             mode: 1,
             ..level
         };
-        let scale = KokoroBusRtpcBinding {
+        let scale = KokoroBusParameterMapping {
             parameter: c"scale".as_ptr(),
             mode: 2,
             ..level
         };
         assert_eq!(
-            kokoro_engine_set_rtpc(engine, add.parameter, 0.5),
+            kokoro_engine_set_parameter(engine, add.parameter, 0.5),
             KOKORO_OK
         );
         assert_eq!(
-            kokoro_engine_set_rtpc(engine, scale.parameter, 0.5),
+            kokoro_engine_set_parameter(engine, scale.parameter, 0.5),
             KOKORO_OK
         );
         assert_eq!(bind(&[level, add, scale]), KOKORO_OK);
         assert!((gain() - 0.375).abs() < 1e-5);
-        assert_eq!(kokoro_engine_clear_rtpc(engine, add.parameter), KOKORO_OK);
+        assert_eq!(
+            kokoro_engine_clear_parameter(engine, add.parameter),
+            KOKORO_OK
+        );
         assert!((gain() - 0.125).abs() < 1e-5);
-        let ramp = KokoroBusRtpcBinding {
+        let ramp = KokoroBusParameterMapping {
             priority: 1,
             smoothing_ms: 1.,
             output_max: 2.,

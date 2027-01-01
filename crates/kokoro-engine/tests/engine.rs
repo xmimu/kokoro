@@ -607,51 +607,51 @@ fn new_effects_integrate_with_mixer() {
 }
 
 #[test]
-fn rtpc_bindings_drive_gain_and_pan() {
+fn parameter_mappings_drive_gain_and_pan() {
     let (control, mut renderer) = create_engine(config(16)).unwrap();
     let asset = control
         .register_asset_buffer(None, dc_buffer(1.0, 48_000), 48_000)
         .unwrap();
     let arc = control.asset(asset).unwrap();
-    let event = EventDefinition::new("SFX.Rtpc", BusId::MASTER)
+    let event = EventDefinition::new("SFX.Parameter", BusId::MASTER)
         .with_clip(ClipDefinition::new(arc))
         .with_selection(SelectionMode::Single)
         .with_loop_mode(LoopMode::Loop)
         .with_fades(0.0, 0.0)
-        .with_rtpc_binding(kokoro_engine::RtpcBinding::new(
+        .with_parameter_mapping(kokoro_engine::ParameterMapping::new(
             "Volume",
-            kokoro_engine::RtpcTarget::Gain,
+            kokoro_engine::VoiceParameterTarget::Gain,
             0.0,
             10.0,
             0.25,
             1.0,
         ))
-        .with_rtpc_binding(kokoro_engine::RtpcBinding::new(
+        .with_parameter_mapping(kokoro_engine::ParameterMapping::new(
             "Pan",
-            kokoro_engine::RtpcTarget::Pan,
+            kokoro_engine::VoiceParameterTarget::Pan,
             0.0,
             1.0,
             0.0,
             1.0,
         ));
     register_event(&control, event);
-    let handle = control.play_event("SFX.Rtpc").unwrap();
+    let handle = control.play_event("SFX.Parameter").unwrap();
 
-    control.set_rtpc("Volume", 0.).unwrap();
+    control.set_parameter("Volume", 0.).unwrap();
     // Explicit zero: gain 0.25, pan 0 -> both channels 0.25.
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.25).abs() < 0.01);
     assert!((out.sample(1, 32) - 0.25).abs() < 0.01);
 
-    control.set_rtpc("Volume", 10.0).unwrap();
-    control.set_rtpc("Pan", 1.0).unwrap();
+    control.set_parameter("Volume", 10.0).unwrap();
+    control.set_parameter("Pan", 1.0).unwrap();
     let _ = render(&mut renderer, 512);
     let out = render(&mut renderer, 64);
     assert!(out.sample(1, 32) > 0.95);
     assert!(out.sample(0, 32).abs() < 0.02);
 
-    control.set_rtpc("Volume", 5.0).unwrap();
-    control.set_rtpc("Pan", 0.0).unwrap();
+    control.set_parameter("Volume", 5.0).unwrap();
+    control.set_parameter("Pan", 0.0).unwrap();
     let _ = render(&mut renderer, 512);
     let out = render(&mut renderer, 64);
     let expected = 0.25 + 0.75 * 0.5;
@@ -663,7 +663,7 @@ fn rtpc_bindings_drive_gain_and_pan() {
 }
 
 #[test]
-fn rtpc_pitch_binding_changes_playback_rate() {
+fn parameter_pitch_binding_changes_playback_rate() {
     let (control, mut renderer) = create_engine(config(16)).unwrap();
     let asset = control
         .register_asset_buffer(None, sine_buffer(440.0, 0.4, 4_800, 48_000), 48_000)
@@ -674,16 +674,16 @@ fn rtpc_pitch_binding_changes_playback_rate() {
         .with_selection(SelectionMode::Single)
         .with_loop_mode(LoopMode::Loop)
         .with_fades(0.0, 0.0)
-        .with_rtpc_binding(kokoro_engine::RtpcBinding::new(
+        .with_parameter_mapping(kokoro_engine::ParameterMapping::new(
             "Speed",
-            kokoro_engine::RtpcTarget::Pitch,
+            kokoro_engine::VoiceParameterTarget::Pitch,
             0.0,
             1.0,
             1.0,
             2.0,
         ));
     register_event(&control, event);
-    control.set_rtpc("Speed", 1.0).unwrap();
+    control.set_parameter("Speed", 1.0).unwrap();
     control.play_event("SFX.Pitch").unwrap();
     // At 2x pitch, 0.05s of output covers 0.1s of the 440 Hz source (44 cycles).
     let out = render(&mut renderer, 2_400);
@@ -695,7 +695,7 @@ fn rtpc_pitch_binding_changes_playback_rate() {
 }
 
 #[test]
-fn switch_and_state_select_clips() {
+fn inherited_and_global_selectors_select_clips() {
     let (control, mut renderer) = create_engine(config(8)).unwrap();
     let metal = control
         .register_asset_buffer(None, dc_buffer(0.25, 4_800), 48_000)
@@ -706,33 +706,33 @@ fn switch_and_state_select_clips() {
     let metal = control.asset(metal).unwrap();
     let wood = control.asset(wood).unwrap();
     let event = EventDefinition::new("SFX.Step", BusId::MASTER)
-        .with_clip(ClipDefinition::new(metal).with_switch("Surface", "Metal"))
-        .with_clip(ClipDefinition::new(wood).with_switch("Surface", "Wood"))
+        .with_clip(ClipDefinition::new(metal).with_selector("Surface", "Metal"))
+        .with_clip(ClipDefinition::new(wood).with_selector("Surface", "Wood"))
         .with_selection(SelectionMode::Single)
         .with_fades(0.0, 0.0);
     register_event(&control, event);
 
-    // No matching switch -> play is rejected.
+    // No matching selector -> play is rejected.
     let _ = control.play_event("SFX.Step").unwrap();
     let _ = render(&mut renderer, 64);
     assert_eq!(control.stats().rejected_plays, 1);
     assert_eq!(control.stats().active_voices, 0);
 
-    control.set_switch("Surface", "Metal").unwrap();
+    control.set_selector("Surface", "Metal").unwrap();
     let handle = control.play_event("SFX.Step").unwrap();
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.25).abs() < 0.01);
     control.stop_immediately(handle).unwrap();
     let _ = render(&mut renderer, 16);
 
-    control.set_switch("Surface", "Wood").unwrap();
+    control.set_selector("Surface", "Wood").unwrap();
     let handle = control.play_event("SFX.Step").unwrap();
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.75).abs() < 0.01);
     control.stop_immediately(handle).unwrap();
     let _ = render(&mut renderer, 16);
 
-    // State-conditioned clips.
+    // Global selector clips.
     let state_a = control
         .register_asset_buffer(None, dc_buffer(0.3, 4_800), 48_000)
         .unwrap();
@@ -741,21 +741,21 @@ fn switch_and_state_select_clips() {
         .unwrap();
     let state_a = control.asset(state_a).unwrap();
     let state_b = control.asset(state_b).unwrap();
-    let event = EventDefinition::new("SFX.State", BusId::MASTER)
-        .with_clip(ClipDefinition::new(state_a).with_state("Mode", "Idle"))
-        .with_clip(ClipDefinition::new(state_b).with_state("Mode", "Boss"))
+    let event = EventDefinition::new("SFX.GlobalSelector", BusId::MASTER)
+        .with_clip(ClipDefinition::new(state_a).with_global_selector("Gameplay", "Idle"))
+        .with_clip(ClipDefinition::new(state_b).with_global_selector("Gameplay", "Boss"))
         .with_selection(SelectionMode::Single)
         .with_fades(0.0, 0.0);
     register_event(&control, event);
-    control.set_state("Mode", "Boss").unwrap();
-    let handle = control.play_event("SFX.State").unwrap();
+    control.set_selector("Gameplay", "Boss").unwrap();
+    let handle = control.play_event("SFX.GlobalSelector").unwrap();
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.9).abs() < 0.01);
     control.stop_immediately(handle).unwrap();
     let _ = render(&mut renderer, 16);
 
-    control.set_state("Mode", "Idle").unwrap();
-    let handle = control.play_event("SFX.State").unwrap();
+    control.set_selector("Gameplay", "Idle").unwrap();
+    let handle = control.play_event("SFX.GlobalSelector").unwrap();
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.3).abs() < 0.01);
     control.stop_immediately(handle).unwrap();
@@ -766,51 +766,51 @@ fn switch_and_state_select_clips() {
 fn parameter_and_condition_validation() {
     let (control, _renderer) = create_engine(config(4)).unwrap();
     assert!(matches!(
-        control.set_rtpc("", 0.5),
+        control.set_parameter("", 0.5),
         Err(EngineError::InvalidValue(_))
     ));
     assert!(matches!(
-        control.set_rtpc("x", f32::NAN),
+        control.set_parameter("x", f32::NAN),
         Err(EngineError::InvalidValue(_))
     ));
     assert!(matches!(
-        control.set_switch("", "Metal"),
+        control.set_selector("", "Metal"),
         Err(EngineError::InvalidValue(_))
     ));
     assert!(matches!(
-        control.set_state("Mode", ""),
+        control.set_selector("Gameplay", ""),
         Err(EngineError::InvalidValue(_))
     ));
-    control.set_rtpc("Speed", 1.5).unwrap();
-    control.set_switch("Surface", "Metal").unwrap();
-    control.set_state("Mode", "Idle").unwrap();
+    control.set_parameter("Speed", 1.5).unwrap();
+    control.set_selector("Surface", "Metal").unwrap();
+    control.set_selector("Gameplay", "Idle").unwrap();
 
     let asset = control
         .register_asset_buffer(None, dc_buffer(0.5, 4_800), 48_000)
         .unwrap();
     let arc = control.asset(asset).unwrap();
-    let bad_rtpc = EventDefinition::new("Bad.Rtpc", BusId::MASTER)
+    let bad_parameter = EventDefinition::new("Bad.Parameter", BusId::MASTER)
         .with_clip(ClipDefinition::new(arc.clone()))
-        .with_rtpc_binding(kokoro_engine::RtpcBinding::new(
+        .with_parameter_mapping(kokoro_engine::ParameterMapping::new(
             "Speed",
-            kokoro_engine::RtpcTarget::Gain,
+            kokoro_engine::VoiceParameterTarget::Gain,
             1.0,
             1.0,
             0.0,
             1.0,
         ));
     assert!(matches!(
-        control.register_event(bad_rtpc),
+        control.register_event(bad_parameter),
         Err(EngineError::InvalidValue(_))
     ));
-    let bad_switch = EventDefinition::new("Bad.Switch", BusId::MASTER)
-        .with_clip(ClipDefinition::new(arc.clone()).with_switch("", "Metal"));
+    let bad_selector = EventDefinition::new("Bad.Selector", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc.clone()).with_selector("", "Metal"));
     assert!(matches!(
-        control.register_event(bad_switch),
+        control.register_event(bad_selector),
         Err(EngineError::InvalidValue(_))
     ));
-    let bad_state = EventDefinition::new("Bad.State", BusId::MASTER)
-        .with_clip(ClipDefinition::new(arc).with_state("Mode", ""));
+    let bad_state = EventDefinition::new("Bad.GlobalSelector", BusId::MASTER)
+        .with_clip(ClipDefinition::new(arc).with_global_selector("Gameplay", ""));
     assert!(matches!(
         control.register_event(bad_state),
         Err(EngineError::InvalidValue(_))

@@ -215,7 +215,7 @@ Release 默认矩阵共 **36 组**（3 种采样率 × 4 种 Block × 3 种 Voic
 
 ## 0.3 Audio Logic 基准（2026-12-25，Windows x86_64 / Rust 1.96）
 
-`stress-test --mode logic` 每块对全部对象轮换 `set_object_rtpc` / `set_object_switch` / `set_object_importance`（3 × objects 条命令），并向未来采样点集中预约 `schedule_burst` 个 one-shot 实例；随后调用 `tick_logic`、渲染一个块并 `maintain`。两块配置均渲染 5 秒音频（938 块，预热 47 块），超时 0，`dropped_commands=0`，排空后 `pending_commands=0`，RSS 稳定（增量来自对象与注册表一次性初始化）。
+`stress-test --mode logic` 每块对全部对象轮换 `set_object_parameter` / `set_object_selector` / `set_object_importance`（3 × objects 条命令），并向未来采样点集中预约 `schedule_burst` 个 one-shot 实例；随后调用 `tick_logic`、渲染一个块并 `maintain`。两块配置均渲染 5 秒音频（938 块，预热 47 块），超时 0，`dropped_commands=0`，排空后 `pending_commands=0`，RSS 稳定（增量来自对象与注册表一次性初始化）。
 
 | 配置（48 kHz / Block 256） | 渲染平均 / p99 | 对象更新 p50 / p99 | 预约批次 p50 / p99 | `tick_logic` p50 / p99 | 峰值待处理命令 | 预约实例数 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

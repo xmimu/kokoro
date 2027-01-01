@@ -54,16 +54,31 @@ struct Clip {
     loop_start_frames: Option<u64>,
     loop_end_frames: Option<u64>,
     #[serde(default)]
-    switches: Vec<(String, String)>,
+    selector_requirements: Vec<Condition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Condition {
+    name: String,
+    value: String,
     #[serde(default)]
-    states: Vec<(String, String)>,
+    scope: Scope,
+}
+
+#[derive(Deserialize, Default)]
+enum Scope {
+    #[default]
+    Inherited,
+    GlobalOnly,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct Probe {
-    switches: HashMap<String, String>,
-    states: HashMap<String, String>,
+    global: HashMap<String, String>,
+    object: HashMap<String, String>,
+    submission: HashMap<String, String>,
 }
 
 fn error(field: &'static str, reason: impl ToString, suggestion: &'static str) -> BankDiagnostic {
@@ -273,11 +288,13 @@ fn check(batch: &Batch, root: &Path) -> Result<Vec<BankDiagnostic>, Box<dyn std:
                     )
                 });
             }
-            for (k, v) in &spec.switches {
-                clip = clip.with_switch(k, v);
-            }
-            for (k, v) in &spec.states {
-                clip = clip.with_state(k, v);
+            for condition in &spec.selector_requirements {
+                clip = match condition.scope {
+                    Scope::Inherited => clip.with_selector(&condition.name, &condition.value),
+                    Scope::GlobalOnly => {
+                        clip.with_global_selector(&condition.name, &condition.value)
+                    }
+                };
             }
             original.push(i);
             event.add_clip(clip);
@@ -287,16 +304,15 @@ fn check(batch: &Batch, root: &Path) -> Result<Vec<BankDiagnostic>, Box<dyn std:
         }
         if original.len() == e.clips.len() {
             for (i, p) in e.probes.iter().enumerate() {
-                if !event.clips.iter().any(|c| {
-                    c.matches_conditions(
-                        |k| p.switches.get(k).map(String::as_str),
-                        |k| p.states.get(k).map(String::as_str),
-                    )
-                }) {
+                if !event
+                    .clips
+                    .iter()
+                    .any(|c| c.matches_conditions(&p.global, Some(&p.object), Some(&p.submission)))
+                {
                     rows.push(issue(
                         "probes",
                         format!("probes[{i}] has no eligible clip"),
-                        "Check Switch and State values or add a fallback clip",
+                        "Check selector values and scopes or add a fallback clip",
                     ));
                 }
             }
@@ -435,7 +451,7 @@ mod tests {
             "path",
             "asset",
             "selection",
-            "switches",
+            "selector_requirements",
             "probes",
             "bus",
             "name",

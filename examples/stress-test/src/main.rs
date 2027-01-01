@@ -211,8 +211,8 @@ Options:
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
   --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
-                                     RTPC binding and periodically update RTPC/switch/state/snapshot
-                                     In managed mode also measure a finite Gain RTPC voice
+                                     parameter mapping and periodically update parameter/selector/snapshot
+                                     In managed mode also measure a finite Gain parameter voice
                                       with group-limited loops and spare global slots, plus
                                       synchronized starts at both ends of the emitter table
   --max-rss-growth-mb <mb>           Allowed RSS growth (default: 32)
@@ -467,7 +467,7 @@ fn run(options: &Options) -> Result<bool, String> {
             let seconds = options.resolved_seconds();
             let mut summary = run_managed(options, seconds)?;
             print_managed_summary(options, &mut summary);
-            let mixed = !options.extended_features || check_managed_rtpc(options, seconds)?;
+            let mixed = !options.extended_features || check_managed_parameter(options, seconds)?;
             Ok((summary.summary.checks.passed() && mixed) || options.no_assert)
         }
     }
@@ -582,14 +582,14 @@ fn setup_engine(
             .add_bus_effect(sfx, Box::new(Chorus::new(0.4, 2.0, 10.0, 0.2)))
             .map_err(|err| format!("add Chorus: {err}"))?;
         control
-            .set_switch("Surface", "Metal")
-            .map_err(|err| format!("set switch: {err}"))?;
+            .set_selector("Surface", "Metal")
+            .map_err(|err| format!("set selector: {err}"))?;
         control
-            .set_state("Mode", "Active")
-            .map_err(|err| format!("set state: {err}"))?;
+            .set_selector("Gameplay", "Active")
+            .map_err(|err| format!("set selector: {err}"))?;
         control
-            .set_rtpc("BenchEnergy", 0.5)
-            .map_err(|err| format!("set rtpc: {err}"))?;
+            .set_parameter("BenchEnergy", 0.5)
+            .map_err(|err| format!("set parameter: {err}"))?;
         sfx
     } else {
         control
@@ -641,9 +641,9 @@ fn setup_engine(
         });
     }
     if options.extended_features {
-        event = event.with_rtpc_binding(RtpcBinding::new(
+        event = event.with_parameter_mapping(ParameterMapping::new(
             "BenchEnergy",
-            RtpcTarget::Gain,
+            VoiceParameterTarget::Gain,
             0.0,
             1.0,
             0.8,
@@ -664,7 +664,7 @@ fn exercise_features(options: &Options, control: &EngineControl, block: usize) -
     let mut errors = 0usize;
     if block.is_multiple_of(8) {
         let value = 0.5 + 0.5 * ((block / 8) as f32 * 0.1).sin();
-        if control.set_rtpc("BenchEnergy", value).is_err() {
+        if control.set_parameter("BenchEnergy", value).is_err() {
             errors += 1;
         }
     }
@@ -674,7 +674,7 @@ fn exercise_features(options: &Options, control: &EngineControl, block: usize) -
         } else {
             "Wood"
         };
-        if control.set_switch("Surface", surface).is_err() {
+        if control.set_selector("Surface", surface).is_err() {
             errors += 1;
         }
     }
@@ -684,7 +684,7 @@ fn exercise_features(options: &Options, control: &EngineControl, block: usize) -
         } else {
             "Idle"
         };
-        if control.set_state("Mode", mode).is_err() {
+        if control.set_selector("Gameplay", mode).is_err() {
             errors += 1;
         }
     }
@@ -1607,7 +1607,7 @@ fn check_managed_onsets(
 
 /// A finite foreground voice must not force every virtual candidate to be
 /// rescored for every sample when a group cannot fill a spare real slot.
-fn check_managed_rtpc(options: &Options, seconds: f64) -> Result<bool, String> {
+fn check_managed_parameter(options: &Options, seconds: f64) -> Result<bool, String> {
     let logical = options.voices;
     let real = options.real_voices.unwrap_or(logical.min(128));
     if real < 3 || logical <= real {
@@ -1644,8 +1644,14 @@ fn check_managed_rtpc(options: &Options, seconds: f64) -> Result<bool, String> {
         let clip = ClipDefinition::new(c.asset(id).unwrap());
         let mut hit = EventDefinition::new("hit", BusId::MASTER).with_clip(clip.clone());
         if bind {
-            hit =
-                hit.with_rtpc_binding(RtpcBinding::new("level", RtpcTarget::Gain, 0., 1., 1., 2.));
+            hit = hit.with_parameter_mapping(ParameterMapping::new(
+                "level",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                1.,
+                2.,
+            ));
         }
         c.register_event(hit).map_err(|e| e.to_string())?;
         c.register_event(
@@ -1691,7 +1697,7 @@ fn check_managed_rtpc(options: &Options, seconds: f64) -> Result<bool, String> {
         drain_voices(&c, &mut r, &mut scratch)?;
         memory.finish();
         println!(
-            "managed RTPC: group={group_limit} binding={bind} deadline misses={}/{} allocator ops={allocations}",
+            "managed parameter: group={group_limit} binding={bind} deadline misses={}/{} allocator ops={allocations}",
             timing.deadline_misses, timing.count
         );
         print_timing(
@@ -2477,9 +2483,9 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
         .register_event(
             EventDefinition::new(SCHEDULED_EVENT_NAME, BusId::MASTER)
                 .with_clip(ClipDefinition::new(scheduled_asset))
-                .with_rtpc_binding(RtpcBinding::new(
+                .with_parameter_mapping(ParameterMapping::new(
                     "BenchDensity",
-                    RtpcTarget::Gain,
+                    VoiceParameterTarget::Gain,
                     0.,
                     1.,
                     0.8,
@@ -2494,7 +2500,7 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
     for block in 0..warmup_blocks {
         let value = (block % 16) as f32 / 15.0;
         if control
-            .set_object_rtpc(objects[0], "BenchDensity", value)
+            .set_object_parameter(objects[0], "BenchDensity", value)
             .is_err()
         {
             command_errors += 1;
@@ -2522,7 +2528,7 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
         for (index, object) in objects.iter().enumerate() {
             let value = ((block + index) % 16) as f32 / 15.0;
             if control
-                .set_object_rtpc(*object, "BenchDensity", value)
+                .set_object_parameter(*object, "BenchDensity", value)
                 .is_err()
             {
                 command_errors += 1;
@@ -2533,7 +2539,7 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
                 "Wood"
             };
             if control
-                .set_object_switch(*object, "BenchSurface", surface)
+                .set_object_selector(*object, "BenchSurface", surface)
                 .is_err()
             {
                 command_errors += 1;
@@ -2550,8 +2556,8 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
         let at = control.sample_position() + (options.block_size as u64 * 2);
         for index in 0..burst {
             let object = objects[(block * burst + index) % objects.len()];
-            let parameters =
-                EventParameters::default().with_rtpc("BenchDensity", (index % 16) as f32 / 15.0);
+            let parameters = EventParameters::default()
+                .with_parameter("BenchDensity", (index % 16) as f32 / 15.0);
             match control.schedule_instance(
                 SCHEDULED_EVENT_NAME,
                 object,

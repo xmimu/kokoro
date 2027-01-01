@@ -81,7 +81,7 @@ fn pitched_pcm_loop_never_filters_the_intro_into_later_iterations() {
 }
 
 #[test]
-fn rtpc_mute_crosses_threshold_after_the_audible_ramp() {
+fn parameter_mute_crosses_threshold_after_the_audible_ramp() {
     for block in [1, 64, 257] {
         for mode in [LoopMode::Once, LoopMode::Loop] {
             let (c, mut r) = managed(1, block, VoiceManagementConfig::new(2));
@@ -96,9 +96,9 @@ fn rtpc_mute_crosses_threshold_after_the_audible_ramp() {
                 EventDefinition::new("tone", BusId::MASTER)
                     .with_loop_mode(mode)
                     .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
-                    .with_rtpc_binding(RtpcBinding::new(
+                    .with_parameter_mapping(ParameterMapping::new(
                         "volume",
-                        RtpcTarget::Gain,
+                        VoiceParameterTarget::Gain,
                         0.,
                         1.,
                         0.,
@@ -106,10 +106,10 @@ fn rtpc_mute_crosses_threshold_after_the_audible_ramp() {
                     )),
             )
             .unwrap();
-            c.set_rtpc("volume", 1.).unwrap();
+            c.set_parameter("volume", 1.).unwrap();
             c.play_event("tone").unwrap();
             render(&mut r, 256);
-            c.set_rtpc("volume", 0.).unwrap();
+            c.set_parameter("volume", 0.).unwrap();
             let out = render(&mut r, 256);
             assert!(
                 (out[119] - 0.125).abs() < 1e-5,
@@ -154,7 +154,7 @@ fn route_fades_hand_off_on_the_same_frame_for_all_callback_sizes() {
                 "bus" => c.set_bus_volume(bus, 0.).unwrap(),
                 "user" => c.set_user_volume(bus, 0.).unwrap(),
                 "mix" => {
-                    c.push_mix_state(&[(bus, -120.)], 5.).unwrap();
+                    c.push_mix_layer(&[(bus, -120.)], 5.).unwrap();
                 }
                 _ => c.set_bus_send(bus, BusId::MASTER, 0.).unwrap(),
             }
@@ -240,12 +240,19 @@ fn elapsed_restore_keeps_unfinished_pitch_ramp() {
                 .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
                 .with_loop_mode(LoopMode::Loop)
                 .with_on_realize(RealizePolicy::PlayFromElapsedTime)
-                .with_rtpc_binding(RtpcBinding::new("rpm", RtpcTarget::Pitch, 0., 1., 1., 2.)),
+                .with_parameter_mapping(ParameterMapping::new(
+                    "rpm",
+                    VoiceParameterTarget::Pitch,
+                    0.,
+                    1.,
+                    1.,
+                    2.,
+                )),
         )
         .unwrap();
         let h = c.play_event("rpm").unwrap();
         r.render_block(1);
-        c.set_rtpc("rpm", 1.).unwrap();
+        c.set_parameter("rpm", 1.).unwrap();
         if park {
             c.virtualize_voice(h).unwrap();
         }
@@ -262,7 +269,7 @@ fn elapsed_restore_keeps_unfinished_pitch_ramp() {
 }
 
 #[test]
-fn finite_rtpc_voice_batches_when_virtual_group_has_no_eligible_slots() {
+fn finite_parameter_voice_batches_when_virtual_group_has_no_eligible_slots() {
     let mut policy = VoiceManagementConfig::new(32);
     policy.groups.push(VoiceGroupBudget::new(7, 1));
     let (c, mut r) = managed(8, 256, policy);
@@ -277,8 +284,22 @@ fn finite_rtpc_voice_batches_when_virtual_group_has_no_eligible_slots() {
     c.register_event(
         EventDefinition::new("short", BusId::MASTER)
             .with_clip(clip.clone())
-            .with_rtpc_binding(RtpcBinding::new("gain", RtpcTarget::Gain, 0., 1., 1., 2.))
-            .with_rtpc_binding(RtpcBinding::new("speed", RtpcTarget::Pitch, 0., 1., 1., 2.)),
+            .with_parameter_mapping(ParameterMapping::new(
+                "gain",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                1.,
+                2.,
+            ))
+            .with_parameter_mapping(ParameterMapping::new(
+                "speed",
+                VoiceParameterTarget::Pitch,
+                0.,
+                1.,
+                1.,
+                2.,
+            )),
     )
     .unwrap();
     c.register_event(
@@ -293,7 +314,7 @@ fn finite_rtpc_voice_batches_when_virtual_group_has_no_eligible_slots() {
         c.play_event("ambience").unwrap();
     }
     assert_eq!(render(&mut r, 256), vec![0.5; 256]);
-    c.set_rtpc("speed", 1.).unwrap();
+    c.set_parameter("speed", 1.).unwrap();
     assert_eq!(render(&mut r, 256), vec![0.5; 256]);
     let d = c.voice_management_diagnostics();
     assert_eq!(d.virtual_voices, 30);

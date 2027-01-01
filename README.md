@@ -21,6 +21,10 @@
 
 ---
 
+## 当前开发版
+
+0.7 前置 A 统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)。下文示例使用开发版接口。C 宿主需要使用同版本头文件和动态库重新编译。Godot 需匹配开发版插件、脚本与资源。使用已发布版本时请查阅 [0.6.1 API](https://github.com/xmimu/kokoro/blob/v0.6.1/docs/API.md)。
+
 ## Kokoro 0.6.1
 
 [0.6.1](https://github.com/xmimu/kokoro/releases/tag/v0.6.1) 修复了流式播放欠载时的渲染开销、声部准入时的空间状态更新，以及重叠峰值下的限幅问题。详见[变更记录](CHANGELOG.md)。
@@ -40,7 +44,7 @@
 | Bus 树形 Mixer、音量/静音/独奏、Gain/效果器链 | 已完成 |
 | DSP：Gain、Pan、Biquad 低通/高通、Delay、Limiter、参数平滑 | 已完成 |
 | 0.2 第一阶段：运行时 Bus 效果器参数 + Compressor / Reverb / Chorus | 已完成 |
-| 0.2 第二阶段：RTPC / State / Switch 参数系统 | 已完成 |
+| 游戏输入：连续参数 Parameter 与离散选择器 Selector | 已完成 |
 | 0.2 第三阶段：Send / Return Bus 与 Snapshot | 已完成 |
 | 0.2 第四阶段：Streaming / 后台解码 | 已完成 |
 | 0.2 第五阶段：Event 增强 / 调度 / 每 Voice 效果 / 异步加载 / C ABI 同步 | 已完成 |
@@ -53,7 +57,7 @@
 | 离线渲染 + WAV 导出 | 已完成 |
 | 压力测试与性能基线 | 分开测量首次起播、集中预约、移动恢复、流带宽和稳态，见 [基准](docs/BENCHMARKS.md) |
 | C ABI（FFI） | 已完成 |
-| 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Switch/RTPC、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
+| 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Selector/Parameter、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
 | Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
@@ -197,7 +201,7 @@ cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8
 # Voice 管理性能：L=1024,R=128 动态移动、半径限制与批量恢复
 cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5
 
-# 比较发声点表首尾的 256 路预约、全部 1024 路同帧起播和有限音 Gain RTPC
+# 比较发声点表首尾的 256 路预约、全部 1024 路同帧起播和有限音 Gain Parameter
 cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5 --features --schedule-burst 256
 
 # 以 8 个真实会话的原速预算验证流式虚拟化

@@ -1116,7 +1116,14 @@ fn panned_pcm_span_matches_scalar_through_wrap_filter_and_reentry() {
             .with_fades(0., 0.);
         // An unused mapping forces the regular per-frame path with identical targets.
         if scalar {
-            event.add_rtpc_binding(RtpcBinding::new("unused", RtpcTarget::Gain, 0., 1., 0., 1.));
+            event.add_parameter_mapping(ParameterMapping::new(
+                "unused",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                0.,
+                1.,
+            ));
         }
         c.register_event(event).unwrap();
         let e = c.create_emitter().unwrap();

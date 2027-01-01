@@ -1,12 +1,12 @@
 //! Compile one sparse layer per command. The renderer owns its envelope.
 use super::*;
-use kokoro_types::MixStateId;
+use kokoro_types::MixLayerId;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(super) struct MixStates {
+pub(super) struct MixLayers {
     next: u64,
-    layers: BTreeMap<MixStateId, Layer>,
+    layers: BTreeMap<MixLayerId, Layer>,
 }
 
 #[derive(Clone)]
@@ -61,11 +61,11 @@ impl EngineControl {
     }
 
     /// Adds a sparse layer of per-bus offsets. Each bus may appear once.
-    pub fn push_mix_state(
+    pub fn push_mix_layer(
         &self,
         offsets: &[(BusId, f32)],
         fade_ms: f32,
-    ) -> EngineResult<MixStateId> {
+    ) -> EngineResult<MixLayerId> {
         let mut state = self.lock_state();
         let mut map = BTreeMap::new();
         if offsets.is_empty() || offsets.len() > state.buses.len() {
@@ -92,7 +92,7 @@ impl EngineControl {
         priority: i32,
         weight: f32,
         fade_ms: f32,
-    ) -> EngineResult<MixStateId> {
+    ) -> EngineResult<MixLayerId> {
         if !(0.0..=1.).contains(&weight) {
             return Err(EngineError::InvalidValue("invalid weight"));
         }
@@ -109,13 +109,13 @@ impl EngineControl {
     }
     fn insert_layer(
         &self,
-        mix: &mut MixStates,
+        mix: &mut MixLayers,
         map: BTreeMap<BusId, f32>,
         priority: Option<i32>,
         weight: f32,
         fade_ms: f32,
-    ) -> EngineResult<MixStateId> {
-        let id = MixStateId(
+    ) -> EngineResult<MixLayerId> {
+        let id = MixLayerId(
             mix.next
                 .checked_add(1)
                 .ok_or(EngineError::CapacityExceeded("mix ids"))?,
@@ -147,7 +147,12 @@ impl EngineControl {
         Ok(id)
     }
 
-    pub fn set_mix_weight(&self, id: MixStateId, weight: f32, fade_ms: f32) -> EngineResult<()> {
+    pub fn set_mix_layer_weight(
+        &self,
+        id: MixLayerId,
+        weight: f32,
+        fade_ms: f32,
+    ) -> EngineResult<()> {
         if !(0.0..=1.0).contains(&weight) {
             return Err(EngineError::InvalidValue("invalid mix weight"));
         }
@@ -157,19 +162,19 @@ impl EngineControl {
             .layers
             .get(&id)
             .cloned()
-            .ok_or(EngineError::InvalidValue("unknown mix state"))?;
+            .ok_or(EngineError::InvalidValue("unknown mix layer"))?;
         layer.weight = weight;
         self.change_layer(&mut state.mix, id, Some(layer), fade_ms)
     }
 
-    pub fn pop_mix_state(&self, id: MixStateId, fade_ms: f32) -> EngineResult<()> {
+    pub fn pop_mix_layer(&self, id: MixLayerId, fade_ms: f32) -> EngineResult<()> {
         self.change_layer(&mut self.lock_state().mix, id, None, fade_ms)
     }
 
     fn change_layer(
         &self,
-        mix: &mut MixStates,
-        id: MixStateId,
+        mix: &mut MixLayers,
+        id: MixLayerId,
         next: Option<Layer>,
         fade_ms: f32,
     ) -> EngineResult<()> {
@@ -179,7 +184,7 @@ impl EngineControl {
         let touched = next
             .as_ref()
             .or_else(|| mix.layers.get(&id))
-            .ok_or(EngineError::InvalidValue("unknown mix state"))?;
+            .ok_or(EngineError::InvalidValue("unknown mix layer"))?;
         let gains = touched
             .offsets
             .iter()

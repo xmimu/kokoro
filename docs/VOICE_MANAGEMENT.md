@@ -71,7 +71,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 | [kokoro-mixer](../crates/kokoro-mixer/src/lib.rs)、[kokoro-spatial](../crates/kokoro-spatial/src/lib.rs) | 先于 Voice 渲染提供只读路由增益与距离估计；复用现有 Solo、Mute 和 Send 语义 |
 | [stream.rs](../crates/kokoro-engine/src/stream.rs)、[共享统计](../crates/kokoro-engine/src/shared.rs) | 资源请求、代次、取消、回收确认、可观测性。文件操作和线程管理留在音频回调外 |
 
-**槽位交接**：同一个 `Voice` 保存 handle、事件、选定 Clip、随机结果、路由、位置、RTPC 平滑、游标、插值缓存和流请求代次。Renderer 在真实、虚拟和预约分区之间交换 `Voice`，保持 handle 不变。虚拟化时归还流消费者。每个实例只有一个游标。
+**槽位交接**：同一个 `Voice` 保存 handle、事件、选定 Clip、随机结果、路由、位置、Parameter 平滑、游标、插值缓存和流请求代次。Renderer 在真实、虚拟和预约分区之间交换 `Voice`，保持 handle 不变。虚拟化时归还流消费者。每个实例只有一个游标。
 
 **效果器驻留**：虚拟期间保留已准备的效果链、停止处理；`Draining` 保留真实槽。按常驻字节和实例数分别限额，Virtual 或 Scheduled 追加效果也要计费。只有声明支持有界重置的效果才能在交接时 `reset()`。需要连续运行的链可使用 `ContinueToPlay` 并预留额度。恢复不保证重建历史混响，昂贵效果的后台重建仍待实现。
 
@@ -131,7 +131,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 5.2 可听性、排序与预算
 
-用 `base_gain × 用户音量 × RTPC Gain × 空间距离增益 × 路由增益` 估算线性增益，`20 log10(gain)` 转 dB，零按负无穷处理。已发声 Voice 的用户音量和 RTPC Gain 分别取当前与目标的较大值；在平滑器副本上预测下降过程，按真正越阈的采样帧切段。新声和虚拟声按当前场景的目标值判定。`realize_voice` 解除强制虚拟并立即复核，仍遵守事件的低于阈值策略。虚拟化淡出和恢复淡入包络不参与评分。超出有效 `max_distance` 视为不可听。
+用 `base_gain × 用户音量 × Parameter Gain × 空间距离增益 × 路由增益` 估算线性增益，`20 log10(gain)` 转 dB，零按负无穷处理。已发声 Voice 的用户音量和 Parameter Gain 分别取当前与目标的较大值；在平滑器副本上预测下降过程，按真正越阈的采样帧切段。新声和虚拟声按当前场景的目标值判定。`realize_voice` 解除强制虚拟并立即复核，仍遵守事件的低于阈值策略。虚拟化淡出和恢复淡入包络不参与评分。超出有效 `max_distance` 视为不可听。
 
 按混音处理顺序的逆序，从 Master 向上游计算路径增益。每条 Bus 的自身系数为基础推子 × 混音层 × 玩家设置，乘以 `父路径 + Σ(send 增益 × 目标路径)`；Master 只取自身系数。静音或被 Solo 排除的节点路径为零。有效的 post-fader Send 可以绕过静音父 Bus。上式的用户音量指 Voice 倍率，Bus 玩家设置只乘一次。读取平滑值不调用 `next()`。自定义增益、旁链、计量和严格同步源可跳过阈值规则。
 
@@ -157,7 +157,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 
 ### 6.1 时间线只有一个推进者（已实现）
 
-`advance_virtual_time` 对虚拟中的 `PlayFromElapsedTime` 声源按当前 Pitch 与 RTPC Pitch 平滑推进（恒速批量、平滑期间逐帧），处理循环区间回绕、非循环 EOF 终止和 `max_virtual_ms` 超时；暂停冻结虚拟时间与超时。内存音源统一使用引擎采样率下的 `f64` 分数游标。对每个有效输出帧，按现有顺序取当前 Pitch、推进源位置、再推进平滑；`rate = clamp(base_pitch × pitch_factor × rtpc_pitch, 0.01, 16)`。虚拟 `PlayFromElapsedTime` 也要积分这一速率。平滑结束后的恒速区间可批量推进 `frames × rate`，变化区间先用逐帧参考实现。`Restart/Resume` 只冻结源位置，仍接受参数和位置更新。
+`advance_virtual_time` 对虚拟中的 `PlayFromElapsedTime` 声源按当前 Pitch 与 Parameter Pitch 平滑推进（恒速批量、平滑期间逐帧），处理循环区间回绕、非循环 EOF 终止和 `max_virtual_ms` 超时；暂停冻结虚拟时间与超时。内存音源统一使用引擎采样率下的 `f64` 分数游标。对每个有效输出帧，按现有顺序取当前 Pitch、推进源位置、再推进平滑；`rate = clamp(base_pitch × pitch_factor × parameter_pitch, 0.01, 16)`。虚拟 `PlayFromElapsedTime` 也要积分这一速率。平滑结束后的恒速区间可批量推进 `frames × rate`，变化区间先用逐帧参考实现。`Restart/Resume` 只冻结源位置，仍接受参数和位置更新。
 
 首次从素材起点播放，越过半开循环区间 `[start, end)` 时按 `start + (cursor - start) mod (end - start)` 回绕，保留小数部分；流式 Seek 超过已知终点时也按此规则统一解码目标和逻辑游标。非循环源到达总帧数立即结束。虚拟期间不生成新的 DSP 尾音。逻辑起播只记录一次冷却；恢复时重建空间增益，独立淡入，`PlayFromElapsedTime` 保留进行中的 Pitch 平滑。
 
@@ -207,7 +207,7 @@ EngineRenderer → 逻辑池 L → 校验、交接及精确时钟 → 真实池 
 | 阶段 | 实施范围 | 必须通过的验收 |
 | --- | --- | --- |
 | 1. 拆分与兼容 | Rust opt-in PCM 基础池与逻辑容量；默认关闭，恢复暂定 Restart | `cargo test --workspace --locked` 全通过。`L=2,R=1`，零过渡，低优先级循环 → 高优先级短音 → 原循环恢复；不同块长逐样本一致，handle 不变，`total_plays=2`、`stolen=0`。虚拟中 Stop 后永不恢复。实现与现有渲染器的分池索引耦合，尚未提取独立管理模块 |
-| 2. 可听性与时钟 | PCM 虚拟推进、迟滞、淡化、精确调度、路由预估 | 48 kHz、禁用过渡，A 在 4800 帧处让槽 2400 帧，恢复首帧分别取 `0 / 4800 / 7200`；令牌不足不越限。再测 0.5×、2×、RTPC ramp、循环跨界、虚拟 EOF、暂停、边界取消、淡出反转、静音父 Bus 仍有 Send。比较 1/64/257 帧分块 |
+| 2. 可听性与时钟 | PCM 虚拟推进、迟滞、淡化、精确调度、路由预估 | 48 kHz、禁用过渡，A 在 4800 帧处让槽 2400 帧，恢复首帧分别取 `0 / 4800 / 7200`；令牌不足不越限。再测 0.5×、2×、Parameter ramp、循环跨界、虚拟 EOF、暂停、边界取消、淡出反转、静音父 Bus 仍有 Send。比较 1/64/257 帧分块 |
 | 3. 预算与组 | 优先级、保留额度、组上限、逻辑并发 | 同优先级结果可重复；预定未来声音不提前抢占；`max_instances=1` 的虚拟循环在同名热重载后仍拒绝重复播放。`R=1` 有淡出时，任意帧都至多一个 owner |
 | 4. Streaming | 模拟后台先测乱序回复，再接真实文件和内存源 | 初始虚拟时没有 Decoder；`S=1` 下反复 Seek、Stop、降级、旧 Ready 迟到，最终许可全部返还。填满请求/回复/回收队列及停止轮询通知，音频仍推进、分配计数为零。另跑 10 分钟实时流式往返，记录欠载和恢复延迟 |
 | 5. 半径限制 | 同组邻域计算、空间分桶、工作量上限 | **已完成**：A–B–C、重叠簇、半径边界、组隔离、移动重评、密集桶溢出、预算上限以及与全对参考算法一致性见 `tests/virtualization.rs::radius` |

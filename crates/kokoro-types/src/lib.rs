@@ -42,7 +42,7 @@ pub struct AudioObjectId(pub u64);
 
 /// Handle for an independent dynamic mix layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MixStateId(pub u64);
+pub struct MixLayerId(pub u64);
 
 /// Monotonic handle to a playing voice.
 ///

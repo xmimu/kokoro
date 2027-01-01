@@ -1,5 +1,9 @@
 # Kokoro 开发进度（Progress Snapshot）
 
+## 0.7 前置 A · 开发版
+
+Rust、C、Godot 和离线检查工具已统一使用 Parameter、Selector 和 Mix Layer。选片在提交时完成，混音层通过独立句柄控制。详见[接口对照](NAMING_PLAN.md)、[本地联调](TESTING.md#07-前置-a-本地联调)与[后续诊断计划](DIAGNOSTICS_PLAN.md)。
+
 ## 2027-01-01 · 0.6.1 修复版
 
 修复解码中的非有限样本、资源标识冲突、流式欠载时的渲染开销和声部复用时的状态残留。改进前瞻限幅器、双二阶滤波和增益平滑的精度。CI 现在还从解包后的 crate 运行测试。详见[变更记录](../CHANGELOG.md)。

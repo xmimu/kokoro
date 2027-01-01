@@ -2,7 +2,7 @@ use super::*;
 
 fn checked_name(name: &str) -> EngineResult<ShortName> {
     ShortName::new(name).ok_or(EngineError::InvalidValue(
-        "parameter names must be 1..=32 bytes",
+        "names and selector values must be 1..=32 bytes",
     ))
 }
 
@@ -40,48 +40,84 @@ impl EngineControl {
         Ok(())
     }
 
-    pub fn set_object_switch(
-        &self,
-        id: AudioObjectId,
-        group: &str,
-        value: &str,
-    ) -> EngineResult<()> {
-        checked_name(group)?;
-        checked_name(value)?;
-        let mut state = self.lock_state();
-        let object = state
-            .objects
-            .get_mut(&id)
-            .ok_or(EngineError::InvalidValue("unknown audio object"))?;
-        if !object.switches.contains_key(group)
-            && object.switches.len() >= self.config().max_switches
-        {
-            return Err(EngineError::CapacityExceeded("object switches"));
-        }
-        object.switches.insert(group.into(), value.into());
-        Ok(())
+    /// Sets the default for inherited selectors and the sole value for global conditions.
+    pub fn set_selector(&self, name: &str, value: &str) -> EngineResult<()> {
+        self.update_selector(None, name, Some(value))
     }
 
-    /// Return future clip selections to the global Switch value.
-    pub fn clear_object_switch(&self, id: AudioObjectId, group: &str) -> EngineResult<()> {
-        checked_name(group)?;
-        self.lock_state()
-            .objects
-            .get_mut(&id)
-            .ok_or(EngineError::InvalidValue("unknown audio object"))?
-            .switches
-            .remove(group);
+    pub fn clear_selector(&self, name: &str) -> EngineResult<()> {
+        self.update_selector(None, name, None)
+    }
+
+    pub fn set_object_selector(
+        &self,
+        id: AudioObjectId,
+        name: &str,
+        value: &str,
+    ) -> EngineResult<()> {
+        self.update_selector(Some(id), name, Some(value))
+    }
+
+    /// Return future inherited selections to the global value.
+    pub fn clear_object_selector(&self, id: AudioObjectId, name: &str) -> EngineResult<()> {
+        self.update_selector(Some(id), name, None)
+    }
+
+    fn update_selector(
+        &self,
+        object: Option<AudioObjectId>,
+        name: &str,
+        value: Option<&str>,
+    ) -> EngineResult<()> {
+        checked_name(name)?;
+        if let Some(value) = value {
+            checked_name(value)?;
+        }
+        let mut state = self.lock_state();
+        if !self.inner.shared.renderer_alive.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
+        let selectors = if let Some(id) = object {
+            let owner = state
+                .objects
+                .get_mut(&id)
+                .ok_or(EngineError::InvalidValue("unknown audio object"))?;
+            &mut owner.selectors
+        } else {
+            &mut state.selectors
+        };
+        match value {
+            None => {
+                selectors.remove(name);
+            }
+            Some(value) => {
+                if let Some(old) = selectors.get_mut(name) {
+                    old.clear();
+                    old.push_str(value);
+                } else {
+                    if selectors.len() >= self.config().max_selectors {
+                        return Err(EngineError::CapacityExceeded("selectors"));
+                    }
+                    selectors.insert(name.into(), value.into());
+                }
+            }
+        }
         Ok(())
     }
 
     /// Overrides a continuous parameter for all existing and future instances.
-    pub fn set_object_rtpc(&self, id: AudioObjectId, name: &str, value: f32) -> EngineResult<()> {
-        self.update_object_rtpc(id, name, Some(value))
+    pub fn set_object_parameter(
+        &self,
+        id: AudioObjectId,
+        name: &str,
+        value: f32,
+    ) -> EngineResult<()> {
+        self.update_object_parameter(id, name, Some(value))
     }
-    pub fn clear_object_rtpc(&self, id: AudioObjectId, name: &str) -> EngineResult<()> {
-        self.update_object_rtpc(id, name, None)
+    pub fn clear_object_parameter(&self, id: AudioObjectId, name: &str) -> EngineResult<()> {
+        self.update_object_parameter(id, name, None)
     }
-    fn update_object_rtpc(
+    fn update_object_parameter(
         &self,
         id: AudioObjectId,
         name: &str,
@@ -99,7 +135,7 @@ impl EngineControl {
         if changes.is_empty() {
             return Ok(());
         }
-        let limit = self.config().max_rtpcs;
+        let limit = self.config().max_parameters;
         if changes.len() > limit {
             return Err(EngineError::CapacityExceeded("parameter batch"));
         }
@@ -110,16 +146,17 @@ impl EngineControl {
         let mut state = self.lock_state();
         let mut object = None;
         let mut event = None;
-        let invalid = EngineError::InvalidValue("unknown parameter scope or binding");
+        let invalid = EngineError::InvalidValue("unknown parameter scope or mapping");
         match scope {
             Event(id) => {
                 let Some(e) = state.events.get(&id) else {
                     return Err(invalid);
                 };
-                if changes
-                    .iter()
-                    .any(|(n, _)| !e.rtpc_bindings.iter().any(|b| b.parameter == n.as_str()))
-                {
+                if changes.iter().any(|(n, _)| {
+                    !e.parameter_mappings
+                        .iter()
+                        .any(|b| b.parameter == n.as_str())
+                }) {
                     return Err(invalid);
                 }
                 event = Some(e.clone());
@@ -128,7 +165,7 @@ impl EngineControl {
                 let Some(o) = state.objects.get_mut(&id) else {
                     return Err(invalid);
                 };
-                let mut next = o.rtpcs.clone();
+                let mut next = o.parameters.clone();
                 for (n, v) in &changes {
                     if let Some(v) = v {
                         next.insert(n.as_str().into(), *v);
@@ -137,7 +174,7 @@ impl EngineControl {
                     }
                 }
                 if next.len() > limit {
-                    return Err(EngineError::CapacityExceeded("object RTPCs"));
+                    return Err(EngineError::CapacityExceeded("object parameters"));
                 }
                 object = Some((o, next));
             }
@@ -161,7 +198,7 @@ impl EngineControl {
             },
         )))?;
         if let Some((o, next)) = object {
-            o.rtpcs = next;
+            o.parameters = next;
         }
         Ok(())
     }
@@ -177,7 +214,7 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Atomically selects a clip with local Switch/RTPC overrides.
+    /// Atomically selects a clip with local selector and parameter overrides.
     pub fn post_event(
         &self,
         name: &str,
@@ -203,20 +240,20 @@ impl EngineControl {
         &self,
         name: &str,
         object: AudioObjectId,
-        parameters: EventParameters,
+        inputs: EventParameters,
         at: Option<(u64, LatePolicy)>,
     ) -> EngineResult<EventInstance> {
-        self.validate_options(&parameters.options)?;
-        if parameters.switches.len() > self.config().max_switches
-            || parameters.rtpcs.len() > self.config().max_rtpcs
+        self.validate_options(&inputs.options)?;
+        if inputs.selectors.len() > self.config().max_selectors
+            || inputs.parameters.len() > self.config().max_parameters
         {
-            return Err(EngineError::CapacityExceeded("instance parameters"));
+            return Err(EngineError::CapacityExceeded("instance inputs"));
         }
-        for (group, value) in &parameters.switches {
-            checked_name(group)?;
+        for (key, value) in &inputs.selectors {
+            checked_name(key)?;
             checked_name(value)?;
         }
-        for (name, value) in &parameters.rtpcs {
+        for (name, value) in &inputs.parameters {
             validate_value(name, Some(*value))?;
         }
         let event = {
@@ -228,18 +265,20 @@ impl EngineControl {
                 .cloned()
                 .ok_or_else(|| EngineError::EventNotFound(name.into()))?
         };
-        if parameters
-            .rtpcs
+        if inputs
+            .parameters
             .keys()
-            .any(|key| !event.rtpc_bindings.iter().any(|b| b.parameter == *key))
+            .any(|key| !event.parameter_mappings.iter().any(|b| b.parameter == *key))
         {
-            return Err(EngineError::InvalidValue("unknown instance binding"));
+            return Err(EngineError::InvalidValue(
+                "unknown instance parameter mapping",
+            ));
         }
         let (_, ticket) = self.prepare_play(
             event,
-            parameters.options,
+            inputs.options,
             at,
-            Some((object, &parameters)),
+            Some((object, &inputs)),
             |id, s, l, ls, le, f| self.streams()?.open(id, s, l, (ls, le), f, false),
         )?;
         Ok(ticket.expect("scoped play creates an instance"))

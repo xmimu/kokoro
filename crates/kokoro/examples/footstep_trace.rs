@@ -19,14 +19,14 @@ fn reproduce(case: &str, mut out: impl Write) -> Result<(), Box<dyn Error>> {
         48000,
     )?;
     let mut step = EventDefinition::new("Footstep", BusId::MASTER)
-        .with_clip(ClipDefinition::new(c.asset(pcm).unwrap()).with_switch("floor", "stone"));
+        .with_clip(ClipDefinition::new(c.asset(pcm).unwrap()).with_selector("floor", "stone"));
     let a = c.create_audio_object()?;
     let b = c.create_audio_object()?;
-    c.set_object_switch(a, "floor", "stone")?;
-    c.set_object_switch(b, "floor", "stone")?;
+    c.set_object_selector(a, "floor", "stone")?;
+    c.set_object_selector(b, "floor", "stone")?;
     let mut options = PlayOptions::new().with_priority(1);
     match case {
-        "conditions" => c.set_object_switch(b, "floor", "sand")?,
+        "conditions" => c.set_object_selector(b, "floor", "sand")?,
         "reject" => step = step.with_concurrency(1, ConcurrencyMode::Reject),
         "virtual" => step = step.with_over_limit(VoicePolicy::Virtualize),
         "stream" => {
@@ -34,8 +34,8 @@ fn reproduce(case: &str, mut out: impl Write) -> Result<(), Box<dyn Error>> {
             c.configure_streams_with_bandwidth(1, 1)?;
             let file = kokoro_testdata::path("tone_440_1s.wav");
             let id = c.load_asset_file_streaming(file)?;
-            step.add_clip(ClipDefinition::new(c.asset(id).unwrap()).with_switch("floor", "wood"));
-            c.set_object_switch(b, "floor", "wood")?;
+            step.add_clip(ClipDefinition::new(c.asset(id).unwrap()).with_selector("floor", "wood"));
+            c.set_object_selector(b, "floor", "wood")?;
         }
         "mute" => {
             let bus = c.create_bus("SFX", None)?;

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -106,9 +107,9 @@ pub struct SpatialSettings {
     pub config: SpatialConfig,
 }
 
-/// Target property driven by a continuous RTPC binding.
+/// Target property driven by a continuous parameter mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RtpcTarget {
+pub enum VoiceParameterTarget {
     /// Multiplies the voice gain.
     Gain,
     /// Multiplies the voice pitch/playback rate.
@@ -118,8 +119,8 @@ pub enum RtpcTarget {
 }
 
 /// Voice mapping. Missing inputs do not participate.
-pub type RtpcBinding = crate::control::automation::Mapping<RtpcTarget>;
-impl RtpcTarget {
+pub type ParameterMapping = crate::control::automation::Mapping<VoiceParameterTarget>;
+impl VoiceParameterTarget {
     pub(crate) fn bounds(self) -> (f32, f32) {
         match self {
             Self::Gain => (0., 16.),
@@ -129,40 +130,52 @@ impl RtpcTarget {
     }
 }
 
-/// Clip requirement for a global Switch group.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SwitchRequirement {
-    /// Switch group name (1..=32 bytes).
-    pub group: String,
-    /// Required switch value (1..=32 bytes).
-    pub switch: String,
+/// Where a clip condition reads its selector at submission time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SelectorScope {
+    /// First defined value wins: submission, object, then global.
+    #[default]
+    Inherited,
+    /// Ignore local overrides, even when no global value is defined.
+    GlobalOnly,
 }
 
-impl SwitchRequirement {
-    /// Creates a switch requirement.
-    pub fn new(group: impl Into<String>, switch: impl Into<String>) -> Self {
-        Self {
-            group: group.into(),
-            switch: switch.into(),
+/// A discrete condition on one clip. All conditions must match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectorRequirement {
+    pub name: String,
+    pub value: String,
+    pub scope: SelectorScope,
+}
+
+impl SelectorRequirement {
+    /// Returns the first invalid condition's original index and reason.
+    pub fn validate_all(conditions: &[Self]) -> Result<(), (usize, &'static str)> {
+        let mut seen = HashMap::new();
+        for (index, r) in conditions.iter().enumerate() {
+            if crate::parameters::ShortName::new(&r.name).is_none() {
+                return Err((index, "selector name must be 1..=32 bytes"));
+            }
+            if crate::parameters::ShortName::new(&r.value).is_none() {
+                return Err((index, "selector value must be 1..=32 bytes"));
+            }
+            if let Some(previous) = seen.insert((r.scope, &r.name), &r.value)
+                && previous != &r.value
+            {
+                return Err((
+                    index,
+                    "contradictory selector requirements for the same name and scope",
+                ));
+            }
         }
+        Ok(())
     }
-}
 
-/// Clip requirement for a global State group.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateRequirement {
-    /// State group name (1..=32 bytes).
-    pub group: String,
-    /// Required state value (1..=32 bytes).
-    pub state: String,
-}
-
-impl StateRequirement {
-    /// Creates a state requirement.
-    pub fn new(group: impl Into<String>, state: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, value: impl Into<String>, scope: SelectorScope) -> Self {
         Self {
-            group: group.into(),
-            state: state.into(),
+            name: name.into(),
+            value: value.into(),
+            scope,
         }
     }
 }
@@ -181,10 +194,8 @@ pub struct ClipDefinition {
     pub volume: f32,
     /// Pitch multiplier for this clip.
     pub pitch: f32,
-    /// Switch conditions that must all match at play time for this clip to be eligible.
-    pub switch_requirements: Vec<SwitchRequirement>,
-    /// State conditions that must all match at play time for this clip to be eligible.
-    pub state_requirements: Vec<StateRequirement>,
+    /// Selector conditions evaluated once when submitting a play or schedule.
+    pub selector_requirements: Vec<SelectorRequirement>,
     /// Loop start in asset frames (applies only when the event is looping).
     pub loop_start_frames: u64,
     /// Optional loop end in asset frames; `None` loops to the asset end.
@@ -224,19 +235,23 @@ impl ClipDefinition {
         Ok(())
     }
 
-    /// Check a resolved Switch/State context without advancing selection.
-    pub fn matches_conditions<'a>(
+    /// Check the same lookup order in runtime selection and offline probes.
+    /// A local mismatch must not fall through to a matching global value.
+    pub fn matches_conditions(
         &self,
-        switch: impl Fn(&str) -> Option<&'a str>,
-        state: impl Fn(&str) -> Option<&'a str>,
+        global: &HashMap<String, String>,
+        object: Option<&HashMap<String, String>>,
+        submission: Option<&HashMap<String, String>>,
     ) -> bool {
-        self.switch_requirements
-            .iter()
-            .all(|r| switch(&r.group) == Some(r.switch.as_str()))
-            && self
-                .state_requirements
-                .iter()
-                .all(|r| state(&r.group) == Some(r.state.as_str()))
+        self.selector_requirements.iter().all(|r| {
+            let local = match r.scope {
+                SelectorScope::Inherited => submission
+                    .and_then(|m| m.get(&r.name))
+                    .or_else(|| object.and_then(|m| m.get(&r.name))),
+                SelectorScope::GlobalOnly => None,
+            };
+            local.or_else(|| global.get(&r.name)) == Some(&r.value)
+        })
     }
 
     /// Creates a clip with weight `1.0`, volume `1.0` and pitch `1.0`.
@@ -246,8 +261,7 @@ impl ClipDefinition {
             weight: 1.0,
             volume: 1.0,
             pitch: 1.0,
-            switch_requirements: Vec::new(),
-            state_requirements: Vec::new(),
+            selector_requirements: Vec::new(),
             loop_start_frames: 0,
             loop_end_frames: None,
         }
@@ -271,17 +285,27 @@ impl ClipDefinition {
         self
     }
 
-    /// Requires a global switch group to equal `switch` at play time.
-    pub fn with_switch(mut self, group: impl Into<String>, switch: impl Into<String>) -> Self {
-        self.switch_requirements
-            .push(SwitchRequirement::new(group, switch));
+    /// Matches the most local value at submission.
+    pub fn with_selector(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.selector_requirements.push(SelectorRequirement::new(
+            name,
+            value,
+            SelectorScope::Inherited,
+        ));
         self
     }
 
-    /// Requires a global state group to equal `state` at play time.
-    pub fn with_state(mut self, group: impl Into<String>, state: impl Into<String>) -> Self {
-        self.state_requirements
-            .push(StateRequirement::new(group, state));
+    /// Matches only the global value at submission.
+    pub fn with_global_selector(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.selector_requirements.push(SelectorRequirement::new(
+            name,
+            value,
+            SelectorScope::GlobalOnly,
+        ));
         self
     }
 
@@ -293,7 +317,7 @@ impl ClipDefinition {
     }
 }
 
-/// A data-driven audio event, analogous to an FMOD event or Wwise event.
+/// A data-driven audio event.
 ///
 /// An event describes *what* to play: a set of clips, selection strategy,
 /// routing, concurrency and spatial settings. Each play creates an independent
@@ -306,8 +330,8 @@ pub struct EventDefinition {
     pub name: String,
     /// Clips that can be selected when the event plays.
     pub clips: Vec<ClipDefinition>,
-    /// Continuous RTPC bindings applied to every voice of this event.
-    pub rtpc_bindings: Vec<RtpcBinding>,
+    /// Continuous parameter mappings applied to every voice of this event.
+    pub parameter_mappings: Vec<ParameterMapping>,
     /// Target bus. Defaults to the master bus.
     pub bus: BusId,
     /// Linear volume applied to the event.
@@ -356,7 +380,7 @@ impl EventDefinition {
             id: EventId(0),
             name: name.into(),
             clips: Vec::new(),
-            rtpc_bindings: Vec::new(),
+            parameter_mappings: Vec::new(),
             bus,
             volume: 1.0,
             pitch: 1.0,
@@ -391,15 +415,15 @@ impl EventDefinition {
         self
     }
 
-    /// Adds an RTPC binding and returns the event for chaining.
-    pub fn with_rtpc_binding(mut self, binding: RtpcBinding) -> Self {
-        self.rtpc_bindings.push(binding);
+    /// Adds a parameter mapping and returns the event for chaining.
+    pub fn with_parameter_mapping(mut self, binding: ParameterMapping) -> Self {
+        self.parameter_mappings.push(binding);
         self
     }
 
-    /// Adds an RTPC binding in place.
-    pub fn add_rtpc_binding(&mut self, binding: RtpcBinding) -> &mut Self {
-        self.rtpc_bindings.push(binding);
+    /// Adds a parameter mapping in place.
+    pub fn add_parameter_mapping(&mut self, binding: ParameterMapping) -> &mut Self {
+        self.parameter_mappings.push(binding);
         self
     }
 

@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use kokoro_engine::{
     ClipDefinition, EngineConfig, EngineControl, EngineRenderer, EventDefinition, LoopMode,
-    PlayOptions, RealizePolicy, RtpcBinding, RtpcTarget, VoiceEventKind, VoiceManagementConfig,
-    VoicePolicy, create_engine_with_voice_management,
+    ParameterMapping, PlayOptions, RealizePolicy, VoiceEventKind, VoiceManagementConfig,
+    VoiceParameterTarget, VoicePolicy, create_engine_with_voice_management,
 };
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 
@@ -147,9 +147,9 @@ fn pitch_sample(blocked: bool) -> f32 {
             .with_over_limit(VoicePolicy::Virtualize)
             .with_on_realize(RealizePolicy::PlayFromElapsedTime)
             .with_priority(100)
-            .with_rtpc_binding(RtpcBinding::new(
+            .with_parameter_mapping(ParameterMapping::new(
                 "SpeedScale",
-                RtpcTarget::Pitch,
+                VoiceParameterTarget::Pitch,
                 0.0,
                 1.0,
                 1.0,
@@ -157,7 +157,7 @@ fn pitch_sample(blocked: bool) -> f32 {
             )),
     )
     .unwrap();
-    c.set_rtpc("SpeedScale", 1.0).unwrap();
+    c.set_parameter("SpeedScale", 1.0).unwrap();
     if blocked {
         register_constant(&c, "blocker", 0.1, 32, LoopMode::Loop, 200);
         let blocker = c.play_event("blocker").unwrap();

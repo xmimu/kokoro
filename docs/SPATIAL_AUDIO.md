@@ -50,7 +50,7 @@ Bus、效果器、区域和 Emitter 通常只需初始化一次。宿主定期�
 - `EngineControl::set_listeners(&[SpatialListener])` 用一条命令替换全部视角。数组长度为 1 到 `kokoro_spatial::MAX_LISTENERS`（4），`weight` 在 `[0,1]`，至少一项大于零。`camera` 决定声像和前后；`attenuation_position: None` 跟随摄像机，`Some` 使用独立参考点。旧的 `set_attenuation_position` 只改第 0 个参考点；`set_listener` 恢复单视角、将监听速度归零并保留第 0 个参考点。
 - `spatialize_from` 可查每个视角的 `distance`、`pan` 和 `behind`。`spatialize_listeners` 返回合成后的 `SpatialMix`。每声道增益为 `sqrt(sum(weight * gain²) / sum(weight))`，其中每个 `gain` 已计入距离、遮挡和该声道的等功率声像。单声道使用声像前的增益。两个完全相同的视角不会使响度翻倍；远处或被挡住的视角仍计入权重分母。零权重表示停用该槽位。
 - `set_emitter_motion(id, position, velocity)` 同步设置位置和速度。`SpatialListener.velocity` 对应距离参考点。只更新位置的 `set_emitter_position`、批量 `set_emitter_positions` 都会清零对应速度，即使位置未变。瞬移时给零速度；引擎不会从两次位置差推断速度，也不会用速度外推位置。
-- [运动与诊断](spatial/MOTION.md)分别投影声源和监听者速度。默认声速 343 m/s，近场半径 0.5 m，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 RTPC 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
+- [运动与诊断](spatial/MOTION.md)分别投影声源和监听者速度。默认声速 343 m/s，近场半径 0.5 m，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 Parameter 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
 - 自定义曲线：`AttenuationModel::Curve(AttenuationCurve::new(&[(0.25, 0.6), (0.75, 0.1)]).unwrap())`，赋给 `SpatialConfig.attenuation` 再传入 `EventDefinition::with_spatial`。横坐标是 `min_distance` 到 `max_distance` 的归一化距离，纵坐标是 `[0,1]` 线性增益。隐含端点 `(0,1)` 和 `(1,0)`，最多六个严格递增的内部点，分段线性插值；非法点返回 `None`。旧模型继续可用。Rust 对 `AttenuationModel` 的穷举匹配需补 `Curve` 分支。
 
 ## 可选双耳空间化（HRTF）
@@ -134,7 +134,7 @@ C 的 `KokoroEventDesc.spatial_profile` 使用 `KOKORO_SPATIAL_*` 常量。宿�
 
 **自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标，或最近 32 窗内累计三次超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](hrtf/HRTF_RUNTIME.md)。
 
-每个真实槽预留固定长度的输入历史、当前核和目标核。256 帧输入历史写入两个相邻副本，每帧卷积连续读取一次，避免在回绕处拆分内循环。镜像比单份历史每槽多用 1,024 字节，128 个槽增加 128 KiB，计入效果预算。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
+每个真实槽预留固定长度的输入历史、当前核和目标核。256 帧输入历史写入两个相邻副本，每帧卷积连续读取一次，避免在回绕处拆分内循环。镜像比单份历史每槽多用 1,024 字节，128 个槽增加 128 KiB，计入效果预算。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、Parameter 声像、Voice 效果与区域发送之前。
 
 ## 遮挡与区域边界
 
@@ -204,7 +204,7 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 
 启用声部管理后，同一批命令中先设置区域、监听者和遮挡，再立即播放，接纳评分就会计入本次环境发送。直达声完全被遮挡时，可听的反射仍能让短音起播。播放命令之后才提交的区域变化不会追溯修改已经作出的接纳决定。
 
-所有定位声部在音量、RTPC、淡变和距离衰减后，直达声的遮挡、指向、空气吸收、声像、HRTF 和 Voice 效果前汇成单声道。声音只读取一次，按监听位置送到各返回。控制玩家音量或静音时请使用直达和返回共用的父总线（例如 Master）。孤立静音直达总线不会切断反射。环境声部共享房间响应，分屏共享混合后的空间场，运行时不会自动为每个声源求镜像。门户路由和镜像烘焙由宿主在控制端调用，见下文。
+所有定位声部在音量、Parameter、淡变和距离衰减后，直达声的遮挡、指向、空气吸收、声像、HRTF 和 Voice 效果前汇成单声道。声音只读取一次，按监听位置送到各返回。控制玩家音量或静音时请使用直达和返回共用的父总线（例如 Master）。孤立静音直达总线不会切断反射。环境声部共享房间响应，分屏共享混合后的空间场，运行时不会自动为每个声源求镜像。门户路由和镜像烘焙由宿主在控制端调用，见下文。
 
 给返回安装 `kokoro_dsp::RoomReverb::new(first_ms, rt60, damping, early, late)`，成功返回纯湿效果。四个左右交错反射抽头的首达时间 1–80 ms，独立的八线 Householder FDN 用各线长度计算反馈，低频 RT60 为 0.1–12 秒。阻尼和早晚反射电平为 0–1，任一路为零就不分配该路延迟线。固定最大尾长为最长延迟加两倍 RT60，静音后按写入年龄隔离旧样本。反射是声学延时，无需延迟补偿。C 接口为 `kokoro_engine_set_environments` 和 `kokoro_engine_add_room_reverb`。
 

@@ -30,13 +30,13 @@ fn room_mix(block: usize) -> Vec<f32> {
     .unwrap();
     c.set_bus_send(room, output, 0.).unwrap();
     c.save_snapshot("room").unwrap();
-    let target = BusRtpcTarget::SendGain {
+    let target = BusParameterTarget::SendGain {
         source: room,
         target: output,
     };
-    c.bind_bus_rtpc(BusRtpcBinding::new("depth", target, 0., 1., 0., 1.))
+    c.bind_bus_parameter(BusParameterMapping::new("depth", target, 0., 1., 0., 1.))
         .unwrap();
-    c.set_rtpc("depth", 1.).unwrap();
+    c.set_parameter("depth", 1.).unwrap();
     let emitter = c.create_emitter().unwrap();
     c.set_emitter_motion(emitter, [0., 0., -1.], [0.; 3])
         .unwrap();
@@ -79,7 +79,7 @@ fn room_mix(block: usize) -> Vec<f32> {
     )
     .unwrap();
     assert!((render(240) - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
-    c.clear_rtpc("depth").unwrap();
+    c.clear_parameter("depth").unwrap();
     assert_eq!(render(241), 0.);
     assert_eq!(c.stats().virtual_voices, 1);
     let edges: Vec<_> = std::iter::from_fn(|| c.poll_voice_event())

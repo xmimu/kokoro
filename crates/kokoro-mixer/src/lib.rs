@@ -354,7 +354,7 @@ impl Mixer {
         Ok(())
     }
 
-    /// Aggregate gain from concurrently active mix states.
+    /// Aggregate gain from concurrently active mix layers.
     pub fn set_mix_gain(&mut self, bus: BusId, gain: f32, fade_ms: f32) -> Result<(), MixerError> {
         self.slot_mut(bus)?.mix_gain.ramp_to(gain, fade_ms);
         self.invalidate_route_cache();

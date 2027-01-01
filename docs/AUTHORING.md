@@ -1,6 +1,6 @@
 # Authoring、Bank 与编辑器规划
 
-本文补充 [ROADMAP](ROADMAP.md) 的 0.4.x、0.8 与 0.9。先交付内容检查和运行时诊断，后续再定义完整源格式、编译器和编辑器。当前已有运行时发布机制 `BankUpdate`（见 [MIDDLEWARE](MIDDLEWARE.md) 第 5 节）与 Godot 侧 `AudioEvent` / `AudioBank` 资源。
+本文补充[路线图](ROADMAP.md)中的内容检查、制作数据、编译器和编辑器规划。当前已有运行时发布机制 `BankUpdate`（见 [MIDDLEWARE](MIDDLEWARE.md) 第 5 节）与 Godot 侧 `AudioEvent` / `AudioBank` 资源。下文的源项目与编辑器草案采用 0.7 的[命名计划](NAMING_PLAN.md)和[诊断设计](DIAGNOSTICS_PLAN.md)。
 
 ## 1. 目标与非目标
 
@@ -75,21 +75,22 @@ Project
   assets:        map<AssetKey, { path, hash, load_mode }>
   buses:         map<BusKey, { name, parent, volume, mute, sends, effects }>
   events:        map<EventKey, EventDesc>
-  rtpc_switches_states: 定义
-  snapshots / mix_states: 定义
+  parameters / selectors: 定义
+  snapshots / mix_layers: 定义
   budgets:       { voices, buses, effects, memory_bytes, streams, ... }
 
 EventDesc
   stable_id / name / bus_key
   clips:         [ { asset_key, weight, volume, pitch, loop_region,
-                     switch_requirements, state_requirements } ]
+                     selector_requirements: [ { name, value, scope } ] } ]
   selection / concurrency / priority / spatial / fades / randomization
-  rtpc_bindings / parameters 等
+  parameter_mappings
 ```
 
 约定：
 
 - 每个事件、Bus、参数等使用**稳定 ID**（UUID 或稳定字符串 key）；显示名可改，引用不依赖显示名。
+- Selector 条件的 `scope` 默认为 `Inherited`，需要限定全局值时写 `GlobalOnly`。校验器与运行时共用条件匹配规则。混音配置和映射独立定义，选择器只保存离散值。
 - 素材引用用相对路径 + 内容 hash（或 key + revision）；同一素材在项目内共享一次解码/探测结果。
 - 源模型保留语义引用（如 `bus: "SFX/Weapons"`），编译时解析为运行时索引/BusId；音频线程不做名称查找。
 - 重复名称、未定义引用、并行数组长度不一致、循环范围非法、模式冲突、预算超限、Bus/Send 环等由校验器统一检查。
@@ -147,12 +148,12 @@ EventDesc
 
 在 `kokoro-godot` 仓库提供 `EditorPlugin` + Dock：
 
-- 事件列表与编辑器：Clip 表、选片、并发/优先级、Bus 路由、效果链、RTPC/Switch/State 绑定、Snapshot/混音层。
+- 事件编辑器提供 Clip 表、选片、并发与优先级、Bus 路由、效果链、Parameter 映射、Selector 条件与作用域、Snapshot 和 Mix Layer。
 - 素材导入：WAV/OGG/FLAC 拖入，波形显示与循环区间编辑。
 - 试听：调用 GDExtension 的独立临时引擎或受控预览会话；支持单 Clip、事件触发、Bus/效果器调参、3D 声源与 Listener 预览。
 - 保存时调用 `kokoro-bank` 校验/编译；运行中游戏可通过现有重载接口接收新 Bank。
 - 依赖检查：素材/事件/Bus 的反向依赖与删除影响提示。
-- Profiler：按 `AudioObjectId → EventInstanceId → VoiceHandle → Bus` 追踪；展示拒播原因、欠载、命令队列积压、预算占用与活跃/预约/峰值统计。只读取已发布统计与通知，不阻塞音频线程。
+- Profiler 通过[宿主诊断分发](DIAGNOSTICS_PLAN.md)订阅日志和追踪，读取已发布的指标。沿 `AudioObjectId → EventInstanceId → VoiceHandle → Bus` 查看拒播、欠载、积压和预算。暂停录制时不影响游戏轮询与独立导出。
 - UI 可用 GDScript，但校验、编译与序列化必须走 Rust 库，不在 UI 重复实现规则。
 
 ### 第二阶段：独立桌面编辑器（按需）
@@ -173,7 +174,7 @@ EventDesc
 | 0.8-B | `kokoro-bank` 确定性编译与加载、`CompiledBank` 版本与迁移 | 同一源项目两次编译字节一致；无 Godot 环境可加载；旧 schema 可迁移；不兼容版本明确报错 |
 | 0.8-C | 增量构建、删除规则、热更新接入 `BankUpdate` | 仅变化部分重建；损坏、过期、超预算或引用失效时回滚；旧实例完成且新触发使用新定义；资源和路由共同提交 |
 | 0.9-A | Godot EditorPlugin：编辑、试听、依赖检查 | 编辑器修改可编译并热重载到运行中的演示工程；试听不依赖主游戏音频状态；保存失败保留旧版本 |
-| 0.9-B | Profiler 与诊断 | 能按对象追到实例、Voice、路由、拒播原因、欠载与预算；诊断消费者停顿或丢失通知不影响音频回调与实例终态 |
+| 0.9-B | Profiler 与日志视图 | 从日志定位对象、实例、Voice 和路由，显示拒播、欠载、预算和数据缺口。暂停或断开分析器不影响其他订阅者、音频回调与实例终态 |
 | 后续 | 独立桌面编辑器与容器/音乐编辑 | 在 UI 无关编辑核心稳定、且有多宿主需求后再定 |
 
 ## 9. 开放问题

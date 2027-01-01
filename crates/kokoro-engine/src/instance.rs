@@ -8,20 +8,22 @@ use std::sync::{
 };
 
 /// Captured atomically with clip selection. Instance overrides shadow object
-/// values, which shadow event and then global values. Switches affect selection only.
+/// values, which shadow event and then global values. Selectors affect selection only.
 #[derive(Default, Clone, Debug)]
 pub struct EventParameters {
     pub options: PlayOptions,
-    pub switches: HashMap<String, String>,
-    pub rtpcs: HashMap<String, f32>,
+    /// One-shot clip selectors. GlobalOnly conditions bypass these values.
+    pub selectors: HashMap<String, String>,
+    /// Initial continuous overrides for the new instance.
+    pub parameters: HashMap<String, f32>,
 }
 impl EventParameters {
-    pub fn with_switch(mut self, group: impl Into<String>, value: impl Into<String>) -> Self {
-        self.switches.insert(group.into(), value.into());
+    pub fn with_selector(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.selectors.insert(name.into(), value.into());
         self
     }
-    pub fn with_rtpc(mut self, name: impl Into<String>, value: f32) -> Self {
-        self.rtpcs.insert(name.into(), value);
+    pub fn with_parameter(mut self, name: impl Into<String>, value: f32) -> Self {
+        self.parameters.insert(name.into(), value);
         self
     }
     pub fn with_options(mut self, options: PlayOptions) -> Self {
@@ -32,8 +34,8 @@ impl EventParameters {
 
 #[derive(Default)]
 pub(crate) struct AudioObject {
-    pub switches: HashMap<String, String>,
-    pub rtpcs: HashMap<String, f32>,
+    pub selectors: HashMap<String, String>,
+    pub parameters: HashMap<String, f32>,
     pub importance: i16,
 }
 
@@ -82,7 +84,7 @@ impl EventInstance {
             voice,
             generation,
             names: event
-                .rtpc_bindings
+                .parameter_mappings
                 .iter()
                 .map(|b| ShortName::new(&b.parameter).unwrap())
                 .collect(),
@@ -162,12 +164,12 @@ impl InstanceData {
         event: &EventDefinition,
     ) -> Self {
         let values = event
-            .rtpc_bindings
+            .parameter_mappings
             .iter()
             .map(|b| ScopedValue {
                 name: ShortName::new(&b.parameter).expect("validated binding"),
-                object: object.rtpcs.get(&b.parameter).copied(),
-                local: params.rtpcs.get(&b.parameter).copied(),
+                object: object.parameters.get(&b.parameter).copied(),
+                local: params.parameters.get(&b.parameter).copied(),
             })
             .collect();
         Self {

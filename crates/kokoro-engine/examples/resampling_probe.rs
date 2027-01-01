@@ -1,7 +1,7 @@
 //! Offline reference sweep and host-side timing probe. No device or external files.
 use kokoro_engine::{
-    ClipDefinition, EngineConfig, EngineControl, EventDefinition, LoopMode, ResamplingQuality,
-    RtpcBinding, RtpcTarget, create_engine,
+    ClipDefinition, EngineConfig, EngineControl, EventDefinition, LoopMode, ParameterMapping,
+    ResamplingQuality, VoiceParameterTarget, create_engine,
 };
 use kokoro_types::{AudioBuffer, BusId};
 use std::{f64::consts::TAU, time::Instant};
@@ -231,17 +231,18 @@ fn timings() {
         let id = c
             .register_asset_buffer(None, AudioBuffer::from_planar(2, 65536, samples), 48000)
             .unwrap();
-        let binding = RtpcBinding::new("speed", RtpcTarget::Pitch, 0.25, 16., 0.25, 16.)
-            .with_smoothing_ms(BLOCK as f32 / 48.);
+        let binding =
+            ParameterMapping::new("speed", VoiceParameterTarget::Pitch, 0.25, 16., 0.25, 16.)
+                .with_smoothing_ms(BLOCK as f32 / 48.);
         c.register_event(
             EventDefinition::new("glide", BusId::MASTER)
                 .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
                 .with_loop_mode(LoopMode::Loop)
                 .with_fades(0., 0.)
-                .with_rtpc_binding(binding),
+                .with_parameter_mapping(binding),
         )
         .unwrap();
-        c.set_rtpc("speed", start).unwrap();
+        c.set_parameter("speed", start).unwrap();
         for _ in 0..8 {
             c.play_event("glide").unwrap();
         }
@@ -252,7 +253,7 @@ fn timings() {
             let t = Instant::now();
             if start != end {
                 let target = if i % 2 == 0 { end } else { start };
-                c.set_rtpc("speed", target).unwrap();
+                c.set_parameter("speed", target).unwrap();
             }
             controls.push(t.elapsed().as_secs_f64() * 1e6);
             let t = Instant::now();

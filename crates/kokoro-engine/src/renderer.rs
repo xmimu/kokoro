@@ -12,7 +12,7 @@ use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
 use crate::control::{RendererShutdown, automation::BusUpdate};
 use crate::event::{LoopMode, RegisteredEvent, VoicePolicy};
-use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
+use crate::parameters::{ParameterSlot, eval_parameter_mappings, set_parameter};
 use crate::plan::LogicPlanMailbox;
 use crate::rng::XorShift64;
 use crate::shared::{
@@ -272,7 +272,7 @@ pub struct EngineRenderer {
     scene: SpatialScene,
     binaural: Option<PreparedBinaural>,
     pitch_filters: crate::source::PitchFilters,
-    rtpcs: Vec<RtpcSlot>,
+    parameters: Vec<ParameterSlot>,
     retirement_reserve: usize,
     rng: XorShift64,
     radius_index: RadiusIndex,
@@ -317,7 +317,7 @@ impl EngineRenderer {
             .map(|_| Voice::inactive(audio.sample_rate, config.max_effects_per_voice))
             .collect();
         let scene = SpatialScene::new(config.max_emitters, audio.sample_rate, config.max_buses);
-        let rtpcs = vec![RtpcSlot::default(); config.max_rtpcs];
+        let parameters = vec![ParameterSlot::default(); config.max_parameters];
         let retirement_reserve = config
             .clone()
             .with_max_voices(logical_limit)
@@ -388,7 +388,7 @@ impl EngineRenderer {
             scene,
             binaural: None,
             pitch_filters: crate::source::PitchFilters::new(),
-            rtpcs,
+            parameters,
             retirement_reserve,
             rng: XorShift64::new(0x6b6f_6b6f_726f_5f01),
             radius_index,
@@ -587,7 +587,7 @@ impl EngineRenderer {
                 }
                 for voice in &self.voices[..self.config.max_voices] {
                     if self.virtual_count > 0 || voice.virtualizing {
-                        count = voice.render_span::<OFFLINE>(count, &self.rtpcs, &self.scene);
+                        count = voice.render_span::<OFFLINE>(count, &self.parameters, &self.scene);
                     }
                 }
             }
@@ -924,7 +924,7 @@ impl EngineRenderer {
             AudioCommand::Parameters(batch) => {
                 use crate::ParameterScope::*;
                 if let Some(e) = &batch.event {
-                    for (b, slot) in e.rtpc_bindings.iter().zip(&e.parameters) {
+                    for (b, slot) in e.parameter_mappings.iter().zip(&e.parameters) {
                         if let Some((_, v)) = batch
                             .changes
                             .iter()
@@ -1238,15 +1238,17 @@ impl EngineRenderer {
                     self.push_garbage(Garbage::Stream(stream));
                 }
             }
-            AudioCommand::SetRtpc {
+            AudioCommand::SetParameter {
                 name,
                 value,
                 updates,
             } => {
                 if let Some(value) = value {
-                    set_rtpc(&mut self.rtpcs, name, value);
-                } else if let Some(slot) =
-                    self.rtpcs.iter_mut().find(|s| s.active && s.name == name)
+                    set_parameter(&mut self.parameters, name, value);
+                } else if let Some(slot) = self
+                    .parameters
+                    .iter_mut()
+                    .find(|s| s.active && s.name == name)
                 {
                     slot.active = false;
                 }
@@ -1416,8 +1418,8 @@ impl EngineRenderer {
         } else {
             SpatialPosition::None
         };
-        let (rtpc_gain, rtpc_pitch, rtpc_pan, _) =
-            eval_rtpc_bindings(&event, &self.rtpcs, instance.as_deref());
+        let (parameter_gain, parameter_pitch, parameter_pan, _) =
+            eval_parameter_mappings(&event, &self.parameters, instance.as_deref());
         let (loop_start, loop_end) = if event.loop_mode == LoopMode::Loop {
             if let Some(buffer) = clip.asset.decoded_buffer() {
                 let total = buffer.frames() as u64;
@@ -1447,9 +1449,9 @@ impl EngineRenderer {
             initial_volume,
             base_pitch,
             pitch_factor,
-            rtpc_gain,
-            rtpc_pitch,
-            rtpc_pan,
+            parameter_gain,
+            parameter_pitch,
+            parameter_pan,
             looping: event.loop_mode == LoopMode::Loop,
             bus,
             priority,
@@ -2049,7 +2051,7 @@ impl EngineRenderer {
                             .is_ok_and(|(slot, _)| slot == index);
                     self.voices[index].virtualizing = true;
                     if needed {
-                        frames = self.voices[i].virtual_span(frames, &self.rtpcs, &self.scene);
+                        frames = self.voices[i].virtual_span(frames, &self.parameters, &self.scene);
                     }
                     !needed
                 } else {
@@ -2274,7 +2276,8 @@ impl EngineRenderer {
                     );
                 }
             }
-            let outcome = self.voices[index].advance_virtual_time(frames, &self.rtpcs, &self.scene);
+            let outcome =
+                self.voices[index].advance_virtual_time(frames, &self.parameters, &self.scene);
             if let VirtualAdvance::Finished(elapsed) = outcome {
                 let start = self.events.sample_position;
                 self.events.sample_position += elapsed as u64;
@@ -2420,7 +2423,8 @@ impl EngineRenderer {
                     if self.voices[slot].active {
                         self.voices[slot].handoff_to = Some(self.voices[i].handle);
                         self.voices[i].selected = true;
-                        *frames = self.voices[i].virtual_span(*frames, &self.rtpcs, &self.scene);
+                        *frames =
+                            self.voices[i].virtual_span(*frames, &self.parameters, &self.scene);
                         break;
                     }
                 } else {
@@ -2508,9 +2512,9 @@ impl EngineRenderer {
         let Some(event) = &voice.event else {
             return (0.0, (0.0, None));
         };
-        let (rtpc_gain, _, _, ms) =
-            eval_rtpc_bindings(event, &self.rtpcs, voice.instance.as_deref());
-        (voice.base_gain.max(0.0), (rtpc_gain, ms[0]))
+        let (parameter_gain, _, _, ms) =
+            eval_parameter_mappings(event, &self.parameters, voice.instance.as_deref());
+        (voice.base_gain.max(0.0), (parameter_gain, ms[0]))
     }
 
     fn eligible_to_realize(&self, voice: &Voice) -> bool {
@@ -2551,7 +2555,7 @@ impl EngineRenderer {
                 continue;
             }
             let (base, target) = self.source_gains(v);
-            let rtpc = v.gain_ramp(target);
+            let gain_ramp = v.gain_ramp(target);
             let gains = self.scene.gains(v, false);
             // Finish the last send ramp before reclaiming a reflected-only loop.
             if self.scene.environment.fading_out()
@@ -2562,7 +2566,7 @@ impl EngineRenderer {
             let wet = self.scene.wet_bus(v);
             let route = gains.route(&self.mixer, v.bus, wet, 0);
             let gain = base
-                * rtpc.upper_bound_after(0)
+                * gain_ramp.upper_bound_after(0)
                 * (gains.direct.upper_bound_after(0) * route
                     + gains.reflected(&self.scene, &self.mixer, 0));
             if gain * Self::estimated_volume(v) > threshold {
@@ -2584,7 +2588,7 @@ impl EngineRenderer {
                     } else {
                         v.volume.upper_bound_after(offset)
                     };
-                    base * rtpc.upper_bound_after(offset)
+                    base * gain_ramp.upper_bound_after(offset)
                         * (gains.direct.upper_bound_after(offset) * route
                             + gains.reflected(&self.scene, &self.mixer, offset))
                         * volume
@@ -2676,8 +2680,11 @@ impl EngineRenderer {
         {
             self.shared.late_plays.fetch_add(1, Ordering::Relaxed);
             if policy == LatePolicy::CatchUp {
-                let (_, pitch, _, _) =
-                    eval_rtpc_bindings(&event, &self.rtpcs, self.voices[index].instance.as_deref());
+                let (_, pitch, _, _) = eval_parameter_mappings(
+                    &event,
+                    &self.parameters,
+                    self.voices[index].instance.as_deref(),
+                );
                 let v = &self.voices[index];
                 cursor = Some(elapsed as f64 * v.pitch_rate(pitch, self.scene.target(v).mix.pitch));
             }
@@ -2909,7 +2916,7 @@ impl EngineRenderer {
                 &self.scene,
                 self.binaural.as_mut().map(|pool| (pool, index)),
                 &mut self.pitch_filters,
-                &self.rtpcs,
+                &self.parameters,
                 block_start,
                 &mut self.voice_scratch,
                 reflect.then_some(&mut self.room[..frames]),

@@ -1,11 +1,11 @@
-//! Additive C entry points. Preserve the layout of all legacy config and stats types.
+//! Object, instance, mixing and voice management C entry points.
 use super::*;
 mod convolution;
 pub use convolution::*;
 mod motion;
 mod scene;
 use kokoro_engine::{
-    AudioObjectId, EventInstanceId, EventParameters, LatePolicy, LoadMode, MixStateId,
+    AudioObjectId, EventInstanceId, EventParameters, LatePolicy, LoadMode, MixLayerId,
     VoiceManagementConfig,
 };
 pub use motion::*;
@@ -45,26 +45,28 @@ pub unsafe extern "C" fn kokoro_engine_block_stats(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_clear_object_rtpc(
+pub unsafe extern "C" fn kokoro_engine_clear_object_parameter(
     engine: *mut KokoroEngine,
     object: u64,
     name: *const c_char,
 ) -> i32 {
     match unsafe { required_str(name) } {
-        Ok(name) => submit(engine, |c| c.clear_object_rtpc(AudioObjectId(object), name)),
+        Ok(name) => submit(engine, |c| {
+            c.clear_object_parameter(AudioObjectId(object), name)
+        }),
         Err(err) => err,
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_clear_object_switch(
+pub unsafe extern "C" fn kokoro_engine_clear_object_selector(
     engine: *mut KokoroEngine,
     object: u64,
-    group: *const c_char,
+    name: *const c_char,
 ) -> i32 {
-    match unsafe { required_str(group) } {
-        Ok(group) => submit(engine, |c| {
-            c.clear_object_switch(AudioObjectId(object), group)
+    match unsafe { required_str(name) } {
+        Ok(name) => submit(engine, |c| {
+            c.clear_object_selector(AudioObjectId(object), name)
         }),
         Err(err) => err,
     }
@@ -118,15 +120,15 @@ pub unsafe extern "C" fn kokoro_engine_destroy_audio_object(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_set_object_switch(
+pub unsafe extern "C" fn kokoro_engine_set_object_selector(
     engine: *mut KokoroEngine,
     object: u64,
-    group: *const c_char,
+    name: *const c_char,
     value: *const c_char,
 ) -> i32 {
-    match unsafe { (required_str(group), required_str(value)) } {
-        (Ok(group), Ok(value)) => submit(engine, |c| {
-            c.set_object_switch(AudioObjectId(object), group, value)
+    match unsafe { (required_str(name), required_str(value)) } {
+        (Ok(name), Ok(value)) => submit(engine, |c| {
+            c.set_object_selector(AudioObjectId(object), name, value)
         }),
         (Err(err), _) | (_, Err(err)) => err,
     }
@@ -144,7 +146,7 @@ pub unsafe extern "C" fn kokoro_engine_set_object_importance(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_set_object_rtpc(
+pub unsafe extern "C" fn kokoro_engine_set_object_parameter(
     engine: *mut KokoroEngine,
     object: u64,
     name: *const c_char,
@@ -152,9 +154,58 @@ pub unsafe extern "C" fn kokoro_engine_set_object_rtpc(
 ) -> i32 {
     match unsafe { required_str(name) } {
         Ok(name) => submit(engine, |c| {
-            c.set_object_rtpc(AudioObjectId(object), name, value)
+            c.set_object_parameter(AudioObjectId(object), name, value)
         }),
         Err(err) => err,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KokoroSelectorValue {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KokoroParameterValue {
+    pub name: *const c_char,
+    pub value: f32,
+}
+
+/// Optional submission overrides. Borrowed only until the call returns.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KokoroEventParameters {
+    pub selector_count: u32,
+    pub selectors: *const KokoroSelectorValue,
+    pub parameter_count: u32,
+    pub parameters: *const KokoroParameterValue,
+}
+
+impl KokoroEventParameters {
+    unsafe fn read(&self, config: &EngineConfig) -> Result<EventParameters, i32> {
+        if self.selector_count as usize > config.max_selectors
+            || self.parameter_count as usize > config.max_parameters
+        {
+            return Err(KOKORO_ERR_CAPACITY);
+        }
+        let mut result = EventParameters::default();
+        for item in unsafe { input_slice(self.selectors, self.selector_count) }? {
+            let key = unsafe { required_str(item.name) }?;
+            let value = unsafe { required_str(item.value) }?;
+            if result.selectors.insert(key.into(), value.into()).is_some() {
+                return Err(KOKORO_ERR_INVALID);
+            }
+        }
+        for item in unsafe { input_slice(self.parameters, self.parameter_count) }? {
+            let key = unsafe { required_str(item.name) }?;
+            if result.parameters.insert(key.into(), item.value).is_some() {
+                return Err(KOKORO_ERR_INVALID);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -165,9 +216,10 @@ pub unsafe extern "C" fn kokoro_engine_post_event(
     name: *const c_char,
     object: u64,
     emitter: u32,
+    inputs: *const KokoroEventParameters,
     out_voice: *mut u64,
 ) -> u64 {
-    unsafe { submit_instance(engine, name, object, emitter, None, out_voice) }
+    unsafe { submit_instance(engine, name, object, emitter, None, inputs, out_voice) }
 }
 
 /// Schedule an object-scoped instance with an optional emitter and return a
@@ -181,6 +233,7 @@ pub unsafe extern "C" fn kokoro_engine_schedule_instance(
     at: u64,
     policy: u32,
     grid: u64,
+    inputs: *const KokoroEventParameters,
     out_voice: *mut u64,
 ) -> u64 {
     unsafe {
@@ -190,6 +243,7 @@ pub unsafe extern "C" fn kokoro_engine_schedule_instance(
             object,
             emitter,
             Some((at, policy, grid)),
+            inputs,
             out_voice,
         )
     }
@@ -201,13 +255,20 @@ unsafe fn submit_instance(
     object: u64,
     emitter: u32,
     schedule: Option<(u64, u32, u64)>,
+    inputs: *const KokoroEventParameters,
     out_voice: *mut u64,
 ) -> u64 {
     submit_handle(|| {
         let c = &unsafe { engine_ref(engine) }
             .ok_or(KOKORO_ERR_NULL)?
             .control;
-        let mut params = EventParameters::default();
+        let mut params = if inputs.is_null() {
+            EventParameters::default()
+        } else if !inputs.is_aligned() {
+            return Err(KOKORO_ERR_INVALID);
+        } else {
+            unsafe { (*inputs).read(c.config()) }?
+        };
         if emitter != 0 {
             params.options = params.options.on_emitter(EmitterId(emitter));
         }
@@ -311,7 +372,7 @@ pub unsafe extern "C" fn kokoro_engine_set_user_volume(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_push_mix_state(
+pub unsafe extern "C" fn kokoro_engine_push_mix_layer(
     engine: *mut KokoroEngine,
     bus: u32,
     db: f32,
@@ -321,31 +382,31 @@ pub unsafe extern "C" fn kokoro_engine_push_mix_state(
         unsafe { engine_ref(engine) }
             .ok_or(KOKORO_ERR_NULL)?
             .control
-            .push_mix_state(&[(BusId(bus), db)], fade_ms)
+            .push_mix_layer(&[(BusId(bus), db)], fade_ms)
             .map(|id| id.0)
             .map_err(map_audio_error)
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_set_mix_weight(
+pub unsafe extern "C" fn kokoro_engine_set_mix_layer_weight(
     engine: *mut KokoroEngine,
     id: u64,
     weight: f32,
     fade_ms: f32,
 ) -> i32 {
     submit(engine, |c| {
-        c.set_mix_weight(MixStateId(id), weight, fade_ms)
+        c.set_mix_layer_weight(MixLayerId(id), weight, fade_ms)
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kokoro_engine_pop_mix_state(
+pub unsafe extern "C" fn kokoro_engine_pop_mix_layer(
     engine: *mut KokoroEngine,
     id: u64,
     fade_ms: f32,
 ) -> i32 {
-    submit(engine, |c| c.pop_mix_state(MixStateId(id), fade_ms))
+    submit(engine, |c| c.pop_mix_layer(MixLayerId(id), fade_ms))
 }
 
 #[unsafe(no_mangle)]
@@ -578,9 +639,8 @@ pub unsafe extern "C" fn kokoro_engine_create_with_voice_management(
         engine_config.max_emitters = cfg.max_emitters as usize;
         engine_config.max_commands = cfg.max_commands as usize;
         engine_config.max_sends_per_bus = cfg.max_sends_per_bus as usize;
-        engine_config.max_rtpcs = cfg.max_rtpcs as usize;
-        engine_config.max_switches = cfg.max_switches as usize;
-        engine_config.max_states = cfg.max_states as usize;
+        engine_config.max_parameters = cfg.max_parameters as usize;
+        engine_config.max_selectors = cfg.max_selectors as usize;
         engine_config.max_event_states = cfg.max_event_states as usize;
         if vm.max_effect_memory_bytes > 0 {
             engine_config.max_effect_memory_bytes = vm.max_effect_memory_bytes as usize;

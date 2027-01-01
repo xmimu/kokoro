@@ -29,6 +29,88 @@ fn output(r: &mut EngineRenderer, count: usize) -> Vec<f32> {
 }
 
 #[test]
+fn selector_scopes_are_resolved_once_at_submission() {
+    let (c, mut r) = engine(4);
+    let actor = c.create_audio_object().unwrap();
+    let step = clip(&c, 0.25, 64)
+        .with_selector("Surface", "Wood")
+        .with_global_selector("Gameplay", "Combat");
+    c.register_event(EventDefinition::new("step", BusId::MASTER).with_clip(step))
+        .unwrap();
+    c.set_selector("Surface", "Wood").unwrap();
+    c.set_object_selector(actor, "Surface", "Stone").unwrap();
+    c.set_object_selector(actor, "Gameplay", "Combat").unwrap();
+    let local = EventParameters::default()
+        .with_selector("Surface", "Wood")
+        .with_selector("Gameplay", "Combat");
+    let missing = c.post_event("step", actor, local).unwrap();
+    c.set_selector("Gameplay", "Combat").unwrap();
+    let mismatch = c
+        .post_event("step", actor, EventParameters::default())
+        .unwrap();
+    c.set_object_selector(actor, "Gameplay", "Idle").unwrap();
+    let once = EventParameters::default()
+        .with_selector("Surface", "Wood")
+        .with_selector("Gameplay", "Idle");
+    let scheduled = c
+        .schedule_instance("step", actor, once, 8, LatePolicy::Skip)
+        .unwrap();
+    let next = c
+        .post_event("step", actor, EventParameters::default())
+        .unwrap();
+    c.clear_selector("Gameplay").unwrap();
+    assert_eq!(output(&mut r, 8), [0.; 8]);
+    assert_eq!(output(&mut r, 1), [0.25]);
+    assert_eq!(scheduled.state(), InstanceState::Playing);
+    for rejected in [missing, mismatch, next] {
+        assert_eq!(
+            rejected.reject_reason(),
+            Some(VoiceRejectReason::Conditions)
+        );
+    }
+    c.set_selector("Gameplay", "Combat").unwrap();
+    c.clear_object_selector(actor, "Surface").unwrap();
+    let inherited = c
+        .post_event("step", actor, EventParameters::default())
+        .unwrap();
+    assert_eq!(output(&mut r, 1), [0.5]);
+    assert_eq!(inherited.state(), InstanceState::Playing);
+}
+
+#[test]
+fn selector_capacity_is_independent_and_failed_updates_preserve_values() {
+    let mut config = EngineConfig::new(AudioConfig::default());
+    config.max_selectors = 1;
+    let (c, mut r) = create_engine(config).unwrap();
+    let actor = c.create_audio_object().unwrap();
+    c.set_selector("a", "global").unwrap();
+    c.set_object_selector(actor, "a", "object").unwrap();
+    assert!(c.set_selector("b", "x").is_err());
+    assert!(c.set_object_selector(actor, "b", "x").is_err());
+    assert!(c.set_object_selector(actor, "a", "").is_err());
+    assert!(c.clear_selector(&"x".repeat(33)).is_err());
+    let both = clip(&c, 0.25, 64)
+        .with_selector("a", "object")
+        .with_global_selector("a", "global");
+    c.register_event(EventDefinition::new("both", BusId::MASTER).with_clip(both))
+        .unwrap();
+    let local = EventParameters::default()
+        .with_selector("a", "other")
+        .with_selector("b", "y");
+    assert!(matches!(
+        c.post_event("both", actor, local),
+        Err(EngineError::CapacityExceeded(_))
+    ));
+    let ticket = c
+        .post_event("both", actor, EventParameters::default())
+        .unwrap();
+    r.render_block(1);
+    assert_eq!(ticket.state(), InstanceState::Playing);
+    c.clear_object_selector(actor, "a").unwrap();
+    c.set_object_selector(actor, "b", "y").unwrap();
+}
+
+#[test]
 fn route_edges_follow_audible_sends_solo_and_diagnostic_toggle() {
     let (c, mut r) = engine(1);
     let parent = c.create_bus("parent", None).unwrap();
@@ -76,7 +158,7 @@ fn trace_correlates_queued_late_and_rejected_instances_without_a_registry_lookup
     let id = c
         .register_event(
             EventDefinition::new("step", BusId::MASTER)
-                .with_clip(source.with_switch("floor", "rock")),
+                .with_clip(source.with_selector("floor", "rock")),
         )
         .unwrap();
     r.render_block(20);
@@ -84,7 +166,7 @@ fn trace_correlates_queued_late_and_rejected_instances_without_a_registry_lookup
         .schedule_instance(
             "step",
             actor,
-            EventParameters::default().with_switch("floor", "rock"),
+            EventParameters::default().with_selector("floor", "rock"),
             5,
             LatePolicy::PlayImmediately,
         )
@@ -378,18 +460,18 @@ fn overlapping_layers_keep_independent_ramps_and_releases() {
     )
     .unwrap();
     c.play_event("x").unwrap();
-    let slow = c.push_mix_state(&[(BusId::MASTER, -20.)], 100.).unwrap();
+    let slow = c.push_mix_layer(&[(BusId::MASTER, -20.)], 100.).unwrap();
     let before = output(&mut r, 480)[479];
-    let neutral = c.push_mix_state(&[(BusId::MASTER, 0.)], 0.).unwrap();
+    let neutral = c.push_mix_layer(&[(BusId::MASTER, 0.)], 0.).unwrap();
     assert!((output(&mut r, 1)[0] - before).abs() < 0.001);
-    c.pop_mix_state(neutral, 0.).unwrap();
-    let fast = c.push_mix_state(&[(BusId::MASTER, -6.)], 0.).unwrap();
+    c.pop_mix_layer(neutral, 0.).unwrap();
+    let fast = c.push_mix_layer(&[(BusId::MASTER, -6.)], 0.).unwrap();
     let mid = output(&mut r, 1919)[1918];
     assert!((mid - 0.55 * 10f32.powf(-6. / 20.)).abs() < 0.001, "{mid}");
-    c.pop_mix_state(fast, 10.).unwrap();
+    c.pop_mix_layer(fast, 10.).unwrap();
     assert!((output(&mut r, 480)[479] - 0.46).abs() < 0.001);
     assert!((output(&mut r, 1920)[1919] - 0.1).abs() < 0.001);
-    c.pop_mix_state(slow, 0.).unwrap();
+    c.pop_mix_layer(slow, 0.).unwrap();
     assert_eq!(output(&mut r, 1), [1.]);
 }
 
@@ -397,7 +479,7 @@ fn overlapping_layers_keep_independent_ramps_and_releases() {
 fn mix_slots_are_returned_after_the_slowest_bus_and_failed_submissions() {
     let (c, mut r) = create_engine(EngineConfig::default().with_max_commands(1)).unwrap();
     let bus = c.create_bus("a", None).unwrap();
-    let push = || c.push_mix_state(&[(BusId::MASTER, 0.), (bus, -6.)], 0.);
+    let push = || c.push_mix_layer(&[(BusId::MASTER, 0.), (bus, -6.)], 0.);
     for _ in 0..70 {
         assert!(matches!(push(), Err(EngineError::CommandQueueFull)));
     }
@@ -409,7 +491,7 @@ fn mix_slots_are_returned_after_the_slowest_bus_and_failed_submissions() {
         c.maintain();
     }
     let last = active.pop().unwrap();
-    c.pop_mix_state(last, 5.).unwrap();
+    c.pop_mix_layer(last, 5.).unwrap();
     r.render_block(239);
     assert!(matches!(push(), Err(EngineError::CapacityExceeded(_))));
     r.render_block(1);
@@ -422,9 +504,9 @@ fn overlapping_saturated_layers_keep_their_own_duration() {
     c.register_event(EventDefinition::new("dc", BusId::MASTER).with_clip(clip(&c, 1., 5000)))
         .unwrap();
     c.play_event("dc").unwrap();
-    c.push_mix_state(&[(BusId::MASTER, -144.)], 100.).unwrap();
+    c.push_mix_layer(&[(BusId::MASTER, -144.)], 100.).unwrap();
     output(&mut r, 48);
-    c.push_mix_state(&[(BusId::MASTER, -6.)], 10.).unwrap();
+    c.push_mix_layer(&[(BusId::MASTER, -6.)], 10.).unwrap();
     let y = output(&mut r, 4752);
     assert!((y[479] - 0.89 * 10f32.powf(-0.3)).abs() < 0.001);
     assert!((y[4751] - 10f32.powf(-144. / 20.)).abs() < 1e-12);
@@ -436,9 +518,9 @@ fn retiming_the_same_layer_changes_its_own_ramp() {
     c.register_event(EventDefinition::new("x", BusId::MASTER).with_clip(clip(&c, 1., 1024)))
         .unwrap();
     c.play_event("x").unwrap();
-    let layer = c.push_mix_state(&[(BusId::MASTER, -144.)], 1000.).unwrap();
+    let layer = c.push_mix_layer(&[(BusId::MASTER, -144.)], 1000.).unwrap();
     output(&mut r, 48);
-    c.set_mix_weight(layer, 1., 10.).unwrap();
+    c.set_mix_layer_weight(layer, 1., 10.).unwrap();
     let pcm = output(&mut r, 480);
     assert!(pcm[0] > 0.99 && pcm[239] > 0.49 && pcm[239] < 0.51);
     assert!((pcm[479] - 10f32.powf(-144. / 20.)).abs() < 1e-8);
@@ -707,25 +789,36 @@ fn object_parameters_and_instances_are_isolated() {
     let b = c.create_audio_object().unwrap();
     c.register_event(
         EventDefinition::new("step", BusId::MASTER)
-            .with_clip(clip(&c, 1., 4096).with_switch("floor", "metal"))
-            .with_clip(clip(&c, 0.5, 4096).with_switch("floor", "wood"))
-            .with_rtpc_binding(RtpcBinding::new("speed", RtpcTarget::Gain, 0., 1., 0., 1.))
+            .with_clip(clip(&c, 1., 4096).with_selector("floor", "metal"))
+            .with_clip(clip(&c, 0.5, 4096).with_selector("floor", "wood"))
+            .with_parameter_mapping(ParameterMapping::new(
+                "speed",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                0.,
+                1.,
+            ))
             .with_fades(0., 0.),
     )
     .unwrap();
-    c.set_switch("floor", "metal").unwrap();
-    c.set_rtpc("speed", 0.1).unwrap();
-    c.set_object_switch(b, "floor", "wood").unwrap();
-    c.set_object_rtpc(a, "speed", 0.25).unwrap();
-    c.set_object_rtpc(b, "speed", 0.5).unwrap();
+    c.set_selector("floor", "metal").unwrap();
+    c.set_parameter("speed", 0.1).unwrap();
+    c.set_object_selector(b, "floor", "wood").unwrap();
+    c.set_object_parameter(a, "speed", 0.25).unwrap();
+    c.set_object_parameter(b, "speed", 0.5).unwrap();
     let first = c.post_event("step", a, EventParameters::default()).unwrap();
     let second = c
-        .post_event("step", b, EventParameters::default().with_rtpc("speed", 1.))
+        .post_event(
+            "step",
+            b,
+            EventParameters::default().with_parameter("speed", 1.),
+        )
         .unwrap();
     assert_eq!(first.state(), InstanceState::Submitted);
     assert_eq!(output(&mut r, 1), [0.75]);
     assert_eq!(second.state(), InstanceState::Playing);
-    c.set_object_rtpc(b, "speed", 0.).unwrap();
+    c.set_object_parameter(b, "speed", 0.).unwrap();
     assert_eq!(output(&mut r, 256)[255], 0.75);
     c.clear_instance_parameter(second.id, "speed").unwrap();
     assert_eq!(output(&mut r, 256)[255], 0.25);
@@ -742,23 +835,30 @@ fn object_parameters_and_instances_are_isolated() {
 }
 
 #[test]
-fn rtpc_clear_falls_back_through_layers_and_zero_is_an_override() {
+fn parameter_clear_falls_back_through_layers_and_zero_is_an_override() {
     let (c, mut r) = engine(1);
     let a = c.create_audio_object().unwrap();
     c.register_event(
         EventDefinition::new("tone", BusId::MASTER)
             .with_clip(clip(&c, 1.0, 4096))
-            .with_rtpc_binding(RtpcBinding::new("speed", RtpcTarget::Gain, 0., 1., 0., 1.))
+            .with_parameter_mapping(ParameterMapping::new(
+                "speed",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                0.,
+                1.,
+            ))
             .with_fades(0., 0.),
     )
     .unwrap();
-    c.set_rtpc("speed", 0.2).unwrap();
-    c.set_object_rtpc(a, "speed", 0.4).unwrap();
+    c.set_parameter("speed", 0.2).unwrap();
+    c.set_object_parameter(a, "speed", 0.4).unwrap();
     let instance = c
         .post_event(
             "tone",
             a,
-            EventParameters::default().with_rtpc("speed", 0.8),
+            EventParameters::default().with_parameter("speed", 0.8),
         )
         .unwrap();
     assert_eq!(output(&mut r, 1), [0.8]);
@@ -772,11 +872,11 @@ fn rtpc_clear_falls_back_through_layers_and_zero_is_an_override() {
     assert_eq!(output(&mut r, 256)[255], 0.4);
 
     // Clearing the object layer falls back to the global value.
-    c.clear_object_rtpc(a, "speed").unwrap();
+    c.clear_object_parameter(a, "speed").unwrap();
     assert_eq!(output(&mut r, 256)[255], 0.2);
 
     // Zero at the object layer also overrides the global value.
-    c.set_object_rtpc(a, "speed", 0.0).unwrap();
+    c.set_object_parameter(a, "speed", 0.0).unwrap();
     assert_eq!(output(&mut r, 256)[255], 0.0);
 }
 
@@ -836,17 +936,17 @@ fn instance_status_stays_consistent_when_notifications_overflow() {
 }
 
 #[test]
-fn object_importance_and_instance_switch_override() {
+fn object_importance_and_instance_selector_override() {
     let (c, mut r) = engine(1);
     c.register_event(
         EventDefinition::new("a", BusId::MASTER)
-            .with_clip(clip(&c, 0.5, 2048).with_switch("s", "A")),
+            .with_clip(clip(&c, 0.5, 2048).with_selector("s", "A")),
     )
     .unwrap();
     let a = c.create_audio_object().unwrap();
     let b = c.create_audio_object().unwrap();
-    c.set_object_switch(a, "s", "B").unwrap();
-    let p = EventParameters::default().with_switch("s", "A");
+    c.set_object_selector(a, "s", "B").unwrap();
+    let p = EventParameters::default().with_selector("s", "A");
     let first = c.post_event("a", a, p.clone()).unwrap();
     c.set_object_importance(a, 100).unwrap();
     let other = c.post_event("a", b, p).unwrap();
@@ -1040,17 +1140,17 @@ fn mix_layers_and_player_preferences_survive_snapshot() {
         .unwrap();
     c.save_snapshot("base").unwrap();
     c.set_user_volume(m, 0.2).unwrap();
-    let a = c.push_mix_state(&[(m, -6.)], 0.).unwrap();
-    let b = c.push_mix_state(&[(m, -12.)], 0.).unwrap();
-    c.set_mix_weight(b, 0.5, 0.).unwrap();
+    let a = c.push_mix_layer(&[(m, -6.)], 0.).unwrap();
+    let b = c.push_mix_layer(&[(m, -12.)], 0.).unwrap();
+    c.set_mix_layer_weight(b, 0.5, 0.).unwrap();
     c.apply_snapshot("base").unwrap();
     c.play_event("dc").unwrap();
     assert!((output(&mut r, 256)[255] - 0.2 * 10.0f32.powf(-0.6)).abs() < 1e-5);
-    c.pop_mix_state(a, 0.).unwrap();
+    c.pop_mix_layer(a, 0.).unwrap();
     let pcm = output(&mut r, 64);
     assert!((pcm[0] - 0.2 * 10.0f32.powf(-0.3)).abs() < 1e-5);
     assert!((c.bus_meter(m).unwrap().rms - pcm[0]).abs() < 1e-6);
-    c.pop_mix_state(b, 5.).unwrap();
+    c.pop_mix_layer(b, 5.).unwrap();
     assert_eq!(output(&mut r, 256)[255], 0.2);
     c.set_volume_slider(m, 0., 60.).unwrap();
     assert_eq!(output(&mut r, 256)[255], 0.);
@@ -1281,8 +1381,8 @@ fn bank_preflight_rejects_unreachable_clips_without_advancing_registration() {
     u.add_event(
         EventDefinition::new("step", BusId::MASTER).with_clip(
             ClipDefinition::new(asset)
-                .with_switch("floor", "stone")
-                .with_switch("floor", "wood"),
+                .with_selector("floor", "stone")
+                .with_selector("floor", "wood"),
         ),
     )
     .unwrap();
@@ -1493,18 +1593,19 @@ fn scoped_transactions_follow_definition_lifetime() {
         EventDefinition::new("tone", BusId::MASTER)
             .with_fades(0., 0.)
             .with_clip(clip(&c, 1., 4096))
-            .with_rtpc_binding(
-                RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)
+            .with_parameter_mapping(
+                ParameterMapping::new("p", VoiceParameterTarget::Gain, 0., 1., 0., 1.)
                     .with_smoothing_ms(0.)
                     .with_priority(2),
             )
-            .with_rtpc_binding(
-                RtpcBinding::new("q", RtpcTarget::Gain, 0., 1., 0., 1.).with_smoothing_ms(0.),
+            .with_parameter_mapping(
+                ParameterMapping::new("q", VoiceParameterTarget::Gain, 0., 1., 0., 1.)
+                    .with_smoothing_ms(0.),
             )
-            .with_rtpc_binding(
-                RtpcBinding::new("scale", RtpcTarget::Gain, 0., 1., 0., 1.)
-                    .with_mode(BusRtpcMode::Multiply)
-                    .with_curve(BusRtpcCurve::Power { exponent: 2. }),
+            .with_parameter_mapping(
+                ParameterMapping::new("scale", VoiceParameterTarget::Gain, 0., 1., 0., 1.)
+                    .with_mode(ParameterOperation::Multiply)
+                    .with_curve(ParameterCurve::Power { exponent: 2. }),
             )
     };
     let id = c.register_event(make()).unwrap();
@@ -1513,11 +1614,11 @@ fn scoped_transactions_follow_definition_lifetime() {
         c.post_event(
             "tone",
             actor,
-            EventParameters::default().with_rtpc("missing", 1.)
+            EventParameters::default().with_parameter("missing", 1.)
         )
         .is_err()
     );
-    c.set_rtpc("p", 0.125).unwrap();
+    c.set_parameter("p", 0.125).unwrap();
     c.set_parameters(
         Event(id),
         &[("p", Some(0.5)), ("q", Some(1.)), ("scale", Some(0.5))],
@@ -1525,7 +1626,7 @@ fn scoped_transactions_follow_definition_lifetime() {
     .unwrap();
     let t = c.post_event("tone", actor, Default::default()).unwrap();
     assert_eq!(output(&mut r, 1), [0.125]);
-    c.set_object_rtpc(actor, "p", 1.).unwrap();
+    c.set_object_parameter(actor, "p", 1.).unwrap();
     c.set_parameters(Instance(t.id), &[("p", Some(0.)), ("p", Some(0.25))])
         .unwrap();
     assert!(
@@ -1535,7 +1636,7 @@ fn scoped_transactions_follow_definition_lifetime() {
     assert_eq!(output(&mut r, 1), [0.0625]);
     c.clear_instance_parameter(t.id, "p").unwrap();
     assert_eq!(output(&mut r, 1), [0.25]);
-    c.clear_object_rtpc(actor, "p").unwrap();
+    c.clear_object_parameter(actor, "p").unwrap();
     c.replace_event(make()).unwrap();
     c.play_event("tone").unwrap();
     assert_eq!(output(&mut r, 1), [0.25]);
@@ -1554,8 +1655,8 @@ fn scoped_smoothing_is_sample_clocked() {
                 EventDefinition::new("tone", BusId::MASTER)
                     .with_fades(0., 0.)
                     .with_clip(clip(&c, 1., 4096))
-                    .with_rtpc_binding(
-                        RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)
+                    .with_parameter_mapping(
+                        ParameterMapping::new("p", VoiceParameterTarget::Gain, 0., 1., 0., 1.)
                             .with_smoothing_ms(2.),
                     ),
             )
@@ -1594,10 +1695,17 @@ fn scoped_queue_failure_preserves_future_object_values() {
         EventDefinition::new("tone", BusId::MASTER)
             .with_fades(0., 0.)
             .with_clip(clip(&c, 1., 256))
-            .with_rtpc_binding(RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)),
+            .with_parameter_mapping(ParameterMapping::new(
+                "p",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                0.,
+                1.,
+            )),
     )
     .unwrap();
-    c.set_object_rtpc(actor, "p", 0.5).unwrap();
+    c.set_object_parameter(actor, "p", 0.5).unwrap();
     assert!(matches!(
         c.set_parameters(
             ParameterScope::Object(actor),
@@ -1625,12 +1733,12 @@ fn snapshot_priority_and_independent_release_preserve_player() {
     let b = c.push_snapshot("low", 1, 1., 0.).unwrap();
     c.play_event("dc").unwrap();
     assert!((output(&mut r, 256)[255] - 0.1).abs() < 1e-5);
-    c.pop_mix_state(a, 5.).unwrap();
-    c.set_mix_weight(b, 0., 10.).unwrap();
+    c.pop_mix_layer(a, 5.).unwrap();
+    c.set_mix_layer_weight(b, 0., 10.).unwrap();
     let x = output(&mut r, 240);
     assert!((x[239] - 0.3).abs() < 1e-4);
     assert!(x.windows(2).all(|p| p[1] >= p[0]));
     assert!((output(&mut r, 240)[239] - 0.4).abs() < 1e-4);
-    c.pop_mix_state(b, 0.).unwrap();
+    c.pop_mix_layer(b, 0.).unwrap();
     assert!(c.push_snapshot("bad", 0, 1., 0.).is_err());
 }

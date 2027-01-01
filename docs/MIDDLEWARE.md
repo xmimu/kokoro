@@ -1,6 +1,8 @@
 # Kokoro 中间件设计：从游戏对象到采样帧
 
-本文记录运行时契约，以及下一步如何扩展。具体入口见 [API](API.md)，线程与数据结构见 [架构](ARCHITECTURE.md)，虚拟化单独见 [0.4 设计](VOICE_MANAGEMENT.md)。[五卷复查](history/MIDDLEWARE_REVIEW_0_4.md)记录修改前的实测。交付顺序为 0.4 稳定性、0.4.x 校验和诊断、0.5 动态混音，再推进空间、音乐、编译和编辑器。
+本文记录运行时契约，以及下一步如何扩展。具体入口见 [API](API.md)，线程与数据结构见 [架构](ARCHITECTURE.md)，虚拟化单独见 [0.4 设计](VOICE_MANAGEMENT.md)。[五卷复查](history/MIDDLEWARE_REVIEW_0_4.md)记录修改前的实测。
+
+当前开发版已[统一游戏输入与混音命名](NAMING_PLAN.md)。第 4 节说明当前的通知消费方式，后续工作见[日志与诊断计划](DIAGNOSTICS_PLAN.md)。
 
 ## 1. 从三个游戏场景确定边界
 
@@ -23,12 +25,12 @@
 
 | 参数 | 读取时刻 | 查找规则 |
 | --- | --- | --- |
-| Switch | 提交时选 Clip | 本次 `EventParameters` → 对象 → 全局；只影响后续选片 |
-| State | 提交时选 Clip | 全局，所有要求同时满足 |
-| RTPC | 首帧初始化，后续分段求目标并平滑 | 实例 → 对象 → 事件 → 全局 → 不参与合成。清除覆盖回落到**最新**上一级值，0 是有效覆盖 |
+| Selector · Inherited | 提交时选 Clip | 本次 `EventParameters` → 对象 → 全局；只影响后续选片 |
+| Selector · GlobalOnly | 提交时选 Clip | 只读全局，忽略同名局部值。一个 Clip 的所有条件须同时满足 |
+| Parameter | 首帧初始化，后续分段求目标并平滑 | 实例 → 对象 → 事件 → 全局 → 不参与合成。清除覆盖回落到**最新**上一级值，0 是有效覆盖 |
 | Priority | 作出抢占决定时 | `clamp(PlayOptions.priority 或 Event.priority + 对象偏移, 0, 255)`，先选基础值再相加。偏移改变会更新已播放和等待中的实例。默认模式由最低优先级 Voice 让位；管理模式按优先级、估计可听性稳定选择，分数相同优先保留当前真实 Voice |
 
-实例只为当前定义绑定的 RTPC 存储值；写入未绑定名称会拒绝整批参数。对象和实例更新按 ID 匹配，过期的实例命令不会命中新 Voice。命令返回成功表示已入队。需要判定最终结果时在 Rust 保留票据。
+实例只为当前定义绑定的 Parameter 存储值；写入未绑定名称会拒绝整批参数。对象和实例更新按 ID 匹配，过期的实例命令不会命中新 Voice。命令返回成功表示已入队。需要判定最终结果时在 Rust 保留票据。
 
 ## 3. Audio Logic 的执行位置
 
@@ -55,7 +57,7 @@ Renderer 每块处理命令后尝试一次原子交换；与发布冲突时保�
 | --- | --- | --- |
 | `PlayImmediately` | 首个可用时刻从头播放，普通预约默认 | UI 反馈 |
 | `Skip` | 到点未就绪或已迟到，报 `MissedStart` | 已过时的节奏音效 |
-| `CatchUp` | 按当前速率 × 迟到帧数估算源位置，推进淡入；超出非循环 EOF 则拒绝 | 内存 PCM；不重建历史 RTPC 或 DSP，不支持流式 |
+| `CatchUp` | 按当前速率 × 迟到帧数估算源位置，推进淡入；超出非循环 EOF 则拒绝 | 内存 PCM；不重建历史 Parameter 或 DSP，不支持流式 |
 | `NextGrid(q)` | 移到严格晚于当前帧的下一个 `q` 倍数，`q > 0` | `schedule_event_quantized`，固定网格，尚无变速曲谱 |
 
 **诊断**：`stats()` 双缓冲发布最后一个完整内部块，`dropped_commands` 来自控制端实时计数。`total_plays = completed_voices + stolen_voices + active_voices - scheduled_voices`。拒播和取消不计入起播。Bus 电平按子段长度合并 RMS，峰值取最大；每条 Bus 独立原子发布。通知队列可丢，`dropped_notifications` 可查；实例状态和资源回收均不依赖轮询。宿主每帧调用 `maintain()`，单读 `stats()` 不回收。CPAL 设备错误另查 `CpalStream::error_count()`。
@@ -72,7 +74,7 @@ Rust 的 `poll_voice_trace()` 与两种简化轮询方法消费同一个通知�
 
 `load_*` 复用同键缓存。`reload_asset_bytes` 仅替换缓存版本；已有 Event 内的引用保持原样。同步更新素材和播放规则时，使用 `begin_bank_update` → `load_bytes` → `add_event` → 可选 `validate_bank_update(&update)` → `commit_bank_update(update)`。同一批同键同模式只构建一次，首份内容为准。预检与提交共用所属引擎、版本、引用、配置和预算检查；提交在持锁期间重新核对，全部通过才发布，失败保留旧事件、选片状态与 ID。新旧素材重叠负载计入预算；暂存工作区、并行副本与流环独立计费或另行监测。
 
-循环区间使用引擎采样率下的半开帧范围。已知长度时要求 `0 ≤ start < end ≤ frames`，流式与 PCM 一致；实际 EOF 早于显式终点、或跳过前奏后无数据可读时报告失败。相同 Switch 或 State 组内的矛盾要求在注册阶段拒绝。批量定位用 `diagnose_bank_update` 和 [audio_check](../crates/kokoro/examples/audio_check.rs) 的 `--batch`。
+循环区间使用引擎采样率下的半开帧范围。已知长度时要求 `0 ≤ start < end ≤ frames`，流式与 PCM 一致；实际 EOF 早于显式终点、或跳过前奏后无数据可读时报告失败。同名同作用域的矛盾选择器条件在注册阶段拒绝。批量定位用 `diagnose_bank_update` 和 [audio_check](../crates/kokoro/examples/audio_check.rs) 的 `--batch`。
 
 Godot 的 `reload_events()` 重读导出的 `events` / `banks`，整批发布，未列出的旧注册不会被删除。`max_event_states` 按整批提交后的注册集合校验，与定义添加次序无关。按需创建 Bus 是独立操作，批次失败时新建的空 Bus 可能保留。后续编译管线需将 `.tres`、版本化的 `CompiledBank`、运行期注册状态分离（规划见 [AUTHORING.md](AUTHORING.md)）；当前 `RegisteredEvent` 已将共享冷却历史移出公开定义。
 
@@ -83,11 +85,11 @@ Bus 输入 → 基础推子 × 动态混音增益 → 效果链 → 用户音量
          → Peak/RMS → 父 Bus、各 post-fader Send 或 Master 输出
 ```
 
-`Snapshot` 恢复已记录的推子、Mute/Solo、Send 和效果参数。`MixState` 存稀疏 dB 偏移。控制端按层计算 `10^(weight × dB / 20)`；Mixer 按 Bus 和层分别线性过渡，逐帧相乘后限制到 −144..24 dB。修改权重只重设该层的时长；移除时回到单位增益，最后一条 Bus 完成后才归还槽位。每引擎预留 64 个层号，含排队和退出中的层，满时返回 `CapacityExceeded`。玩家设置位于效果后，滑杆零值完全静音。静音期间效果和 Send 平滑继续推进。Delay 移动分数读头会产生变调；Biquad 在两套固定系数间交叉淡化，连续改参合并到下次过渡。
+`Snapshot` 恢复已记录的推子、Mute/Solo、Send 和效果参数。`push_snapshot` 只叠加快照里的绝对推子。`push_mix_layer` 叠加稀疏 dB 偏移，两者都返回可独立撤销的 `MixLayerId`。控制端按层计算 `10^(weight × dB / 20)`；Mixer 按 Bus 和层分别线性过渡，逐帧相乘后限制到 −144..24 dB。修改权重只重设该层的时长；移除时回到单位增益，最后一条 Bus 完成后才归还槽位。每引擎预留 64 个层号，含排队和退出中的层，满时返回 `CapacityExceeded`。玩家设置位于效果后，滑杆零值完全静音。静音期间效果和 Send 平滑继续推进。Delay 移动分数读头会产生变调；Biquad 在两套固定系数间交叉淡化，连续改参合并到下次过渡。
 
 父子和 Send 合成一张无环图。控制侧检查目标能否回到源，Mixer 维护处理顺序。创建顺序不限制 Send。当前没有反馈边或自由删除 Bus。指定汇合 Bus 可按效果声明的固定处理延迟对齐输入和旁路，默认关闭。第三人称场景中，Listener 决定左右和前后，`set_attenuation_position` 指定玩家的距离参考，清空后跟随 Listener。
 
-Rust API 支持[全局 RTPC 自动化与旁路](mixing/MIX_AUTOMATION.md)。控制端将已生效的滤波器参数和 Send 增益随 RTPC 命令一次提交。快照记录基础值，恢复时重新解析覆盖；`replace_bus_sends` 和快照都在控制侧验证最终路由图。效果旁路只改变干湿比例，持续运算。
+Rust API 支持[全局 Parameter 自动化与旁路](mixing/MIX_AUTOMATION.md)。控制端将已生效的滤波器参数和 Send 增益随 Parameter 命令一次提交。快照记录基础值，恢复时重新解析覆盖；`replace_bus_sends` 和快照都在控制侧验证最终路由图。效果旁路只改变干湿比例，持续运算。
 
 [分屏、Doppler 和遮挡](SPATIAL_AUDIO.md) 在 Voice 侧合成为一个空间目标。区域混响从 Voice 效果链后分出，普通 Send 从 Bus 推子后分出。两者可以串联；要让玩家音量控制所有路径，把干声和各返回 Bus 放到同一父级。真实槽估算和路由诊断会考虑这两条路径。
 

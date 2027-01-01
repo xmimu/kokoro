@@ -740,7 +740,7 @@ fn bus_creation_snapshots_and_garbage_backpressure_never_touch_allocator() {
 
 #[test]
 fn bus_automation_and_route_swaps_retire_off_thread_under_pressure() {
-    use BusRtpcTarget::*;
+    use BusParameterTarget::*;
     use kokoro_dsp::Biquad;
     let (c, mut r) = create_engine(
         EngineConfig::default()
@@ -769,18 +769,18 @@ fn bus_automation_and_route_swaps_retire_off_thread_under_pressure() {
         (edge, 0.75),
     ]
     .map(|(dest, end)| {
-        BusRtpcBinding::new("depth", dest, 0., 1., end, end * 2.)
-            .with_curve(BusRtpcCurve::Logarithmic)
+        BusParameterMapping::new("depth", dest, 0., 1., end, end * 2.)
+            .with_curve(ParameterCurve::Logarithmic)
             .with_smoothing_ms(3.)
     });
-    c.set_rtpc("depth", 1.).unwrap();
-    c.bind_bus_rtpcs(&bindings).unwrap();
+    c.set_parameter("depth", 1.).unwrap();
+    c.bind_bus_parameters(&bindings).unwrap();
     c.set_bus_effect_bypass(bus, 0, true, 2.).unwrap();
     realtime(|| r.render_block(111));
     c.set_bus_effect_bypass(bus, 0, false, 1.).unwrap();
     let mut stalled = false;
     for i in 0..100 {
-        if c.set_rtpc("depth", (i % 2) as f32).is_err() || c.apply_snapshot("base").is_err() {
+        if c.set_parameter("depth", (i % 2) as f32).is_err() || c.apply_snapshot("base").is_err() {
             stalled = true;
             break;
         }
@@ -790,14 +790,14 @@ fn bus_automation_and_route_swaps_retire_off_thread_under_pressure() {
     c.maintain();
     realtime(|| r.render_block(64));
     assert_eq!(c.stats().pending_commands, 0);
-    c.clear_rtpc("depth").unwrap();
+    c.clear_parameter("depth").unwrap();
     c.replace_bus_sends(&[BusSendState {
         source: target,
         target: bus,
         gain: 1.,
     }])
     .unwrap();
-    c.unbind_bus_rtpc("depth", edge).unwrap();
+    c.unbind_bus_parameter("depth", edge).unwrap();
     realtime(|| r.render_block(257));
     c.maintain();
 }
@@ -814,10 +814,23 @@ fn batched_poses_mix_and_scheduled_instances_retire_off_thread() {
             48000,
         )
         .unwrap();
+    c.set_selector("Gameplay", "Combat").unwrap();
+    c.set_object_selector(actor, "Surface", "Stone").unwrap();
     c.register_event(
         EventDefinition::new("cue", BusId::MASTER)
-            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
-            .with_rtpc_binding(RtpcBinding::new("p", RtpcTarget::Gain, 0., 1., 0., 1.)),
+            .with_clip(
+                ClipDefinition::new(c.asset(id).unwrap())
+                    .with_selector("Surface", "Wood")
+                    .with_global_selector("Gameplay", "Combat"),
+            )
+            .with_parameter_mapping(ParameterMapping::new(
+                "p",
+                VoiceParameterTarget::Gain,
+                0.,
+                1.,
+                0.,
+                1.,
+            )),
     )
     .unwrap();
     let a = c.create_bus("source", None).unwrap();
@@ -838,23 +851,27 @@ fn batched_poses_mix_and_scheduled_instances_retire_off_thread() {
     .unwrap();
     c.set_emitter_positions([(emitter, [0.; 3]), (emitter, [1.; 3])])
         .unwrap();
-    c.push_mix_state(&[(a, -6.), (b, -3.)], 5.).unwrap();
+    c.push_mix_layer(&[(a, -6.), (b, -3.)], 5.).unwrap();
     for at in (1..=100).rev() {
         c.schedule_instance(
             "cue",
             actor,
-            EventParameters::default().with_options(PlayOptions::new().on_emitter(emitter)),
+            EventParameters::default()
+                .with_selector("Surface", "Wood")
+                .with_parameter("p", 0.75)
+                .with_options(PlayOptions::new().on_emitter(emitter)),
             at,
             LatePolicy::Skip,
         )
         .unwrap();
     }
+    c.clear_selector("Gameplay").unwrap();
     c.set_parameters(
         kokoro_engine::ParameterScope::Event(c.event_id("cue").unwrap()),
         &[("p", Some(0.1))],
     )
     .unwrap();
-    c.set_object_rtpc(actor, "p", 0.5).unwrap();
+    c.set_object_parameter(actor, "p", 0.5).unwrap();
     c.tick_logic();
     realtime(|| r.render_block(64));
     assert_eq!(c.stats().scheduled_voices, 37);
@@ -936,10 +953,10 @@ fn emitter_churn_and_layer_releases_do_not_allocate_during_fast_playback() {
         c.destroy_emitter(emitters[j]).unwrap();
         emitters[j] = c.create_emitter().unwrap();
         c.set_emitter_position(emitters[j], [1., 0., 0.]).unwrap();
-        let id = c.push_mix_state(&[(BusId::MASTER, -3.)], 2.).unwrap();
+        let id = c.push_mix_layer(&[(BusId::MASTER, -3.)], 2.).unwrap();
         c.tick_logic();
         realtime(|| r.render_block(32));
-        c.pop_mix_state(id, 0.5).unwrap();
+        c.pop_mix_layer(id, 0.5).unwrap();
         realtime(|| r.render_block(32));
         c.maintain();
     }
@@ -1190,7 +1207,7 @@ fn weighted_layers_and_delayed_bypass_retire_off_thread() {
     }
     realtime(|| r.render_block(63));
     for id in ids {
-        c.pop_mix_state(id, 3.).unwrap();
+        c.pop_mix_layer(id, 3.).unwrap();
     }
     c.set_bus_effect_bypass(m, 0, true, 3.).unwrap();
     realtime(|| r.render_block(512));
