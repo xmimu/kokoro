@@ -288,8 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 文档 | 内容 |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源详解 |
-| [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载；五卷参考资料与验收依据 |
-| [docs/history/MIDDLEWARE_REVIEW_0_4.md](docs/history/MIDDLEWARE_REVIEW_0_4.md) | 五卷对照、修订前的复现实验及路线调整依据 |
+| [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载 |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | 游戏音频术语表：对象、事件、播放、混音与虚拟通道 |
 | [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收 |
 | [docs/AUTHORING.md](docs/AUTHORING.md) | Authoring、Bank 编译、编辑器与 Profiler 规划：分层、仓库归属、校验与分阶段验收 |
