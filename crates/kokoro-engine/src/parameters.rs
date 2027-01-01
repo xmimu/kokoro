@@ -110,8 +110,33 @@ pub(crate) fn eval_parameter_mappings(
             ((v * a.log_scale.exp()) as f32).clamp(lo, hi)
         }
     };
+    let mut gain = result(VoiceParameterTarget::Gain, 1.);
+    if let Some(ctx) = instance
+        && let Some((name, low, high)) = ctx.music.as_ref().and_then(|m| m.blend)
+    {
+        let value = ctx
+            .value(event.parameter_mappings.len())
+            .or_else(|| {
+                let i = event
+                    .parameter_mappings
+                    .iter()
+                    .position(|b| b.parameter == name.as_str())?;
+                let v =
+                    f32::from_bits(event.parameters[i].load(std::sync::atomic::Ordering::Relaxed));
+                v.is_finite().then_some(v)
+            })
+            .or_else(|| {
+                parameters
+                    .iter()
+                    .find(|p| p.active && p.name == name)
+                    .map(|p| p.value)
+            })
+            .unwrap_or(0.);
+        gain *= ((f64::from(value) - f64::from(low)) / (f64::from(high) - f64::from(low)))
+            .clamp(0., 1.) as f32;
+    }
     (
-        result(VoiceParameterTarget::Gain, 1.),
+        gain,
         result(VoiceParameterTarget::Pitch, 1.),
         result(VoiceParameterTarget::Pan, 0.),
         targets.map(|a| a.owner.map(|(_, ms)| ms)),

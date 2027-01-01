@@ -26,6 +26,7 @@ pub(crate) mod diagnostics;
 use crate::LogCode;
 mod convolution;
 pub(crate) mod mix;
+mod music;
 mod objects;
 pub(crate) mod routing;
 mod spatial;
@@ -117,6 +118,7 @@ struct ControlState {
     next_instance: u64,
     next_generation: u64,
     instances: VecDeque<InstanceRecord>,
+    music: VecDeque<music::Parent>,
     event_names: HashMap<String, EventId>,
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
@@ -284,6 +286,7 @@ impl EngineControl {
             next_instance: 1,
             next_generation: 1,
             instances: VecDeque::new(),
+            music: VecDeque::new(),
             event_names: HashMap::new(),
             buses,
             bus_names,
@@ -2486,6 +2489,13 @@ impl EngineControl {
                 continue;
             }
             let handle = VoiceHandle(self.inner.next_voice.fetch_add(1, Ordering::Relaxed));
+            self.trace_selection(
+                &event,
+                object,
+                scope.map(|(_, p)| p),
+                &state.selectors,
+                handle,
+            );
             let instance = match scope {
                 Some((id, params)) => {
                     let object = state
@@ -2499,9 +2509,7 @@ impl EngineControl {
                         handle,
                         &event,
                     );
-                    Some(Box::new(InstanceData::compile(
-                        ticket, object, params, &event,
-                    )))
+                    Some(Box::new(InstanceData::compile(ticket, object, params)))
                 }
                 None => None,
             };
@@ -2664,7 +2672,7 @@ impl EngineControl {
 
     /// Stops every active voice using each event's default fade-out time.
     pub fn stop_all(&self) -> EngineResult<()> {
-        self.send(AudioCommand::StopAll { fade_ms: None })
+        self.stop_everything(None)
     }
 
     /// Stops every active voice with a custom fade time.
@@ -2672,9 +2680,7 @@ impl EngineControl {
         if !fade_ms.is_finite() || fade_ms < 0.0 {
             return Err(EngineError::InvalidValue("fade_ms must be finite and >= 0"));
         }
-        self.send(AudioCommand::StopAll {
-            fade_ms: Some(fade_ms),
-        })
+        self.stop_everything(Some(fade_ms))
     }
 
     /// Pauses a voice.

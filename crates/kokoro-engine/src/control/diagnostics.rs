@@ -45,6 +45,7 @@ pub enum LogCategory {
     Streaming = 16,
     Mixing = 32,
     Spatial = 64,
+    Music = 128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +64,7 @@ impl Default for LogFilter {
 }
 
 impl LogFilter {
-    pub const ALL: u32 = 127;
+    pub const ALL: u32 = 255;
     pub fn new(level: u32, categories: u32) -> Option<Self> {
         let level = LogLevel::from_code(level)?;
         (categories & !Self::ALL == 0).then_some(Self { level, categories })
@@ -106,6 +107,9 @@ codes! {
     StreamFailed = 5002, Error, Streaming;
     MixLayerChanged = 6001, Trace, Mixing;
     SpatialFallback = 7001, Warn, Spatial;
+    MusicInvalid = 8001, Warn, Music;
+    SelectorResolved = 1006, Trace, Engine;
+    ParameterChanged = 1007, Trace, Engine;
 }
 
 /// A control-side record. Text fields are independently truncated at a UTF-8
@@ -427,6 +431,67 @@ impl EngineControl {
             busy_logs: self.inner.logs.busy.load(Ordering::Relaxed),
             pending_logs: state.pending.len() as u64,
             ..state.stats
+        }
+    }
+}
+
+impl EngineControl {
+    // These control-side details never enter the renderer's SPSC rings.
+    pub(super) fn tracing_inputs(&self) -> bool {
+        self.inner
+            .logs
+            .state
+            .try_lock()
+            .is_ok_and(|s| s.filter.allows(LogCode::SelectorResolved))
+    }
+
+    pub(super) fn trace_selection(
+        &self,
+        event: &EventDefinition,
+        owner: Option<&AudioObject>,
+        inputs: Option<&EventParameters>,
+        global: &HashMap<String, String>,
+        handle: VoiceHandle,
+    ) {
+        if !self.tracing_inputs() {
+            return;
+        }
+        for (i, clip) in event.clips.iter().enumerate() {
+            for req in &clip.selector_requirements {
+                let local = req.scope == crate::SelectorScope::Inherited;
+                let (source, value) = if local
+                    && let Some(v) = inputs.and_then(|p| p.selectors.get(&req.name))
+                {
+                    ("submission", Some(v))
+                } else if local && let Some(v) = owner.and_then(|p| p.selectors.get(&req.name)) {
+                    ("object", Some(v))
+                } else {
+                    ("global", global.get(&req.name))
+                };
+                self.report_diagnostic(
+                    LogCode::SelectorResolved,
+                    &event.name,
+                    &req.name,
+                    Some(i),
+                    &format!(
+                        "voice={} source={source} match={} expected={} value={value:?}",
+                        handle.raw(),
+                        value == Some(&req.value),
+                        req.value
+                    ),
+                );
+            }
+        }
+        if let Some(inputs) = inputs {
+            for (name, value) in &inputs.parameters {
+                self.report_diagnostic(
+                    LogCode::ParameterChanged,
+                    &event.name,
+                    name,
+                    None,
+                    &format!("voice={} source=instance value={value}", handle.raw()),
+                );
+            }
         }
     }
 }

@@ -166,6 +166,7 @@ pub(crate) enum AudioCommand {
         param: ShortName,
         value: f32,
     },
+    Music(Vec<crate::music::PreparedTrack>),
     Play {
         handle: VoiceHandle,
         event: Arc<RegisteredEvent>,

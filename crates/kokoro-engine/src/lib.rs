@@ -26,6 +26,10 @@ mod error;
 mod event;
 mod instance;
 mod loader;
+mod music;
+pub use music::{
+    Blend, MusicCue, MusicGroup, MusicRole, MusicTrack, Quantization, TempoMap, TempoPoint,
+};
 mod motion;
 pub use motion::{MotionSample, SpatialReason};
 mod logic;

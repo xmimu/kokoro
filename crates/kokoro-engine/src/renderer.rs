@@ -1,3 +1,4 @@
+mod music;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -30,6 +31,7 @@ use crate::{LatePolicy, logic};
 /// Objects that must be dropped on the control thread.
 #[allow(dead_code)]
 pub(crate) enum Garbage {
+    Music(Vec<crate::music::PreparedTrack>),
     Parameters(Box<crate::instance::ParameterBatch>),
     Binaural(PreparedBinaural),
     Environments(Box<[crate::EnvironmentZone]>),
@@ -262,6 +264,7 @@ pub struct EngineRenderer {
     staging_start: usize,
     virtual_count: usize,
     pending_count: usize,
+    music_reserved: usize,
     starts: Vec<(u64, VoiceHandle, usize)>,
     room: Vec<f32>,
     segment_scratch: AudioBuffer,
@@ -386,6 +389,7 @@ impl EngineRenderer {
             scores_valid: false,
             next_evaluation: 0,
             pending_count: 0,
+            music_reserved: 0,
             room: vec![0.; audio.max_block_size],
             segment_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
             voice_scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
@@ -559,10 +563,18 @@ impl EngineRenderer {
             self.events.sample_position = now;
             // Expire transmission before scoring any starts at this sample.
             let mut count = self.scene.propagation_span(now, frames - offset);
-            if let Some(&(at, _, index)) = self.starts.last() {
+            if let Some(&(at, handle, index)) = self.starts.last() {
                 if at <= now {
                     self.starts.pop();
-                    self.activate_scheduled(first + index, now);
+                    let slot = first + index;
+                    if !self.voices[slot].active || self.voices[slot].handle != handle {
+                        continue;
+                    }
+                    if self.voices[slot].music().is_some() {
+                        self.activate_music(slot, now, block_start + frames as u64);
+                    } else {
+                        self.activate_scheduled(slot, now);
+                    }
                     restore_due = true;
                     continue;
                 }
@@ -893,6 +905,7 @@ impl EngineRenderer {
                 }
                 self.push_garbage(Garbage::Mix(update));
             }
+            AudioCommand::Music(tracks) => self.stage_music(tracks),
             AudioCommand::DestroyObject(id) => {
                 for i in 0..self.voices.len() {
                     if self.voices[i]
@@ -909,9 +922,15 @@ impl EngineRenderer {
                     if self.voices[i]
                         .instance
                         .as_ref()
-                        .is_some_and(|v| v.ticket.id == id)
+                        .is_some_and(|v| v.belongs_to(id))
                     {
-                        self.stop_voice(i, None);
+                        if i >= self.staging_start
+                            && let Some(m) = self.voices[i].music()
+                        {
+                            self.cancel_music(m.group, VoiceRejectReason::Stopped);
+                        } else {
+                            self.stop_voice(i, None);
+                        }
                     }
                 }
             }
@@ -941,13 +960,13 @@ impl EngineRenderer {
                     }
                 } else {
                     for ctx in self.voices.iter_mut().filter_map(|v| v.instance.as_mut()) {
-                        let local = match batch.scope {
-                            Object(id) if ctx.ticket.object == id => false,
-                            Instance(id) if ctx.ticket.id == id => true,
+                        match batch.scope {
+                            Object(id) if ctx.ticket.object == id => {}
+                            Instance(id) if ctx.belongs_to(id) => {}
                             _ => continue,
                         };
                         for &(n, v) in &batch.changes {
-                            ctx.update(n, v, local);
+                            ctx.update(n, v, batch.scope);
                         }
                     }
                 }
@@ -1033,7 +1052,13 @@ impl EngineRenderer {
             ),
             AudioCommand::Stop { handle, fade_ms } => {
                 if let Some(index) = self.find_voice(handle) {
-                    self.stop_voice(index, fade_ms);
+                    if index >= self.staging_start
+                        && let Some(m) = self.voices[index].music()
+                    {
+                        self.cancel_music(m.group, VoiceRejectReason::Stopped);
+                    } else {
+                        self.stop_voice(index, fade_ms);
+                    }
                 }
             }
             AudioCommand::SetPaused { handle, paused } => {
@@ -1336,7 +1361,7 @@ impl EngineRenderer {
                     })
             }
         };
-        if !available {
+        if !available && instance.as_ref().is_none_or(|ctx| ctx.music.is_none()) {
             self.reject_play(
                 handle,
                 event,
@@ -1614,11 +1639,18 @@ impl EngineRenderer {
     }
 
     fn same_group_real_count(&self, id: u32, replace: Option<usize>) -> usize {
-        self.voices[..self.config.max_voices]
+        self.voices
             .iter()
             .enumerate()
+            .take(if self.music_reserved == 0 {
+                self.config.max_voices
+            } else {
+                self.voices.len()
+            })
             .filter(|(index, voice)| {
-                Some(*index) != replace
+                (*index < self.config.max_voices
+                    || (*index >= self.staging_start && voice.music().is_some()))
+                    && Some(*index) != replace
                     && voice.active
                     && voice
                         .event
@@ -1660,6 +1692,7 @@ impl EngineRenderer {
             .iter()
             .filter(|voice| !voice.active)
             .count()
+            - self.music_reserved
     }
 
     fn voice_group_needs_reserved(&self, voice: &Voice) -> bool {
@@ -1679,10 +1712,15 @@ impl EngineRenderer {
         let real = &self.voices[..self.config.max_voices];
         let replace = logic::replacement(real, event, now, self.audio.sample_rate)?;
         let slot = replace
-            .or_else(|| real.iter().position(|v| !v.active))
+            .or_else(|| {
+                (self.music_reserved == 0 || self.free_real_slots() > 0)
+                    .then(|| real.iter().position(|v| !v.active))
+                    .flatten()
+            })
             .or_else(|| {
                 real.iter()
                     .enumerate()
+                    .filter(|(_, v)| v.active && v.music().is_none())
                     .min_by_key(|(_, v)| (v.priority, v.start_sample, v.handle))
                     .filter(|(_, v)| v.priority <= priority)
                     .map(|(i, _)| i)
@@ -1756,7 +1794,11 @@ impl EngineRenderer {
             must_preserve_loan,
             stream_only: reclaim_stream || (needs_stream && candidate >= self.staging_start),
         };
-        let available = if full || must_preserve_loan || reclaim_stream {
+        let available = if full
+            || must_preserve_loan
+            || reclaim_stream
+            || (free.is_none() && self.music_reserved > 0 && self.free_real_slots() == 0)
+        {
             None
         } else {
             free.or_else(|| real.iter().position(|v| !v.active))
@@ -1890,7 +1932,9 @@ impl EngineRenderer {
         )?;
         // The candidate already occupies a staging slot, including immediate plays.
         if replace.is_none()
-            && self.pending_count + self.virtual_count + real - self.free_real_slots()
+            && self.pending_count + self.virtual_count + real
+                - self.free_real_slots()
+                - self.music_reserved
                 > self.logical_limit
         {
             return Err(VoiceRejectReason::LogicalCapacity);
@@ -2794,7 +2838,12 @@ impl EngineRenderer {
             if let Some(ctx) = &voice.instance {
                 ctx.ticket.transition(InstanceState::Cancelled);
             }
-            self.events.notify(voice, VoiceEventKind::Cancelled);
+            self.events.notify_voice(
+                voice,
+                VoiceEventKind::Cancelled,
+                voice.music().map(|_| VoiceRejectReason::Stopped),
+                None,
+            );
             self.retire(index);
             return;
         }
@@ -2824,6 +2873,7 @@ impl EngineRenderer {
     fn retire(&mut self, index: usize) {
         if index >= self.staging_start {
             self.pending_count -= 1;
+            self.music_reserved -= usize::from(self.voices[index].music().is_some());
         } else if index >= self.config.max_voices {
             self.virtual_count -= 1;
         }

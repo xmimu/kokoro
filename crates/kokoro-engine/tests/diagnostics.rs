@@ -50,7 +50,7 @@ fn filters_lifecycle_device_and_renderer_shutdown_are_session_local() {
             .all(|row| row.code == LogCode::MixLayerChanged && row.session_id == c.session_id())
     );
     assert_eq!(c.diagnostic_stats().filtered_logs, 1);
-    assert!(LogFilter::new(6, 0).is_none() && LogFilter::new(2, 128).is_none());
+    assert!(LogFilter::new(6, 0).is_none() && LogFilter::new(2, 256).is_none());
     c.set_log_filter(LogFilter::new(3, LogFilter::ALL).unwrap());
     drop(r);
     assert_eq!(c.read_logs(1)[0].code, LogCode::EngineStopped);
@@ -300,4 +300,43 @@ fn jsonl_flush_failure_retains_the_batch_and_writer_can_reenter_dispatch() {
     assert_eq!(String::from_utf8(json).unwrap().lines().count(), 2);
     assert_eq!(c.read_trace(id, 16).unwrap()[0].sequence, 3);
     assert_eq!(std::iter::from_fn(|| c.poll_voice_trace()).count(), 4);
+}
+
+#[test]
+fn trace_filter_exposes_condition_sources_parameter_scopes_and_mix_changes() {
+    let (c, _r) = setup(EngineConfig::default(), 32);
+    let owner = c.create_audio_object().unwrap();
+    c.set_log_filter(LogFilter::new(5, LogFilter::ALL).unwrap());
+    c.set_object_selector(owner, "surface", "snow").unwrap();
+    c.set_object_parameter(owner, "gain", 0.2).unwrap();
+    c.set_parameter("gain", 0.4).unwrap();
+    c.post_event("step", owner, EventParameters::default())
+        .unwrap();
+    c.post_event(
+        "step",
+        owner,
+        EventParameters::default().with_selector("surface", "wood"),
+    )
+    .unwrap();
+    let layer = c.push_mix_layer(&[(BusId::MASTER, -2.)], 2.).unwrap();
+    c.pop_mix_layer(layer, 1.).unwrap();
+    let rows = c.read_logs(32);
+    assert!(
+        rows.iter().any(|r| r.code == LogCode::SelectorResolved
+            && r.message.contains("source=object match=false"))
+    );
+    assert!(rows.iter().any(|r| r.code == LogCode::SelectorResolved
+        && r.message.contains("source=submission match=true")));
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.code == LogCode::ParameterChanged)
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.code == LogCode::MixLayerChanged)
+            .count(),
+        2
+    );
 }

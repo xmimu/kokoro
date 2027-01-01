@@ -42,6 +42,10 @@ pub enum VoiceRejectReason {
     LogicalCapacity = 10,
     BelowThreshold = 11,
     RadiusBudget = 12,
+    MusicBudget = 13,
+    NotReady = 14,
+    Stopped = 15,
+    Superseded = 16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +73,8 @@ pub enum VoiceEventKind {
     RouteMuted,
     /// A previously silent route has positive estimated gain again.
     RouteRestored,
+    /// The entire sync group moved to a later grid point.
+    Deferred,
 }
 
 /// Shared statistics and clock between control thread and audio thread.
@@ -310,6 +316,10 @@ pub struct VoiceTrace {
     pub sequence: u64,
     pub event: VoiceEvent,
     pub instance: Option<EventInstanceId>,
+    pub parent: Option<EventInstanceId>,
+    pub sync_group: Option<u64>,
+    /// Effective music deadline, including any deferral.
+    pub target_sample: Option<u64>,
     pub object: Option<AudioObjectId>,
     pub event_id: Option<EventId>,
     pub bus: Option<BusId>,
@@ -336,6 +346,7 @@ impl VoiceTrace {
             concat!(
                 "{{\"session_id\":{},\"sequence\":{},\"kind\":\"{:?}\",\"reason\":{},\"transition\":{},\"handle\":{},",
                 "\"instance_id\":{},\"object_id\":{},\"event_id\":{},\"bus_id\":{},",
+                "\"parent_id\":{},\"sync_group\":{},\"target_sample\":{},",
                 "\"asset_id\":{},\"asset_revision\":{},\"requested_sample\":{},\"sample_position\":{}}}"
             ),
             self.session_id,
@@ -348,6 +359,9 @@ impl VoiceTrace {
             id(self.object.map(|v| v.0)),
             id(self.event_id.map(|v| v.0)),
             id(self.bus.map(|v| u64::from(v.0))),
+            id(self.parent.map(|v| v.0)),
+            id(self.sync_group),
+            id(self.target_sample),
             id(self.asset_id.map(|v| v.0)),
             self.asset_revision,
             id(self.requested_sample),
@@ -448,6 +462,7 @@ impl Notifications {
     ) {
         let asset =
             source.and_then(|(event, origin)| event.clips.get(origin.clip?).map(|c| &c.asset));
+        let music = instance.and_then(|ctx| ctx.music.as_ref());
         let trace = VoiceTrace {
             session_id: self.shared.session_id,
             sequence: 0,
@@ -459,6 +474,9 @@ impl Notifications {
                 transition,
             },
             instance: instance.map(|ctx| ctx.ticket.id),
+            parent: music.map(|m| m.parent),
+            sync_group: music.map(|m| m.group),
+            target_sample: music.map(|m| m.target()),
             object: instance.map(|ctx| ctx.ticket.object),
             event_id: source.map(|(e, _)| e.id),
             bus: source.map(|(_, s)| s.bus),

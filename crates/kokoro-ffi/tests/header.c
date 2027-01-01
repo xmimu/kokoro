@@ -70,7 +70,7 @@ static void check_logging(void) {
     LogContext ctx = {engine, 0, logs[0].session_id};
     assert(ctx.session && kokoro_engine_set_log_callback(engine, receive_logs, &ctx) == 0);
     assert(kokoro_engine_set_log_filter(engine, 6, KOKORO_LOG_ALL) == KOKORO_ERR_INVALID);
-    assert(kokoro_engine_set_log_filter(engine, 1, 128) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_log_filter(engine, 1, 256) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_set_log_filter(engine, KOKORO_LOG_WARN, KOKORO_LOG_ASSET) == 0);
     const uint8_t invalid[] = {1, 2, 3};
     uint64_t id = 0;
@@ -183,7 +183,60 @@ static void check_selectors(void) {
     kokoro_engine_destroy(engine);
 }
 
+static void check_music(void) {
+    KokoroEngine *e = kokoro_engine_create(NULL);
+    uint64_t actor = kokoro_engine_create_audio_object(e), asset, event;
+    assert(actor && kokoro_engine_load_asset_file(e, "testdata/tone_440_1s.wav", &asset) == 0);
+    KokoroEventDesc d = {0};
+    d.name = "stem";
+    d.clip_count = 1;
+    d.asset_ids = &asset;
+    d.volume = d.pitch = 1;
+    assert(kokoro_engine_register_event(e, &d, &event) == 0);
+    KokoroMusicTrack tracks[] = {{"stem",1,NULL,0,0},{"stem",1,"mix",0,1}};
+    KokoroTempoPoint points[] = {{0,28800,4},{2,14400,4}};
+    KokoroMusicCue cue = {tracks,2,KOKORO_MUSIC_SEGMENT,12,KOKORO_GRID_BEAT,1,4};
+    KokoroMusicGroup a = {0}, b;
+    KokoroMusicChild children[2];
+    assert(kokoro_engine_post_music(e,actor,0,NULL,2,&cue,&a,children) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_post_music(e,actor,0,points,2,&cue,NULL,NULL) == KOKORO_ERR_NULL);
+    cue.grid = 3;
+    assert(kokoro_engine_post_music(e,actor,0,points,2,&cue,&a,NULL) == KOKORO_ERR_INVALID && !a.parent);
+    cue.grid = KOKORO_GRID_BEAT;
+    assert(kokoro_engine_post_music(e,actor,0,points,2,&cue,&a,children) == 0);
+    assert(a.parent && a.sync_group && a.target_sample == 100);
+    assert(kokoro_engine_set_instance_parameter(e,a.parent,"mix",0.5f) == 0);
+    cue.grid = KOKORO_GRID_BAR;
+    cue.at = 101;
+    cue.role = KOKORO_MUSIC_STINGER;
+    cue.crossfade_frames = 0;
+    assert(kokoro_engine_schedule_music(e,a.parent,&cue,&b,NULL) == 0);
+    assert(a.parent == b.parent && a.sync_group != b.sync_group && b.target_sample == 600);
+    float pcm[2048];
+    assert(kokoro_engine_render_interleaved(e,pcm,128) == 128);
+    assert(kokoro_engine_stop_instance(e,a.parent) == 0);
+    assert(kokoro_engine_schedule_music(e,a.parent,&cue,&b,NULL) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_render_interleaved(e,pcm,1024) == 1024);
+    KokoroVoiceEvent row;
+    int started = 0, cancelled = 0;
+    while (kokoro_engine_poll_voice_event(e,&row) == 1) {
+        assert(row.parent_id == a.parent);
+        if (row.kind == 0) {
+            assert(started < 2 && row.sync_group == a.sync_group && row.target_sample == 100 && row.sample_position == 100);
+            assert(children[started].instance == row.instance_id && children[started].voice == row.handle);
+            ++started;
+        }
+        if (row.kind == 8) {
+            assert(row.sync_group == b.sync_group && row.reason == KOKORO_REASON_STOPPED);
+            ++cancelled;
+        }
+    }
+    assert(started == 2 && cancelled == 2);
+    kokoro_engine_destroy(e);
+}
+
 int main(void) {
+    check_music();
     check_logging();
     check_selectors();
     check_nonfinite_pcm(false);

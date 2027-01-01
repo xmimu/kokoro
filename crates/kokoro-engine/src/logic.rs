@@ -39,6 +39,7 @@ pub(crate) fn replacement(
             .enumerate()
             .filter(|(_, v)| same(v))
             .min_by_key(|(_, v)| (v.start_sample, v.handle))
+            .filter(|(_, v)| v.music().is_none())
             .map(|(index, _)| Some(index))
             .ok_or(VoiceRejectReason::Concurrency);
     }
@@ -57,7 +58,17 @@ pub(crate) fn collect_starts(
     debug_assert!(starts.is_empty() && starts.capacity() >= pending.len());
     let mut missed_grids = 0;
     for (i, v) in pending.iter_mut().enumerate() {
-        if !v.active || v.paused || v.start_sample >= end {
+        if !v.active || (v.paused && v.music().is_none()) || v.start_sample >= end {
+            continue;
+        }
+        if let Some(ctx) = &v.instance
+            && let Some(m) = &ctx.music
+        {
+            // One entry per group. Readiness is checked for all tracks at
+            // the exact boundary, including retries inside the same block.
+            if ctx.ticket.id.0 == m.group {
+                starts.push((v.start_sample, v.handle, i));
+            }
             continue;
         }
         if v.stream.as_ref().is_some_and(|s| s.preparing()) || (v.stream.is_none() && v.streaming())

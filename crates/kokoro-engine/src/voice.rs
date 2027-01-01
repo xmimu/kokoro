@@ -100,7 +100,7 @@ pub(crate) struct Voice {
     occlusion_filter: OcclusionFilter,
     /// None while audible, Some(0) once the pre-threshold samples have cleared.
     pub(crate) quiet_tail_remaining: Option<usize>,
-    fade_in_frames: u32,
+    pub(crate) fade_in_frames: u32,
     fade_in_pos: u32,
     fade_in_from: f32,
     pub(crate) fade_out_frames: u32,
@@ -157,8 +157,12 @@ impl Voice {
         ramp
     }
 
+    pub(crate) fn music(&self) -> Option<&crate::music::MusicPart> {
+        self.instance.as_ref()?.music.as_ref()
+    }
+
     pub(crate) fn can_virtualize(&self) -> bool {
-        !self.stopping && !self.source_finished
+        self.music().is_none() && !self.stopping && !self.source_finished
     }
 
     pub(crate) fn action(&self, trigger: PolicyTrigger) -> VoicePolicy {
@@ -703,6 +707,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         && voice.fade_in_pos == voice.fade_in_frames
         && !voice.spatial_enabled
         && event.parameter_mappings.is_empty()
+        && voice.music().is_none_or(|m| m.blend.is_none())
         && voice.effects.is_empty()
         && !voice.virtualizing
         && !voice.volume.is_smoothing()
@@ -796,6 +801,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         && !voice.doppler.is_smoothing()
         && voice.pitch_rate(1., voice.doppler.current()) == 1.
         && event.parameter_mappings.is_empty()
+        && voice.music().is_none_or(|m| m.blend.is_none())
         && voice.effects.is_empty()
         && voice.occlusion_filter.bypassed()
         && let kokoro_assets::AssetSource::Decoded(buffer) = &clip.asset.source
@@ -982,7 +988,10 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             1.0
         };
         let fade_out = if voice.stopping {
-            let value = voice.fade_out_remaining as f32 / voice.fade_out_frames.max(1) as f32;
+            let remaining = voice
+                .fade_out_remaining
+                .saturating_sub(u32::from(voice.music().is_some()));
+            let value = remaining as f32 / voice.fade_out_frames.max(1) as f32;
             voice.fade_out_remaining = voice.fade_out_remaining.saturating_sub(1);
             value
         } else {

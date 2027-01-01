@@ -23,7 +23,7 @@
 
 ## 当前开发版
 
-0.7 前置 A 统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)。前置 B 增加了[结构化日志和独立追踪订阅](docs/API.md#结构化日志)。下文示例使用开发版接口。C 宿主需要使用同版本头文件和动态库重新编译。Godot 需匹配开发版插件、脚本与资源。使用已发布版本时请查阅 [0.6.1 API](https://github.com/xmimu/kokoro/blob/v0.6.1/docs/API.md)。
+0.7 前置 A 统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)。前置 B 增加了[结构化日志和独立追踪订阅](docs/API.md#结构化日志)。[音乐与容器](docs/MUSIC.md)支持多轨起播、节拍量化和段落切换。下文示例使用开发版接口。C 宿主需要使用同版本头文件和动态库重新编译。Godot 需匹配开发版插件、脚本与资源。使用已发布版本时请查阅 [0.6.1 API](https://github.com/xmimu/kokoro/blob/v0.6.1/docs/API.md)。
 
 ## Kokoro 0.6.1
 
@@ -57,7 +57,7 @@
 | 离线渲染 + WAV 导出 | 已完成 |
 | 压力测试与性能基线 | 分开测量首次起播、集中预约、移动恢复、流带宽和稳态，见 [基准](docs/BENCHMARKS.md) |
 | C ABI（FFI） | 已完成 |
-| 对象、事件实例与作用域 | 已接入单 Voice 实例、局部 Selector/Parameter、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
+| 对象、事件实例与作用域 | 已接入单轨和多轨实例、局部 Selector/Parameter、对象重要性；[中间件设计](docs/MIDDLEWARE.md) |
 | Audio Logic 与实例观测 | 低频 `tick_logic` 带版本计划、离线驱动、跨宿主实例状态/拒绝原因查询；密集更新与集中预约基准见 `docs/BENCHMARKS.md` |
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
@@ -65,7 +65,7 @@
 | 内容校验与诊断 | 0.6.0 包含 0.4.x 开发成果：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
 | 动态混音与 DSP | [混音与自动化](docs/mixing/MIX_AUTOMATION.md)：总线、事件、对象与实例自动化，独立侧链压缩与闪避，1–8 段参数均衡，按组延迟补偿、[真峰值限幅](docs/mixing/TRUE_PEAK.md)与[三档变速](docs/mixing/RESAMPLING_VALIDATION.md) |
 | 高级空间 | [空间音频](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、三频段材质透射、指向性、空气吸收、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，支持[事件与声部选档](docs/SPATIAL_AUDIO.md#事件与声部的空间档位)及[动态双耳上限](docs/hrtf/HRTF_RUNTIME.md) |
-| 音乐容器 / Bank 编译 | 分别规划在 0.7 / 0.8 |
+| 音乐容器 / Bank 编译 | 开发版已接入[多轨容器](docs/MUSIC.md)，Bank 编译规划在 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -257,7 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | **Clip** | Event 内的可播放资源（`Arc<AudioAsset>` + 权重/音量/音高）。 |
 | **Audio Object** | 游戏角色或载具等声音所有者；可拥有多个实例，位置由独立 Emitter 提供。 |
 | **Event Instance** | 一次 `post_event` 触发。可覆盖对象参数，Rust 票据可以查询状态。 |
-| **Voice** | 单音源播放。通过 `VoiceHandle(u64)` 引用，当前每个实例对应一条 Voice。 |
+| **Voice** | 单音源播放。通过 `VoiceHandle(u64)` 引用，音乐父实例可同时管理多个子实例和 Voice。 |
 | **Bus** | 混音路由节点。0.1 使用树形结构（Master → Music / SFX / ...），支持平滑音量、Mute、Solo 和效果器链。 |
 | **Effect** | 实现 `AudioEffect` 的 DSP 单元。`prepare` 在控制线程分配资源，`process` 在音频线程零分配运行；同类实例可按插入索引独立控制。 |
 | **Emitter / Listener** | 空间音频的位置来源。Voice 可绑定 `EmitterId`，监听器由 `set_listener` 更新。 |

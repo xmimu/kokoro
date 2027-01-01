@@ -75,6 +75,12 @@ typedef struct KokoroEngine KokoroEngine;
 #define KOKORO_TRANSITION_RECOVERED 5u
 #define KOKORO_TRANSITION_RADIUS_BUDGET 6u
 
+#define KOKORO_VOICE_DEFERRED 17u
+#define KOKORO_REASON_MUSIC_BUDGET 13u
+#define KOKORO_REASON_NOT_READY 14u
+#define KOKORO_REASON_STOPPED 15u
+#define KOKORO_REASON_SUPERSEDED 16u
+
 /* Extra kind values when playback diagnostics are enabled. */
 #define KOKORO_VOICE_STREAM_WAITING 11u
 #define KOKORO_VOICE_STREAM_STARVED 12u
@@ -88,12 +94,12 @@ typedef struct KokoroVoiceEvent {
     uint64_t handle;
     /* 0 started, 1 rejected, 2 finished, 3 stolen, 4 effect added,
        5 effect rejected, 6 stream failed, 7 scheduled, 8 cancelled before admission,
-       9 virtualized, 10 realized, 11..16 see KOKORO_VOICE_* above. */
+       9 virtualized, 10 realized, 11..17 see KOKORO_VOICE_* above. */
     uint32_t kind;
     /* 0 none, 1 conditions, 2 cooldown, 3 concurrency, 4 priority,
        5 source unavailable, 6 unknown voice, 7 effect capacity,
        8 schedule capacity, 9 missed start, 10 logical capacity,
-       11 below threshold, 12 radius work budget exhausted. */
+       11 below threshold, 12 radius work budget exhausted, 13..16 see KOKORO_REASON_*. */
     uint32_t reason;
     uint64_t instance_id; /* 0 when not submitted as an instance. */
     uint64_t object_id;
@@ -106,7 +112,47 @@ typedef struct KokoroVoiceEvent {
     uint32_t transition; /* KOKORO_TRANSITION_* */
     uint32_t has_requested_sample; /* 1 for scheduled starts, including frame 0. */
     uint64_t session_id, sequence; /* Correlate copies across subscribers. */
+    /* Music only. A nonzero sync_group marks target_sample as valid, even at 0. */
+    uint64_t parent_id, sync_group, target_sample;
 } KokoroVoiceEvent;
+
+#define KOKORO_MUSIC_LAYER 0u
+#define KOKORO_MUSIC_SEGMENT 1u
+#define KOKORO_MUSIC_STINGER 2u
+#define KOKORO_GRID_EXACT 0u
+#define KOKORO_GRID_BEAT 1u
+#define KOKORO_GRID_BAR 2u
+
+typedef struct KokoroTempoPoint {
+    uint64_t beat;
+    double bpm;
+    uint32_t beats_per_bar;
+} KokoroTempoPoint;
+typedef struct KokoroMusicTrack {
+    const char *event;
+    float gain;
+    const char *parameter; /* NULL for constant gain */
+    float silent_at, full_at;
+} KokoroMusicTrack;
+typedef struct KokoroMusicCue {
+    const KokoroMusicTrack *tracks;
+    uint32_t track_count, role, crossfade_frames, grid, retries;
+    uint64_t at; /* Absolute engine frame, inclusive. Retries 0..16, exact requires 0. */
+} KokoroMusicCue;
+typedef struct KokoroMusicGroup {
+    uint64_t parent, sync_group, target_sample;
+} KokoroMusicGroup;
+typedef struct KokoroMusicChild {
+    uint64_t instance, voice;
+} KokoroMusicChild;
+/* Points start at beat 0. All strings/arrays borrowed for the call.
+   out is required. children is NULL or writable for cue->track_count entries.
+   Outputs remain unchanged on error. Stop or query the parent via instance APIs. */
+int kokoro_engine_post_music(KokoroEngine*, uint64_t object, uint64_t origin,
+    const KokoroTempoPoint *points, uint32_t count, const KokoroMusicCue *cue,
+    KokoroMusicGroup *out, KokoroMusicChild *children);
+int kokoro_engine_schedule_music(KokoroEngine*, uint64_t parent, const KokoroMusicCue *cue,
+    KokoroMusicGroup *out, KokoroMusicChild *children);
 
 typedef struct KokoroDiagnostics {
     uint64_t dropped_notifications;
@@ -128,7 +174,8 @@ typedef struct KokoroDiagnostics {
 #define KOKORO_LOG_STREAMING 16u
 #define KOKORO_LOG_MIXING 32u
 #define KOKORO_LOG_SPATIAL 64u
-#define KOKORO_LOG_ALL 127u
+#define KOKORO_LOG_MUSIC 128u
+#define KOKORO_LOG_ALL 255u
 
 #define KOKORO_LOG_ENGINE_STARTED 1001u
 #define KOKORO_LOG_ENGINE_STOPPED 1002u
@@ -146,6 +193,9 @@ typedef struct KokoroDiagnostics {
 #define KOKORO_LOG_STREAM_FAILED 5002u
 #define KOKORO_LOG_MIX_LAYER_CHANGED 6001u
 #define KOKORO_LOG_SPATIAL_FALLBACK 7001u
+#define KOKORO_LOG_MUSIC_INVALID 8001u
+#define KOKORO_LOG_SELECTOR_RESOLVED 1006u
+#define KOKORO_LOG_PARAMETER_CHANGED 1007u
 
 typedef struct KokoroLogRecord {
     uint64_t session_id, elapsed_ms, count; /* Host time, occurrences in this row. */

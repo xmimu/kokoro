@@ -139,11 +139,13 @@ impl EngineControl {
         if changes.len() > limit {
             return Err(EngineError::CapacityExceeded("parameter batch"));
         }
+        let requested = changes;
         let changes = changes
             .iter()
             .map(|&(n, v)| Ok((validate_value(n, v)?, v)))
             .collect::<EngineResult<Vec<_>>>()?;
         let mut state = self.lock_state();
+        let mut parent = None;
         let mut object = None;
         let mut event = None;
         let invalid = EngineError::InvalidValue("unknown parameter scope or mapping");
@@ -178,6 +180,31 @@ impl EngineControl {
                 }
                 object = Some((o, next));
             }
+            Instance(id) if state.music.iter().any(|p| p.id == id) => {
+                let p = state.music.iter().find(|p| p.id == id).unwrap();
+                if p.closed
+                    || p.status().0.is_terminal()
+                    || !state.objects.contains_key(&p.object)
+                    || changes.iter().any(|(name, _)| {
+                        !p.parameters.contains_key(name.as_str())
+                            && !p.children.iter().any(|t| t.names.contains(name))
+                    })
+                {
+                    return Err(invalid);
+                }
+                let mut next = p.parameters.clone();
+                for (name, value) in &changes {
+                    if let Some(v) = value {
+                        next.insert(name.as_str().to_owned(), *v);
+                    } else {
+                        next.remove(name.as_str());
+                    }
+                }
+                if next.len() > limit {
+                    return Err(EngineError::CapacityExceeded("parent parameters"));
+                }
+                parent = Some((id, next));
+            }
             Instance(id) => {
                 let Some(t) = state.find_instance(id) else {
                     return Err(invalid);
@@ -197,8 +224,27 @@ impl EngineControl {
                 changes,
             },
         )))?;
+        if self.tracing_inputs() {
+            for &(name, value) in requested {
+                self.report_diagnostic(
+                    LogCode::ParameterChanged,
+                    &format!("{scope:?}"),
+                    name,
+                    None,
+                    &format!("value={value:?}"),
+                );
+            }
+        }
         if let Some((o, next)) = object {
             o.parameters = next;
+        }
+        if let Some((id, next)) = parent {
+            state
+                .music
+                .iter_mut()
+                .find(|p| p.id == id)
+                .unwrap()
+                .parameters = next;
         }
         Ok(())
     }
@@ -296,7 +342,12 @@ impl EngineControl {
         self.set_parameters(crate::ParameterScope::Instance(id), &[(name, None)])
     }
     pub fn stop_instance(&self, id: EventInstanceId) -> EngineResult<()> {
-        self.send(AudioCommand::StopInstance(id))
+        let mut state = self.lock_state();
+        self.send(AudioCommand::StopInstance(id))?;
+        if let Some(p) = state.music.iter_mut().find(|p| p.id == id) {
+            p.closed = true;
+        }
+        Ok(())
     }
 
     /// Returns the last recorded state of a posted instance. Terminal states
@@ -317,8 +368,10 @@ impl EngineControl {
         &self,
         id: EventInstanceId,
     ) -> Option<(crate::InstanceState, Option<crate::VoiceRejectReason>)> {
-        self.lock_state()
+        let state = self.lock_state();
+        state
             .find_instance(id)
             .map(EventInstance::snapshot)
+            .or_else(|| state.music.iter().find(|p| p.id == id).map(|p| p.status()))
     }
 }

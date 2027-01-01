@@ -374,13 +374,14 @@ for row in control.read_logs(32) {
 
 | 分类 | 位值 | 诊断码 |
 | --- | ---: | --- |
-| Engine | 1 | 1001 启动、1002 关闭、1003 命令满、1004 追踪导出失败、1005 宿主操作失败 |
+| Engine | 1 | 1001 启动、1002 关闭、1003 命令满、1004 追踪导出失败、1005 宿主操作失败、1006 Selector 逐条件匹配、1007 Parameter 来源与变更 |
 | Device | 2 | 2001 音频设备失败 |
 | Asset | 4 | 3001 素材加载失败、3002 素材就绪 |
 | Bank | 8 | 4001 定义或预检失败、4002 提交失败、4003 发布成功、4004 并发上限收紧 |
 | Streaming | 16 | 5001 流欠载、5002 播放期间流失败 |
 | Mixing | 32 | 6001 混音层推入、改权重或撤销 |
 | Spatial | 64 | 7001 宿主观察到自适应双耳声部上限下降 |
+| Music | 128 | 8001 音乐描述或提交错误 |
 
 - `LogRecord` 提供 `session_id`、宿主单调时间 `elapsed_ms`、`code`、`resource`、`field`、`clip`、`message`、`count` 和 `summary`。级别和分类由 `code.level()` 与 `code.category()` 取得。三个文本字段分别保留至多 192 字节的完整 UTF-8 字符。以诊断码和字段判断故障，文本供人阅读。
 - 错误与警告按码、资源、字段和 Clip 聚合。首次立即入队，一秒内重复的次数在窗口结束后的读取消费时单独报告。`flush_logs()` 提前结束窗口，随后仍需读取。`count` 仅包含本条代表的次数。设备与播放流错误按两次观测之间的计数差报告。CPAL 与自定义后端都可用 `renderer.device_errors()` 取得计数器，设备回调只调用其 `report()` 方法。
@@ -414,17 +415,22 @@ control.unsubscribe_trace(profiler);
 - `write_trace_jsonl(id, limit, writer)` 在锁外写入和刷新。成功后才移除这批记录。失败时换新文件重试，原文件可能留下部分内容。核心不管理文件路径、轮转或网络上传。
 - 源环的丢失量见 `diagnostic_stats().dropped_notifications` 和 `dropped_details`。各订阅的待取量和独立丢失量见 `trace_stats(id)` 的 `pending`、`dropped`、`dropped_details`。查询游戏游标传 0。满时丢弃新记录，后续恢复不会回放丢失的内容。
 
-`VoiceTrace::write_json_line` 接受 `std::io::Write`，仅在回调外调用。记录含进程内的引擎会话 `session_id`、渲染器发出顺序 `sequence`、`object_id`、`instance_id`、`handle`、`event_id`、`asset_id`、`asset_revision`、`bus_id`、`requested_sample`、`sample_position`、`kind`、`reason`、`transition`。可选值缺失为 `null`，预约 0 帧会保留数字 0。按实例或 Voice 关联，跨 Voice 不保证按时间排序。`Started` 表示已接纳；同帧仍可能虚拟化、被抢占或没有可听路由。
+`VoiceTrace::write_json_line` 接受 `std::io::Write`，仅在回调外调用。记录含进程内的引擎会话 `session_id`、渲染器发出顺序 `sequence`、`object_id`、`instance_id`、`handle`、`event_id`、`asset_id`、`asset_revision`、`bus_id`、`parent_id`、`sync_group`、`requested_sample`、`target_sample`、`sample_position`、`kind`、`reason`、`transition`。可选值缺失为 `null`，预约 0 帧会保留数字 0。按实例或 Voice 关联，跨 Voice 不保证按时间排序。`Started` 表示已接纳；同帧仍可能虚拟化、被抢占或没有可听路由。
 
 | 排查方向 | 通知与判断 |
 | --- | --- |
 | 条件未命中 | `Rejected` + `Conditions`；没有选中素材，可早于预约帧返回 |
 | 拒播 | 如 `Rejected` + `Concurrency`、`Cooldown`、`Priority` 或 `MissedStart`；入队前的失败直接检查提交结果 |
 | 虚拟化 | `Virtualized` 携带 `transition`，如 `OverLimit`；`Realized` 表示恢复真实槽 |
+| 同步组 | `Deferred` 记录新目标和原因，`Rejected` 或 `Cancelled` 表示不会再启动。见[音乐追踪](MUSIC.md#追踪与宿主) |
 | 流等待 | `StreamWaiting` 表示已到期仍未就绪或正在恢复流；`StreamStarved` 表示渲染时遇到欠载。`StreamReady` 表示等到数据，`StreamWaitCancelled` 表示撤回等待。终态也会结束等待。未来预约仅有 `Scheduled` 时不能推断流未就绪 |
 | 路由静音 | `RouteMuted` 表示父级和 Send 等全部输出路径估算增益为零，`RouteRestored` 表示重新有正增益。按渲染分段或接纳时的估算判断，考虑 Mute、Solo 和平滑增益，不检测素材静音、效果器输出或设备音量。可能同时触发阈值策略 |
 
-后两类为可选通知。Rust 对 `VoiceEventKind` 的穷举匹配须补齐六个新值。通知满时检查 `stats().dropped_notifications`，用实例票据或 `instance_state` / `instance_reject_reason` 核对终态；丢失的过程记录无法重放。[脚步示例](../crates/kokoro/examples/footstep_trace.rs) 可直接运行五种情形。
+后两类为可选通知。Rust 对 `VoiceEventKind` 的穷举匹配须覆盖可选通知及 `Deferred`。通知满时检查 `stats().dropped_notifications`，用实例票据或 `instance_state` / `instance_reject_reason` 核对终态；丢失的过程记录无法重放。[脚步示例](../crates/kokoro/examples/footstep_trace.rs) 可直接运行五种情形。
+
+#### 音乐与容器
+
+[时钟、预算与停止契约](MUSIC.md)适用于 Rust、C 和 Godot。用 `post_music(object, map, cue)` 创建父实例，`schedule_music(parent, cue)` 追加同步组。`MusicCue` 描述 Layer、Segment 或 Stinger 和 Beat / Bar 量化。每轨可选 Blend。C 对应 `kokoro_engine_post_music`、`kokoro_engine_schedule_music`，详见[头文件用例](../crates/kokoro-ffi/tests/header.c)。
 
 #### 资源
 

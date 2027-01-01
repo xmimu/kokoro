@@ -11,6 +11,11 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- [Music containers](docs/MUSIC.md) share an instance clock across layers,
+  parameter blends, crossfading segments and one-shot stingers. Beat and bar
+  starts use fractional tempo spans. Sync groups reserve capacity together,
+  retry or fail together and report parent IDs and effective deadlines.
+
 - Added per-engine structured logs, category filters, repeat summaries and
   loss counters. C hosts can read batches or pump an optional callback.
 - Game events, JSONL recordings and profiler subscriptions have independent

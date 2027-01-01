@@ -81,6 +81,8 @@ macro_rules! ffi_try {
     };
 }
 
+mod music;
+pub use music::*;
 mod diagnostics;
 pub use diagnostics::*;
 mod programme;
@@ -136,6 +138,9 @@ pub struct KokoroVoiceEvent {
     pub has_requested_sample: u32,
     pub session_id: u64,
     pub sequence: u64,
+    pub parent_id: u64,
+    pub sync_group: u64,
+    pub target_sample: u64,
 }
 
 impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
@@ -161,6 +166,7 @@ impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
             StreamWaitCancelled => 14,
             RouteMuted => 15,
             RouteRestored => 16,
+            Deferred => 17,
         };
         let transition = match event.transition {
             None => 0,
@@ -187,6 +193,9 @@ impl From<kokoro_engine::VoiceTrace> for KokoroVoiceEvent {
             has_requested_sample: u32::from(trace.requested_sample.is_some()),
             session_id: trace.session_id,
             sequence: trace.sequence,
+            parent_id: trace.parent.map_or(0, |v| v.0),
+            sync_group: trace.sync_group.unwrap_or_default(),
+            target_sample: trace.target_sample.unwrap_or_default(),
         }
     }
 }

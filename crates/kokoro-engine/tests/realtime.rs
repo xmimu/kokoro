@@ -1424,3 +1424,86 @@ fn diagnostics_modes_preserve_pcm_scheduling_and_retirement_without_allocator_tr
         }
     }
 }
+
+#[test]
+fn music_group_reservation_retry_crossfade_and_retirement_are_realtime_safe() {
+    let (c, mut r) = create_engine_with_voice_management(
+        EngineConfig::default().with_max_voices(4),
+        VoiceManagementConfig::new(8),
+    )
+    .unwrap();
+    let o = c.create_audio_object().unwrap();
+    let id = c
+        .register_asset_buffer(None, AudioBuffer::from_planar(1, 32, vec![0.1; 32]), 48000)
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("A", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    let map = TempoMap::new(
+        48000,
+        0,
+        &[TempoPoint {
+            beat: 0,
+            bpm: 28800.,
+            beats_per_bar: 4,
+        }],
+    )
+    .unwrap();
+    let cue = |at| MusicCue {
+        role: MusicRole::Segment {
+            crossfade_frames: 10,
+        },
+        at,
+        grid: Quantization::Beat,
+        retries: 2,
+        tracks: vec![
+            MusicTrack::new("A"),
+            MusicTrack {
+                event: "A".into(),
+                gain: 1.,
+                blend: Some(Blend {
+                    parameter: "mix".into(),
+                    silent_at: 0.,
+                    full_at: 1.,
+                }),
+            },
+        ],
+    };
+    c.set_playback_diagnostics(true);
+    let _stalled = c.subscribe_trace(1).unwrap();
+    for _ in 0..32 {
+        let now = c.sample_position();
+        let a = c.post_music(o, map.clone(), cue(now)).unwrap();
+        let b = c.schedule_music(a.parent, cue(now + 200)).unwrap();
+        let reject = c.schedule_music(a.parent, cue(now + 300)).unwrap();
+        c.pause(a.children[1].voice).unwrap();
+        realtime(|| r.render_block(1));
+        c.resume(a.children[1].voice).unwrap();
+        c.set_instance_parameter(a.parent, "mix", 0.5).unwrap();
+        realtime(|| r.render_block(299));
+        assert!(
+            reject
+                .children
+                .iter()
+                .all(|t| t.state() == InstanceState::Rejected)
+        );
+        assert!(
+            b.children
+                .iter()
+                .all(|t| t.state() == InstanceState::Playing)
+        );
+        let pending = c.schedule_music(a.parent, cue(now + 600)).unwrap();
+        c.stop_instance(a.parent).unwrap();
+        realtime(|| r.render_block(300));
+        assert!(
+            pending
+                .children
+                .iter()
+                .all(|t| t.state() == InstanceState::Cancelled)
+        );
+        c.maintain();
+    }
+}

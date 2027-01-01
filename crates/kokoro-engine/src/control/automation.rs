@@ -464,6 +464,15 @@ impl EngineControl {
             value,
             updates,
         })?;
+        if self.tracing_inputs() {
+            self.report_diagnostic(
+                LogCode::ParameterChanged,
+                "global",
+                name,
+                None,
+                &format!("value={value:?}"),
+            );
+        }
         if let Some(value) = value {
             if let Some(current) = state.parameters.get_mut(name) {
                 *current = value;

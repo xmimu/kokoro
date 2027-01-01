@@ -32,6 +32,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps --open
 ```
 
+### 0.7 音乐与容器
+
+macOS arm64、Rust 1.98.0 本地开发版。工作区默认、全部特性和 Release 各通过 **571、572、571** 项，门面无默认特性示例通过 3 项。格式、全目标全特性严格 Clippy、严格 rustdoc 和 C 程序均通过。头文件与本机动态库的 160 个函数名一致。
+
+- [音乐测试](../crates/kokoro-engine/tests/music.rs)在普通和管理模式分别按 1、31、64、257、512 帧分块，逐样本核对第 100 帧双轨、第 394 帧 Stinger 和第 400 帧起的 16 帧交叉淡化。44.1、48、96 kHz 下用独立公式核对 123→137→109 BPM、变拍和大时钟原点，最远检查第 1,234,567 拍。覆盖预约、逻辑、真实槽、分组和流许可不足，队满回滚、子轨撤销、父实例停止、对象销毁、关停和参数回落。
+- [渲染单测](../crates/kokoro-engine/src/renderer/music.rs)用受控空环替代一个流的输入，验证整组延期后同帧启动、耗尽重试、解码错误保留旧段和过期预约取消。[实时测试](../crates/kokoro-engine/tests/realtime.rs)循环 32 轮预约、延期、交叉淡化、拒播、停止与停读，回调内分配和释放均为零。
+- [C 程序](../crates/kokoro-ffi/tests/header.c)以 `-Wall -Wextra -Werror` 编译，检查空指针、无效描述、父子 ID、目标和实际帧及取消原因。[Rust 示例](../crates/kokoro/examples/music_trace.rs)按 257 帧离线输出 JSONL。宿主复测记录见独立适配器仓库 `docs/RELEASING.md`。本轮不包含真实设备听评、长测或跨平台 CI。
+
 ### 0.7 前置 B 本地联调
 
 macOS arm64，Rust 1.98.0。工作区默认、全部特性和 Release 分别通过 **557、558、557** 项，另有 3 项无默认特性的门面示例测试。格式、全目标严格 Clippy 和严格 rustdoc 通过。[诊断计划](DIAGNOSTICS_PLAN.md)记录级别、容量与后续范围。

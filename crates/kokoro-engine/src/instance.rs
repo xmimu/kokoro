@@ -118,6 +118,10 @@ impl EventInstance {
             10 => Some(LogicalCapacity),
             11 => Some(BelowThreshold),
             12 => Some(RadiusBudget),
+            13 => Some(MusicBudget),
+            14 => Some(NotReady),
+            15 => Some(Stopped),
+            16 => Some(Superseded),
             _ => None,
         }
     }
@@ -148,6 +152,7 @@ pub(crate) struct ScopedValue {
     name: ShortName,
     object: Option<f32>,
     local: Option<f32>,
+    parent: Option<f32>,
 }
 
 /// All storage for parameter overrides is compiled before publishing Play.
@@ -155,40 +160,50 @@ pub(crate) struct InstanceData {
     pub ticket: EventInstance,
     pub importance: i16,
     values: Vec<ScopedValue>,
+    pub music: Option<crate::music::MusicPart>,
 }
 impl InstanceData {
-    pub fn compile(
-        ticket: EventInstance,
-        object: &AudioObject,
-        params: &EventParameters,
-        event: &EventDefinition,
-    ) -> Self {
-        let values = event
-            .parameter_mappings
+    pub fn compile(ticket: EventInstance, object: &AudioObject, params: &EventParameters) -> Self {
+        let values = ticket
+            .names
             .iter()
-            .map(|b| ScopedValue {
-                name: ShortName::new(&b.parameter).expect("validated binding"),
-                object: object.parameters.get(&b.parameter).copied(),
-                local: params.parameters.get(&b.parameter).copied(),
+            .map(|&name| ScopedValue {
+                name,
+                object: object.parameters.get(name.as_str()).copied(),
+                local: params.parameters.get(name.as_str()).copied(),
+                parent: None,
             })
             .collect();
         Self {
             ticket,
             importance: object.importance,
             values,
+            music: None,
         }
+    }
+    pub fn attach_music(&mut self, part: crate::music::MusicPart) {
+        // The container supplies initial overrides. A later child override
+        // can shadow them without losing the parent's current value.
+        for v in &mut self.values {
+            v.parent = v.local.take();
+        }
+        self.music = Some(part);
+    }
+    pub fn belongs_to(&self, id: EventInstanceId) -> bool {
+        self.ticket.id == id || self.music.as_ref().is_some_and(|m| m.parent == id)
     }
     pub fn value(&self, index: usize) -> Option<f32> {
         let v = &self.values[index];
-        v.local.or(v.object)
+        v.local.or(v.parent).or(v.object)
     }
-    pub fn update(&mut self, name: ShortName, value: Option<f32>, local: bool) {
+    pub fn update(&mut self, name: ShortName, value: Option<f32>, scope: ParameterScope) {
         for v in &mut self.values {
             if v.name == name {
-                if local {
-                    v.local = value;
-                } else {
-                    v.object = value;
+                match scope {
+                    ParameterScope::Instance(id) if id == self.ticket.id => v.local = value,
+                    ParameterScope::Instance(_) => v.parent = value,
+                    ParameterScope::Object(_) => v.object = value,
+                    ParameterScope::Event(_) => unreachable!(),
                 }
             }
         }
