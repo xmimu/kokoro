@@ -16,6 +16,9 @@ pub(super) struct Grid {
 struct Ring {
     elevation: f32,
     gain_skew: f32,
+    // Elevation warp on an edge with a reflection-dominated pole.
+    pole_warp: f32,
+    guard_twist: bool,
     points: Box<[Point]>,
 }
 
@@ -393,6 +396,18 @@ fn cancellation_db(bank: &HrirBank, lower: &Point, upper: &Point, ear: usize, de
     baseline.max(((loss - 0.5) * tilt).clamp(0., 3.))
 }
 
+// A late peak in both ears can come from the floor or a measurement rig.
+// Do not extrapolate its apparent onset asymmetry away from the pole.
+fn late_pole(ring: &Ring, rate: u32) -> bool {
+    if ring.points.len() != 1 {
+        return false;
+    }
+    let [Some(a), Some(b)] = &ring.points[0].ears else {
+        return false;
+    };
+    f64::from(a.peak_index.min(b.peak_index)) - a.time.max(b.time) > 0.001 * f64::from(rate)
+}
+
 impl Grid {
     pub(super) fn build(bank: &HrirBank) -> Result<Self, &'static str> {
         let mut polar = prepare(bank, true);
@@ -433,6 +448,8 @@ impl Grid {
             rings.push(Ring {
                 elevation,
                 gain_skew: 0.,
+                pole_warp: 0.,
+                guard_twist: false,
                 points,
             });
         }
@@ -446,6 +463,40 @@ impl Grid {
             && bank
                 .measurements()
                 .all(|(_, taps)| taps.len() >= 8 * treble_gap);
+        // Limit the fallback to a wide, regular polar cap. Narrow steps and
+        // ordinary poles keep the original delay and correction tables.
+        if long_enough && rings.len() >= 3 {
+            let last = rings.len() - 1;
+            for (pole, near, far, sign) in [(0, 1, 2, 1.), (last, last - 1, last - 2, -1.)] {
+                if !late_pole(&rings[pole], bank.sample_rate) {
+                    continue;
+                }
+                let span = (rings[pole].elevation - rings[near].elevation).abs();
+                if !(PI / 12. - ANGLE_EPS..=PI / 6. + ANGLE_EPS).contains(&span)
+                    || ((rings[near].elevation - rings[far].elevation).abs() - span).abs()
+                        > ANGLE_EPS
+                {
+                    continue;
+                }
+                if rings[near]
+                    .points
+                    .iter()
+                    .all(|p| p.ears.iter().all(Option::is_some))
+                {
+                    rings[pole.min(near)].pole_warp = sign;
+                }
+                rings[near.min(far)].guard_twist = true;
+                let [Some(a), Some(b)] = &mut rings[pole].points[0].ears else {
+                    continue;
+                };
+                // At the pole, a large onset difference despite a common late
+                // peak suggests a unilateral early threshold crossing.
+                if (a.time - b.time).abs() > 0.0002 * f64::from(bank.sample_rate) {
+                    a.time = a.time.max(b.time);
+                    b.time = a.time;
+                }
+            }
+        }
         // Tabulate corrections at the lower ring's knots. Different azimuth
         // grids need no matching indices or additional callback lookups.
         for i in 0..rings.len() - 1 {
@@ -534,6 +585,10 @@ impl Grid {
         let lower = &self.rings[i.saturating_sub(1)];
         let upper = &self.rings[i.min(self.rings.len() - 1)];
         let t = fraction(lower.elevation, upper.elevation, el);
+        // Change only the arrival-time interpolation. The late pole's
+        // timing weight falls quadratically with distance while its
+        // amplitude and the measured filters retain the ordinary weights.
+        let warp = lower.pole_warp * t * (1. - t);
         let [a, b] = lower.pair(az, 1.);
         let [c, d] = upper.pair(az, t);
         let mut neighbors = [a, b, c, d];
@@ -547,8 +602,31 @@ impl Grid {
             let bend = 2. * t * (1. - t) * mix(a.0.itd_bend, b.0.itd_bend);
             for ear in 0..2 {
                 let delta = mix(a.0.vertical[ear], b.0.vertical[ear]);
-                let shift = if ear == 0 { bend } else { -bend };
-                // As in Ring::pair, preserve the weighted mean arrival.
+                // Opposing horizontal lag corrections can put the two
+                // interpolated rings in antiphase. Fade the extra shifts
+                // toward onset alignment only inside the four-point cell.
+                if lower.guard_twist {
+                    let x = a.0.correction[ear];
+                    let y = c.0.correction[ear];
+                    let gap = self.treble_gap as f64;
+                    if x * y < 0. && x.abs().min(y.abs()) >= 0.5 * gap && (x - y).abs() > 1.5 * gap
+                    {
+                        // Product of 4u(1-u) along all three coordinates.
+                        // c and d already contain an elevation factor t.
+                        let fade = 64. * f64::from(a.1 * b.1 * c.1 * d.1) * (1. - t) / t;
+                        for (_, _, correction) in &mut neighbors {
+                            correction[ear] *= 1. - fade.min(1.);
+                        }
+                    }
+                }
+                let mut shift = if ear == 0 { bend } else { -bend };
+                if warp != 0. {
+                    let time = |p: &Point| p.ears[ear].as_ref().map_or(0., |x| x.time);
+                    let low = mix(time(a.0), time(b.0));
+                    let high = (time(c.0) * f64::from(c.1) + time(d.0) * f64::from(d.1)) / t;
+                    shift += f64::from(warp) * (high - low);
+                }
+                // Apply the relative alignment around this target arrival.
                 for (index, (_, _, correction)) in neighbors.iter_mut().enumerate() {
                     let relative = if index < 2 { t } else { t - 1. };
                     correction[ear] += shift + delta * relative;
@@ -758,21 +836,47 @@ impl Arrival {
             let a = q * (2. - frac);
             let b = q * (1. + frac);
             let coeff = [-a, 1. - frac + 2. * a - b, frac + 2. * b - a, -b];
-            for (k, w) in coeff.into_iter().enumerate() {
-                for (out, tap) in dst[first - 1 + k..].iter_mut().zip(core) {
-                    out[ear] += tap[ear] * (w * gain);
-                }
-            }
+            accumulate(&mut dst[first - 1..], core, ear, coeff.map(|w| w * gain));
             return;
         }
-        for (out, tap) in dst[first..].iter_mut().zip(core) {
-            out[ear] += tap[ear] * (gain * (1. - frac));
-        }
-        if frac > 0. {
-            for (out, tap) in dst[first + 1..].iter_mut().zip(core) {
-                out[ear] += tap[ear] * (gain * frac);
+        if frac > 0. && core.len() >= 4 {
+            accumulate(
+                &mut dst[first..],
+                core,
+                ear,
+                [gain * (1. - frac), gain * frac],
+            );
+        } else {
+            for (out, tap) in dst[first..].iter_mut().zip(core) {
+                out[ear] += tap[ear] * (gain * (1. - frac));
+            }
+            if frac > 0. {
+                for (out, tap) in dst[first + 1..].iter_mut().zip(core) {
+                    out[ear] += tap[ear] * (gain * frac);
+                }
             }
         }
+    }
+}
+
+// Combine the shifted copies of one ear in a single pass. Preserve the
+// addition order of the polyphase taps, including both ends of the response.
+fn accumulate<const K: usize>(dst: &mut [[f32; 2]], core: &[[f32; 2]], ear: usize, w: [f32; K]) {
+    let n = core.len();
+    for (k, &gain) in w.iter().enumerate() {
+        for i in k..K - 1 {
+            dst[i][ear] += core[i - k][ear] * gain;
+        }
+        for i in n..n + k {
+            dst[i][ear] += core[i - k][ear] * gain;
+        }
+    }
+    for (out, source) in dst[K - 1..n].iter_mut().zip(core.windows(K)) {
+        let mut value = out[ear];
+        for k in 0..K {
+            value += source[K - k - 1][ear] * w[k];
+        }
+        out[ear] = value;
     }
 }
 
@@ -780,6 +884,100 @@ impl Arrival {
 mod tests {
     use super::*;
     use crate::HrirDirection;
+
+    #[test]
+    fn combined_shifts_preserve_scalar_addition_order_and_edges() {
+        fn compare<const K: usize>(weights: [f32; K], len: usize) {
+            let source: Vec<_> = (0..len)
+                .map(|i| {
+                    let (l, r) = (i as f32 * 0.37).sin_cos();
+                    [l, r]
+                })
+                .collect();
+            for ear in [0, 1] {
+                let mut expected = vec![[0.25, -0.37]; len + K - 1];
+                let mut actual = expected.clone();
+                for (offset, gain) in weights.iter().enumerate() {
+                    for (out, x) in expected[offset..].iter_mut().zip(&source) {
+                        out[ear] += x[ear] * gain;
+                    }
+                }
+                accumulate(&mut actual, &source, ear, weights);
+                assert_eq!(actual, expected);
+            }
+        }
+        for len in [4, 8, 127, 128, 166, 253] {
+            compare([0.31, 0.69], len);
+            compare([-0.06, 0.56, 0.56, -0.06], len);
+        }
+    }
+
+    #[test]
+    fn late_polar_caps_keep_exact_knots_and_continuous_cell_edges() {
+        let mut direct = [0.; 128];
+        direct[10] = 1.;
+        let mut early = [0.; 128];
+        early[12] = 0.2;
+        early[100] = 1.;
+        let mut late = [0.; 128];
+        late[30] = 0.2;
+        late[100] = 1.;
+        let direction = |elevation: f32, azimuth: f32| {
+            let (y, r) = elevation.to_radians().sin_cos();
+            let (x, z) = azimuth.to_radians().sin_cos();
+            [r * x, y, -r * z]
+        };
+        for sign in [-1., 1.] {
+            let mut rows = vec![HrirDirection {
+                direction: [0., sign, 0.],
+                left: &early,
+                right: &late,
+            }];
+            for el in [70., 50.] {
+                for az in [0., 90., 180., 270.] {
+                    rows.push(HrirDirection {
+                        direction: direction(el * sign, az),
+                        left: &direct,
+                        right: &direct,
+                    });
+                }
+            }
+            let bank = HrirBank::new(48000, &rows).unwrap();
+            let mut grid = Grid::build(&bank).unwrap();
+            let edge = usize::from(sign > 0.);
+            let inner = 1 - edge;
+            assert_eq!(grid.rings[edge].pole_warp, -sign);
+            assert!(grid.rings[inner].guard_twist);
+            // Force opposing horizontal alignment between the two rings.
+            for (i, ring) in grid.rings.iter_mut().enumerate() {
+                if ring.points.len() > 1 {
+                    for p in &mut ring.points {
+                        p.correction[0] = if i == inner { 5. } else { -5. };
+                    }
+                }
+            }
+            let render = |d| {
+                let mut taps = [[0.; 2]; MAX_HRIR_TAPS];
+                grid.add_response(&bank, d, 1., &mut taps);
+                taps
+            };
+            for (d, samples) in bank.measurements() {
+                assert_eq!(&render(d)[..samples.len()], samples);
+            }
+            for (el, az, de, da) in [
+                (60., 0., 0., 0.001),
+                (60., 180., 0., 0.001),
+                (70., 45., 0.001, 0.),
+                (90., 45., 0.001, 0.),
+            ] {
+                let left = render(direction(sign * (el - de), az - da));
+                let right = render(direction(sign * (el + de), az + da));
+                for (a, b) in left.iter().flatten().zip(right.iter().flatten()) {
+                    assert!((a - b).abs() < 0.005, "{sign} {el} {az}: {a} vs {b}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn isolated_gap_uses_a_full_step_on_both_sides_for_curvature() {

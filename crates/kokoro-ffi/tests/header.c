@@ -1,5 +1,6 @@
 #include "kokoro.h"
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 
 int main(void) {
@@ -234,7 +235,7 @@ int main(void) {
     assert(ears.voice_limit == 0 && ears.target_percent == 0);
     assert(kokoro_engine_enable_builtin_hrtf_adaptive(managed, 32768, 1, 1, 300) == KOKORO_ERR_INVALID);
     assert(kokoro_engine_set_binaural(managed, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET) == KOKORO_OK);
-    KokoroSpatialListener views[2] = {0};
+    KokoroSpatialListener views[4] = {0};
     views[0].forward[2] = -1; views[0].up[1] = 1; views[0].weight = 1;
     views[1] = views[0]; views[1].position[0] = 1;
     assert(kokoro_engine_set_listeners(managed, views, 2) == KOKORO_OK);
@@ -290,6 +291,32 @@ int main(void) {
     assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
     assert(kokoro_engine_motion_sample(managed, &motion) == 1);
     assert(motion.voice == positioned && motion.selected == KOKORO_SPATIAL_HRTF_MEDIUM);
+    /* Exercise the grouped FIR, scalar remainder and four-view pose changes
+       with the public ABI, including builds without an embedded bank. */
+    const float axes[4][2] = {{0,-1},{1,0},{0,1},{-1,0}};
+    float impulses[4][128] = {{0}};
+    KokoroHrirDirection points[4];
+    for (int i = 0; i < 4; ++i) {
+        views[i] = views[0];
+        views[i].forward[0] = axes[i][0];
+        views[i].forward[2] = axes[i][1];
+        views[i].position[0] = axes[i][0] * 0.25f;
+        views[i].position[2] = axes[i][1] * 0.25f;
+        impulses[i][3 + i * 5] = 0.8f;
+        impulses[i][127] = 0.01f;
+        points[i] = (KokoroHrirDirection){{axes[i][0], 0, axes[i][1]}, 128,
+                                          impulses[i], impulses[(4-i)%4]};
+    }
+    assert(kokoro_engine_set_listeners(managed, views, 4) == KOKORO_OK);
+    assert(kokoro_engine_set_hrir(managed, 48000, points, 4, 256) == KOKORO_OK);
+    for (int i = 0; i < 12; ++i) {
+        assert(kokoro_engine_set_voice_position(managed, positioned, axes[i%4][0], 0.2f,
+                                                axes[i%4][1]) == KOKORO_OK);
+        assert(kokoro_engine_render_interleaved(managed, pcm, 253) == 253);
+        assert(kokoro_engine_motion_sample(managed, &motion) == 1);
+        assert(motion.selected == KOKORO_SPATIAL_HRTF_MEDIUM);
+        for (int j = 0; j < 2 * 253; ++j) assert(isfinite(pcm[j]));
+    }
     assert(kokoro_engine_probe_motion(managed, 0) == KOKORO_OK);
     assert(kokoro_engine_set_binaural(managed, false, 0) == KOKORO_OK);
     assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 0) == KOKORO_OK);

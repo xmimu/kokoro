@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from evaluate_kemar import evaluate
-from kemar_calibration import equalize, levels, power, read_reference, supports
+from evaluate_kemar import evaluate, treble_errors
+from kemar_calibration import equalize, levels, power, read_reference, supports, treble_envelope
 from refine_kemar import EXAMPLES, midpoints, original, package, refine, sample
 
 
@@ -55,6 +55,43 @@ class Calibration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outside"):
                 refine(None, grid, ir, points([-60]), ir[:1], 44100)
 
+    def test_treble_envelope_respects_ear_order_power_and_band_limits(self):
+        grid = points([-20, 0, 20])
+        query = points([-10, 10])
+        measured = np.zeros((3, 2, 256))
+        measured[..., 45] = 1.
+        baseline = measured[:2].copy()
+        baseline[:, 0, 45] = .1
+        baseline[:, 1, 45] = 10.
+        for rate in (44100, 48000):
+            db = treble_envelope(grid, measured, query, baseline, rate)
+            freq = np.fft.rfftfreq(1024, 1/rate)
+            band = (freq >= 4000) & (freq < 16000)
+            np.testing.assert_array_equal(db[..., (freq <= 3500) | (freq >= 17800)], 0.)
+            self.assertTrue((db[:, 0, band] > 0).all())
+            self.assertTrue((db[:, 1, band] < 0).all())
+            self.assertLessEqual(np.abs(db).max(), 16/3)
+            power_ratio = (10**(db[..., band]/10)).mean(-1)
+            self.assertLessEqual(10*np.log10(power_ratio.max()), .5 + 1e-10)
+            flipped = treble_envelope(grid, measured[:, ::-1], query, baseline[:, ::-1], rate)
+            np.testing.assert_allclose(db, flipped[:, ::-1], atol=1e-10)
+            flat = treble_envelope(grid, measured, query, measured[:2], rate)
+            np.testing.assert_allclose(flat, 0., atol=1e-10)
+
+    def test_treble_metrics_score_both_ears_and_keep_extra_ild_separate(self):
+        truth = np.zeros((3, 2, 256))
+        truth[..., 8] = 1.
+        prediction = truth.copy()
+        prediction[1, 1] *= .5
+        metrics = treble_errors(truth, prediction, 48000)
+        for m in metrics["lsd_by_band_db"].values():
+            self.assertEqual((m["count"], m["excluded"], m["worst_row"], m["worst_ear"]),
+                             (6, 0, 1, "right"))
+            self.assertAlmostEqual(m["maximum"], 20*np.log10(2.))
+        extra = metrics["ild_8000_16000_abs_error_db"]
+        self.assertEqual(extra["count"], 3)
+        self.assertAlmostEqual(extra["maximum"], 20*np.log10(2.))
+
     def test_reciprocal_equalizer_preserves_arrival_and_ear_order(self):
         for rate in (44100, 48000):
             impulse = np.zeros((2, 2, 256))
@@ -90,6 +127,13 @@ class CalibratedMeasurements(unittest.TestCase):
                         high = mode["ild_abs_error_by_band_db"]["4000-8000"]
                         self.assertLess(high["p95"], 2.)
                         self.assertLess(ild["p95"], report["baseline"]["ild_abs_error_db"]["p95"])
+                        for band, metric in mode["lsd_by_band_db"].items():
+                            self.assertEqual((metric["count"], metric["excluded"]), (count*2, 0))
+                            raw = report["baseline"]["lsd_by_band_db"][band]
+                            self.assertLess(metric["p95"], raw["p95"])
+                            self.assertLess(metric["maximum"], raw["maximum"])
+                        self.assertLess(mode["high_lsd_db"]["p95"], 6.3)
+                        self.assertLess(mode["high_aligned_rms_percent"]["maximum"], 100.)
                     if split == "elevation":
                         self.assertLess(abs(mode["350"]["4000-8000"]["error"]), 1.6)
                         for band in mode["353"].values():

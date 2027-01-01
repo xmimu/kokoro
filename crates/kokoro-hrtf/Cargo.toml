@@ -20,5 +20,8 @@ hound.workspace = true
 kokoro-engine.workspace = true
 kokoro-types.workspace = true
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+libc = "0.2"
+
 [features]
 builtin-hrtf = []

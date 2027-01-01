@@ -1,4 +1,4 @@
-use crate::binaural::{Convolver, OcclusionFilter, PreparedBinaural};
+use crate::binaural::{Convolver, FIR_GROUP, OcclusionFilter, PreparedBinaural};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
 use crate::source::{ReadResult, SourceReader};
 use crate::stream::StreamHandle;
@@ -843,7 +843,19 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                         &mut a[offset..offset + count],
                         &mut b[offset..offset + count],
                     );
-                    for i in 0..count {
+                    let mut done = 0;
+                    if fir.can_group() {
+                        while done + FIR_GROUP <= count {
+                            let mono = std::array::from_fn(|i| {
+                                voice.spatial_left.next();
+                                voice.spatial_right.next();
+                                (left[done + i] + right[done + i]) * 0.5 * gain * direct.next()
+                            });
+                            fir.group(mono, &mut a[done..], &mut b[done..]);
+                            done += FIR_GROUP;
+                        }
+                    }
+                    for i in done..count {
                         let dry = [
                             left[i] * gain * voice.spatial_left.next(),
                             right[i] * gain * voice.spatial_right.next(),

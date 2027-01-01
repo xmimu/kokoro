@@ -364,6 +364,7 @@ dependencies = [
  "kokoro-engine",
  "kokoro-spatial",
  "kokoro-types",
+ "libc",
  "serde",
  "serde_json",
 ]

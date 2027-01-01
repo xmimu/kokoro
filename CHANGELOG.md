@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Reduced moving-source convolution cost with 16-frame FIR groups and
+  single-pass fractional delay accumulation. Added [four-listener timing](docs/HRTF_PRIORITY.md)
+  and [silent device tests](docs/HRTF_DEVICE.md) with complete phase traces.
+- Corrected late polar arrivals in sparse HRTF grids and improved the optional
+  KEMAR spectral calibration while preserving measured responses. See the
+  [held-out measurements and remaining errors](docs/HRTF_HIGH_BAND.md).
 - Added an optional [16x true-peak limiter](docs/TRUE_PEAK.md) for Rust, C
   and Godot with linked channels and compensated bypass. Improved near-unity
   alias rejection and reduced the cost of high-rate PCM resampling.

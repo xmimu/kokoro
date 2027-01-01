@@ -60,6 +60,67 @@ fn moving_spherical_hrir_is_allocation_free_and_bounded() {
 }
 
 #[test]
+fn four_listener_grouped_fir_and_fractional_motion_are_allocation_free() {
+    use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection, Listener, SpatialListener};
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let angles = [[0., -1.], [1., 0.], [0., 1.], [-1., 0.]];
+    let views = angles.map(|[x, z]| SpatialListener {
+        camera: Listener {
+            position: [0.25 * x, 0., 0.25 * z],
+            forward: [x, 0., z],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    c.set_listeners(&views).unwrap();
+    let mut taps = [[0.; 166]; 4];
+    for (i, wave) in taps.iter_mut().enumerate() {
+        wave[12 + i * 3] = 0.75;
+        wave[59] = 0.125;
+        wave[165] = 0.01;
+    }
+    let points: Vec<_> = angles
+        .iter()
+        .enumerate()
+        .map(|(i, &[x, z])| HrirDirection {
+            direction: [x, 0., z],
+            left: &taps[i],
+            right: &taps[(4 - i) % 4],
+        })
+        .collect();
+    let mut bank = HrirBank::new(48000, &points).unwrap();
+    bank.enable_bilinear_interpolation().unwrap();
+    c.set_binaural(BinauralMode::Hrir(bank)).unwrap();
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 4096, vec![0.2; 4096]),
+            48000,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("motion", BusId::MASTER)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_loop_mode(LoopMode::Loop)
+            .with_fades(0., 0.),
+    )
+    .unwrap();
+    let voice = c
+        .play_event_with("motion", PlayOptions::new().at_position([0., 0., -1.]))
+        .unwrap();
+    let mut out = [0.; 2 * 253];
+    for i in 0..64 {
+        let (x, z) = (i as f32 * 0.11).sin_cos();
+        c.set_voice_position(voice, [x, 0., z]).unwrap();
+        realtime(|| {
+            r.render_interleaved(&mut out);
+        });
+        assert!(out.iter().all(|y| y.is_finite()));
+        assert!(out.iter().any(|y| *y > 0.01));
+    }
+}
+
+#[test]
 fn full_length_fractional_hrir_motion_never_touches_allocator() {
     use kokoro_spatial::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_TAPS};
     let mut waves = [[0.; MAX_HRIR_TAPS]; 4];

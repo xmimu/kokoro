@@ -182,8 +182,49 @@ def correction(reference, points, ir, queries, baseline, rate):
     return delta.clip(-limit, limit)
 
 
-def equalize(ir, rate, delta, *, minimum=False):
-    """Bounded reciprocal gains, applied to the original phase on every pass."""
+def treble_envelope(points, ir, queries, baseline, rate):
+    """Per-ear log-magnitude correction from the retained MIT directions only."""
+    def magnitude_db(spectrum):
+        return 20 * np.log10(np.maximum(np.abs(spectrum), 1e-6))
+
+    measured = magnitude_db(np.fft.rfft(ir, n=1024))
+    spectrum = np.fft.rfft(baseline, n=1024)
+    # Preserve direction-independent coloration. Predict only deviations
+    # from each ear's average and never copy a CIPIC high-frequency notch.
+    mean = measured.mean(0)
+    target = interpolate(points, queries, (measured - mean).reshape(len(ir), -1), .15, .001)
+    error = target.reshape(len(queries), 2, -1) + mean - magnitude_db(spectrum)
+
+    # Smooth across frequency with a 300 Hz Gaussian. Its Fourier dual is
+    # a symmetric real cepstral window, with quefrency measured in seconds.
+    seconds = np.fft.fftfreq(1024, rate / 1024)
+    window = np.exp(-.5 * (2 * np.pi * 300 * seconds)**2)
+    envelope = np.fft.rfft(np.fft.irfft(error) * window).real
+    hz = np.fft.rfftfreq(1024, 1/rate)
+
+    def ramp(lo, hi):
+        return .5 - .5 * np.cos(np.pi * np.clip((hz - lo) / (hi - lo), 0., 1.))
+
+    # Be more conservative in the 4-8 kHz band shared with the ILD fit.
+    cross = ramp(7800, 9300)
+    weight = (ramp(3500, 4600) - cross) / 3 + (cross - ramp(15200, 17800)) * (2/3)
+    db = envelope.clip(-8., 8.) * weight
+
+    # Filling a deep notch is risky when the phase is uncertain. Limit
+    # the *additional* 4–16 kHz power from this envelope to +0.5 dB per
+    # ear, before the independent ILD fit. Log total power is convex in
+    # the gain scale, so scaling the full curve this way cannot overshoot.
+    band = (hz >= 4000) & (hz < 16000)
+    original = np.abs(spectrum[..., band])**2
+    boosted = (original * 10**(db[..., band]/10)).sum(-1)
+    energy = original.sum(-1)
+    ratio = np.divide(boosted, energy, out=np.ones_like(energy), where=energy > 0.)
+    increase = 10 * np.log10(ratio)
+    return db * (.5 / np.maximum(.5, increase))[..., None]
+
+
+def equalize(ir, rate, delta, *, envelope=None, minimum=False):
+    """Overlay the reciprocal ILD fit on the fixed per-ear spectral envelope."""
     freq = np.fft.rfftfreq(1024, 1/rate)
 
     def rise(hz):
@@ -197,7 +238,10 @@ def equalize(ir, rate, delta, *, minimum=False):
     # Account for overlapping crossovers and the final 256-tap crop.
     for _ in range(4):
         curve = gains.clip(-4., 4.) @ windows
-        factor = 10**(curve[:, None] * np.array([[1.], [-1.]]) / 40)
+        db = curve[:, None] * np.array([[.5], [-.5]])
+        if envelope is not None:
+            db += envelope
+        factor = 10**(db / 20)
         if minimum:
             factor = minimum_phase(factor)
         out = np.fft.irfft(spectrum * factor)[..., :ir.shape[-1]]

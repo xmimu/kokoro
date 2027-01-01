@@ -5,6 +5,23 @@ use kokoro_spatial::{BinauralMode, Listener, SpatialListener};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 use std::{f32::consts::TAU, path::Path, time::Instant};
 
+// The offline probe samples thread CPU outside the renderer. A long
+// wall-time block with little thread CPU is not necessarily expensive DSP.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn thread_seconds() -> Option<f64> {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes to the supplied live timespec only.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0;
+    ok.then_some(t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn thread_seconds() -> Option<f64> {
+    None
+}
+
 const BLOCK: usize = 256;
 const N: usize = 768;
 
@@ -117,9 +134,13 @@ fn run(rate: u32, views: usize, case: &str) -> Result<(), Box<dyn std::error::Er
             let (y, r) = (1.2 * (phase + TAU * t).sin()).sin_cos();
             (id, [r * x, y, -r * z])
         }))?;
+        let thread = thread_seconds();
         let start = Instant::now();
         r.render_interleaved(&mut out);
         let load = start.elapsed().as_secs_f64() * 100. * rate as f64 / BLOCK as f64;
+        let cpu = thread
+            .zip(thread_seconds())
+            .map(|(a, b)| (b - a) * 100. * rate as f64 / BLOCK as f64);
         times.push(load);
         let sample = c.motion_sample().ok_or("missing motion sample")?;
         assert_eq!(sample.frames, BLOCK as u32);
@@ -150,19 +171,26 @@ fn run(rate: u32, views: usize, case: &str) -> Result<(), Box<dyn std::error::Er
         }
         silent += usize::from(block_peak == 0.);
         peak = peak.max(block_peak);
-        trace.push((sample, load, next, block_peak, boundary));
+        trace.push((sample, load, next, block_peak, boundary, cpu));
         c.maintain();
     }
     if let Some(dir) = std::env::var_os("KOKORO_TRACE_DIR") {
         use std::io::Write;
         let path = Path::new(&dir).join(format!("{rate}-{views}-{case}.csv"));
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(f, "frame,profile,reason,load_pct,next_limit,peak,boundary")?;
-        for (s, load, next, p, d) in trace {
+        writeln!(
+            f,
+            "frame,profile,reason,load_pct,next_limit,peak,boundary,thread_pct,probe_ns"
+        )?;
+        for (s, load, next, p, d, cpu) in trace {
             writeln!(
                 f,
-                "{},{:?},{:?},{load:.5},{next},{p:.7},{d:.7}",
-                s.frame, s.selected, s.reason
+                "{},{:?},{:?},{load:.5},{next},{p:.7},{d:.7},{:.5},{}",
+                s.frame,
+                s.selected,
+                s.reason,
+                cpu.unwrap_or(f64::NAN),
+                s.render_ns
             )?;
         }
         f.flush()?;
@@ -206,13 +234,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "rate,taps,views,case,blocks,p95_pct,p99_pct,max_pct,over25,over60,over100,min_limit,median_limit,max_limit,limit_changes,pan,low,medium,high,switches,hz,peak,internal,boundary,switch_boundary,silent"
     );
+    let filter = std::env::args().nth(1);
+    if !matches!(filter.as_deref(), None | Some("--large-four")) {
+        return Err("usage: hrtf_priority [--large-four]".into());
+    }
     for rate in [44100, 48000] {
         for views in [1, 4] {
             for case in [
                 "tie", "edge", "rapid", "hold", "strong", "full", "auto25", "auto60", "large",
                 "large25", "large60",
             ] {
-                run(rate, views, case)?;
+                if filter.is_none() || (views == 4 && case.starts_with("large")) {
+                    run(rate, views, case)?;
+                }
             }
         }
     }

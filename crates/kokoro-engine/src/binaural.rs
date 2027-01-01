@@ -12,6 +12,19 @@ pub use profile::SpatialProfile;
 /// Default maximum of real slots times stereo FIR tap pairs per frame.
 pub const DEFAULT_BINAURAL_TAP_BUDGET: usize = 32_768;
 
+pub(crate) const FIR_GROUP: usize = 16;
+
+// Use native fused operations where available. On other targets mul_add
+// may require an out-of-line software implementation per sample.
+#[inline(always)]
+fn multiply_add(x: f32, tap: f32, sum: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        x.mul_add(tap, sum)
+    } else {
+        x * tap + sum
+    }
+}
+
 type Kernel = [[f32; 2]; MAX_HRIR_TAPS];
 type Directions = [Direction; MAX_LISTENERS];
 
@@ -441,6 +454,78 @@ impl Convolver {
         self.cursor = cursor;
     }
 
+    // A mirrored ring can retain the previous window plus the next 16
+    // samples iff there are at least 15 unused taps. Panned voices, short
+    // kernels and fades to/from pan stay on the scalar path.
+    pub fn can_group(&self) -> bool {
+        self.valid == MAX_HRIR_TAPS
+            && !self.blend.is_smoothing()
+            && self.blend.current() == 1.
+            && (32..=MAX_HRIR_TAPS + 1 - FIR_GROUP).contains(&self.len)
+    }
+
+    #[inline]
+    pub fn group(&mut self, mono: [f32; FIR_GROUP], left: &mut [f32], right: &mut [f32]) {
+        for x in mono {
+            self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
+            self.history[self.cursor] = x;
+            self.history[self.cursor + MAX_HRIR_TAPS] = x;
+        }
+        if self.remaining > 0 {
+            self.filter_group::<true>(left, right);
+            let t = FIR_GROUP as f32 / self.remaining as f32;
+            self.remaining = self.remaining.saturating_sub(FIR_GROUP as u32);
+            if self.remaining == 0 {
+                self.current[..self.len].copy_from_slice(&self.target[..self.len]);
+                self.len = self.target_len;
+            } else {
+                for (h, goal) in self.current[..self.len].iter_mut().zip(&self.target) {
+                    h[0] += (goal[0] - h[0]) * t;
+                    h[1] += (goal[1] - h[1]) * t;
+                }
+            }
+        } else {
+            self.filter_group::<false>(left, right);
+        }
+    }
+
+    // Convolution is linear. Compute the two endpoint responses for 16
+    // overlapping windows together, then blend each output at the original
+    // 5 ms ramp position. Commit the reached kernel before a new pose can
+    // arrive. The static path computes only one response.
+    #[inline(always)]
+    fn filter_group<const MOVING: bool>(&self, left: &mut [f32], right: &mut [f32]) {
+        let mut l = [0.; FIR_GROUP];
+        let mut r = [0.; FIR_GROUP];
+        let mut u = [0.; FIR_GROUP];
+        let mut v = [0.; FIR_GROUP];
+        let history = &self.history[self.cursor..self.cursor + self.len + FIR_GROUP - 1];
+        for ((x, a), b) in history
+            .windows(FIR_GROUP)
+            .zip(&self.current)
+            .zip(&self.target)
+        {
+            for i in 0..FIR_GROUP {
+                l[i] = multiply_add(x[i], a[0], l[i]);
+                r[i] = multiply_add(x[i], a[1], r[i]);
+                if MOVING {
+                    u[i] = multiply_add(x[i], b[0], u[i]);
+                    v[i] = multiply_add(x[i], b[1], v[i]);
+                }
+            }
+        }
+        for i in 0..FIR_GROUP {
+            let j = FIR_GROUP - 1 - i;
+            if MOVING {
+                let t = ((i + 1) as f32 / self.remaining as f32).min(1.);
+                left[i] = l[j] * (1. - t) + u[j] * t;
+                right[i] = r[j] * (1. - t) + v[j] * t;
+            } else {
+                left[i] = l[j];
+                right[i] = r[j];
+            }
+        }
+    }
     pub fn sample(&mut self, input: f32, dry: [f32; 2]) -> [f32; 2] {
         self.cursor = (self.cursor + MAX_HRIR_TAPS - 1) % MAX_HRIR_TAPS;
         // Mirror the ring so every FIR reads one contiguous window. No
@@ -632,6 +717,71 @@ mod tests {
     use kokoro_spatial::{HrirBank, HrirDirection};
     use kokoro_types::{AudioConfig, BusId};
     use std::sync::Arc;
+
+    #[test]
+    fn grouped_fir_tracks_scalar_across_wrap_retarget_and_partial_ramps() {
+        for rate in [44100, 48000] {
+            let mut reference = Convolver::new(rate);
+            let mut grouped = Convolver::new(rate);
+            let input = |i: usize| (i as f32 * 0.057).sin() * 0.5;
+            let impulse = |len: usize, phase: f32| {
+                let mut h = [[0.; 2]; MAX_HRIR_TAPS];
+                for (i, tap) in h[..len].iter_mut().enumerate() {
+                    let (a, b) = (i as f32 * 0.119 + phase).sin_cos();
+                    *tap = [a * 0.025, b * 0.025];
+                }
+                h
+            };
+            for fir in [&mut reference, &mut grouped] {
+                fir.blend.set_immediate(1.);
+                fir.retarget(impulse(128, 0.), 128, true, rate);
+                assert!(!fir.can_group());
+                for i in 0..MAX_HRIR_TAPS + 3 {
+                    fir.sample(input(i), [0.; 2]);
+                }
+            }
+            let mut pos = MAX_HRIR_TAPS + 3;
+            for (len, groups) in [(128, 2), (166, 6), (241, 19), (32, 21), (128, 18)] {
+                for fir in [&mut reference, &mut grouped] {
+                    fir.retarget(impulse(len, pos as f32), len, false, rate);
+                }
+                for _ in 0..groups {
+                    assert!(grouped.can_group());
+                    let mono = std::array::from_fn(|i| input(pos + i));
+                    let (mut l, mut r) = ([0.; FIR_GROUP], [0.; FIR_GROUP]);
+                    grouped.group(mono, &mut l, &mut r);
+                    for i in 0..FIR_GROUP {
+                        let [x, y] = reference.sample(mono[i], [0.; 2]);
+                        assert!((l[i] - x).abs().max((r[i] - y).abs()) < 2e-6);
+                    }
+                    assert_eq!(grouped.cursor, reference.cursor);
+                    assert_eq!(grouped.remaining, reference.remaining);
+                    assert_eq!(grouped.len, reference.len);
+                    if grouped.remaining == 0 {
+                        assert_eq!(grouped.current, reference.current);
+                    }
+                    pos += FIR_GROUP;
+                }
+                // A sub-block may end part way through a group.
+                for _ in 0..7 {
+                    let out = grouped.sample(input(pos), [0.; 2]);
+                    let expected = reference.sample(input(pos), [0.; 2]);
+                    for ch in 0..2 {
+                        assert!((out[ch] - expected[ch]).abs() < 2e-6);
+                    }
+                    pos += 1;
+                }
+            }
+            assert_eq!(grouped.history, reference.history);
+            for len in [1, 31, 242, MAX_HRIR_TAPS] {
+                grouped.retarget(impulse(len, 1.), len, true, rate);
+                assert!(!grouped.can_group());
+            }
+            grouped.retarget(impulse(128, 0.), 128, true, rate);
+            grouped.blend.set_target(0.);
+            assert!(!grouped.can_group());
+        }
+    }
 
     #[test]
     fn one_point_challenge_requires_continuous_audio_time_and_the_same_voice() {

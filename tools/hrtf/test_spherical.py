@@ -113,11 +113,11 @@ class RingTests(unittest.TestCase):
 @unittest.skipUnless(os.getenv("KOKORO_HUTUBS_DIR"), "local measured HUTUBS banks not supplied")
 class HutubsTests(unittest.TestCase):
     def test_sparse_polar_rings(self):
-        # pp4 and pp5 were evaluated after freezing the polar rule.
+        # All five subjects informed the final late-pole regression limits.
         banks = Path(os.environ["KOKORO_HUTUBS_DIR"])
-        for subject, p95, maximum in (
-            ("pp1", 3.11, 12.01), ("pp2", 2.85, 7.70), ("pp3", 2.83, 14.34),
-            ("pp4", 2.86, 11.36), ("pp5", 3.07, 11.68),
+        for subject, p95, maximum, max_itd in (
+            ("pp1", 3.11, 12.01, 70), ("pp2", 2.72, 7.70, 140), ("pp3", 2.83, 9.93, 110),
+            ("pp4", 2.86, 11.36, 124), ("pp5", 2.96, 11.29, 130),
         ):
             for rate in (44100, 48000):
                 with self.subTest(subject=subject, rate=rate):
@@ -128,9 +128,36 @@ class HutubsTests(unittest.TestCase):
                     self.assertEqual(ild["count"], 864)
                     self.assertLessEqual(ild["p95"], p95)
                     self.assertLessEqual(ild["maximum"], maximum)
+                    itd = report["bilinear"]["itd_abs_error_us"]
+                    self.assertEqual(itd["count"], 216)
+                    self.assertLessEqual(itd["maximum"], max_itd)
+                    if subject == "pp3":
+                        detail = compare_holdout([r for r in rows if r["row"] == 414])
+                        self.assertLessEqual(detail["bilinear"]["ild_abs_error_db"]["maximum"], 8.70)
                     if subject in ("pp1", "pp2", "pp3"):
                         # Rows 22..39 are the +60 degree ring in these measured files.
                         upper = [r for r in rows if 22 <= r["row"] <= 39]
                         self.assertEqual(len(upper), 18)
                         result = compare_holdout(upper)["bilinear"]
                         self.assertLessEqual(result["ild_abs_error_db"]["maximum"], 1.)
+
+
+@unittest.skipUnless(os.getenv("KOKORO_HUTUBS_EXTRA_DIR"), "HUTUBS pp6–pp15 banks not supplied")
+class AdditionalPolarTests(unittest.TestCase):
+    def test_timing_outliers_on_additional_subjects(self):
+        from compare_polar import score
+        banks = Path(os.environ["KOKORO_HUTUBS_EXTRA_DIR"])
+        # Regression bounds for this sparse grid. The product accuracy
+        # targets are stricter and are evaluated separately.
+        for rate in (44100, 48000):
+            outliers = 0
+            for subject in range(6, 16):
+                with self.subTest(subject=subject, rate=rate):
+                    rows = holdout(banks / f"pp{subject}-{rate}.khrtf", "--elevation")
+                    self.assertEqual(len(rows), 216)
+                    result = score(rows)
+                    outliers += result["above_100_us"]
+                    self.assertLessEqual(result["itd_abs_error_us"]["p95"], 33)
+                    self.assertLessEqual(result["itd_abs_error_us"]["maximum"], 500)
+                    self.assertLessEqual(result["ild_abs_error_db"]["p95"], 3.2)
+            self.assertLessEqual(outliers, 15)

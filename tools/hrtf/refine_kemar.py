@@ -12,7 +12,8 @@ import tempfile
 import numpy as np
 
 from compile_sofa import MAX_DIRECTIONS, encode_bank, require
-from kemar_calibration import CIPIC_SHA256, correction, elevation, equalize, read_reference
+from kemar_calibration import (CIPIC_SHA256, correction, elevation, equalize, read_reference,
+                               treble_envelope)
 
 ROOT = Path(__file__).resolve().parents[2]
 MIT = Path(__file__).resolve().parent / "fixtures/mit"
@@ -67,7 +68,7 @@ def midpoints(points):
     return unit_vectors(np.vstack(rings).astype("<f4"))
 
 
-def refine(reference, points, ir, queries, baseline, rate, *, minimum=False):
+def refine(reference, points, ir, queries, baseline, rate, *, minimum=False, ild_only=False):
     """Calibrate only missing elevation rings. Never replace a measured ring."""
     points, queries = points.astype(float), queries.astype(float)
     rings = np.unique(elevation(points))
@@ -82,8 +83,14 @@ def refine(reference, points, ir, queries, baseline, rate, *, minimum=False):
         # from the two endpoints. The full 10-degree grid gets 1/4 strength.
         strength = np.clip((y[missing]-lo) * (hi-y[missing]) / 100., 0., 1.)
         base = baseline[missing].astype(float)
-        delta = correction(reference, points, ir.astype(float), queries[missing], base, rate)
-        output[missing] = equalize(base, rate, delta * strength[:, None], minimum=minimum)
+        measured = ir.astype(float)
+        delta = correction(reference, points, measured, queries[missing], base, rate)
+        envelope = None
+        if not ild_only:
+            envelope = treble_envelope(points, measured, queries[missing], base, rate)
+            envelope *= strength[:, None, None]
+        output[missing] = equalize(base, rate, delta * strength[:, None],
+                                    envelope=envelope, minimum=minimum)
     return output
 
 

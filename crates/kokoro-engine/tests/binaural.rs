@@ -475,6 +475,60 @@ fn streaming_seek_clears_ear_and_filter_memory() {
 }
 
 #[test]
+fn pause_group_fader_ramps_both_ears_while_foreground_keeps_playing() {
+    let (c, mut r) = create_engine(config(253).with_max_voices(3)).unwrap();
+    let mut impulse = [0.; 128];
+    impulse[12] = 1.;
+    c.set_binaural(bank(&impulse, &impulse)).unwrap();
+    let bus = c.create_bus("Background", Some(BusId::MASTER)).unwrap();
+    let id = c
+        .register_asset_buffer(
+            None,
+            AudioBuffer::from_planar(1, 1024, vec![0.125; 1024]),
+            SR,
+        )
+        .unwrap();
+    c.register_event(
+        EventDefinition::new("layer", bus)
+            .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+            .with_fades(0., 0.)
+            .with_loop_mode(LoopMode::Loop),
+    )
+    .unwrap();
+    register(&c, "foreground", vec![0.125; 1024], LoopMode::Loop);
+    let play = |name| {
+        c.play_event_with(name, PlayOptions::new().at_position(FRONT))
+            .unwrap()
+    };
+    let _front = play("foreground");
+    let background = [play("layer"), play("layer")];
+    let mut out = pcm(&mut r, 512).split_off(511);
+    c.set_bus_volume(bus, 0.).unwrap();
+    out.extend(pcm(&mut r, 239));
+    out.extend(pcm(&mut r, 1));
+    for h in background {
+        c.pause(h).unwrap();
+    }
+    out.extend(pcm(&mut r, 253));
+    for h in background {
+        c.resume(h).unwrap();
+    }
+    c.set_bus_volume(bus, 1.).unwrap();
+    out.extend(pcm(&mut r, 257));
+    for ear in 0..2 {
+        near(out[0][ear], 0.375);
+        for frame in &out[240..494] {
+            near(frame[ear], 0.125);
+        }
+        near(out.last().unwrap()[ear], 0.375);
+        assert!(
+            out.windows(2)
+                .all(|w| (w[1][ear] - w[0][ear]).abs() <= 0.25 / 240. + 1e-6)
+        );
+    }
+}
+
+#[test]
 fn paused_fir_tail_retains_its_original_response_after_replacement() {
     let (c, mut r) = create_engine(config(32)).unwrap();
     c.set_binaural(bank(&[0., 0., 0., 1.], &[0.; 4])).unwrap();
