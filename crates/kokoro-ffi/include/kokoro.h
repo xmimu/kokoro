@@ -39,6 +39,18 @@ extern "C" {
 #define KOKORO_ERR_CLOSED (-9)
 #define KOKORO_ERR_BUDGET (-10)
 
+/* Synchronous offline mono/stereo analysis. sample_count counts individual
+ * interleaved floats, not frames. Pass 8000..384000 Hz. No engine needed.
+ * dB floor is -120. If gated_windows == 0, do not normalize by loudness.
+ * On error the output is unchanged. Do not call in the audio callback. */
+typedef struct KokoroProgrammeMeter {
+    float integrated_lufs, true_peak, true_peak_dbtp;
+    size_t windows, absolute_windows, gated_windows;
+} KokoroProgrammeMeter;
+int32_t kokoro_analyze_programme(const float *pcm, size_t sample_count,
+                                 uint32_t sample_rate, uint16_t channels,
+                                 KokoroProgrammeMeter *out);
+
 /* Asynchronous asset load is still pending. */
 #define KOKORO_LOAD_PENDING 1
 
@@ -122,8 +134,31 @@ typedef struct KokoroRtpcBinding {
     float input_max;
     float output_min;
     float output_max;
+    uint32_t curve, steps;
+    float exponent, start_slope, end_slope;
+    uint32_t mode;
+    float smoothing_ms;
+    int16_t priority;
 } KokoroRtpcBinding;
+typedef struct KokoroParameterChange { const char* name; float value; bool clear; } KokoroParameterChange;
+/* Scope 0 event, 1 object, 2 instance. Curve and mode as for Bus bindings. */
+int kokoro_engine_set_parameters(KokoroEngine*, uint32_t scope, uint64_t id, const KokoroParameterChange*, uint32_t count);
 
+/* Event defaults to AUTO. INHERIT is valid only for play and voice overrides.
+   Binaural processing requires a positioned voice and global enablement.
+   PAN uses no binaural slot. Other profiles respect priority and slot limits.
+   LOW/MEDIUM refresh moving HRIRs about every 20/10 ms, HIGH on each change.
+   AUTO uses HIGH or follows adaptive load. Without a bank, HRTF uses the
+   parametric model. A parametric request exceeding the tap budget uses pan. */
+#define KOKORO_SPATIAL_INHERIT (-1)
+#define KOKORO_SPATIAL_AUTO 0
+#define KOKORO_SPATIAL_PAN 1
+#define KOKORO_SPATIAL_PARAMETRIC 2
+#define KOKORO_SPATIAL_HRTF_LOW 3
+#define KOKORO_SPATIAL_HRTF_MEDIUM 4
+#define KOKORO_SPATIAL_HRTF_HIGH 5
+
+/* Layout changed. Rebuild callers and zero-initialize before filling fields. */
 typedef struct KokoroEventDesc {
     const char* name;          /* Null-terminated UTF-8 event name. */
     uint32_t bus_id;           /* Target bus (0 = master). */
@@ -140,6 +175,7 @@ typedef struct KokoroEventDesc {
     uint32_t max_instances;    /* Max concurrent instances; 0 = unlimited. */
     uint32_t concurrency_mode; /* 0 = reject, 1 = steal oldest. */
     uint32_t spatial_enabled;  /* Non-zero enables 3D spatialization. */
+    int32_t spatial_profile;   /* KOKORO_SPATIAL_AUTO through KOKORO_SPATIAL_HRTF_HIGH. */
     float fade_in_ms;          /* Fade-in time in ms. */
     float fade_out_ms;         /* Default fade-out time in ms. */
     float volume_randomization;/* Volume randomization in [0, 1]. */
@@ -211,6 +247,16 @@ int kokoro_engine_instance_status(KokoroEngine* engine, uint64_t instance, uint3
 /* policy: 0 immediate, 1 skip, 2 catch up (decoded), 3 next grid (grid > 0). */
 uint64_t kokoro_engine_schedule_event_with_policy(KokoroEngine* engine, const char* name, uint64_t at, uint32_t policy, uint64_t grid);
 int kokoro_engine_set_user_volume(KokoroEngine* engine, uint32_t bus, float gain);
+/* Absolute faders. Use set_mix_weight / pop_mix_state on the returned handle. */
+uint64_t kokoro_engine_push_snapshot(KokoroEngine* engine, const char* name, int32_t priority, float weight, float fade_ms);
+/* Momentary LUFS and last-block linear interpolated peak. */
+int32_t kokoro_engine_master_levels(KokoroEngine* engine, float* lufs, float* peak);
+int32_t kokoro_engine_add_lookahead_limiter(KokoroEngine* engine, uint32_t bus, float threshold, uint16_t frames);
+/* Linked 16x detector. Fixed linear ceiling 0.01..1, total latency in frames.
+ * out_index is required and written only on success. */
+#define KOKORO_MIN_TRUE_PEAK_FRAMES 70u
+int32_t kokoro_engine_add_true_peak_limiter(KokoroEngine* engine, uint32_t bus,
+        float ceiling, uint16_t frames, uint32_t* out_index);
 uint64_t kokoro_engine_push_mix_state(KokoroEngine* engine, uint32_t bus, float db, float fade_ms);
 int kokoro_engine_set_mix_weight(KokoroEngine* engine, uint64_t state, float weight, float fade_ms);
 int kokoro_engine_pop_mix_state(KokoroEngine* engine, uint64_t state, float fade_ms);
@@ -250,6 +296,13 @@ int kokoro_engine_register_event_with_voice_group(KokoroEngine* engine,
 uint64_t kokoro_engine_play_event(KokoroEngine* engine, const char* name);
 uint64_t kokoro_engine_play_event_at(KokoroEngine* engine, const char* name,
                                      float x, float y, float z);
+/* Position and initial override are submitted together. Returns 0 on failure,
+   see kokoro_last_handle_error(). Other play calls inherit the event profile. */
+uint64_t kokoro_engine_play_event_at_with_profile(KokoroEngine* engine, const char* name,
+                                                  float x, float y, float z, int32_t profile);
+/* Pass a nonzero voice handle. KOKORO_SPATIAL_INHERIT restores its original
+   event profile. Stale handles have no effect. */
+int kokoro_engine_set_voice_spatial_profile(KokoroEngine* engine, uint64_t handle, int32_t profile);
 int kokoro_engine_stop(KokoroEngine* engine, uint64_t handle);
 int kokoro_engine_stop_with_fade(KokoroEngine* engine, uint64_t handle, float fade_ms);
 int kokoro_engine_stop_all(KokoroEngine* engine);
@@ -273,6 +326,14 @@ int kokoro_engine_set_listener(KokoroEngine* engine,
                                float ux, float uy, float uz);
 
 int kokoro_engine_add_gain_effect(KokoroEngine* engine, uint32_t bus_id, float gain);
+/* One zero-latency bus slot, 1..8 ordered bands. Runtime keys are
+ * b1.frequency, b1.q, b1.gain_db, ... under effect "parametric_eq". */
+enum { KOKORO_EQ_PEAK = 0, KOKORO_EQ_LOW_SHELF = 1, KOKORO_EQ_HIGH_SHELF = 2 };
+typedef struct KokoroEqBand {
+    uint32_t kind;
+    float frequency, q, gain_db; /* 20..20000 Hz, 0.1..12, -24..24 dB */
+} KokoroEqBand;
+int kokoro_engine_add_eq_effect(KokoroEngine*, uint32_t bus, const KokoroEqBand*, uint32_t count);
 int kokoro_engine_add_lowpass_effect(KokoroEngine* engine, uint32_t bus_id, float frequency, float q);
 int kokoro_engine_add_highpass_effect(KokoroEngine* engine, uint32_t bus_id, float frequency, float q);
 int kokoro_engine_add_delay_effect(KokoroEngine* engine, uint32_t bus_id, float delay_ms, float feedback, float mix);
@@ -292,6 +353,14 @@ int kokoro_engine_set_bus_effect_param(KokoroEngine* engine, uint32_t bus_id,
 int kokoro_engine_set_bus_effect_param_at(KokoroEngine* engine, uint32_t bus_id,
                                           uint32_t index, const char* param_name, float value);
 
+typedef struct KokoroSidechain {
+    uint32_t source, detector; /* 0 peak, 1 exponential RMS */
+    float window_ms;
+    uint32_t mode; /* 0 compression, 1 ducking */
+    float ratio_or_depth_db, threshold_db, attack_ms, hold_ms, release_ms;
+} KokoroSidechain;
+/* NULL disconnects this target's key. */
+int kokoro_engine_set_sidechain(KokoroEngine*, uint32_t target, const KokoroSidechain* key);
 int kokoro_engine_set_rtpc(KokoroEngine* engine, const char* name, float value);
 int kokoro_engine_set_switch(KokoroEngine* engine, const char* group, const char* switch_value);
 int kokoro_engine_set_state(KokoroEngine* engine, const char* group, const char* state_name);
@@ -444,6 +513,206 @@ int kokoro_engine_replace_event_with_voice_group_and_policy(
     KokoroEngine* engine, const KokoroEventDesc* desc,
     uint32_t voice_group, bool has_voice_group,
     const KokoroEventVoicePolicy* policy, uint64_t* out_event_id);
+
+/* Control-thread calls. Arrays must contain count initialized elements and
+   remain readable through the call. NULL is allowed for empty arrays. */
+#define KOKORO_BUS_FILTER_FREQUENCY 0u
+#define KOKORO_BUS_FILTER_Q 1u
+#define KOKORO_BUS_SEND_GAIN 2u
+#define KOKORO_BUS_VOLUME 3u
+typedef struct KokoroBusRtpcTarget {
+    uint32_t kind, bus, index_or_target; /* effect index, destination bus ID or 0 for volume */
+} KokoroBusRtpcTarget;
+#define KOKORO_RTPC_LINEAR 0u
+#define KOKORO_RTPC_DECIBELS 1u
+#define KOKORO_RTPC_LOGARITHMIC 2u
+#define KOKORO_RTPC_STEPPED 3u
+#define KOKORO_RTPC_POWER 4u
+#define KOKORO_RTPC_HERMITE 5u
+#define KOKORO_RTPC_OVERRIDE 0u
+#define KOKORO_RTPC_ADD 1u
+#define KOKORO_RTPC_MULTIPLY 2u
+/* Active global mappings resolve as (override or base + sum of offsets)
+   times the product of multipliers. Clamp the final value to the target range:
+   frequency 20..20000 Hz, Q 0.1..20, volume and send gain 0..16.
+   OVERRIDE uses that range, ADD allows +/- its upper bound, MULTIPLY 0..16.
+   The highest priority wins for override and, across modes, for smoothing.
+   Ties favor the newest binding. Clearing the final mapping fades to base. */
+typedef struct KokoroBusRtpcBinding {
+    const char* parameter; /* Global RTPC name, 1..32 UTF-8 bytes. */
+    KokoroBusRtpcTarget target;
+    float input_min, input_max; /* Finite, strictly increasing. */
+    float output_min, output_max; /* May descend. LOGARITHMIC requires both positive. */
+    uint32_t curve; /* DECIBELS: -120..24 dB for volume/send OVERRIDE or MULTIPLY. */
+    uint32_t steps; /* STEPPED: 1..65535 intervals, rounded down. */
+    float exponent; /* POWER: finite and positive. */
+    float start_slope, end_slope; /* HERMITE: normalized, each 0..3. */
+    uint32_t mode; /* OVERRIDE, ADD or MULTIPLY. */
+    float smoothing_ms; /* 0..60000, 0 applies immediately. */
+    int16_t priority;
+} KokoroBusRtpcBinding;
+typedef struct KokoroBusSend {
+    uint32_t source, target;
+    float gain;
+} KokoroBusSend;
+/* Linear override with 5 ms smoothing. */
+int kokoro_engine_bind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target,
+    float input_min, float input_max, float output_min, float output_max, int16_t priority);
+/* Add or replace (parameter,target) pairs in order, atomically. Last duplicate
+   wins. A count of zero is a no-op. The array and names are borrowed only here.
+   Count limit: max_rtpcs * max_buses * (1 + 2*max_effects_per_bus + max_sends_per_bus). */
+int kokoro_engine_bind_bus_rtpcs(KokoroEngine* engine, const KokoroBusRtpcBinding* bindings, uint32_t count);
+int kokoro_engine_unbind_bus_rtpc(KokoroEngine* engine, const char* name, KokoroBusRtpcTarget target);
+int kokoro_engine_clear_rtpc(KokoroEngine* engine, const char* name);
+int kokoro_engine_set_bus_effect_bypass(KokoroEngine* engine, uint32_t bus, uint32_t index, bool bypass, float fade_ms);
+/* Align inputs and bypass paths of this group. 0 disables; max 65536 frames. */
+int kokoro_engine_set_bus_latency_compensation(KokoroEngine* engine, uint32_t bus, uint32_t max_frames);
+#define KOKORO_RESAMPLE_LINEAR 0u
+#define KOKORO_RESAMPLE_BALANCED 1u
+#define KOKORO_RESAMPLE_HIGH 2u
+int kokoro_engine_set_resampling_quality(KokoroEngine* engine, uint32_t quality);
+/* Atomically replace the full set of post-fader sends; count=0 clears all. */
+int kokoro_engine_replace_bus_sends(KokoroEngine* engine, const KokoroBusSend* sends, uint32_t count);
+
+typedef struct KokoroSpatialListener {
+    float position[3], forward[3], up[3], velocity[3], weight;
+    uint32_t has_anchor; /* 0: camera position, 1: independent attenuation anchor */
+    float anchor[3];
+} KokoroSpatialListener;
+/* Room IDs belong to the host. No path or malformed input returns ERR_INVALID. */
+typedef struct KokoroPortal {
+    uint32_t rooms[2]; float center[3], extent[3], open;
+} KokoroPortal;
+typedef struct KokoroPortalPath {
+    uint32_t hops; float apparent[3], distance, excess_seconds, bands[3];
+} KokoroPortalPath;
+int32_t kokoro_portal_path(const KokoroPortal* portals, uint32_t count,
+    uint32_t ear_room, const float ear[3], uint32_t source_room,
+    const float source[3], KokoroPortalPath* out);
+typedef struct KokoroRoomBake {
+    float size[3], source[3], ear[3], surfaces[6]; uint32_t order, rate;
+} KokoroRoomBake;
+/* Control thread. Return stereo sample count. Pass NULL, 0 to query capacity. */
+int32_t kokoro_bake_room(const KokoroRoomBake* input, float* pcm, uint32_t capacity);
+
+/* Listener regions. Box half extents or {radius,0,0}, blend in metres. */
+typedef struct KokoroEnvironmentZone {
+    uint32_t bus;
+    float center[3], extent[3], blend, send;
+    int32_t priority;
+} KokoroEnvironmentZone;
+int32_t kokoro_engine_set_environments(KokoroEngine* engine, const KokoroEnvironmentZone* zones, uint32_t count);
+int32_t kokoro_engine_add_room_reverb(KokoroEngine* engine, uint32_t bus, float first_ms, float rt60, float damping, float early, float late);
+
+typedef struct KokoroReverbZone {
+    float center[3], inner_radius, outer_radius, send;
+} KokoroReverbZone;
+/* 1..4 listeners, meters and meters/second. One shared output. */
+int kokoro_engine_set_listeners(KokoroEngine* engine, const KokoroSpatialListener* views, uint32_t count);
+/* Source clock policy. Speed 1..20000 m/s, softening radius 0..100 m.
+ * dominant_only=0 mixes Doppler by audible power, 1 uses the loudest view. */
+int kokoro_engine_set_motion_config(KokoroEngine*, float speed_of_sound, float near_radius, uint32_t dominant_only);
+enum { KOKORO_MOTION_NEAR=1, KOKORO_MOTION_CLIPPED=2, KOKORO_MOTION_OUTLIER=4 };
+enum { KOKORO_REASON_REQUESTED=0, KOKORO_REASON_DISABLED=1, KOKORO_REASON_VOICE_BUDGET=2,
+       KOKORO_REASON_TAP_BUDGET=3, KOKORO_REASON_ADAPTIVE=4, KOKORO_REASON_PARAMETRIC_BANK=5 };
+typedef struct KokoroMotionSample {
+    uint64_t voice, frame, render_ns;
+    uint32_t frames;
+    int32_t listener; /* dominant slot, -1 if inaudible */
+    float distance, pitch; /* metres and target Doppler ratio */
+    uint8_t requested, selected, reason, flags;
+} KokoroMotionSample;
+/* 0 disables the probe. Changes apply on the next render block. */
+int kokoro_engine_probe_motion(KokoroEngine*, uint64_t voice);
+/* Returns 1 on success, 0 if not available, negative on error. */
+int kokoro_engine_motion_sample(KokoroEngine*, KokoroMotionSample* out);
+int kokoro_engine_set_emitter_motion(KokoroEngine* engine, uint32_t id, float x, float y, float z, float vx, float vy, float vz);
+/* Persistent world-space half-angle cone. NULL restores omnidirectional output. */
+typedef struct KokoroDirectivity {
+    float forward[3], inner_degrees, outer_degrees, outer_gain;
+} KokoroDirectivity;
+int kokoro_engine_set_emitter_directivity(KokoroEngine*, uint32_t id, const KokoroDirectivity* cone);
+/* 0..12 dB/metre per band. All zeros disable absorption. */
+int kokoro_engine_set_emitter_air_absorption(KokoroEngine*, uint32_t id, float low, float mid, float high);
+typedef struct KokoroPropagation {
+    uint64_t sample_frame;
+    uint32_t valid_frames;
+    float blocked, transmission[3]; /* linear, low/mid/high */
+} KokoroPropagation;
+int kokoro_engine_set_emitter_propagation(KokoroEngine*, uint32_t id, uint32_t slot, KokoroPropagation value);
+int kokoro_engine_set_emitter_occlusion(KokoroEngine* engine, uint32_t id, uint32_t slot, uint64_t sample_frame, float amount);
+/* 20 Hz through Nyquist. The unfiltered call clears the low-pass. */
+int kokoro_engine_set_emitter_occlusion_filtered(KokoroEngine* engine, uint32_t id, uint32_t slot,
+    uint64_t sample_frame, float amount, float cutoff_hz);
+#define KOKORO_DEFAULT_BINAURAL_TAP_BUDGET 32768u
+/* Stereo only. true uses the parametric model; false fades out either model.
+   Budget in stereo tap pairs per frame across all real voice slots. If a bank's
+   budget can also fit the parametric model, the longer of the two is reserved.
+   This high-water mark resets after disabling and reclaiming all pools. */
+int kokoro_engine_set_binaural(KokoroEngine* engine, bool enabled, uint32_t tap_budget);
+typedef struct KokoroHrirDirection {
+    float direction[3]; /* listener-local: +X right, +Y up, -Z front */
+    uint32_t taps; /* 1..256 coefficients in each array */
+    const float *left, *right;
+} KokoroHrirDirection;
+/* Copies 1..2048 responses at engine sample rate before returning. */
+int kokoro_engine_set_hrir(KokoroEngine* engine, uint32_t sample_rate,
+    const KokoroHrirDirection* points, uint32_t count, uint32_t tap_budget);
+/* Requires the builtin-hrtf feature (otherwise ERR_INVALID). Uses bilinear
+ * Viking T at 44100/48000 Hz (166/128 taps per ear), parametric at other rates.
+ * Ship the CC BY 4.0 attribution and change notice
+ * in kokoro-hrtf/THIRD_PARTY_NOTICES.txt. Disable with set_binaural(false). */
+int kokoro_engine_enable_builtin_hrtf(KokoroEngine* engine, uint32_t tap_budget);
+/* Positive priority-based limit. Overflow keeps playing with stereo panning.
+   Full tap budget still required for overlapping fades and tails. */
+int kokoro_engine_enable_builtin_hrtf_limited(KokoroEngine* engine, uint32_t tap_budget,
+                                               uint32_t limit);
+/* Opt in to measured rendering feedback. 1 <= min <= max <= real slots,
+   target_percent is 10..90. The default/fixed functions do not time blocks. */
+int kokoro_engine_enable_builtin_hrtf_adaptive(KokoroEngine* engine, uint32_t tap_budget,
+                                                uint32_t min_voices, uint32_t max_voices,
+                                                uint32_t target_percent);
+typedef struct KokoroBinauralStats {
+    uint32_t voice_limit;      /* next block, 0 when disabled */
+    uint32_t target_percent;   /* 0 for a fixed limit */
+    uint32_t render_permille;  /* 1000 = one audio period, 0 before first window */
+} KokoroBinauralStats;
+int kokoro_engine_binaural_stats(KokoroEngine* engine, KokoroBinauralStats* out);
+
+
+/* Control thread only. Supply a complete .khrtf v1 file at the engine rate.
+   The bytes are borrowed for this call only. Failure leaves the current mode active. */
+int kokoro_engine_set_hrtf_bank(KokoroEngine* engine, const uint8_t* data,
+    size_t len, uint32_t tap_budget);
+#define KOKORO_HRTF_NEAREST 0u
+#define KOKORO_HRTF_BILINEAR 1u
+/* SPHERICAL needs a 3D hull enclosing the listener and spans unsampled caps. */
+#define KOKORO_HRTF_SPHERICAL 2u
+/* The short form above uses NEAREST. BILINEAR requires full azimuth rings. */
+int kokoro_engine_set_hrtf_bank_ex(KokoroEngine* engine, const uint8_t* data,
+    size_t len, uint32_t tap_budget, uint32_t interpolation);
+/* Wet-only convolution, 1 or 2 interleaved channels at the engine sample
+ * rate. sample_count counts floats. Both pointers are required. PCM is read
+ * only during the call; the effect index is written only on success. */
+#define KOKORO_CONVOLUTION_LATENCY 256u
+#define KOKORO_MAX_CONVOLUTION_FRAMES 131072u
+int32_t kokoro_engine_add_convolution_reverb(KokoroEngine* engine, uint32_t bus,
+    const float* pcm, uint32_t sample_count, uint16_t channels, uint32_t sample_rate,
+    uint32_t* out_index);
+
+/* 0..8 zones, one pre-bus return. Empty array fades out sends. */
+int kokoro_engine_set_reverb_zones(KokoroEngine* engine, uint32_t bus, const KokoroReverbZone* zones, uint32_t count);
+typedef struct KokoroAttenuationPoint { float distance, gain; } KokoroAttenuationPoint;
+typedef struct KokoroSpatialEvent {
+    float min_distance, max_distance, gain;
+    uint32_t point_count; /* 0..6 normalized interior points; endpoints (0,1), (1,0) implicit */
+    const KokoroAttenuationPoint* points;
+    uint32_t has_voice_group, voice_group;
+    const KokoroEventVoicePolicy* policy; /* NULL selects default policy */
+} KokoroSpatialEvent;
+/* Applies the curve in place of desc->spatial_enabled's default model. */
+int kokoro_engine_register_spatial_event(KokoroEngine* engine, const KokoroEventDesc* desc,
+    const KokoroSpatialEvent* spatial, bool replace, uint64_t* out_event_id);
 
 #ifdef __cplusplus
 }

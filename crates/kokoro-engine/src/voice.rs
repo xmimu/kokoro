@@ -1,3 +1,4 @@
+use crate::binaural::{Convolver, FIR_GROUP, OcclusionFilter, PreparedBinaural};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings};
 use crate::source::{ReadResult, SourceReader};
 use crate::stream::StreamHandle;
@@ -18,8 +19,8 @@ pub(crate) enum VirtualAdvance {
     Continue,
     Finished(usize),
 }
+use crate::spatial::{SpatialGains, SpatialScene};
 use kokoro_dsp::{AudioEffect, EffectChain, SmoothedValue};
-use kokoro_spatial::{Listener, SpatialConfig, spatialize_from};
 use kokoro_types::{AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle};
 use std::sync::Arc;
 
@@ -28,39 +29,6 @@ pub(crate) enum SpatialPosition {
     None,
     Fixed([f32; 3]),
     Emitter(EmitterId),
-}
-
-/// Dense, sorted by monotonic ID. IDs can outgrow max_emitters after churn;
-/// ordinary position updates and all render lookups stay logarithmic.
-pub(crate) struct EmitterPositions(Vec<(EmitterId, [f32; 3])>);
-
-impl EmitterPositions {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
-    }
-
-    fn index(&self, id: EmitterId) -> Result<usize, usize> {
-        self.0.binary_search_by_key(&id, |entry| entry.0)
-    }
-
-    pub(crate) fn get(&self, id: EmitterId) -> Option<[f32; 3]> {
-        self.index(id).ok().map(|i| self.0[i].1)
-    }
-
-    pub(crate) fn remove(&mut self, id: EmitterId) -> Option<[f32; 3]> {
-        self.index(id).ok().map(|i| self.0.remove(i).1)
-    }
-
-    pub(crate) fn set(&mut self, id: EmitterId, position: [f32; 3]) {
-        match self.index(id) {
-            Ok(i) => self.0[i].1 = position,
-            Err(i) => {
-                // Control has validated capacity; removals precede re-use in the FIFO.
-                assert!(self.0.len() < self.0.capacity());
-                self.0.insert(i, (id, position));
-            }
-        }
-    }
 }
 
 pub(crate) struct VoiceInit {
@@ -80,7 +48,7 @@ pub(crate) struct VoiceInit {
     pub(crate) bus: BusId,
     pub(crate) priority: u8,
     pub(crate) spatial_enabled: bool,
-    pub(crate) spatial_config: SpatialConfig,
+    pub(crate) spatial_profile: crate::SpatialProfile,
     pub(crate) spatial_position: SpatialPosition,
     pub(crate) fade_in_frames: u32,
     pub(crate) default_fade_out_frames: u32,
@@ -120,11 +88,18 @@ pub(crate) struct Voice {
     pub(crate) paused: bool,
     pub(crate) stopping: bool,
     pub(crate) spatial_enabled: bool,
-    spatial_config: SpatialConfig,
+    pub(crate) spatial_profile: crate::SpatialProfile,
+    pub(crate) spatial_gains: SpatialGains,
+    doppler: SmoothedValue,
+    doppler_initialized: bool,
     pub(crate) spatial_position: SpatialPosition,
     spatial_left: SmoothedValue,
     spatial_right: SmoothedValue,
     spatial_initialized: bool,
+    reset_acoustics: bool,
+    occlusion_filter: OcclusionFilter,
+    /// None while audible, Some(0) once the pre-threshold samples have cleared.
+    pub(crate) quiet_tail_remaining: Option<usize>,
     fade_in_frames: u32,
     fade_in_pos: u32,
     fade_in_from: f32,
@@ -160,12 +135,22 @@ pub(crate) struct Voice {
     pub(crate) virtualize_cause: VoiceTransitionCause,
 }
 
+fn automate(ramp: &mut SmoothedValue, target: f32, ms: Option<f32>) {
+    if let Some(duration) = ms {
+        ramp.set_smoothing_ms(duration);
+        if duration == 0. {
+            ramp.set_immediate(target);
+            return;
+        }
+    }
+    ramp.set_target(target);
+}
 impl Voice {
     /// Mirror the target the next render call will use, without advancing it.
-    pub(crate) fn gain_ramp(&self, target: f32) -> SmoothedValue {
+    pub(crate) fn gain_ramp(&self, (target, ms): (f32, Option<f32>)) -> SmoothedValue {
         let mut ramp = self.rtpc_gain;
         if self.has_started {
-            ramp.set_target(target);
+            automate(&mut ramp, target, ms);
         } else {
             ramp.set_immediate(target);
         }
@@ -205,6 +190,10 @@ impl Voice {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.source_finished
+    }
+
+    pub(crate) fn ready_to_render(&self) -> bool {
+        !self.paused && (self.stream.is_some() || !self.streaming())
     }
 
     pub(crate) fn streaming(&self) -> bool {
@@ -273,10 +262,13 @@ impl Voice {
         self.fade_in_pos = 0;
         self.fade_in_from = 0.0;
         self.spatial_initialized = false;
+        self.reset_acoustics = true;
+        self.quiet_tail_remaining = None;
         self.has_started = false;
         // An elapsed timeline keeps its live pitch ramp across rebinds. Other
         // parameters still initialize from the current scene on the first frame.
         self.pitch_initialized = self.realize_policy() == RealizePolicy::PlayFromElapsedTime;
+        self.doppler_initialized &= self.pitch_initialized;
         self.virtual_elapsed_frames = 0;
     }
 
@@ -316,14 +308,24 @@ impl Voice {
         }
     }
 
-    fn pitch_rate(&self, rtpc_pitch: f32) -> f64 {
-        (self.base_pitch * self.pitch_factor * rtpc_pitch).clamp(0.01, 16.0) as f64
+    pub(crate) fn pitch_rate(&self, rtpc_pitch: f32, doppler: f32) -> f64 {
+        (self.base_pitch * self.pitch_factor * rtpc_pitch * doppler).clamp(0.01, 16.0) as f64
+    }
+
+    fn set_doppler(&mut self, factor: f32) {
+        if self.doppler_initialized {
+            self.doppler.set_target(factor);
+        } else {
+            self.doppler.set_immediate(factor);
+            self.doppler_initialized = true;
+        }
     }
 
     pub(crate) fn advance_virtual_time(
         &mut self,
         frames: usize,
         rtpcs: &[RtpcSlot],
+        scene: &SpatialScene,
     ) -> VirtualAdvance {
         let Some(event) = self.event.clone() else {
             return VirtualAdvance::Continue;
@@ -346,15 +348,16 @@ impl Voice {
             return VirtualAdvance::Finished(0);
         }
         let total = self.virtual_source_end();
-        let (_, rtpc_pitch, _) =
-            eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
-        self.rtpc_pitch.set_target(rtpc_pitch);
+        let (_, rtpc_pitch, _, ms) = eval_rtpc_bindings(&event, rtpcs, self.instance.as_deref());
+        automate(&mut self.rtpc_pitch, rtpc_pitch, ms[1]);
+        self.set_doppler(scene.target(self).mix.pitch);
         let mut cursor = self.source.cursor();
-        if self.rtpc_pitch.is_smoothing() {
+        if self.rtpc_pitch.is_smoothing() || self.doppler.is_smoothing() {
             for frame in 0..frames {
-                let rate = self.pitch_rate(self.rtpc_pitch.current());
+                let rate = self.pitch_rate(self.rtpc_pitch.current(), self.doppler.current());
                 cursor += rate;
                 self.rtpc_pitch.next();
+                self.doppler.next();
                 if !self.wrap_or_finish_cursor(cursor, total) {
                     self.source.set_decoded_cursor(cursor);
                     return VirtualAdvance::Finished(frame + 1);
@@ -365,7 +368,7 @@ impl Voice {
                 }
             }
         } else {
-            let rate = self.pitch_rate(self.rtpc_pitch.current());
+            let rate = self.pitch_rate(self.rtpc_pitch.current(), self.doppler.current());
             cursor += rate * frames as f64;
             if self.looping && self.loop_end > self.loop_start && cursor >= self.loop_end as f64 {
                 cursor = self.source.wrap(cursor, self.loop_start, self.loop_end);
@@ -392,7 +395,12 @@ impl Voice {
     }
 
     /// A virtual challenger can expire before the real owner's fade completes.
-    pub(crate) fn virtual_span(&self, mut frames: usize, rtpcs: &[RtpcSlot]) -> usize {
+    pub(crate) fn virtual_span(
+        &self,
+        mut frames: usize,
+        rtpcs: &[RtpcSlot],
+        scene: &SpatialScene,
+    ) -> usize {
         let event = self.event.as_ref().expect("active challenger");
         if let Some(ms) = event.max_virtual_ms {
             let timeout = self.timeout_frames(ms);
@@ -401,7 +409,7 @@ impl Voice {
         }
         if !self.looping && self.realize_policy() == RealizePolicy::PlayFromElapsedTime {
             let end = self.virtual_source_end();
-            frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs)));
+            frames = frames.min(self.source.decoded_span(end, self.max_rate(rtpcs, scene)));
         }
         frames
     }
@@ -410,17 +418,24 @@ impl Voice {
         ((ms as f64 / 1000. * self.sample_rate as f64).ceil() as u64).max(1)
     }
 
-    fn max_rate(&self, rtpcs: &[RtpcSlot]) -> f64 {
+    fn max_rate(&self, rtpcs: &[RtpcSlot], scene: &SpatialScene) -> f64 {
         let event = self.event.as_ref().expect("active voice");
         // Only pitch changes source time. A linear ramp is bounded by its
         // faster endpoint, including an RTPC target queued this block.
-        let (_, target, _) =
-            eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, self.instance.as_deref());
-        self.pitch_rate(self.rtpc_pitch.current().max(target))
+        let (_, target, _, _) = eval_rtpc_bindings(event, rtpcs, self.instance.as_deref());
+        self.pitch_rate(
+            self.rtpc_pitch.current().max(target),
+            self.doppler.current().max(scene.target(self).mix.pitch),
+        )
     }
 
     /// Conservative distance to a possible slot release while a loop waits.
-    pub(crate) fn render_span(&self, frames: usize, rtpcs: &[RtpcSlot]) -> usize {
+    pub(crate) fn render_span(
+        &self,
+        frames: usize,
+        rtpcs: &[RtpcSlot],
+        scene: &SpatialScene,
+    ) -> usize {
         if !self.active || self.paused {
             return frames;
         }
@@ -446,7 +461,7 @@ impl Voice {
             return frames;
         }
         let event = self.event.as_ref().expect("active voice");
-        let rate = self.max_rate(rtpcs);
+        let rate = self.max_rate(rtpcs, scene);
         if let Some(stream) = &self.stream {
             return frames.min(self.source.stream_span(stream, rate));
         }
@@ -494,11 +509,17 @@ impl Voice {
             paused: false,
             stopping: false,
             spatial_enabled: false,
-            spatial_config: SpatialConfig::default(),
+            spatial_profile: crate::SpatialProfile::Auto,
+            spatial_gains: SpatialGains::new(sample_rate),
+            doppler: smooth(1.),
+            doppler_initialized: false,
             spatial_position: SpatialPosition::None,
             spatial_left: smooth(1.0),
             spatial_right: smooth(1.0),
             spatial_initialized: false,
+            reset_acoustics: true,
+            occlusion_filter: OcclusionFilter::new(sample_rate),
+            quiet_tail_remaining: None,
             fade_in_frames: 0,
             fade_in_pos: 0,
             fade_in_from: 0.0,
@@ -560,7 +581,10 @@ impl Voice {
         self.paused = false;
         self.stopping = false;
         self.spatial_enabled = init.spatial_enabled;
-        self.spatial_config = init.spatial_config;
+        self.spatial_profile = init.spatial_profile;
+        self.spatial_gains = SpatialGains::new(init.sample_rate);
+        self.doppler = smooth(1.);
+        self.doppler_initialized = false;
         self.spatial_position = init.spatial_position;
         self.spatial_left = smooth(1.0);
         self.spatial_right = smooth(1.0);
@@ -594,14 +618,27 @@ impl Voice {
 
     pub(crate) fn reset_stream_state(&mut self) {
         self.source.reset();
+        self.reset_acoustics = true;
+        self.quiet_tail_remaining = None;
         self.source_finished = false;
         self.tail_remaining = 0;
         self.effects.reset();
     }
 
-    fn finish_source(&mut self) {
+    pub(crate) fn acoustic_tail_frames(&self, ears: Option<&Convolver>) -> usize {
+        if self.reset_acoustics {
+            return 0;
+        }
+        ears.map_or(0, Convolver::tail_frames)
+            .saturating_add(self.occlusion_filter.tail_frames())
+    }
+
+    fn finish_source(&mut self, ears: Option<&Convolver>) {
         self.source_finished = true;
-        self.tail_remaining = self.effects.tail_frames();
+        self.tail_remaining = self
+            .effects
+            .tail_frames()
+            .saturating_add(self.acoustic_tail_frames(ears));
     }
 
     pub(crate) fn add_effect(
@@ -626,13 +663,13 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     voice: &mut Voice,
     frames: usize,
     audio: &AudioConfig,
-    listener: &Listener,
-    attenuation_position: [f32; 3],
-    emitters: &EmitterPositions,
-    filters: &crate::source::PitchFilters,
+    scene: &SpatialScene,
+    binaural: Option<(&mut PreparedBinaural, usize)>,
+    filters: &mut crate::source::PitchFilters,
     rtpcs: &[RtpcSlot],
     block_start: u64,
     out: &mut AudioBuffer,
+    mut room: Option<&mut [f32]>,
 ) -> bool {
     let frames = frames.min(audio.max_block_size).min(out.frames());
     out.clear_prefix(frames);
@@ -640,7 +677,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     voice.rendered_frames = 0;
     voice.source_frames = 0;
     voice.dsp_calls = 0;
-    if voice.paused || (voice.stream.is_none() && voice.streaming()) {
+    if !voice.ready_to_render() {
         return false;
     }
     let start = voice
@@ -680,28 +717,47 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         voice.rendered_frames = available as u32;
         voice.source_frames = available as u32;
         voice.spatial_initialized = true;
+        // Match the scalar path on slot reuse. Later positioning must blend
+        // from this already audible dry signal, even after a direct copy.
+        if voice.reset_acoustics {
+            voice.occlusion_filter.prepare([0.; 2], [[1.; 3]; 2], true);
+            voice.reset_acoustics = false;
+        }
         return false;
     }
     let stereo = out.channels() >= 2;
-    let (left, right) = if voice.spatial_enabled {
-        let position = match voice.spatial_position {
-            SpatialPosition::Fixed(position) => position,
-            SpatialPosition::Emitter(id) => emitters.get(id).unwrap_or(listener.position),
-            SpatialPosition::None => listener.position,
-        };
-        let output = spatialize_from(
-            listener,
-            attenuation_position,
-            position,
-            &voice.spatial_config,
-        );
-        if stereo {
-            (output.left_gain, output.right_gain)
-        } else {
-            (output.gain, output.gain)
-        }
+    let paths = scene.acoustic_paths(
+        voice,
+        stereo,
+        binaural
+            .as_ref()
+            .is_some_and(|(pool, index)| pool.enabled(*index, voice.spatial_profile)),
+    );
+    let mut ears = binaural.and_then(|(pool, index)| {
+        pool.prepare(
+            index,
+            voice,
+            paths.directions,
+            voice.reset_acoustics,
+            first_frame,
+            block_start.saturating_add(start as u64),
+        )
+    });
+    if !voice.source_finished {
+        voice
+            .occlusion_filter
+            .prepare(paths.poles, paths.bands, voice.reset_acoustics);
+        voice.reset_acoustics = false;
+    }
+    let target = scene.target(voice);
+    voice.set_doppler(target.mix.pitch);
+    voice.spatial_gains = voice
+        .spatial_gains
+        .retarget(target, !voice.spatial_initialized);
+    let (left, right) = if stereo {
+        (target.mix.left_gain, target.mix.right_gain)
     } else {
-        (1.0, 1.0)
+        (target.mix.gain, target.mix.gain)
     };
     if !voice.spatial_initialized {
         voice.spatial_left.set_immediate(left);
@@ -711,8 +767,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         voice.spatial_left.set_target(left);
         voice.spatial_right.set_target(right);
     }
-    let (gain, pitch, pan) =
-        eval_rtpc_bindings(&event.rtpc_bindings, rtpcs, voice.instance.as_deref());
+    let (gain, pitch, pan, ms) = eval_rtpc_bindings(&event, rtpcs, voice.instance.as_deref());
     if first_frame {
         voice.rtpc_gain.set_immediate(gain);
         if !voice.pitch_initialized {
@@ -721,10 +776,132 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         }
         voice.rtpc_pan.set_immediate(pan);
     }
-    voice.rtpc_gain.set_target(gain);
-    voice.rtpc_pitch.set_target(pitch);
-    voice.rtpc_pan.set_target(pan);
+    automate(&mut voice.rtpc_gain, gain, ms[0]);
+    automate(&mut voice.rtpc_pitch, pitch, ms[1]);
+    automate(&mut voice.rtpc_pan, pan, ms[2]);
 
+    // A unit-rate decoded span needs neither per-sample loop checks nor
+    // resampling. Keep the scalar path for pitch changes, EOF and DSP tails.
+    if stereo
+        && voice.spatial_enabled
+        && !voice.source_finished
+        && !voice.stopping
+        && !voice.virtualizing
+        && voice.quiet_tail_remaining.is_none()
+        && voice.fade_in_pos == voice.fade_in_frames
+        && !voice.volume.is_smoothing()
+        && !voice.doppler.is_smoothing()
+        && voice.pitch_rate(1., voice.doppler.current()) == 1.
+        && event.rtpc_bindings.is_empty()
+        && voice.effects.is_empty()
+        && voice.occlusion_filter.bypassed()
+        && let kokoro_assets::AssetSource::Decoded(buffer) = &clip.asset.source
+        && voice.source.cursor().fract() == 0.
+    {
+        let limit = if voice.looping {
+            voice.loop_end as usize
+        } else {
+            buffer.frames()
+        };
+        if (voice.looping && limit > voice.loop_start as usize)
+            || (voice.source.cursor() as usize).saturating_add(available) < limit
+        {
+            let mut offset = start;
+            while offset < frames {
+                let mut from = voice.source.cursor() as usize;
+                if from >= limit {
+                    from =
+                        voice
+                            .source
+                            .wrap(voice.source.cursor(), voice.loop_start, voice.loop_end)
+                            as usize;
+                }
+                let count = (frames - offset).min(limit - from);
+                let end = from + count;
+                let left = &buffer.channel(0)[from..end];
+                let right = &buffer.channel(usize::from(buffer.channels() > 1))[from..end];
+                let gain = voice.base_gain * voice.volume.current();
+                if let Some(stem) = room.as_deref_mut() {
+                    let ramp = &mut voice.spatial_gains.reflection;
+                    let n = count.min(ramp.frames_remaining() as usize);
+                    let dst = &mut stem[offset..offset + count];
+                    for i in 0..n {
+                        dst[i] += (left[i] + right[i]) * 0.5 * gain * ramp.next();
+                    }
+                    let scale = 0.5 * gain * ramp.current();
+                    for ((v, l), r) in dst[n..].iter_mut().zip(&left[n..]).zip(&right[n..]) {
+                        *v += (l + r) * scale;
+                    }
+                }
+                let direct = &mut voice.spatial_gains.direct;
+                // Both ears read the same contiguous source span. Clock the
+                // dry ramps even during full FIR playback for later pan fades.
+                if let Some(fir) = ears.as_deref_mut().filter(|f| !f.fully_panned()) {
+                    let stride = out.frames();
+                    let (a, b) = out.samples_mut().split_at_mut(stride);
+                    let (a, b) = (
+                        &mut a[offset..offset + count],
+                        &mut b[offset..offset + count],
+                    );
+                    let mut done = 0;
+                    if fir.can_group() {
+                        while done + FIR_GROUP <= count {
+                            let mono = std::array::from_fn(|i| {
+                                voice.spatial_left.next();
+                                voice.spatial_right.next();
+                                (left[done + i] + right[done + i]) * 0.5 * gain * direct.next()
+                            });
+                            fir.group(mono, &mut a[done..], &mut b[done..]);
+                            done += FIR_GROUP;
+                        }
+                    }
+                    for i in done..count {
+                        let dry = [
+                            left[i] * gain * voice.spatial_left.next(),
+                            right[i] * gain * voice.spatial_right.next(),
+                        ];
+                        let mono = (left[i] + right[i]) * 0.5 * gain * direct.next();
+                        [a[i], b[i]] = fir.sample(mono, dry);
+                    }
+                    voice.source.set_decoded_cursor(end as f64);
+                    offset += count;
+                    continue;
+                }
+                if let Some(fir) = ears.as_deref_mut() {
+                    fir.remember_pan(left, right, gain, direct);
+                } else {
+                    for _ in 0..count.min(direct.frames_remaining() as usize) {
+                        direct.next();
+                    }
+                }
+                for (ch, (src, ramp)) in [
+                    (left, &mut voice.spatial_left),
+                    (right, &mut voice.spatial_right),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let dst = &mut out.channel_mut(ch)[offset..offset + count];
+                    let moving = count.min(ramp.frames_remaining() as usize);
+                    for i in 0..moving {
+                        dst[i] = src[i] * gain * ramp.next();
+                    }
+                    let fixed = ramp.current();
+                    for i in moving..count {
+                        dst[i] = src[i] * gain * fixed;
+                    }
+                }
+                voice.source.set_decoded_cursor(end as f64);
+                offset += count;
+            }
+            voice
+                .occlusion_filter
+                .remember_dry([out.sample(0, frames - 1), out.sample(1, frames - 1)]);
+            voice.rendered_frames = available as u32;
+            voice.source_frames = available as u32;
+            return false;
+        }
+    }
     let mut processed = 0;
     for frame in 0..available {
         if voice.source_finished {
@@ -735,7 +912,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             processed = frame + 1;
             continue;
         }
-        let rate = voice.pitch_rate(voice.rtpc_pitch.current());
+        let rate = voice.pitch_rate(voice.rtpc_pitch.current(), voice.doppler.current());
         let region = voice.looping.then_some((voice.loop_start, voice.loop_end));
         if OFFLINE && let Some(stream) = &voice.stream {
             voice.source.wait_for_stream_input(stream, rate);
@@ -769,7 +946,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                     voice.virtualize_remaining -= elapsed as u32;
                 }
                 if voice.stopping && voice.fade_out_remaining == 0 {
-                    voice.finish_source();
+                    voice.finish_source(ears.as_deref());
                     let tail = (remaining - elapsed).min(voice.tail_remaining);
                     voice.tail_remaining -= tail;
                     processed = frame + elapsed + tail;
@@ -783,7 +960,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
                 break;
             }
             ReadResult::End => {
-                voice.finish_source();
+                voice.finish_source(ears.as_deref());
                 if voice.tail_remaining == 0 {
                     break;
                 }
@@ -822,21 +999,45 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
             * fade_out
             * virtual_fade;
         voice.rtpc_pitch.next();
+        voice.doppler.next();
+        if let Some(stem) = room.as_deref_mut() {
+            stem[start + frame] +=
+                (sample[0] + sample[1]) * 0.5 * gain * voice.spatial_gains.reflection.next();
+        }
+        let direct = voice.spatial_gains.direct.next();
         let pan = voice.rtpc_pan.next();
         let left = voice.spatial_left.next();
         let right = voice.spatial_right.next();
-        if stereo {
-            *out.sample_mut(0, frame) = sample[0] * gain * left * (1.0 - pan.max(0.0));
-            *out.sample_mut(1, frame) = sample[1] * gain * right * (1.0 + pan.min(0.0));
+        let dry = if stereo {
+            [sample[0] * gain * left, sample[1] * gain * right]
         } else {
-            *out.sample_mut(0, frame) = (sample[0] + sample[1]) * 0.5 * gain * left;
-        }
+            [(sample[0] + sample[1]) * 0.5 * gain * left; 2]
+        };
+        let spatial = if let Some(ears) = ears.as_deref_mut() {
+            ears.sample((sample[0] + sample[1]) * 0.5 * gain * direct, dry)
+        } else {
+            dry
+        };
+        let filtered = voice.occlusion_filter.sample(spatial);
+        write_frame(out, frame, filtered, pan);
         processed = frame + 1;
         if ended || (voice.stopping && voice.fade_out_remaining == 0) {
-            voice.finish_source();
+            voice.finish_source(ears.as_deref());
         }
     }
+    // A decoded prefix can be followed only by zero input (EOF, a stop fade
+    // or starvation). Delayed energy must reach the voice effect chain too.
+    for frame in voice.source_frames as usize..processed {
+        let delayed = ears
+            .as_deref_mut()
+            .map_or([0.; 2], |ears| ears.sample(0., [0.; 2]));
+        let filtered = voice.occlusion_filter.sample(delayed);
+        write_frame(out, frame, filtered, voice.rtpc_pan.current());
+    }
     voice.rendered_frames = processed as u32;
+    if let Some(remaining) = &mut voice.quiet_tail_remaining {
+        *remaining = remaining.saturating_sub(processed);
+    }
     if processed > 0 && !voice.effects.is_empty() {
         voice.dsp_calls = voice.effects.len() as u32;
     }
@@ -849,4 +1050,13 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
         }
     }
     voice.source_finished && voice.tail_remaining == 0
+}
+
+fn write_frame(out: &mut AudioBuffer, frame: usize, sample: [f32; 2], pan: f32) {
+    if out.channels() == 2 {
+        *out.sample_mut(0, frame) = sample[0] * (1.0 - pan.max(0.0));
+        *out.sample_mut(1, frame) = sample[1] * (1.0 + pan.min(0.0));
+    } else {
+        *out.sample_mut(0, frame) = sample[0];
+    }
 }

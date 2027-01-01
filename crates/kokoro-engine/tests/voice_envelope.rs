@@ -126,8 +126,11 @@ fn pitch_sample(blocked: bool) -> f32 {
         management,
     )
     .unwrap();
-    let mut samples = vec![0.25; 1_600];
-    samples.extend(vec![0.75; 1_600]);
+    // A ramp reads out the exact source cursor even under a wide anti-alias
+    // filter. A step would measure FIR overshoot instead of pitch clamping.
+    let samples: Vec<f32> = (0..3200)
+        .map(|i| 0.75 + (i as f32 - 1616.) / 8192.)
+        .collect();
     let asset = c
         .register_asset_buffer(
             None,
@@ -170,7 +173,6 @@ fn pitch_sample(blocked: bool) -> f32 {
             .play_event_with("travel", PlayOptions::new().with_pitch(2.0))
             .unwrap();
         // Both paths must sample the same cursor (101 * 16 = 1616).
-        // The preceding frame is the filtered edge of the step at 1600.
         render(&mut r, 102)[101]
     }
 }
@@ -179,9 +181,9 @@ fn pitch_sample(blocked: bool) -> f32 {
 fn virtual_and_real_pitch_clamp_after_combining_all_factors() {
     let real = pitch_sample(false);
     let virtualized = pitch_sample(true);
-    assert!((real - 0.75).abs() < 0.02, "real sample was {real}");
+    assert!((real - 0.75).abs() < 1e-5, "real sample was {real}");
     assert!(
-        (virtualized - real).abs() < 0.02,
+        (virtualized - real).abs() < 1e-5,
         "virtual sample {virtualized} diverged from real {real}"
     );
 }

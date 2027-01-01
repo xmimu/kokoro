@@ -1,20 +1,41 @@
 # Kokoro 开发进度（Progress Snapshot）
 
+## 2027-01-01 · 0.6.0 发布（含 0.5 混音里程碑）
+
+按[深化计划](history/PLAN_05_06.md)推进。[SOFA 离线编译、Rust 和 C 加载](HRTF.md)及独立 Godot 适配器的文件和字节接口已在 macOS arm64 本地验证。Godot 4.7.2 导出包以 Dummy 44.1 kHz、CoreAudio 48 kHz 通过冒烟。当前 256 点上限会丢弃部分尾部，默认拒绝有损裁剪。
+
+双耳启动时关闭，外部 HRIR 默认最近邻。[内置 Viking T](hrtf/HRTF_VIKING.md) 在 44.1 / 48 kHz 使用时间对齐双线性插值，分别为 166 / 128 抽头。1,513 个方向逐样本复现，两种整圈垂直留出 ITD p95 为 13.3 / 14 µs，ILD p95 均不超过 0.924 dB。分发时保留[署名、许可与变更说明](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。MIT KEMAR 保留为[离线校准](hrtf/HRTF_CALIBRATION.md)和回归参考。ARI、CIPIC 和 [HUTUBS](HRTF.md#hutubs-独立复测) 测量数据不随内置库交付。
+
+0.5.1 支持全局 RTPC 控制总线音量、滤波和发送，六种曲线、优先级覆盖、加法、乘法、平滑和[整批绑定](mixing/MIX_AUTOMATION.md)。0.6.3 支持[事件与声部选档](SPATIAL_AUDIO.md#事件与声部的空间档位)。C 的 `KokoroEventDesc` 已加入 `spatial_profile`。新接口见 [API](API.md)。
+
+增加[双耳优先级和自适应降级](hrtf/HRTF_RUNTIME.md)，覆盖 128 路运动声源、四视角和高采样率参数模型。设备回调测试与离线计时分开记录。快速转头对照样本支持匹配全段 RMS，仍需耳机盲听。
+
+本机工作区 454 项、混音与空间渲染及接口 Release 413 项、离线工具 39 项通过。另有快速转头样本的增益检查。严格 Clippy、rustdoc、格式检查和 C 头文件程序通过。头文件与 macOS 动态库的 129 个函数名一致。远程三平台 CI 未运行。
+
+## 历史快照
+
 > **快照时间**：2026-12-29
 >
 > **最新发布版本**：[v0.4.0](https://github.com/xmimu/kokoro/releases/tag/v0.4.0)（Voice 管理、虚拟化与流式预算）。10 个核心库版本统一为 `0.4.0`，27 个内部依赖约束均为 `^0.4.0`。C ABI 和 Rust 迁移要点见[变更记录](../CHANGELOG.md)。
 >
-> 已处理[五卷复查](MIDDLEWARE_REVIEW_0_4.md)中的并发收紧、循环校验、等待超时、流带宽、集中起播、空间组隔离、增益过渡和混叠。Godot 适配由独立仓库维护。
+> 已处理[五卷复查](history/MIDDLEWARE_REVIEW_0_4.md)中的并发收紧、循环校验、等待超时、流带宽、集中起播、空间组隔离、增益过渡和混叠。Godot 适配由独立仓库维护。
 >
-> **工作树**：0.4.x-A/B，未发布。67 个 Rust 源文件（含测试与示例）。
+> **工作树**：0.5 / 0.6 Rust、C 和 Godot 本地集成，未发布。核心仓库 86 个 Rust 源文件（含测试与示例）。
 >
-> **Windows x64 自动化验证**：工作树默认、全特性和 Release 各 `328 passed / 0 failed`。fmt、严格 Clippy、严格 rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。相对 0.4.0，`KokoroVoiceEvent` 布局不变；Rust 穷举匹配需处理六个新增通知。具体范围见[测试记录](TESTING.md#04x-离线验收)。
+> **Windows x64 自动化验证**：工作树默认、全特性和 Release 各 `387 passed / 0 failed`。fmt、严格 Clippy、严格 rustdoc、Rust 1.94.1 检查和 C 头文件程序通过。相对 0.4.0，`KokoroVoiceEvent` 布局不变；Rust 穷举匹配需处理六个新增通知和 `AttenuationModel::Curve`。具体范围见[测试记录](TESTING.md)。
 
-**2026-12-29 · 0.4.x 工作树**：
+**2026-12-29 · 0.5 / 0.6 Rust 核心集成**：
+
+- [0.5 动态混音](mixing/MIX_AUTOMATION.md)：全局 RTPC 控制指定 Bus 滤波器和 Send，绑定按优先级回落。补齐旁路淡化和整批路由图切换。水下、战斗、对白全部 36 种进出顺序通过。
+- 补偿默认关闭，按指定 Bus 对齐直达、子 Bus、Send 和旁路。三档变速可运行时切换；优化后 32 路 1.25 倍速 Balanced 块均值中位数降低约 37%。[变速与双耳抽测](BENCHMARKS.md)另列出超时与测试条件。
+- [0.6 空间音频](SPATIAL_AUDIO.md)：最多四个视角合成一份输出，可配置距离曲线、Doppler、宿主遮挡和低通、八个球形区域。双耳模式默认关闭，可选内置参数模型或外部 HRIR。补偿与双耳组合回归确认独立 UI 不延后，耳间时差保持。
+- C 头文件与 DLL 120 个导出函数一致。独立 Godot 适配器已通过本地 4.8 Dummy 和 WASAPI 联调。未打包第三方 HRIR，未进行耳机定位听评、新功能跨平台 CI 或设备长测。
+
+**2026-12-29 · 0.4.x 开发里程碑（不单独发布）**：
 
 - A：`diagnose_bank_update` 收集字段错误和并发收紧警告；`audio_check --batch` 读取轻量 JSON，离线解码、检查条件样例和预计并发流负载。坏清单输出 14 条错误、1 条警告，退出 1。失败保留运行注册表、ID、预算与顺序选片进度。
 - B：`VoiceTrace::write_json_line` 在宿主导出记录，Rust/C 可开启流和路由通知。`footstep_trace` 同帧脚步通过条件、并发、虚拟化、流等待和路由静音五种验收。停止轮询后，音频持续推进，终态和回收可独立完成。
-- 本轮在 Windows 无设备验证，未重跑跨平台 CI、Godot 集成、真机听感或长测。下方 0.4.0 发布记录仅对应已发布版本。
+- [核心 `cefaeec`](https://github.com/xmimu/kokoro/actions/runs/52460990130) 与 [Godot `c1fdd23`](https://github.com/xmimu/kokoro-godot/actions/runs/52461131618) 均通过三平台 CI。Windows Godot 4.8 按构建脚本预写扩展清单，Dummy / WASAPI 通过。以上结果只覆盖 0.4.x。
 
 **0.4.0 发布验收**：核心 `7e55d82` 已通过[三平台 CI 与 MSRV](https://github.com/xmimu/kokoro/actions/runs/52282323391)。[kokoro-godot `13c607f`](https://github.com/xmimu/kokoro-godot/commit/13c607fb9838f8eb58c2c37d7e7d13a8b151d227) 锁定该核心提交，Windows Godot 4.8 的工作区 Demo 和干净工程均通过 Dummy / WASAPI。CPAL 实际声卡运行 600 秒，欠载与后端错误均为 0。三个实时模拟负载各运行 600 秒，合计 337,500 块、零欠载、3 次渲染超时；另完成 60 分钟音频的离线 DSP 测试。[验收范围](TESTING.md)与[耗时、内存](BENCHMARKS.md)已记录。
 
@@ -271,10 +292,10 @@
 
 ## 7. 下一步（建议顺序）
 
-1. **0.4.x：宿主验证**。在独立适配器复核 `VoiceEventKind` 的匹配与诊断开关，按[测试记录](TESTING.md)补跨平台回归。版本发布单独安排。
+1. **混音与 DSP**。按目标设备复测高并发、分数变速、流式与双耳联合负载，确认质量档和预算。
 2. **设备验证**。补充人工听感、设备热插拔和 macOS CoreAudio 实机复测，记录目标设备的恢复延迟。
-3. **0.5：动态混音与 DSP 自动化**。独立层包络、滤波器 RTPC 和 Send 优先，随后推进路由计划、尾音策略、延迟补偿和重采样质量档。独立逻辑线程按宿主实测决定。
-4. **后续**：0.6 空间，0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。验收条件见[路线图](ROADMAP.md)。
+3. **空间音频**。用获授权的实测 HRIR 和耳机评估定位与切换，复测多视角动态运动下的 CPU 预算。
+4. **后续**：0.7 音乐与多层容器，0.8 Bank 编译，0.9 Godot Editor 与 Profiler。验收条件见[路线图](ROADMAP.md)。
 
 ## 8. 维护约定
 

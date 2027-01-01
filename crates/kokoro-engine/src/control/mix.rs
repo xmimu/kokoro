@@ -13,17 +13,27 @@ pub(super) struct MixStates {
 struct Layer {
     slot: u8,
     offsets: BTreeMap<BusId, f32>,
+    priority: Option<(i32, u64)>,
     weight: f32,
 }
 
 pub(crate) struct MixUpdate {
     pub slot: u8,
+    pub snapshot: Option<(i32, u64, f32)>,
     pub remove: bool,
     pub gains: Vec<(BusId, f32)>,
     pub fade_ms: f32,
 }
 
 impl EngineControl {
+    /// Momentary master LUFS and linear true peak estimate of last block.
+    pub fn master_levels(&self) -> (f32, f32) {
+        let bits = self.inner.shared.loudness.load(Ordering::Relaxed);
+        (
+            f32::from_bits((bits >> 32) as u32),
+            f32::from_bits(bits as u32),
+        )
+    }
     /// Player preference (linear 0..1), post-FX, unaffected by snapshot restores.
     pub fn set_user_volume(&self, bus: BusId, volume: f32) -> EngineResult<()> {
         if !(0.0..=1.0).contains(&volume) {
@@ -71,10 +81,42 @@ impl EngineControl {
                 ));
             }
         }
+        self.insert_layer(&mut state.mix, map, None, 1., fade_ms)
+    }
+
+    /// Blend absolute bus faders from a frozen snapshot. Higher priorities
+    /// overlay lower ones. Equal priorities use insertion order.
+    pub fn push_snapshot(
+        &self,
+        name: &str,
+        priority: i32,
+        weight: f32,
+        fade_ms: f32,
+    ) -> EngineResult<MixStateId> {
+        if !(0.0..=1.).contains(&weight) {
+            return Err(EngineError::InvalidValue("invalid weight"));
+        }
+        let mut state = self.lock_state();
+        let map = state
+            .snapshots
+            .get(name)
+            .ok_or_else(|| EngineError::SnapshotNotFound(name.into()))?
+            .buses
+            .iter()
+            .map(|v| (v.bus, v.volume))
+            .collect();
+        self.insert_layer(&mut state.mix, map, Some(priority), weight, fade_ms)
+    }
+    fn insert_layer(
+        &self,
+        mix: &mut MixStates,
+        map: BTreeMap<BusId, f32>,
+        priority: Option<i32>,
+        weight: f32,
+        fade_ms: f32,
+    ) -> EngineResult<MixStateId> {
         let id = MixStateId(
-            state
-                .mix
-                .next
+            mix.next
                 .checked_add(1)
                 .ok_or(EngineError::CapacityExceeded("mix ids"))?,
         );
@@ -87,12 +129,13 @@ impl EngineControl {
         }
         slots.fetch_or(1 << slot, Ordering::AcqRel);
         let result = self.change_layer(
-            &mut state.mix,
+            mix,
             id,
             Some(Layer {
                 slot: slot as u8,
                 offsets: map,
-                weight: 1.0,
+                priority: priority.map(|p| (p, id.0)),
+                weight,
             }),
             fade_ms,
         );
@@ -100,7 +143,7 @@ impl EngineControl {
             slots.fetch_and(!(1 << slot), Ordering::Release);
             return Err(err);
         }
-        state.mix.next = id.0;
+        mix.next = id.0;
         Ok(id)
     }
 
@@ -140,10 +183,20 @@ impl EngineControl {
         let gains = touched
             .offsets
             .iter()
-            .map(|(&bus, db)| (bus, 10.0f32.powf(db * touched.weight / 20.0)))
+            .map(|(&bus, db)| {
+                (
+                    bus,
+                    if touched.priority.is_some() {
+                        *db
+                    } else {
+                        10.0f32.powf(db * touched.weight / 20.0)
+                    },
+                )
+            })
             .collect();
         self.send(AudioCommand::SetMix(Box::new(MixUpdate {
             slot: touched.slot,
+            snapshot: touched.priority.map(|(p, i)| (p, i, touched.weight)),
             remove: next.is_none(),
             gains,
             fade_ms,

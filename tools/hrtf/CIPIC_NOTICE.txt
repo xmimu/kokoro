@@ -1,0 +1,12 @@
+CIPIC HRTF Database
+Copyright (c) 2001 The Regents of the University of California.
+
+V. R. Algazi, R. O. Duda, D. M. Thompson and C. Avendano (2001).
+The CIPIC HRTF Database. IEEE Workshop on Applications of Signal
+Processing to Audio and Acoustics, pp. 99–102.
+https://doi.org/10.1109/ASPAA.2001.969552
+https://sofacoustics.org/data/database/cipic/subject_165.sofa
+
+Kokoro used the spectrum of subject 165 to calibrate interpolated
+directions between the original MIT KEMAR elevation rings. The new
+directions are estimates. No original CIPIC impulse responses are bundled.

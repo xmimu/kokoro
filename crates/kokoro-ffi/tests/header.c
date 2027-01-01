@@ -1,8 +1,24 @@
 #include "kokoro.h"
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 
 int main(void) {
+    const float programme[] = {1.0f, 1.0f};
+    KokoroProgrammeMeter levels;
+    assert(kokoro_analyze_programme(programme,2,48000,1,&levels)==KOKORO_OK);
+    assert(levels.windows==0 && levels.true_peak_dbtp>2.0f);
+    assert(kokoro_analyze_programme(programme,1,48000,2,&levels)==KOKORO_ERR_INVALID);
+    assert(levels.windows==0 && levels.true_peak_dbtp>2.0f);
+    KokoroPortal door = {{0,1},{0,0,0},{1,2,0},1};
+    KokoroPortalPath path;
+    float ear[3] = {4,0,2}, src[3] = {0,0,-2};
+    assert(kokoro_portal_path(&door,1,0,ear,1,src,&path)==KOKORO_OK);
+    assert(path.hops==1 && path.bands[0]>path.bands[2]);
+    KokoroRoomBake bake = {{6,3,4},{2,1,2},{1,1,2},{0.5f,0,0,0,0,0},1,48000};
+    float ir_room[1024];
+    int n_room = kokoro_bake_room(&bake,NULL,0);
+    assert(n_room>0 && kokoro_bake_room(&bake,ir_room,1024)==n_room);
     KokoroEngineConfig config = kokoro_engine_config_default();
     assert(config.channels == 2 && config.sample_rate == 48000);
     KokoroEngine* engine = kokoro_engine_create_with_effect_limits(&config, 1, 2);
@@ -19,9 +35,16 @@ int main(void) {
     desc.volume = desc.pitch = 1.0f;
     desc.max_instances = 1;
     assert(kokoro_engine_register_event(engine, &desc, &event) == KOKORO_OK);
+    KokoroParameterChange change = {"speed", 0.2f, false};
+    assert(kokoro_engine_set_parameters(engine, 0, event, &change, 1) == KOKORO_ERR_INVALID);
+    KokoroRtpcBinding speed = {.parameter="Speed", .input_max=1, .output_max=1, .curve=4, .exponent=2, .smoothing_ms=5};
+    desc.rtpc_binding_count=1;
+    desc.rtpc_bindings=&speed;
     uint64_t replacement = 0;
     assert(kokoro_engine_replace_event(engine, &desc, &replacement) == KOKORO_OK);
     assert(replacement == event);
+    change.name="Speed";
+    assert(kokoro_engine_set_parameters(engine, 0, event, &change, 1) == KOKORO_OK);
     assert(kokoro_engine_unload_asset(engine, asset) == KOKORO_OK);
     uint64_t voice = kokoro_engine_play_event(engine, desc.name);
     assert(voice != 0 && kokoro_last_handle_error() == KOKORO_OK);
@@ -93,6 +116,11 @@ int main(void) {
     assert(kokoro_engine_pop_mix_state(engine, mix, 5.0f) == KOKORO_OK);
     assert(kokoro_engine_stop_instance(engine, instance) == KOKORO_OK);
     assert(kokoro_engine_destroy_audio_object(engine, object) == KOKORO_OK);
+    float lufs, tp;
+    assert(kokoro_engine_master_levels(engine, &lufs, &tp) == KOKORO_OK);
+    assert(kokoro_engine_save_snapshot(engine, "bed") == KOKORO_OK);
+    uint64_t bed = kokoro_engine_push_snapshot(engine, "bed", 2, 0.5f, 15.f);
+    assert(bed && kokoro_engine_pop_mix_state(engine, bed, 10.f) == KOKORO_OK);
     kokoro_engine_destroy(engine);
 
     KokoroEngineConfig managed_config = config;
@@ -154,7 +182,206 @@ int main(void) {
     assert(kokoro_engine_virtualize_voice(managed, managed_voice) == KOKORO_OK);
     assert(kokoro_engine_realize_voice(managed, managed_voice) == KOKORO_OK);
     assert(kokoro_engine_set_voice_virtual(managed, managed_voice, false) == KOKORO_OK);
+    uint32_t dry = 0, wet = 0;
+    assert(kokoro_engine_create_bus(managed, "dry", 0, &dry) == KOKORO_OK);
+    assert(kokoro_engine_create_bus(managed, "wet", 0, &wet) == KOKORO_OK);
+    KokoroEqBand eq[] = {{KOKORO_EQ_LOW_SHELF, 150, .707f, 4},
+                         {KOKORO_EQ_PEAK, 1200, 2, -6}, {KOKORO_EQ_HIGH_SHELF, 8000, .707f, 3}};
+    assert(kokoro_engine_add_eq_effect(managed, wet, NULL, 1) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_add_eq_effect(managed, wet, eq, 9) == KOKORO_ERR_INVALID);
+    eq[2].kind = 3;
+    assert(kokoro_engine_add_eq_effect(managed, wet, eq, 3) == KOKORO_ERR_INVALID);
+    eq[2].kind = KOKORO_EQ_HIGH_SHELF;
+    assert(kokoro_engine_add_eq_effect(managed, wet, eq, 3) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_effect_param_at(managed, wet, 0, "b2.gain_db", 6) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_effect_param_at(managed, wet, 0, "b2.q", 0) == KOKORO_ERR_INVALID);
+    KokoroSidechain key = {dry, 1, 10, 1, 6, -24, 5, 20, 80};
+    assert(kokoro_engine_set_sidechain(managed, wet, &key) == KOKORO_OK);
+    assert(kokoro_engine_set_sidechain(managed, dry, &key) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_sidechain(managed, wet, NULL) == KOKORO_OK);
+    KokoroBusSend edge = {dry, wet, 0.25f};
+    assert(kokoro_engine_replace_bus_sends(managed, &edge, 1) == KOKORO_OK);
+    assert(kokoro_engine_add_lowpass_effect(managed, dry, 1000.f, 0.7f) == KOKORO_OK);
+    KokoroBusRtpcTarget cutoff = {KOKORO_BUS_FILTER_FREQUENCY, dry, 0};
+    KokoroBusRtpcTarget send = {KOKORO_BUS_SEND_GAIN, dry, wet};
+    assert(kokoro_engine_bind_bus_rtpc(managed, "depth", cutoff, 0, 1, 16000, 800, 1) == KOKORO_OK);
+    assert(kokoro_engine_bind_bus_rtpc(managed, "depth", send, 0, 1, 0, 1, 0) == KOKORO_OK);
+    KokoroBusRtpcBinding automation[2] = {0};
+    automation[0].parameter = "depth";
+    automation[0].target.kind = KOKORO_BUS_VOLUME;
+    automation[0].target.bus = dry;
+    automation[0].curve = KOKORO_RTPC_DECIBELS;
+    automation[0].mode = KOKORO_RTPC_MULTIPLY;
+    automation[0].input_max = 1.0f;
+    automation[0].output_min = -6.0f;
+    automation[0].smoothing_ms = 5.0f;
+    automation[1] = automation[0];
+    automation[1].target = send;
+    automation[1].curve = KOKORO_RTPC_STEPPED;
+    automation[1].mode = KOKORO_RTPC_OVERRIDE;
+    automation[1].output_min = 0.0f;
+    automation[1].output_max = 1.0f;
+    assert(kokoro_engine_bind_bus_rtpcs(managed, automation, 2) == KOKORO_ERR_INVALID);
+    automation[1].steps = 4;
+    assert(kokoro_engine_bind_bus_rtpcs(managed, automation, 2) == KOKORO_OK);
+    assert(kokoro_engine_set_rtpc(managed, "depth", 1) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_effect_bypass(managed, dry, 0, true, 5) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 256) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 65537) == KOKORO_ERR_CAPACITY);
+    assert(kokoro_engine_set_resampling_quality(managed, KOKORO_RESAMPLE_HIGH) == KOKORO_OK);
+    assert(kokoro_engine_set_resampling_quality(managed, 3) == KOKORO_ERR_INVALID);
+    KokoroBinauralStats ears = {0};
+    assert(kokoro_engine_binaural_stats(managed, &ears) == KOKORO_OK);
+    assert(ears.voice_limit == 0 && ears.target_percent == 0);
+    assert(kokoro_engine_enable_builtin_hrtf_adaptive(managed, 32768, 1, 1, 300) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_binaural(managed, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET) == KOKORO_OK);
+    KokoroSpatialListener views[4] = {0};
+    views[0].forward[2] = -1; views[0].up[1] = 1; views[0].weight = 1;
+    views[1] = views[0]; views[1].position[0] = 1;
+    assert(kokoro_engine_set_listeners(managed, views, 2) == KOKORO_OK);
+    assert(kokoro_engine_set_listeners(managed, NULL, 1) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_set_listeners(managed, NULL, 5) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_create_emitter(managed, &emitter) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_motion(managed, emitter, 0, 0, -2, 0, 0, 1) == KOKORO_OK);
+    KokoroDirectivity cone = {{0,0,1}, 25, 70, .2f};
+    assert(kokoro_engine_set_emitter_directivity(managed, emitter, &cone) == KOKORO_OK);
+    cone.inner_degrees = 70;
+    assert(kokoro_engine_set_emitter_directivity(managed, emitter, &cone) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_emitter_air_absorption(managed, emitter, 0, .1f, .2f) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_air_absorption(managed, emitter, 0, -1, 0) == KOKORO_ERR_INVALID);
+    KokoroPropagation wall = {0, 48000, 0.8f, {0.7f, 0.4f, 0.1f}};
+    assert(kokoro_engine_set_emitter_propagation(managed, emitter, 0, wall) == KOKORO_OK);
+    wall.valid_frames = 0;
+    assert(kokoro_engine_set_emitter_propagation(managed, emitter, 0, wall) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_emitter_occlusion(managed, emitter, 0, 0, 0.5f) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_occlusion_filtered(managed, emitter, 1, 0, 0.25f, 1200.f) == KOKORO_OK);
+    KokoroReverbZone room = {{0,0,0}, 2, 4, 0.5f};
+    assert(kokoro_engine_set_reverb_zones(managed, wet, &room, 1) == KOKORO_OK);
+    KokoroAttenuationPoint knot = {0.5f, 0.25f};
+    KokoroSpatialEvent spatial = {1, 10, 1, 1, &knot, 1, 1, &policy};
+    managed_desc.name = "Spatial";
+    managed_desc.bus_id = dry;
+    managed_desc.spatial_profile = KOKORO_SPATIAL_HRTF_MEDIUM;
+    assert(kokoro_engine_register_spatial_event(managed, &managed_desc, &spatial, false, &managed_event) == KOKORO_OK);
+    assert(kokoro_engine_post_event(managed, "Spatial", actor, emitter, NULL) != 0);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_bus_meter(managed, wet, &peak, &rms) == KOKORO_OK && rms > 0);
+    assert(kokoro_engine_set_emitter_directivity(managed, emitter, NULL) == KOKORO_OK);
+    assert(kokoro_engine_set_emitter_air_absorption(managed, emitter, 0, 0, 0) == KOKORO_OK);
+    uint64_t positioned = kokoro_engine_play_event_at_with_profile(
+        managed, "Spatial", 0, 0, -1, KOKORO_SPATIAL_PAN);
+    assert(positioned != 0);
+    KokoroMotionSample motion;
+    assert(kokoro_engine_set_motion_config(managed, 343.f, 0.5f, 2) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_motion_config(managed, 343.f, 0.5f, 1) == KOKORO_OK);
+    assert(kokoro_engine_motion_sample(managed, &motion) == 0);
+    assert(kokoro_engine_probe_motion(managed, positioned) == KOKORO_OK);
+    assert(kokoro_engine_set_voice_spatial_profile(managed, positioned, KOKORO_SPATIAL_AUTO) == KOKORO_OK);
+    assert(kokoro_engine_set_voice_spatial_profile(managed, positioned, KOKORO_SPATIAL_INHERIT) == KOKORO_OK);
+    float left[] = {1.f,0.f}, right[] = {0.f,1.f};
+    KokoroHrirDirection point = {{0,0,-1}, 2, left, right};
+    assert(kokoro_engine_set_hrir(managed, 48000, &point, 1, 1) == KOKORO_ERR_CAPACITY);
+    assert(kokoro_engine_set_hrir(managed, 44100, &point, 1, 100) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_hrir(managed, 48000, &point, 1, 100) == KOKORO_OK);
+    assert(kokoro_engine_set_hrtf_bank(managed, NULL, 1, 100) == KOKORO_ERR_NULL);
+    const uint8_t truncated[] = {'K', 'H', 'R', 'F'};
+    assert(kokoro_engine_set_hrtf_bank(managed, truncated, sizeof(truncated), 100) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_hrtf_bank_ex(managed, truncated, sizeof(truncated), 100,
+        KOKORO_HRTF_BILINEAR) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_motion_sample(managed, &motion) == 1);
+    assert(motion.voice == positioned && motion.selected == KOKORO_SPATIAL_HRTF_MEDIUM);
+    /* Exercise the grouped FIR, scalar remainder and four-view pose changes
+       with the public ABI, including builds without an embedded bank. */
+    const float axes[4][2] = {{0,-1},{1,0},{0,1},{-1,0}};
+    float impulses[4][128] = {{0}};
+    KokoroHrirDirection points[4];
+    for (int i = 0; i < 4; ++i) {
+        views[i] = views[0];
+        views[i].forward[0] = axes[i][0];
+        views[i].forward[2] = axes[i][1];
+        views[i].position[0] = axes[i][0] * 0.25f;
+        views[i].position[2] = axes[i][1] * 0.25f;
+        impulses[i][3 + i * 5] = 0.8f;
+        impulses[i][127] = 0.01f;
+        points[i] = (KokoroHrirDirection){{axes[i][0], 0, axes[i][1]}, 128,
+                                          impulses[i], impulses[(4-i)%4]};
+    }
+    assert(kokoro_engine_set_listeners(managed, views, 4) == KOKORO_OK);
+    assert(kokoro_engine_set_hrir(managed, 48000, points, 4, 256) == KOKORO_OK);
+    for (int i = 0; i < 12; ++i) {
+        assert(kokoro_engine_set_voice_position(managed, positioned, axes[i%4][0], 0.2f,
+                                                axes[i%4][1]) == KOKORO_OK);
+        assert(kokoro_engine_render_interleaved(managed, pcm, 253) == 253);
+        assert(kokoro_engine_motion_sample(managed, &motion) == 1);
+        assert(motion.selected == KOKORO_SPATIAL_HRTF_MEDIUM);
+        for (int j = 0; j < 2 * 253; ++j) assert(isfinite(pcm[j]));
+    }
+    assert(kokoro_engine_probe_motion(managed, 0) == KOKORO_OK);
+    assert(kokoro_engine_set_binaural(managed, false, 0) == KOKORO_OK);
+    assert(kokoro_engine_set_bus_latency_compensation(managed, wet, 0) == KOKORO_OK);
+    assert(kokoro_engine_set_resampling_quality(managed, KOKORO_RESAMPLE_BALANCED) == KOKORO_OK);
+    assert(kokoro_engine_clear_rtpc(managed, "depth") == KOKORO_OK);
+    assert(kokoro_engine_unbind_bus_rtpc(managed, "depth", send) == KOKORO_OK);
+    assert(kokoro_engine_replace_bus_sends(managed, NULL, 0) == KOKORO_OK);
+    assert(kokoro_engine_set_reverb_zones(managed, wet, NULL, 0) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(managed, pcm, 256) == 256);
+    assert(kokoro_engine_add_lookahead_limiter(managed, 0, 0.9f, 96) == KOKORO_OK);
+    KokoroEnvironmentZone hall = {wet,{0,0,0},{3,2,4},1,0.4f,2};
+    assert(kokoro_engine_set_environments(managed, &hall, 1) == KOKORO_OK);
+    assert(kokoro_engine_add_room_reverb(managed, wet, 8, 1.5f, 0.4f, 0.5f, 0.6f) == KOKORO_OK);
+    assert(kokoro_engine_set_environments(managed, NULL, 0) == KOKORO_OK);
     kokoro_engine_destroy(managed);
+
+    KokoroEngine* ir_engine = kokoro_engine_create(NULL);
+    assert(ir_engine != NULL);
+    float ir[] = {0.5f, 0.25f, 0.1f, -0.1f};
+    uint32_t ir_slot = UINT32_MAX;
+    assert(kokoro_engine_set_bus_latency_compensation(ir_engine, 0, KOKORO_CONVOLUTION_LATENCY) == KOKORO_OK);
+    assert(kokoro_engine_add_convolution_reverb(ir_engine, 0, ir, 3, 2, 48000, &ir_slot) == KOKORO_ERR_INVALID);
+    assert(ir_slot == UINT32_MAX);
+    assert(kokoro_engine_add_convolution_reverb(ir_engine, 0, ir, 4, 2, 48000, &ir_slot) == KOKORO_OK);
+    assert(ir_slot == 0);
+    assert(kokoro_engine_set_bus_effect_bypass(ir_engine, 0, ir_slot, true, 5.0f) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(ir_engine, pcm, 256) == 256);
+    kokoro_engine_destroy(ir_engine);
+
+    KokoroEngine* tp_engine = kokoro_engine_create(NULL);
+    uint32_t tp_slot = UINT32_MAX;
+    assert(tp_engine != NULL);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, 240, NULL) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 1.1f, 240, &tp_slot) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, KOKORO_MIN_TRUE_PEAK_FRAMES-1, &tp_slot) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_bus_latency_compensation(tp_engine, 0, 239) == KOKORO_OK);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, 240, &tp_slot) == KOKORO_ERR_CAPACITY);
+    assert(tp_slot == UINT32_MAX);
+    assert(kokoro_engine_set_bus_latency_compensation(tp_engine, 0, 240) == KOKORO_OK);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, 240, &tp_slot) == KOKORO_OK);
+    assert(tp_slot == 0);
+    assert(kokoro_engine_load_asset_file(tp_engine, "testdata/tone_440_1s.wav", &asset) == KOKORO_OK);
+    memset(&desc, 0, sizeof(desc));
+    desc.name = "C.TruePeak";
+    desc.clip_count = 1;
+    desc.asset_ids = &asset;
+    desc.volume = desc.pitch = 1.0f;
+    assert(kokoro_engine_register_event(tp_engine, &desc, &event) == KOKORO_OK);
+    assert(kokoro_engine_play_event(tp_engine, desc.name) != 0);
+    assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+    for (size_t i = 0; i < 480; ++i) assert(pcm[i] == 0.f);
+    assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+    assert(kokoro_engine_master_levels(tp_engine, &lufs, &tp) == KOKORO_OK);
+    /* The fixture fades in over the first 10 ms. Check both attack and sustain. */
+    assert(tp > 0.f && tp <= 0.040001f);
+    for (int i = 0; i < 3; ++i) {
+        assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+        assert(kokoro_engine_master_levels(tp_engine, &lufs, &tp) == KOKORO_OK);
+        assert(tp > 0.f && tp <= 0.040001f);
+    }
+    assert(tp > 0.039f);
+    assert(kokoro_engine_set_bus_effect_bypass(tp_engine, 0, tp_slot, true, 0.f) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+    assert(kokoro_engine_master_levels(tp_engine, &lufs, &tp) == KOKORO_OK && tp > 0.04f);
+    kokoro_engine_destroy(tp_engine);
 
     managed_group.reserved_real_voices = 3;
     assert(kokoro_engine_create_with_voice_management(&managed_config, &management) == NULL);

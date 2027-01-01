@@ -1,10 +1,46 @@
-# Kokoro 性能基准（0.4.0）
+# Kokoro 性能基准
 
 > 最新复测：2026-12-29，Windows x64
 > 工具：`examples/stress-test`（按系统时钟模拟回调或离线渲染）。真实声卡与 Godot 的结果见[测试记录](TESTING.md)。
 > 记录：`docs/BENCHMARKS.md`
 >
 > 以下按平台和日期保留历史测量。不同平台、声源组合及工具链的耗时不能直接比较。
+
+## 双耳与重采样联合抽测（2026-12-29）
+
+Windows x64，Rust 1.96.0 Release，32 路空间 PCM 循环，1.25 倍速，内置参数双耳模型，48 kHz 双声道，256 帧。每档单独预热 47 块，再测 938 块。三组均在结束后清空 Voice，无丢命令。固定方向、内存音源，未计入第三方数据加载、持续转头或设备 I/O。
+
+| 质量档 | 均值 (µs) | p99 (µs) | 最慢 (µs) | 超时 |
+| --- | ---: | ---: | ---: | ---: |
+| Linear | 178.7 | 315.0 | 2380.4 | 0 |
+| Balanced | 393.1 | 507.5 | 705.8 | 0 |
+| High | 834.5 | 1053.8 | 2212.5 | 0 |
+
+```bash
+cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block-size 256 --sample-rate 48000 --seconds 5 --binaural --pitch 1.25 --quality balanced
+```
+
+`--binaural` 自动启用 `--spatial`，仅用于 `steady`。替换 `balanced` 为 `linear` 或 `high` 可复测。关闭双耳的三轮前后对照见[分数倍速实测](mixing/MIX_AUTOMATION.md#分数倍速实测)：优化后 Balanced 1.25 倍速均值中位数降低约 37%，2 倍速第三轮有 2/938 块超时，未超过工具的 1% 门槛。
+
+## 0.5 / 0.6 初次集成基线 `95e6a2e`：空间 PCM 变速（2026-12-29）
+
+Windows x64，Rust 1.96.0 Release。`steady` 模式支持 `--pitch 0.01..16`，默认 1。以下按顺序运行，每组 32 路固定空间位置、双声道 48 kHz、256 帧，预热 47 块后统计 938 块。测量离线合成的内存循环，无设备、流式 I/O 或效果器。
+
+| 倍速 | 均值 (µs) | p50 (µs) | p99 (µs) | 最慢 (µs) | 超时 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 70.4 | 69.4 | 84.3 | 219.0 | 0 |
+| 0.75 | 72.9 | 69.6 | 149.3 | 405.6 | 0 |
+| 1.25 | 456.5 | 449.4 | 645.3 | 894.7 | 0 |
+| 2 | 266.8 | 261.0 | 440.8 | 496.0 | 0 |
+
+1.25 倍速均值约为原速的 6.5 倍。加速抗混叠路径在分数游标处需对两个相邻位置滤波再插值，2 倍速从整数起点推进可省去第二次滤波。Doppler 可能产生持续的分数速率，选择质量档前需继续测高并发、流式与频谱差异。此次未改动滤波质量或引入路径延迟补偿。
+
+```bash
+cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block-size 256 --sample-rate 48000 --seconds 5 --spatial --pitch 1.25
+cargo run --release --locked -p stress-test -- --mode managed --voices 256 --real-voices 32 --seconds 5 --block-size 256 --features
+```
+
+第二条命令另测托管移动与恢复，主负载 938 块 p99 192.5 µs、超时 0、回调堆操作 0、RSS +0.9 MB。两项均为短时抽检。
 
 ## 0.4 长时间测试（2026-12-29）
 
@@ -55,7 +91,7 @@ cargo run --release --locked -p stress-test -- --mode steady --voices 512 --samp
 
 ## 五卷复查后的对照实验（2026-12-28）
 
-Windows x64，Intel Core i7-14700KF，Rust 1.96.0，Release，48 kHz 双声道。修改前为 `ab6d6c9`，修改后为本次 0.4 候选工作树。以下计时均未使用声卡。独立程序的具体设置见[复查基线](MIDDLEWARE_REVIEW_0_4.md)。
+Windows x64，Intel Core i7-14700KF，Rust 1.96.0，Release，48 kHz 双声道。修改前为 `ab6d6c9`，修改后为本次 0.4 候选工作树。以下计时均未使用声卡。独立程序的具体设置见[复查基线](history/MIDDLEWARE_REVIEW_0_4.md)。
 
 ### 同一复现程序，修订前后对照
 

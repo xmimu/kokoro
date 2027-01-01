@@ -20,7 +20,20 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
       - run: cargo fmt --all -- --check
+      - name: Rebuild synthetic SOFA fixture and check offline conversion
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sofa"
+          "$RUNNER_TEMP/sofa/bin/python" -m pip install -r tools/hrtf/requirements.txt
+          "$RUNNER_TEMP/sofa/bin/python" -m unittest discover -s tools/hrtf -v
       - run: cargo test --workspace --locked
+      - run: cargo check --locked -p stress-test --features device-probe --example hrtf_device
+      - run: cargo test --locked -p kokoro-hrtf --example hrtf_turn
+      - run: cargo test --locked -p kokoro-hrtf -p kokoro-ffi --features builtin-hrtf
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/assets/viking-t-44100.khrtf --bilinear
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/assets/viking-t-48000.khrtf --bilinear
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/impulses.khrtf
+      - run: cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/ring.khrtf --bilinear
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo doc --workspace --no-deps --locked
         env:

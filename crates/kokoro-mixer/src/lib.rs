@@ -12,6 +12,13 @@
 
 #![forbid(unsafe_code)]
 
+mod dynamics;
+pub use dynamics::{Detector, Dynamics, Sidechain};
+mod latency;
+mod routing;
+pub use latency::{LatencyBudget, MAX_GROUP_LATENCY, PreparedRouting};
+pub use routing::RoutingPlan;
+
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -109,6 +116,7 @@ impl SendSlot {
 }
 
 struct BusSlot {
+    sidechain: Option<dynamics::Envelope>,
     active: bool,
     id: BusId,
     name: Option<Arc<str>>,
@@ -121,6 +129,7 @@ struct BusSlot {
     muted: bool,
     solo: bool,
     effects: EffectChain,
+    wet: Vec<SmoothedValue>,
     sends: Vec<SendSlot>,
     scratch: AudioBuffer,
 }
@@ -129,6 +138,7 @@ struct BusSlot {
 pub const MAX_MIX_LAYERS: usize = u64::BITS as usize;
 
 struct LayerEnvelope {
+    snapshot: Option<(i32, u64, f32)>,
     slot: u8,
     gain: SmoothedValue,
     releasing: bool,
@@ -152,6 +162,7 @@ impl BusSlot {
         Self {
             active: false,
             id: BusId(u32::MAX),
+            sidechain: None,
             name: None,
             parent: None,
             volume: SmoothedValue::new(1.0, audio.sample_rate, 5.0),
@@ -162,6 +173,7 @@ impl BusSlot {
             muted: false,
             solo: false,
             effects: EffectChain::new(max_effects),
+            wet: vec![SmoothedValue::new(1., audio.sample_rate, 0.); max_effects],
             sends,
             scratch: AudioBuffer::new(audio.channels, audio.max_block_size),
         }
@@ -172,6 +184,9 @@ impl BusSlot {
 pub struct Mixer {
     config: MixerConfig,
     buses: Vec<BusSlot>,
+    dry: AudioBuffer,
+    latency: latency::LatencyPlan,
+    route_ramps: Vec<Option<SmoothedValue>>,
     order: Vec<usize>,
     marked: Vec<bool>,
     route_audible: RefCell<Vec<bool>>,
@@ -187,6 +202,14 @@ pub struct Mixer {
 pub struct BusMeter {
     pub peak: f32,
     pub rms: f32,
+}
+
+// Repeating a target does not restart a ramp. A zero-time command may
+// explicitly finish it. Every new target carries its own duration.
+fn retarget(ramp: &mut SmoothedValue, value: f32, ms: f32) {
+    if value.is_finite() && (value != ramp.target() || ms == 0.) {
+        ramp.ramp_to(value, ms);
+    }
 }
 
 impl Mixer {
@@ -213,6 +236,9 @@ impl Mixer {
         Self {
             config,
             buses,
+            dry: AudioBuffer::new(config.audio.channels, config.audio.max_block_size),
+            latency: Default::default(),
+            route_ramps: vec![None; max_buses],
             order,
             marked: vec![false; max_buses],
             route_audible: RefCell::new(vec![false; max_buses]),
@@ -333,6 +359,20 @@ impl Mixer {
     /// Start or retarget one layer. `None` fades it back to unity and retires
     /// the slot. The caller owns slot assignment across all affected buses.
     pub fn set_mix_layer(&mut self, bus: BusId, slot: u8, gain: Option<f32>, fade_ms: f32) -> bool {
+        self.set_weighted_layer(None, bus, slot, gain, fade_ms)
+    }
+    /// Snapshot tuple contains priority, insertion serial and weight.
+    pub fn set_weighted_layer(
+        &mut self,
+        snapshot: Option<(i32, u64, f32)>,
+        bus: BusId,
+        slot: u8,
+        gain: Option<f32>,
+        fade_ms: f32,
+    ) -> bool {
+        if snapshot.is_some_and(|(_, _, w)| !(0.0..=1.).contains(&w)) {
+            return false;
+        }
         if usize::from(slot) >= MAX_MIX_LAYERS || gain.is_some_and(|g| !g.is_finite() || g < 0.) {
             return false;
         }
@@ -348,13 +388,25 @@ impl Mixer {
             }
             bus.layers.push(LayerEnvelope {
                 slot,
-                gain: SmoothedValue::new(1., rate, 0.),
+                snapshot: None,
+                gain: SmoothedValue::new(if snapshot.is_some() { 0. } else { 1. }, rate, 0.),
                 releasing: false,
             });
             bus.layers.last_mut().unwrap()
         };
         entry.releasing = gain.is_none();
-        entry.gain.ramp_to(gain.unwrap_or(1.), fade_ms);
+        if let Some((p, i, w)) = snapshot {
+            if let Some(value) = gain {
+                entry.snapshot = Some((p, i, value));
+            }
+            entry
+                .gain
+                .ramp_to(if gain.is_some() { w } else { 0. }, fade_ms);
+            bus.layers
+                .sort_unstable_by_key(|x| x.snapshot.map(|(p, i, _)| (p, i)));
+        } else {
+            entry.gain.ramp_to(gain.unwrap_or(1.), fade_ms);
+        }
         self.invalidate_route_cache();
         true
     }
@@ -373,9 +425,17 @@ impl Mixer {
 
     /// Sets the target volume of a bus (smoothed over 5 ms).
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError> {
-        self.slot_mut(bus)?
-            .volume
-            .set_target(volume.clamp(0.0, 16.0));
+        self.set_bus_volume_smoothed(bus, volume, 5.)
+    }
+
+    /// Sets the bus fader with an explicit linear transition in milliseconds.
+    pub fn set_bus_volume_smoothed(
+        &mut self,
+        bus: BusId,
+        volume: f32,
+        ms: f32,
+    ) -> Result<(), MixerError> {
+        retarget(&mut self.slot_mut(bus)?.volume, volume.clamp(0., 16.), ms);
         self.invalidate_route_cache();
         Ok(())
     }
@@ -415,6 +475,17 @@ impl Mixer {
     /// Parent and send edges must form an acyclic graph. Creation order is
     /// independent of the cached processing order. Gain updates are smoothed.
     pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError> {
+        self.set_bus_send_smoothed(bus, target, gain, 5.)
+    }
+
+    /// Updates an existing route over the given duration. New routes start at the target.
+    pub fn set_bus_send_smoothed(
+        &mut self,
+        bus: BusId,
+        target: BusId,
+        gain: f32,
+        ms: f32,
+    ) -> Result<(), MixerError> {
         if bus == BusId::MASTER || bus == target {
             return Err(MixerError::InvalidSend {
                 source: bus,
@@ -434,7 +505,7 @@ impl Mixer {
             .iter_mut()
             .find(|s| s.active && s.target == target)
         {
-            send.gain.set_target(gain);
+            retarget(&mut send.gain, gain, ms);
             self.invalidate_route_cache();
             return Ok(());
         }
@@ -461,6 +532,14 @@ impl Mixer {
                     });
                 }
                 let slot = &self.buses[i];
+                for (j, b) in self.buses.iter().enumerate() {
+                    if b.sidechain
+                        .as_ref()
+                        .is_some_and(|e| e.key.source == slot.id)
+                    {
+                        self.marked[j] = true;
+                    }
+                }
                 for dest in slot
                     .parent
                     .into_iter()
@@ -487,6 +566,34 @@ impl Mixer {
         Ok(())
     }
 
+    /// Retarget an existing send without changing the graph.
+    pub fn set_send_gain(&mut self, bus: BusId, target: BusId, gain: f32) -> bool {
+        self.set_send_gain_smoothed(bus, target, gain, 5.)
+    }
+
+    /// Retarget an existing send over the given duration in milliseconds.
+    pub fn set_send_gain_smoothed(
+        &mut self,
+        bus: BusId,
+        target: BusId,
+        gain: f32,
+        ms: f32,
+    ) -> bool {
+        let Ok(slot) = self.slot_mut(bus) else {
+            return false;
+        };
+        let Some(send) = slot
+            .sends
+            .iter_mut()
+            .find(|s| s.active && s.target == target)
+        else {
+            return false;
+        };
+        retarget(&mut send.gain, gain.clamp(0., 16.), ms);
+        self.invalidate_route_cache();
+        true
+    }
+
     /// Returns the current gain of a send route, if configured.
     pub fn send_gain(&self, bus: BusId, target: BusId) -> Option<f32> {
         self.find_index(bus).and_then(|index| {
@@ -509,8 +616,11 @@ impl Mixer {
     pub fn remove_bus_send(&mut self, bus: BusId, target: BusId) {
         if let Some(index) = self.find_index(bus) {
             let mut removed = false;
-            for send in &mut self.buses[index].sends {
+            for (slot, send) in self.buses[index].sends.iter_mut().enumerate() {
                 if send.active && send.target == target {
+                    if let Some(line) = self.latency.send_line(index, slot, target) {
+                        line.discard();
+                    }
                     send.active = false;
                     send.gain.set_immediate(0.0);
                     removed = true;
@@ -525,9 +635,12 @@ impl Mixer {
     /// Releases sends absent from an atomically applied routing snapshot.
     pub fn retain_sends(&mut self, keep: impl Fn(BusId, BusId) -> bool) {
         let mut removed = false;
-        for bus in &mut self.buses {
-            for send in &mut bus.sends {
+        for (index, bus) in self.buses.iter_mut().enumerate() {
+            for (slot, send) in bus.sends.iter_mut().enumerate() {
                 if send.active && !keep(bus.id, send.target) {
+                    if let Some(line) = self.latency.send_line(index, slot, send.target) {
+                        line.discard();
+                    }
                     send.active = false;
                     send.gain.set_immediate(0.0);
                     removed = true;
@@ -564,6 +677,28 @@ impl Mixer {
             .unwrap_or(0)
     }
 
+    /// Crossfade one effect to/from dry. Even at zero wet, the effect keeps
+    /// processing input, advancing its history, tails and parameter ramps.
+    pub fn set_effect_bypass(
+        &mut self,
+        bus: BusId,
+        index: usize,
+        bypass: bool,
+        fade_ms: f32,
+    ) -> bool {
+        let Ok(slot) = self.slot_mut(bus) else {
+            return false;
+        };
+        if index >= slot.effects.len() || !fade_ms.is_finite() || fade_ms < 0. {
+            return false;
+        }
+        let target = if bypass { 0. } else { 1. };
+        if slot.wet[index].target() != target || fade_ms == 0. {
+            slot.wet[index].ramp_to(target, fade_ms);
+        }
+        true
+    }
+
     /// Sets a parameter on an effect of a bus by effect name.
     pub fn set_effect_param(
         &mut self,
@@ -592,10 +727,22 @@ impl Mixer {
         param: &str,
         value: f32,
     ) -> bool {
+        self.set_effect_param_at_smoothed(bus, index, param, value, 5.)
+    }
+
+    /// Update one parameter, requesting a specific transition time if supported.
+    pub fn set_effect_param_at_smoothed(
+        &mut self,
+        bus: BusId,
+        index: usize,
+        param: &str,
+        value: f32,
+        ms: f32,
+    ) -> bool {
         let changed = match self.find_index(bus) {
             Some(bus_index) => self.buses[bus_index]
                 .effects
-                .set_param_at(index, param, value),
+                .set_param_at_smoothed(index, param, value, ms),
             None => false,
         };
         if changed {
@@ -691,10 +838,18 @@ impl Mixer {
             }
             let effective = audible[index] && !slot.muted;
             let self_gain = if effective {
-                estimate(slot.volume)
+                slot.layers
+                    .iter()
+                    .filter_map(|l| l.snapshot.map(|s| s.2))
+                    .fold(estimate(slot.volume), f32::max)
                     * estimate(slot.user_gain)
                     * estimate(slot.mix_gain)
-                    * layer_product(slot.layers.iter().map(|v| estimate(v.gain)))
+                    * layer_product(
+                        slot.layers
+                            .iter()
+                            .filter(|l| l.snapshot.is_none())
+                            .map(|v| estimate(v.gain)),
+                    )
             } else {
                 0.0
             };
@@ -771,6 +926,13 @@ impl Mixer {
         }
         let audible = self.route_audible.borrow();
         let channels = self.config.audio.channels as usize;
+        // At this point scratch contains only the direct voice inputs. Child
+        // and send arrivals below each have their own compensation history.
+        for (slot, delays) in self.buses.iter_mut().zip(&mut self.latency.buses) {
+            if delays.direct.active() {
+                delays.direct.process(&mut slot.scratch, frames);
+            }
+        }
         for &index in self.order.iter().rev() {
             if !self.buses[index].active {
                 continue;
@@ -785,9 +947,19 @@ impl Mixer {
                 let scratch = &mut slot.scratch;
                 let stride = scratch.frames();
                 for frame in 0..frames {
-                    let gain = volume.next()
+                    let mut base = volume.next();
+                    for layer in slot.layers.iter_mut().filter(|l| l.snapshot.is_some()) {
+                        let w = layer.gain.next();
+                        base = base * (1. - w) + layer.snapshot.unwrap().2 * w;
+                    }
+                    let gain = base
                         * slot.mix_gain.next()
-                        * layer_product(slot.layers.iter_mut().map(|v| v.gain.next()));
+                        * layer_product(
+                            slot.layers
+                                .iter_mut()
+                                .filter(|l| l.snapshot.is_none())
+                                .map(|v| v.gain.next()),
+                        );
                     if gain != 1.0 {
                         for channel in 0..channels {
                             let idx = channel * stride + frame;
@@ -797,7 +969,61 @@ impl Mixer {
                 }
                 slot.layers
                     .retain(|v| !v.releasing || v.gain.is_smoothing());
-                slot.effects.process(scratch, frames);
+                for (i, (effect, wet)) in slot.effects.iter_mut().zip(&mut slot.wet).enumerate() {
+                    if let Some(delay) = self
+                        .latency
+                        .buses
+                        .get_mut(index)
+                        .and_then(|bus| bus.bypass.get_mut(i))
+                        .filter(|line| line.active())
+                    {
+                        // Always clock the dry line, including while fully wet.
+                        self.dry.copy_prefix_from(scratch, frames);
+                        delay.process(&mut self.dry, frames);
+                        effect.process(scratch, frames);
+                        if !wet.is_smoothing() {
+                            if wet.current() == 0. {
+                                scratch.copy_prefix_from(&self.dry, frames);
+                            }
+                            continue;
+                        }
+                    } else {
+                        if !wet.is_smoothing() {
+                            if wet.current() == 1. {
+                                effect.process(scratch, frames);
+                            } else {
+                                // Keep bypassed effects warm without modifying the dry path.
+                                self.dry.copy_prefix_from(scratch, frames);
+                                effect.process(&mut self.dry, frames);
+                            }
+                            continue;
+                        }
+                        self.dry.copy_prefix_from(scratch, frames);
+                        effect.process(scratch, frames);
+                    }
+                    for frame in 0..frames {
+                        let mix = wet.next();
+                        for channel in 0..channels {
+                            let sample = scratch.sample_mut(channel, frame);
+                            *sample = *sample * mix + self.dry.sample(channel, frame) * (1. - mix);
+                        }
+                    }
+                }
+            }
+            if let Some(source) = self.buses[index].sidechain.as_ref().map(|s| s.key.source) {
+                let [target, key] = self
+                    .buses
+                    .get_disjoint_mut([index, source.raw() as usize])
+                    .expect("validated detector edge");
+                target
+                    .sidechain
+                    .as_mut()
+                    .unwrap()
+                    .apply(&key.scratch, &mut target.scratch, frames);
+            }
+            {
+                let slot = &mut self.buses[index];
+                let scratch = &mut slot.scratch;
                 // Mute/Solo gate post-FX output. The chain and all ramps keep
                 // advancing so time-dependent effects never replay stale audio.
                 let mut peak = 0.0_f32;
@@ -828,9 +1054,25 @@ impl Mixer {
                         .buses
                         .get_disjoint_mut([parent_index, index])
                         .expect("validated parent edge");
-                    parent
-                        .scratch
-                        .add_prefix_from_scaled(&source.scratch, frames, 1.0);
+                    if let Some(line) = self
+                        .latency
+                        .buses
+                        .get_mut(index)
+                        .map(|bus| &mut bus.parent)
+                        .filter(|line| line.active())
+                    {
+                        for frame in 0..frames {
+                            for ch in 0..channels {
+                                *parent.scratch.sample_mut(ch, frame) +=
+                                    line.tick(ch, source.scratch.sample(ch, frame));
+                            }
+                            line.advance();
+                        }
+                    } else {
+                        parent
+                            .scratch
+                            .add_prefix_from_scaled(&source.scratch, frames, 1.0);
+                    }
                 }
                 for s in 0..self.buses[index].sends.len() {
                     let send = &self.buses[index].sends[s];
@@ -843,6 +1085,19 @@ impl Mixer {
                         .get_disjoint_mut([index, target_index])
                         .expect("validated send edge");
                     let send = &mut source.sends[s];
+                    if let Some(line) = self.latency.send_line(index, s, send.target) {
+                        // Gain is evaluated at the source clock, not when the
+                        // previously sent sample leaves the delay line.
+                        for frame in 0..frames {
+                            let gain = send.gain.next();
+                            for ch in 0..channels {
+                                *target.scratch.sample_mut(ch, frame) +=
+                                    line.tick(ch, source.scratch.sample(ch, frame) * gain);
+                            }
+                            line.advance();
+                        }
+                        continue;
+                    }
                     let source_stride = source.scratch.frames();
                     let source_data = source.scratch.samples();
                     let target_stride = target.scratch.frames();

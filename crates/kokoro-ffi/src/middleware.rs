@@ -1,9 +1,15 @@
 //! Additive C entry points. Preserve the layout of all legacy config and stats types.
 use super::*;
+mod convolution;
+pub use convolution::*;
+mod motion;
+mod scene;
 use kokoro_engine::{
     AudioObjectId, EventInstanceId, EventParameters, LatePolicy, LoadMode, MixStateId,
     VoiceManagementConfig,
 };
+pub use motion::*;
+pub use scene::*;
 
 #[repr(C)]
 pub struct KokoroBlockStats {
@@ -709,6 +715,7 @@ pub unsafe extern "C" fn kokoro_engine_register_event_with_voice_group(
             false,
             has_voice_group.then_some(voice_group),
             None,
+            None,
         )
     }
 }
@@ -859,6 +866,93 @@ unsafe fn register_event_with_policy(
             replace,
             voice_group,
             Some(parsed),
+            None,
         )
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_push_snapshot(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    priority: i32,
+    weight: f32,
+    fade_ms: f32,
+) -> u64 {
+    submit_handle(|| {
+        unsafe { engine_ref(engine) }
+            .ok_or(KOKORO_ERR_NULL)?
+            .control
+            .push_snapshot(unsafe { required_str(name) }?, priority, weight, fade_ms)
+            .map(|id| id.0)
+            .map_err(map_audio_error)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_master_levels(
+    engine: *mut KokoroEngine,
+    lufs: *mut f32,
+    peak: *mut f32,
+) -> i32 {
+    guard(|| {
+        let Some(e) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if lufs.is_null() || peak.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let (l, p) = e.control.master_levels();
+        unsafe {
+            *lufs = l;
+            *peak = p;
+        }
+        KOKORO_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_lookahead_limiter(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    threshold: f32,
+    frames: u16,
+) -> i32 {
+    add_bus_effect(engine, bus, || {
+        Box::new(Limiter::with_lookahead(threshold, frames))
+    })
+}
+
+/// Installs a fixed-latency intersample limiter, returning its bypass slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_true_peak_limiter(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    ceiling: f32,
+    frames: u16,
+    out_index: *mut u32,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_index.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let Some(effect) = kokoro_dsp::TruePeakLimiter::new(ceiling, frames) else {
+            return KOKORO_ERR_INVALID;
+        };
+        match engine
+            .control
+            .add_bus_effect_with_id(BusId(bus), Box::new(effect))
+        {
+            Ok(index) => {
+                unsafe {
+                    *out_index = index as u32;
+                }
+                KOKORO_OK
+            }
+            Err(e) => map_audio_error(e),
+        }
+    })
 }

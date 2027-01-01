@@ -87,6 +87,9 @@ struct Options {
     radius: f32,
     max_within_radius: usize,
     warmup_seconds: f64,
+    pitch: Option<f32>,
+    quality: Option<ResamplingQuality>,
+    binaural: bool,
     spatial: bool,
     effects: bool,
     extended_features: bool,
@@ -114,6 +117,9 @@ impl Default for Options {
             radius: 12.0,
             max_within_radius: 2,
             warmup_seconds: 0.25,
+            pitch: None,
+            quality: None,
+            binaural: false,
             spatial: false,
             effects: false,
             extended_features: false,
@@ -199,6 +205,9 @@ Options:
   --radius <n>                       Max-within-radius distance for managed mode (default: 12; 0 disables)
   --max-within-radius <n>            Same-group neighbors allowed within radius (default: 2; 0 disables)
   --warmup-seconds <s>               Warmup audio seconds excluded from metrics (default: 0.25)
+  --pitch <rate>                     Steady PCM playback rate (0.01..16, default: 1)
+  --quality <linear|balanced|high>   Steady PCM pitch quality (default: balanced)
+  --binaural                         Enable parametric headphones (steady, implies --spatial)
   --spatial                          Play events at fixed 3D positions
   --effects                          Add Gain + Lowpass on the SFX bus
   --features                         Add 0.2 effects (Compressor/Reverb/Chorus), send/return,
@@ -367,6 +376,28 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
                 }
                 options.max_rss_growth_mb = value;
             }
+            "--quality" => {
+                options.quality = Some(match next_value(&mut iter, "--quality")?.as_str() {
+                    "linear" => ResamplingQuality::Linear,
+                    "balanced" => ResamplingQuality::Balanced,
+                    "high" => ResamplingQuality::High,
+                    _ => return Err("--quality requires linear, balanced or high".into()),
+                });
+            }
+            "--pitch" => {
+                let raw = next_value(&mut iter, "--pitch")?;
+                let rate = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --pitch '{raw}'"))?;
+                if !(0.01..=16.).contains(&rate) {
+                    return Err("--pitch must be in 0.01..=16".into());
+                }
+                options.pitch = Some(rate);
+            }
+            "--binaural" => {
+                options.binaural = true;
+                options.spatial = true;
+            }
             "--spatial" => options.spatial = true,
             "--effects" => options.effects = true,
             "--features" => options.extended_features = true,
@@ -374,6 +405,15 @@ fn parse_args_from(args: Vec<String>) -> Result<Options, String> {
             "--no-assert" => options.no_assert = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
+    }
+    if options.pitch.is_some() && options.mode != Mode::Steady {
+        return Err("--pitch requires --mode steady".into());
+    }
+    if options.quality.is_some() && options.mode != Mode::Steady {
+        return Err("--quality requires --mode steady".into());
+    }
+    if options.binaural && options.mode != Mode::Steady {
+        return Err("--binaural requires --mode steady".into());
     }
     Ok(options)
 }
@@ -2114,6 +2154,16 @@ fn print_managed_summary(options: &Options, managed: &mut ManagedSummary) {
 
 fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {
     let (control, mut renderer) = setup_engine(options, options.voices)?;
+    if options.binaural {
+        control
+            .set_binaural(BinauralMode::Parametric)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(quality) = options.quality {
+        control
+            .set_resampling_quality(quality)
+            .map_err(|e| e.to_string())?;
+    }
     let mut scratch = vec![0.0_f32; options.block_size * CHANNELS as usize];
     let blocks = blocks_for_seconds(seconds, options.sample_rate, options.block_size);
     let warmup_blocks = blocks_for_seconds(
@@ -2124,7 +2174,10 @@ fn run_steady(options: &Options, seconds: f64) -> Result<RunSummary, String> {
 
     for index in 0..options.voices {
         control
-            .play_event_with(EVENT_NAME, play_options(options, index))
+            .play_event_with(
+                EVENT_NAME,
+                play_options(options, index).with_pitch(options.pitch.unwrap_or(1.)),
+            )
             .map_err(|err| format!("play voice {index}: {err}"))?;
     }
 
@@ -2424,6 +2477,14 @@ fn run_logic(options: &Options, seconds: f64) -> Result<LogicSummary, String> {
         .register_event(
             EventDefinition::new(SCHEDULED_EVENT_NAME, BusId::MASTER)
                 .with_clip(ClipDefinition::new(scheduled_asset))
+                .with_rtpc_binding(RtpcBinding::new(
+                    "BenchDensity",
+                    RtpcTarget::Gain,
+                    0.,
+                    1.,
+                    0.8,
+                    1.,
+                ))
                 .with_fades(0.0, 0.0)
                 .with_priority(128),
         )
@@ -2885,12 +2946,15 @@ fn print_common_checks(summary: &RunSummary, options: &Options) {
 fn print_steady_summary(options: &Options, summary: &mut RunSummary, label: &str) {
     println!();
     println!(
-        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, spatial={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
+        "=== {label} ===\n  sample_rate={} Hz, block={} (budget {:.1} us), voices={}, pitch={}, quality={:?}, spatial={}, binaural={}, effects={}\n  audio={:.3}s ({} blocks, warmup {} blocks), start voices={}",
         options.sample_rate,
         options.block_size,
         options.budget_us(),
         options.voices,
+        options.pitch.unwrap_or(1.),
+        options.quality.unwrap_or_default(),
         options.spatial,
+        options.binaural,
         options.effects,
         summary.audio_seconds,
         summary.blocks,
@@ -3332,6 +3396,45 @@ mod tests {
         assert_eq!(defaults.mode, Mode::Steady);
         assert_eq!(defaults.voices, 256);
         assert_eq!(defaults.resolved_seconds(), 5.0);
+        let headphones = parse_args_from(vec!["--binaural".into()]).unwrap();
+        assert!(headphones.spatial && headphones.binaural);
+        assert!(
+            parse_args_from(vec!["--mode".into(), "stream".into(), "--binaural".into()]).is_err()
+        );
+        assert_eq!(
+            parse_args_from(vec!["--quality".into(), "high".into()])
+                .unwrap()
+                .quality,
+            Some(ResamplingQuality::High)
+        );
+        assert!(parse_args_from(vec!["--quality".into(), "invalid".into()]).is_err());
+        assert!(
+            parse_args_from(vec![
+                "--quality".into(),
+                "linear".into(),
+                "--mode".into(),
+                "stream".into()
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            parse_args_from(vec!["--pitch".into(), "1.25".into()])
+                .unwrap()
+                .pitch,
+            Some(1.25)
+        );
+        for rate in ["0", "NaN", "inf", "16.1"] {
+            assert!(parse_args_from(vec!["--pitch".into(), rate.into()]).is_err());
+        }
+        assert!(
+            parse_args_from(vec![
+                "--pitch".into(),
+                "2".into(),
+                "--mode".into(),
+                "stream".into()
+            ])
+            .is_err()
+        );
 
         let parsed = parse_args_from(vec![
             "--mode".into(),

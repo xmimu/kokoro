@@ -1,12 +1,23 @@
 //! Spatial audio math for Kokoro.
 //!
-//! This crate contains pure functions and small value types used by the audio
-//! thread to compute distance attenuation, stereo panning and optionally
-//! Doppler pitch. It has no engine or game-engine dependency.
+//! Distance attenuation, stereo panning, Doppler pitch and binaural responses.
+//! Prepare [`HrirBank`] on a host thread; directional lookups and response
+//! synthesis allocate nothing. No engine or game-engine dependency.
 
 #![forbid(unsafe_code)]
 
-use std::f32::consts::{FRAC_PI_4, PI};
+use std::f32::consts::FRAC_PI_4;
+
+mod binaural;
+mod motion;
+pub mod rooms;
+mod scene;
+pub use binaural::{BinauralMode, HrirBank, HrirDirection, MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS};
+pub use motion::{MOTION_CLIPPED, MOTION_NEAR, MOTION_OUTLIER, MotionConfig, doppler_pitch};
+pub use scene::{
+    AttenuationCurve, MAX_LISTENERS, MotionMix, ReverbZone, SpatialListener, SpatialMix,
+    spatialize_listeners, spatialize_motion, spatialize_transmitted,
+};
 
 /// A 3D vector represented as a plain array, compatible with Godot and most
 /// game engines without extra conversion.
@@ -34,6 +45,24 @@ impl Default for Listener {
 }
 
 impl Listener {
+    /// Unit vector in camera space (+X right, +Y up, −Z front). A coincident
+    /// source uses the front response. The independent distance anchor does
+    /// not affect head orientation.
+    pub fn local_direction(&self, position: Vec3) -> Vec3 {
+        let front = [0., 0., -1.];
+        let Some(direction) = normalize(sub(position, self.position)) else {
+            return front;
+        };
+        let right = self.right();
+        let forward = self.forward_normalized();
+        normalize([
+            dot(direction, right),
+            dot(direction, cross(right, forward)),
+            -dot(direction, forward),
+        ])
+        .unwrap_or(front)
+    }
+
     /// Creates a listener at `position` facing `-Z`.
     pub fn at(position: Vec3) -> Self {
         Self {
@@ -63,6 +92,8 @@ pub enum AttenuationModel {
     None,
     /// Linear roll-off between `min_distance` and `max_distance`.
     Linear,
+    /// Piecewise-linear gain over normalized distance between min and max.
+    Curve(AttenuationCurve),
     /// Inverse distance roll-off: `min / (min + rolloff * (d - min))`.
     InverseDistance {
         /// Controls how quickly the volume drops with distance.
@@ -137,7 +168,7 @@ pub fn spatialize_from(
     let distance = length(sub(emitter_position, attenuation_position));
     let gain = distance_gain(distance, config);
 
-    let pan = if camera_distance > 1e-6 {
+    let pan = if camera_distance > 1e-6 && camera_distance.is_finite() {
         let direction = scale(delta, 1.0 / camera_distance);
         let right = listener.right();
         dot(direction, right).clamp(-1.0, 1.0)
@@ -186,6 +217,12 @@ pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32 {
         }
         match config.attenuation {
             AttenuationModel::None => 1.0,
+            AttenuationModel::Curve(curve) => {
+                if max <= min {
+                    return 0.0;
+                }
+                curve.gain((distance - min) / (max - min))
+            }
             AttenuationModel::Linear => {
                 if max > min {
                     let t = (distance - min) / (max - min);
@@ -211,27 +248,6 @@ pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32 {
         }
     };
     (base * config.gain).clamp(0.0, 16.0)
-}
-
-/// Computes a Doppler pitch factor given listener/emitter positions and
-/// velocities.
-///
-/// A source moving toward the listener yields a factor above `1.0`. The result
-/// is clamped to `[0.5, 2.0]` to keep resampling stable.
-pub fn doppler_pitch(
-    listener_position: Vec3,
-    listener_velocity: Vec3,
-    emitter_position: Vec3,
-    emitter_velocity: Vec3,
-    speed_of_sound: f32,
-) -> f32 {
-    let speed = speed_of_sound.max(1.0);
-    let delta = sub(emitter_position, listener_position);
-    let Some(direction) = normalize(delta) else {
-        return 1.0;
-    };
-    let relative_velocity = dot(sub(emitter_velocity, listener_velocity), direction);
-    (speed / (speed + relative_velocity).max(1.0)).clamp(0.5, 2.0)
 }
 
 /// Computes a simple 2D pan position from an emitter offset on the X axis.
@@ -268,14 +284,12 @@ fn length(v: Vec3) -> f32 {
 
 fn normalize(v: Vec3) -> Option<Vec3> {
     let len = length(v);
-    if len <= 1e-6 {
+    if len <= 1e-6 || !len.is_finite() {
         None
     } else {
         Some(scale(v, 1.0 / len))
     }
 }
-
-const _: f32 = PI;
 
 #[cfg(test)]
 mod tests {

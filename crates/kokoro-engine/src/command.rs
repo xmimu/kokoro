@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use kokoro_dsp::AudioEffect;
-use kokoro_spatial::Listener;
+use kokoro_spatial::{Listener, ReverbZone};
 use kokoro_types::{BusId, EmitterId, VoiceHandle};
 
+use crate::control::automation::BusUpdates;
 use crate::parameters::ShortName;
 use crate::stream::StreamHandle;
 use crate::{AudioObjectId, EventInstanceId, event::RegisteredEvent, instance::InstanceData};
@@ -48,6 +49,8 @@ pub struct PlayOptions {
     pub bus: Option<BusId>,
     /// Overrides the event's priority.
     pub priority: Option<u8>,
+    /// Override the event profile. None inherits the event, including on scheduled plays.
+    pub spatial_profile: Option<crate::SpatialProfile>,
 }
 
 impl Default for PlayOptions {
@@ -59,6 +62,7 @@ impl Default for PlayOptions {
             position: None,
             bus: None,
             priority: None,
+            spatial_profile: None,
         }
     }
 }
@@ -99,6 +103,12 @@ impl PlayOptions {
         self
     }
 
+    /// Overrides the event's rendering profile for this play.
+    pub fn with_spatial_profile(mut self, profile: crate::SpatialProfile) -> Self {
+        self.spatial_profile = Some(profile);
+        self
+    }
+
     /// Overrides the voice priority.
     pub fn with_priority(mut self, priority: u8) -> Self {
         self.priority = Some(priority);
@@ -111,22 +121,46 @@ impl PlayOptions {
 /// Every variant is fixed-size or carries `Arc`/`Box` ownership, so the command
 /// queue never allocates and is safe to use across the thread boundary.
 pub(crate) enum AudioCommand {
+    SetMotionConfig(kokoro_spatial::MotionConfig),
+    ProbeMotion(Option<VoiceHandle>),
+    SetListeners(crate::spatial::Listeners),
+    Environments(Box<[crate::EnvironmentZone]>),
+    SetReverbZones(BusId, Box<[ReverbZone]>),
+    SetDirectivity(EmitterId, Option<crate::spatial::Cone>),
+    SetAirAbsorption(EmitterId, [f32; 3]),
+    SetOcclusion(
+        EmitterId,
+        usize,
+        crate::Occlusion,
+        f32,
+        crate::spatial::Spectrum,
+    ),
+    SetBinaural(Option<crate::binaural::PreparedBinaural>),
     SetAttenuationPosition(Option<[f32; 3]>),
     EmitterBatch(Box<[(EmitterId, [f32; 3])]>),
     SetUserGain(BusId, f32),
+    SetResamplingQuality(crate::source::PreparedQuality),
     SetMix(Box<crate::control::mix::MixUpdate>),
     DestroyObject(AudioObjectId),
     StopInstance(EventInstanceId),
     ObjectImportance(AudioObjectId, i16),
-    ObjectRtpc(AudioObjectId, ShortName, Option<f32>),
-    InstanceRtpc(EventInstanceId, ShortName, Option<f32>),
-    ApplySnapshot(Box<crate::Snapshot>),
+
+    Parameters(Box<crate::instance::ParameterBatch>),
+    ApplyMixPlan(Box<crate::control::routing::MixPlan>),
+    SetBusAutomation(BusUpdates),
+    SetBusEffectBypass {
+        bus: BusId,
+        index: usize,
+        bypass: bool,
+        fade_ms: f32,
+    },
     RemoveEmitter(EmitterId),
     RemoveBusSend {
         bus: BusId,
         target: BusId,
     },
     SetBusEffectParamAt {
+        smoothing_ms: f32,
         bus: BusId,
         index: usize,
         param: ShortName,
@@ -158,6 +192,10 @@ pub(crate) enum AudioCommand {
         handle: VoiceHandle,
         pitch: f32,
     },
+    SetVoiceSpatialProfile {
+        handle: VoiceHandle,
+        profile: Option<crate::SpatialProfile>,
+    },
     SetVoicePosition {
         handle: VoiceHandle,
         position: [f32; 3],
@@ -173,8 +211,10 @@ pub(crate) enum AudioCommand {
         id: BusId,
         name: Arc<str>,
         parent: Option<BusId>,
+        routes: Option<Box<kokoro_mixer::PreparedRouting>>,
     },
     SetBusVolume {
+        smoothing_ms: f32,
         bus: BusId,
         volume: f32,
     },
@@ -189,8 +229,10 @@ pub(crate) enum AudioCommand {
     AddBusEffect {
         bus: BusId,
         effect: Box<dyn AudioEffect>,
+        routes: Option<Box<kokoro_mixer::PreparedRouting>>,
     },
     SetBusSend {
+        smoothing_ms: f32,
         bus: BusId,
         target: BusId,
         gain: f32,
@@ -201,6 +243,7 @@ pub(crate) enum AudioCommand {
     },
     SeekStream {
         handle: VoiceHandle,
+        target_frame: u64,
         stream: StreamHandle,
     },
     SeekManaged(VoiceHandle, u64),
@@ -212,14 +255,17 @@ pub(crate) enum AudioCommand {
     },
     SetRtpc {
         name: ShortName,
-        value: f32,
+        value: Option<f32>,
+        updates: BusUpdates,
     },
     SetListener {
         listener: Listener,
+        velocity: [f32; 3],
     },
     SetEmitterPosition {
         emitter: EmitterId,
         position: [f32; 3],
+        velocity: [f32; 3],
     },
 }
 
@@ -238,10 +284,8 @@ impl AudioCommand {
 
     /// Commands that change object state observable by a logic plan.
     pub(crate) fn changes_objects(&self) -> bool {
-        matches!(
-            self,
-            Self::DestroyObject(_) | Self::ObjectImportance(..) | Self::ObjectRtpc(..)
-        )
+        matches!(self, Self::DestroyObject(_) | Self::ObjectImportance(..))
+            || matches!(self,Self::Parameters(b) if matches!(b.scope,crate::instance::ParameterScope::Object(_)))
     }
 
     /// Commands that change the bus/send graph or mix routing.
@@ -249,6 +293,8 @@ impl AudioCommand {
         matches!(
             self,
             Self::AddBus { .. }
+                | Self::Environments(..)
+                | Self::SetReverbZones(..)
                 | Self::SetUserGain(..)
                 | Self::SetMix(_)
                 | Self::SetBusVolume { .. }
@@ -258,7 +304,9 @@ impl AudioCommand {
                 | Self::SetBusSend { .. }
                 | Self::RemoveBusSend { .. }
                 | Self::SetBusEffectParamAt { .. }
-                | Self::ApplySnapshot(_)
-        )
+                | Self::ApplyMixPlan(_)
+                | Self::SetBusAutomation(_)
+                | Self::SetBusEffectBypass { .. }
+        ) || matches!(self, Self::SetRtpc { updates, .. } if !updates.is_empty())
     }
 }

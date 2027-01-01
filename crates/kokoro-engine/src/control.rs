@@ -20,9 +20,13 @@ use crate::{
     AudioObjectId, EventInstance, EventInstanceId, EventParameters, VoiceManagementConfig,
     instance::{AudioObject, InstanceData},
 };
+pub(crate) mod automation;
 mod bank;
+mod convolution;
 pub(crate) mod mix;
 mod objects;
+pub(crate) mod routing;
+mod spatial;
 use crate::loader::{AssetLoader, LoadedAudio, MAX_LOADS};
 use crate::parameters::{ShortName, shuffle_step};
 use crate::renderer::Garbage;
@@ -30,6 +34,7 @@ use crate::rng::XorShift64;
 use crate::shared::{EngineShared, EngineStats, VoiceManagementDiagnostics};
 use crate::snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 use crate::stream::{StreamControl, StreamHandle, StreamManager};
+use automation::BusRtpcTarget;
 pub use bank::{BankDiagnostic, BankUpdate};
 
 #[allow(dead_code)]
@@ -44,6 +49,7 @@ struct BusRecord {
 
 struct EffectRecord {
     name: String,
+    latency: usize,
     params: &'static [kokoro_dsp::ParamDesc],
 }
 
@@ -99,8 +105,8 @@ struct InstanceRecord {
 
 struct ControlState {
     mix: mix::MixStates,
-    positions: HashMap<EmitterId, [f32; 3]>,
-    last_listener: Option<Listener>,
+    positions: HashMap<EmitterId, ([f32; 3], [f32; 3])>,
+    last_listener: Option<(Listener, [f32; 3])>,
     assets: AssetManager,
     events: HashMap<EventId, Arc<RegisteredEvent>>,
     objects: HashMap<AudioObjectId, AudioObject>,
@@ -112,15 +118,21 @@ struct ControlState {
     buses: HashMap<BusId, BusRecord>,
     bus_names: HashMap<String, BusId>,
     bus_sends: HashMap<(BusId, BusId), f32>,
+    sidechains: HashMap<BusId, crate::Sidechain>,
+    latency_groups: HashMap<BusId, usize>,
+    latency_budget: kokoro_mixer::LatencyBudget,
     snapshots: HashMap<String, Snapshot>,
     effect_params: HashMap<(BusId, usize, String), f32>,
     switches: HashMap<String, String>,
     states: HashMap<String, String>,
-    rtpcs: HashSet<String>,
+    rtpcs: HashMap<String, f32>,
+    bindings: automation::Bindings,
     selection_states: HashMap<EventId, ControlSelectionState>,
     streams: HashMap<u64, StreamControl>,
     restores: VecDeque<Restore>,
     resident_effect_bytes: usize,
+    binaural_pools: usize,
+    binaural_max_taps: usize,
     voice_streams: HashMap<VoiceHandle, VoiceStream>,
     async_loads: HashMap<u64, AsyncLoadEntry>,
     loader: Option<AssetLoader>,
@@ -249,15 +261,21 @@ impl EngineControl {
             buses,
             bus_names,
             bus_sends: HashMap::new(),
+            sidechains: HashMap::new(),
+            latency_groups: HashMap::new(),
+            latency_budget: Default::default(),
             snapshots: HashMap::new(),
             effect_params: HashMap::new(),
             switches: HashMap::new(),
             states: HashMap::new(),
-            rtpcs: HashSet::new(),
+            rtpcs: HashMap::new(),
+            bindings: Default::default(),
             selection_states: HashMap::new(),
             streams: HashMap::new(),
             restores: VecDeque::new(),
             resident_effect_bytes: 0,
+            binaural_pools: 0,
+            binaural_max_taps: 0,
             voice_streams: HashMap::new(),
             async_loads: HashMap::new(),
             loader: None,
@@ -392,6 +410,8 @@ impl EngineControl {
             state.restores.clear();
             // Queued and active effects are dropped directly during shutdown.
             state.resident_effect_bytes = 0;
+            state.binaural_pools = 0;
+            state.binaural_max_taps = 0;
         } else if self.inner.shared.management.is_some()
             && let Some(manager) = self.inner.stream_manager.get()
         {
@@ -527,6 +547,14 @@ impl EngineControl {
                 Garbage::Event(handle, _) if self.inner.shared.management.is_some() => {
                     state.voice_streams.remove(handle);
                     state.restores.retain(|r| r.handle != *handle);
+                }
+                Garbage::Binaural(prepared) => {
+                    state.binaural_pools = state.binaural_pools.saturating_sub(1);
+                    if state.binaural_pools == 0 {
+                        state.binaural_max_taps = 0;
+                    }
+                    state.resident_effect_bytes =
+                        state.resident_effect_bytes.saturating_sub(prepared.bytes);
                 }
                 Garbage::VoiceEffect { bytes, .. } => {
                     state.resident_effect_bytes =
@@ -1288,6 +1316,13 @@ impl EngineControl {
         }
         let mut invalid =
             |field, message, fix| report(None, field, EngineError::InvalidValue(message), fix);
+        if event.rtpc_bindings.len() > self.config().max_rtpcs {
+            invalid(
+                "rtpc_bindings",
+                "Too many voice bindings",
+                "Increase max_rtpcs",
+            )?;
+        }
         for binding in &event.rtpc_bindings {
             if ShortName::new(&binding.parameter).is_none() {
                 invalid(
@@ -1298,7 +1333,7 @@ impl EngineControl {
             }
             if !binding.input_min.is_finite()
                 || !binding.input_max.is_finite()
-                || (binding.input_max - binding.input_min).abs() <= f32::EPSILON
+                || binding.input_max <= binding.input_min
             {
                 invalid(
                     "rtpc_bindings.input",
@@ -1306,11 +1341,17 @@ impl EngineControl {
                     "Specify distinct finite boundaries",
                 )?;
             }
-            if !binding.output_min.is_finite() || !binding.output_max.is_finite() {
+            if binding
+                .validate_range(
+                    binding.target.bounds(),
+                    binding.target == crate::RtpcTarget::Gain,
+                )
+                .is_err()
+            {
                 invalid(
                     "rtpc_bindings.output",
-                    "RTPC output range must be finite",
-                    "Specify finite boundaries",
+                    "Invalid voice mapping",
+                    "Check target range, curve and smoothing",
                 )?;
             }
         }
@@ -1383,6 +1424,11 @@ impl EngineControl {
             });
         event.id = id;
         let arc = Arc::new(RegisteredEvent {
+            parameters: event
+                .rtpc_bindings
+                .iter()
+                .map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()))
+                .collect(),
             definition: Arc::new(event),
             playback_state,
         });
@@ -1443,6 +1489,7 @@ impl EngineControl {
             id,
             name: name_arc.clone(),
             parent: Some(parent),
+            routes: self.plan_for_addition(&state, routing::Addition::Bus(parent))?,
         })?;
         state.next_bus_id += 1;
         state.buses.insert(
@@ -1482,7 +1529,12 @@ impl EngineControl {
         if !state.buses.contains_key(&bus) {
             return Err(EngineError::BusNotFound(format!("{bus:?}")));
         }
-        self.send(AudioCommand::SetBusVolume { bus, volume })?;
+        let (value, smoothing_ms) = state.automated(BusRtpcTarget::Volume { bus }, volume);
+        self.send(AudioCommand::SetBusVolume {
+            bus,
+            volume: value,
+            smoothing_ms,
+        })?;
         if let Some(record) = state.buses.get_mut(&bus) {
             record.volume = volume;
         }
@@ -1548,11 +1600,26 @@ impl EngineControl {
         {
             return Err(EngineError::CapacityExceeded("bus sends"));
         }
-        self.send(AudioCommand::SetBusSend {
-            bus: source,
-            target,
-            gain,
-        })?;
+        if (!state.latency_groups.is_empty() || !state.sidechains.is_empty())
+            && !state.bus_sends.contains_key(&(source, target))
+        {
+            let mut sends = state.send_states();
+            sends.push(BusSendState {
+                source,
+                target,
+                gain,
+            });
+            self.submit_routing_plan(&state, &sends, &[], &[])?;
+        } else {
+            let (value, smoothing_ms) =
+                state.automated(BusRtpcTarget::SendGain { source, target }, gain);
+            self.send(AudioCommand::SetBusSend {
+                bus: source,
+                target,
+                gain: value,
+                smoothing_ms,
+            })?;
+        }
         state.bus_sends.insert((source, target), gain);
         Ok(())
     }
@@ -1560,10 +1627,16 @@ impl EngineControl {
     /// Removes a send and releases its route slot.
     pub fn remove_bus_send(&self, source: BusId, target: BusId) -> EngineResult<()> {
         let mut state = self.lock_state();
-        self.send(AudioCommand::RemoveBusSend {
-            bus: source,
-            target,
-        })?;
+        if !state.latency_groups.is_empty() {
+            let mut sends = state.send_states();
+            sends.retain(|edge| (edge.source, edge.target) != (source, target));
+            self.submit_routing_plan(&state, &sends, &[], &[])?;
+        } else {
+            self.send(AudioCommand::RemoveBusSend {
+                bus: source,
+                target,
+            })?;
+        }
         state.bus_sends.remove(&(source, target));
         Ok(())
     }
@@ -1587,15 +1660,7 @@ impl EngineControl {
             })
             .collect();
         buses.sort_by_key(|entry| entry.bus.raw());
-        let mut sends: Vec<BusSendState> = state
-            .bus_sends
-            .iter()
-            .map(|((source, target), gain)| BusSendState {
-                source: *source,
-                target: *target,
-                gain: *gain,
-            })
-            .collect();
+        let mut sends = state.send_states();
         sends.sort_by_key(|entry| (entry.source.raw(), entry.target.raw()));
         let mut effect_params: Vec<EffectParamState> = state
             .effect_params
@@ -1631,7 +1696,12 @@ impl EngineControl {
         let Some(snapshot) = state.snapshots.get(name).cloned() else {
             return Err(EngineError::SnapshotNotFound(name.to_string()));
         };
-        self.send(AudioCommand::ApplySnapshot(Box::new(snapshot.clone())))?;
+        self.submit_routing_plan(
+            &state,
+            &snapshot.sends,
+            &snapshot.buses,
+            &snapshot.effect_params,
+        )?;
         for entry in &snapshot.buses {
             if let Some(record) = state.buses.get_mut(&entry.bus) {
                 record.volume = entry.volume;
@@ -1685,6 +1755,7 @@ impl EngineControl {
         mut effect: Box<dyn AudioEffect>,
     ) -> EngineResult<usize> {
         effect.prepare(&self.inner.config.audio);
+        let latency = effect.latency_frames();
         let name = effect.name().to_string();
         let params = effect.params();
         if ShortName::new(&name).is_none()
@@ -1707,18 +1778,32 @@ impl EngineControl {
         let mut state = self.lock_state();
         let record = state
             .buses
-            .get_mut(&bus)
+            .get(&bus)
             .ok_or_else(|| EngineError::BusNotFound(format!("{bus:?}")))?;
         let index = record.effects.len();
         if index >= self.inner.config.max_effects_per_bus {
             return Err(EngineError::CapacityExceeded("bus effects"));
         }
-        if let Err((error, rejected)) = self.try_send(AudioCommand::AddBusEffect { bus, effect }) {
+        let routes = self.plan_for_addition(&state, routing::Addition::Effect(bus, latency))?;
+        if let Err((error, rejected)) = self.try_send(AudioCommand::AddBusEffect {
+            bus,
+            effect,
+            routes,
+        }) {
             drop(state);
             drop(rejected);
             return Err(error);
         }
-        record.effects.push(EffectRecord { name, params });
+        state
+            .buses
+            .get_mut(&bus)
+            .unwrap()
+            .effects
+            .push(EffectRecord {
+                name,
+                params,
+                latency,
+            });
         for (param, value) in initial {
             state.effect_params.insert((bus, index, param), value);
         }
@@ -1769,21 +1854,26 @@ impl EngineControl {
                 "invalid effect index or parameter value",
             ));
         }
-        if !record.effects[index]
+        let descriptor = record.effects[index]
             .params
             .iter()
-            .any(|descriptor| descriptor.name == param)
+            .find(|descriptor| descriptor.name == param)
+            .ok_or(EngineError::InvalidValue("unknown effect parameter"))?;
+        if let kokoro_dsp::ParamKind::Bounded { min, max } = descriptor.kind
+            && !(min..=max).contains(&value)
         {
-            return Err(EngineError::InvalidValue("unknown effect parameter"));
+            return Err(EngineError::InvalidValue("effect parameter out of bounds"));
         }
         let short = ShortName::new(param).ok_or(EngineError::InvalidValue(
             "parameter name must be 1..=32 bytes",
         ))?;
+        let (resolved, smoothing_ms) = state.effect_value(bus, index, param, value);
         self.send(AudioCommand::SetBusEffectParamAt {
             bus,
             index,
             param: short,
-            value,
+            value: resolved,
+            smoothing_ms,
         })?;
         state
             .effect_params
@@ -1842,25 +1932,10 @@ impl EngineControl {
     // RTPC / Switch / State
     // ------------------------------------------------------------------
 
-    /// Sets a global RTPC (real-time parameter) value.
-    ///
-    /// RTPC values are clamped by each event's [`crate::RtpcBinding`] input range.
-    /// Parameter names are limited to 32 bytes.
-    pub fn set_rtpc(&self, name: &str, value: f32) -> EngineResult<()> {
-        if !value.is_finite() {
-            return Err(EngineError::InvalidValue("RTPC value must be finite"));
-        }
-        let Some(name) = ShortName::new(name) else {
-            return Err(EngineError::InvalidValue("RTPC name must be 1..=32 bytes"));
-        };
-        let mut state = self.lock_state();
-        if !state.rtpcs.contains(name.as_str()) && state.rtpcs.len() >= self.inner.config.max_rtpcs
-        {
-            return Err(EngineError::CapacityExceeded("RTPC parameters"));
-        }
-        self.send(AudioCommand::SetRtpc { name, value })?;
-        state.rtpcs.insert(name.as_str().to_string());
-        Ok(())
+    /// Change pitch quality for existing and new voices at the next internal
+    /// block boundary. Preserves fractional cursors and stream history.
+    pub fn set_resampling_quality(&self, quality: crate::ResamplingQuality) -> EngineResult<()> {
+        self.send(AudioCommand::SetResamplingQuality(quality.prepare()))
     }
 
     /// Sets the active value of a global switch group.
@@ -1925,27 +2000,33 @@ impl EngineControl {
     // Spatial
     // ------------------------------------------------------------------
 
-    /// Updates the listener pose used for spatialization.
+    /// Returns to one stationary listener, retaining the first distance anchor.
     pub fn set_listener(&self, listener: Listener) -> EngineResult<()> {
+        self.set_listener_motion(listener, [0.; 3])
+    }
+    /// Single camera and explicit velocity of the distance anchor, in m/s.
+    /// Keeps slot zero's attenuation position, just like set_listener.
+    pub fn set_listener_motion(&self, listener: Listener, velocity: [f32; 3]) -> EngineResult<()> {
         if !listener
             .position
             .iter()
             .chain(&listener.forward)
             .chain(&listener.up)
+            .chain(&velocity)
             .all(|value| value.is_finite())
         {
             return Err(EngineError::InvalidValue("listener pose must be finite"));
         }
         let mut state = self.lock_state();
-        if state.last_listener == Some(listener) {
+        if state.last_listener == Some((listener, velocity)) {
             return Ok(());
         }
-        self.send(AudioCommand::SetListener { listener })?;
-        state.last_listener = Some(listener);
+        self.send(AudioCommand::SetListener { listener, velocity })?;
+        state.last_listener = Some((listener, velocity));
         Ok(())
     }
 
-    /// Independent distance reference for third-person cameras. `None` follows the listener.
+    /// Independent distance reference for camera zero. `None` follows the camera.
     pub fn set_attenuation_position(&self, position: Option<[f32; 3]>) -> EngineResult<()> {
         if position.is_some_and(|p| p.iter().any(|v| !v.is_finite())) {
             return Err(EngineError::InvalidValue("invalid attenuation position"));
@@ -1993,24 +2074,13 @@ impl EngineControl {
         Ok(())
     }
 
-    /// Updates the world-space position of an emitter.
+    /// Updates the world-space position of an emitter and clears its velocity.
     pub fn set_emitter_position(&self, emitter: EmitterId, position: [f32; 3]) -> EngineResult<()> {
-        if !position.iter().all(|v| v.is_finite()) {
-            return Err(EngineError::InvalidValue("emitter position must be finite"));
-        }
-        let mut state = self.lock_state();
-        if !state.emitters.contains(&emitter) {
-            return Err(EngineError::InvalidValue("unknown emitter"));
-        }
-        if state.positions.get(&emitter) == Some(&position) {
-            return Ok(());
-        }
-        self.send(AudioCommand::SetEmitterPosition { emitter, position })?;
-        state.positions.insert(emitter, position);
-        Ok(())
+        self.set_emitter_motion(emitter, position, [0.; 3])
     }
 
-    /// Coalesce a simulation tick's poses; validate every ID before publishing one batch.
+    /// Coalesce a simulation tick's poses, clearing their velocities. Validates
+    /// every ID before publishing one batch.
     pub fn set_emitter_positions(
         &self,
         updates: impl IntoIterator<Item = (EmitterId, [f32; 3])>,
@@ -2030,14 +2100,16 @@ impl EngineControl {
         if changed.keys().any(|id| !state.emitters.contains(id)) {
             return Err(EngineError::InvalidValue("unknown emitter"));
         }
-        changed.retain(|id, p| state.positions.get(id) != Some(p));
+        changed.retain(|id, p| state.positions.get(id) != Some(&(*p, [0.; 3])));
         if changed.is_empty() {
             return Ok(());
         }
         self.send(AudioCommand::EmitterBatch(
             changed.iter().map(|(&id, &p)| (id, p)).collect(),
         ))?;
-        state.positions.extend(changed);
+        state
+            .positions
+            .extend(changed.into_iter().map(|(id, p)| (id, (p, [0.; 3]))));
         Ok(())
     }
 
@@ -2258,6 +2330,7 @@ impl EngineControl {
         state.streams.insert(new_stream_id, new_control);
         if let Err(err) = self.send(AudioCommand::SeekStream {
             handle,
+            target_frame,
             stream: new_stream,
         }) {
             let control = state
@@ -2442,6 +2515,7 @@ impl EngineControl {
                         state.next_generation,
                         id,
                         handle,
+                        &event,
                     );
                     Some(Box::new(InstanceData::compile(
                         ticket, object, params, &event,

@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 /// Captured atomically with clip selection. Instance overrides shadow object
-/// values, which in turn shadow global values. Switches affect selection only.
+/// values, which shadow event and then global values. Switches affect selection only.
 #[derive(Default, Clone, Debug)]
 pub struct EventParameters {
     pub options: PlayOptions,
@@ -64,6 +64,7 @@ pub struct EventInstance {
     pub object: AudioObjectId,
     pub voice: VoiceHandle,
     pub(crate) generation: u64,
+    pub(crate) names: Arc<[ShortName]>,
     status: Arc<AtomicU8>,
     reason: Arc<AtomicU32>,
 }
@@ -73,12 +74,18 @@ impl EventInstance {
         generation: u64,
         object: AudioObjectId,
         voice: VoiceHandle,
+        event: &EventDefinition,
     ) -> Self {
         Self {
             id,
             object,
             voice,
             generation,
+            names: event
+                .rtpc_bindings
+                .iter()
+                .map(|b| ShortName::new(&b.parameter).unwrap())
+                .collect(),
             status: Arc::new(AtomicU8::new(InstanceState::Submitted as u8)),
             reason: Arc::new(AtomicU32::new(0)),
         }
@@ -195,4 +202,16 @@ impl Drop for InstanceData {
             self.ticket.transition(InstanceState::Cancelled);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ParameterScope {
+    Event(kokoro_types::EventId),
+    Object(AudioObjectId),
+    Instance(EventInstanceId),
+}
+pub(crate) struct ParameterBatch {
+    pub scope: ParameterScope,
+    pub event: Option<Arc<crate::event::RegisteredEvent>>,
+    pub changes: Vec<(ShortName, Option<f32>)>,
 }

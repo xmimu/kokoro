@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.4.0 及工作树中尚未发布的 0.4.x 检查与诊断接口。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
+本文介绍 Kokoro 的 Rust API 和 C ABI。[动态混音](mixing/MIX_AUTOMATION.md)和[空间音频](SPATIAL_AUDIO.md)分别说明总线自动化、监听者配置与声源路由。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -154,10 +154,11 @@ pub struct PlayOptions {
     pub position: Option<[f32; 3]>,
     pub bus: Option<BusId>,     // 覆盖事件目标 Bus
     pub priority: Option<u8>,   // 覆盖事件优先级
+    pub spatial_profile: Option<SpatialProfile>, // None 继承事件
 }
 ```
 
-Builder：`new()`、`with_volume(v)`、`with_pitch(p)`、`on_emitter(id)`、`at_position([x,y,z])`、`on_bus(bus)`、`with_priority(p)`。
+Builder：`new()`、`with_volume(v)`、`with_pitch(p)`、`on_emitter(id)`、`at_position([x,y,z])`、`on_bus(bus)`、`with_priority(p)`、`with_spatial_profile(profile)`。
 
 ### Event / Clip 定义
 
@@ -211,6 +212,7 @@ pub struct EventDefinition {
     pub concurrency: ConcurrencySettings,
     pub priority: u8,
     pub spatial: SpatialSettings,
+    pub spatial_profile: SpatialProfile, // Auto | Pan | Parametric | HrtfLow | HrtfMedium | HrtfHigh
     pub fade_in_ms: f32,
     pub fade_out_ms: f32,                // 默认 5.0
     pub volume_randomization: f32,       // [0,1]
@@ -247,6 +249,7 @@ impl EventDefinition {
     pub fn with_concurrency(self, max_instances: u32, mode: ConcurrencyMode) -> Self;
     pub fn with_priority(self, priority: u8) -> Self;
     pub fn with_spatial(self, config: SpatialConfig) -> Self;
+    pub fn with_spatial_profile(self, profile: SpatialProfile) -> Self;
     pub fn with_fades(self, fade_in_ms: f32, fade_out_ms: f32) -> Self;
     pub fn with_randomization(self, volume_randomization: f32, pitch_randomization_semitones: f32) -> Self;
     pub fn with_cooldown_ms(self, cooldown_ms: f32) -> Self;
@@ -304,7 +307,7 @@ control.destroy_audio_object(actor)?;
 - 票据含 `id: EventInstanceId`、`object: AudioObjectId`、`voice: VoiceHandle`。`state()` 返回 `Submitted / Scheduled / Playing / Finished / Stolen / Rejected / Cancelled`；暂停、停止淡出和尾音仍可能显示 `Playing`。票据可克隆，通知队列溢出不影响终态。通过 `voice` 调用已有 Pause/Seek/效果接口。
 - 记 `R = max_voices`、`Q = max_commands`。默认模式 `L = R`，管理模式 `L = max_logical_voices`。实例注册表容量为 `2L + Q + min(⌊Q/4⌋, L+1) + 32`，计划最多 `2L` 条；实际命令环容量为 `Q + min(⌊Q/4⌋, R+1)`。`instance_state` / `instance_reject_reason` 可按 ID 查询。非终态记录全部保留；满时按插入顺序淘汰最早终态记录，无终态可淘汰则返回 `CapacityExceeded`。
 - `tick_logic()` 由宿主或离线渲染按低频周期调用，发布带版本、对象/路由版本与生效帧的优先级计划。Renderer 每块从预分配三缓冲无锁读取最新完整计划，校验条目预算与版本，复核实例存活与非终态后才更新 Voice 优先级；版本不匹配、不完整或条目尚未到生效帧时下一块重试，过期计划不会复活已停止实例。
-- `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复全局值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
+- `set_object_importance(object, bias: i16)` 调整存量和未来播放的优先级；`clear_object_switch(object, group)`、`clear_object_rtpc(object, name)` 恢复下层值。`set_instance_parameter(id, name, value)` 与 `clear_instance_parameter` 作用于已有绑定。实例覆盖优先于对象，全局 State 只在选片时读取。
 - `set_emitter_positions(iter)` 接受 `(EmitterId, [f32; 3])` 批次；同 ID 取最后值。`set_attenuation_position(Some(position))` 单独指定距离参考点，传 `None` 跟随 Listener。
 
 #### 混音与资源发布
@@ -315,7 +318,7 @@ control.destroy_audio_object(actor)?;
 | `push_mix_state(&[(bus, db)], fade_ms)` | 新增权重 1 的层，返回 `MixStateId`。每 Bus 一项，偏移 −144..24 dB。每引擎 `kokoro_mixer::MAX_MIX_LAYERS`（64）个在用层，含队列和淡出，满时返回 `CapacityExceeded("mix layers")` |
 | `set_mix_weight(id, weight, fade_ms)` / `pop_mix_state(id, fade_ms)` | 权重 0..1。每层独立做线性增益过渡，0ms 立即生效；同层更新可改时长。层增益相乘后限至 −144..24 dB。Pop 后 ID 立即失效，相关 Bus 全部淡出完成才归还容量 |
 | `bus_meter(bus) -> Option<BusMeter>` | 最近内部块的门控后 `peak` / `rms`，含全部起播子段 |
-| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限（`1..=2R+Q`，默认 `R+1`）和正的聚合解码帧率（默认采样率乘会话上限）。查询 `(已占许可数, PCM 环字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。仅默认模式 Seek 需要额外许可 |
+| `configure_streams(limit)` / `configure_streams_with_bandwidth(limit, frames_per_second)` / `stream_usage()` | 首次开流前配置会话上限（`1..=2R+Q`，默认 `R+1`）和正的聚合解码帧率（默认采样率乘会话上限）。查询 `(已占许可数, PCM 环及 256 帧历史缓冲字节数)`。工作线程创建失败可重试配置，直接播放将按默认上限重试。成功初始化后上限固定。仅默认模式 Seek 需要额外许可 |
 | `reload_asset_bytes(key, bytes, extension, mode)` | 保持 `AssetId` 更新缓存 `revision`，已注册 Clip 仍引用原版本 |
 | `begin_bank_update()` / `commit_bank_update(update)` | `BankUpdate::load_bytes` 返回暂存的 `Arc<AudioAsset>`，用它创建 Clip，再 `add_event`；提交返回按添加顺序排列的 `Vec<EventId>`。失败不替换任何定义或素材 |
 | `validate_bank_update(&update) -> Result<(), EngineError>` | 仅预检，复用提交时的引用、版本、定义和预算检查，不修改注册表或选片状态。之后仍须提交，提交时重新检查 |
@@ -330,7 +333,7 @@ cargo run --locked -p kokoro --no-default-features --example audio_check -- test
 
 单文件模式以 48 kHz 引擎帧检查循环和 `--pitch` 下的单流带宽。`--trace` 在第 37 帧预约，离线渲染 1024 帧并打印通知、峰值和流许可。改用 `--trace-jsonl trace.jsonl` 将通知写到新文件，目标已存在时拒绝覆盖。
 
-**批量检查（0.4.x 工作树）**：以下两条命令分别预期退出 0 和 1。示例和测试使用的 Serde 依赖仅在开发时引入。
+**批量检查**：以下两条命令分别预期退出 0 和 1。示例和测试使用的 Serde 依赖仅在开发时引入。
 
 ```bash
 cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check.json
@@ -419,6 +422,10 @@ while let Some(row) = control.poll_voice_trace() {
 | `remove_bus_send(source, target) -> Result<(), EngineError>` | 删除 Send 并释放路由槽位 |
 | `set_master_effect_param(effect_name, param_name, value) -> Result<(), EngineError>` | 修改 Master Bus 效果器参数 |
 | `set_bus_send(source, target, gain) -> Result<(), EngineError>` | 添加/更新 post-fader Send；禁止环路、Master 作为源、自 Send；gain 0..16 |
+| `replace_bus_sends(&[BusSendState])` | 控制端检查最终图及容量，块边界整批替换，保留相同边的增益平滑。空切片移除全部普通 Send，保留空间区域发送 |
+| `set_bus_effect_bypass(bus, index, bypass, fade_ms)` | 按效果索引过渡，旁路继续处理效果历史和尾音。选定补偿组内的干声延迟与效果声明匹配 |
+| `set_bus_latency_compensation(bus, max_frames)` | 默认关闭。1–65536 帧为组内路径处理延迟上限，0 撤销该组请求。对齐直达、子 Bus 和 Send 输入，保留创作回声与耳间时差；超预算保留原图 |
+| `set_resampling_quality(ResamplingQuality)` | `Linear` / `Balanced`（默认）/ `High`。下个内部块同时切换 PCM 和流式变速，保留游标。首次 High 在控制端构造约 2.25 MiB [系数表](mixing/RESAMPLING_VALIDATION.md)，每渲染器另预分配 10 KiB 工作区 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
 | `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子命令，在 Block 边界恢复已记录的参数；已有增益沿用 5 ms 平滑。快照外的 Send 被删除并释放槽位；保存后追加的效果器及其参数保持当前值 |
@@ -430,17 +437,34 @@ while let Some(row) = control.poll_voice_trace() {
 | 方法 | 说明 |
 | --- | --- |
 | `set_rtpc(name, value) -> Result<(), EngineError>` | 设置全局连续参数（名称 1..=32 字节，值需有限；事件通过 `RtpcBinding` 映射到 Gain/Pitch/Pan） |
+| `bind_bus_rtpc(BusRtpcBinding)` | 映射全局 RTPC 到 `BusRtpcTarget::Volume`、`FilterFrequency`、`FilterQ` 或 `SendGain`。对象和实例覆盖只影响 Voice |
+| `bind_bus_rtpcs(&[BusRtpcBinding])` | 原子绑定，支持六种[曲线、叠加与平滑](mixing/MIX_AUTOMATION.md)。任一参数非法或命令提交失败时整批不生效 |
+| `unbind_bus_rtpc(name, target)` | 移除指定绑定，回落到下一个有效绑定或最新基础值。手动设参与快照修改基础值 |
+| `clear_rtpc(name)` | 释放全局值槽，保留绑定。没有局部覆盖的 Voice 退出该绑定，Bus 按优先级回落。显式写入 0 仍参与优先级比较 |
 | `set_switch(group, switch_value) -> Result<(), EngineError>` | 设置全局 Switch 组当前值（Play 时选择满足条件的 Clip） |
 | `set_state(group, state) -> Result<(), EngineError>` | 设置全局 State 组当前值（Play 时选择满足条件的 Clip） |
+
+同一次 `set_rtpc` 的 Voice 和 Bus 更新共用一条命令。快照不保存绑定和旁路。删除普通 Send 后，绑定休眠，重建时使用当前值。范围、示例和队列语义见[动态混音](mixing/MIX_AUTOMATION.md)。
 
 #### 空间
 
 | 方法 | 说明 |
 | --- | --- |
-| `set_listener(Listener) -> Result<(), EngineError>` | 设置听者位姿 |
+| `set_listener(Listener) -> Result<(), EngineError>` | 恢复单视角，速度清零，保留槽 0 距离参考点 |
+| `set_listeners(&[SpatialListener])` | 同时设置 1–4 组摄像机、距离参考点、速度和功率权重，合为一份输出 |
 | `set_listener_pose(pos, forward, up) -> Result<(), EngineError>` | 便捷设置 |
 | `create_emitter() -> Result<EmitterId, EngineError>` | 分配 Emitter ID（受 `max_emitters` 限制） |
-| `set_emitter_position(emitter, [x,y,z]) -> Result<(), EngineError>` | 更新 Emitter 位置 |
+| `set_emitter_position(emitter, [x,y,z]) -> Result<(), EngineError>` | 更新位置并清零速度，批量位置更新同理 |
+| `set_emitter_motion(emitter, position, velocity)` | 一起提交位置（米）与速度（米/秒）；Doppler 参与真实及虚拟播放速率 |
+| `set_emitter_occlusion(emitter, slot, Occlusion { sample_frame, amount })` | 按发声点与视角槽 0..3 记录遮挡。拒绝未来测量帧，忽略旧帧，遮挡量 0..1 |
+| `set_emitter_occlusion_filtered(emitter, slot, result, cutoff_hz)` | 同一测量同时提交遮挡量与低通截止频率 `Some(20.0..=采样率/2)`；`None` 或普通遮挡调用清除低通 |
+| `set_binaural(mode)` / `set_binaural_with_budget(mode, tap_pairs_per_frame)` | `BinauralMode::Off`（默认）、`Parametric` 或 `Hrir(HrirBank)`；仅立体声空间 Voice。默认预算每帧 32768 对抽头，按真实槽上限核算，驻留字节与 Voice 效果共用预算 |
+| `set_voice_spatial_profile(handle, Option<SpatialProfile>)` | 改变[空间档位](SPATIAL_AUDIO.md#事件与声部的空间档位)。`None` 恢复事件默认，`Some(SpatialProfile::Auto)` 显式选择自动档 |
+| `set_reverb_zones(return_bus, &[ReverbZone])` | 最多 8 个球形区域，重叠取最大值。逐 Voice 发送到同一非 Master 返回 Bus。空数组淡出 |
+
+区域发送在 Voice 效果链后、干声 Bus 前分出。要统一控制两路音量或静音，应使用共同父 Bus。参见[分屏与区域接入示例](SPATIAL_AUDIO.md)。
+
+`HrirBank::new(sample_rate, &[HrirDirection { direction, left, right }])` 复制已解码、与引擎采样率一致的脉冲。支持 1–2048 个方向，每耳 1–256 个抽头，左右等长。坐标 +X 右、+Y 上、−Z 前。宿主负责数据许可、格式解析和采样率转换。
 
 #### 播放
 
@@ -555,7 +579,8 @@ pub trait AudioEffect: Send {
 | `Pan` | `Pan::new(pan)` / `Pan::with_smoothing(pan, ms)` | `"pan"`（-1..1） |
 | `Biquad` | `Biquad::low_pass(freq, q)` / `Biquad::high_pass(freq, q)` / `Biquad::new(FilterKind, freq, q)` | `"frequency"`, `"q"` |
 | `Delay` | `Delay::new(delay_ms, feedback, mix)` / `Delay::with_max_delay(..., max_delay_ms)` | `"delay_ms"`, `"feedback"`, `"mix"` |
-| `Limiter` | `Limiter::new(threshold)` / `Limiter::with_release(threshold, release_ms)` | `"threshold"`, `"release_ms"` |
+| `Limiter` | `Limiter::new(threshold)` / `Limiter::with_release(threshold, release_ms)` / `Limiter::with_lookahead(threshold, frames)` | `"threshold"`, `"release_ms"`，限制采样峰值 |
+| [`TruePeakLimiter`](mixing/TRUE_PEAK.md) | `TruePeakLimiter::new(ceiling, frames) -> Option<Self>`，16 倍检测 | 固定线性上限 0.01–1，固定总延迟 70–65535 帧 |
 | `Compressor` | `Compressor::new(threshold_db, ratio, attack_ms, release_ms)` / `.with_makeup_db(db)` / `.with_knee_db(db)` | `"threshold_db"`, `"ratio"`, `"attack_ms"`, `"release_ms"`, `"makeup_db"`, `"knee_db"` |
 | `Reverb` | `Reverb::new(room_size, damping, wet)` / `.with_dry(dry)` / `.with_width(width)` | `"room_size"`, `"damping"`, `"wet"`, `"dry"`, `"width"` |
 | `Chorus` | `Chorus::new(rate_hz, depth_ms, delay_ms, mix)` / `.with_feedback(fb)` | `"rate_hz"`, `"depth_ms"`, `"delay_ms"`, `"mix"`, `"feedback"` |
@@ -680,6 +705,7 @@ impl Listener {
 pub enum AttenuationModel {
     None,
     Linear,
+    Curve(AttenuationCurve), // 最多 6 个内部节点，归一化距离与增益
     InverseDistance { rolloff: f32 },
     Exponential { rolloff: f32 },
 }
@@ -701,6 +727,7 @@ pub struct SpatialOutput {
 }
 
 pub fn spatialize(listener: &Listener, emitter_position: Vec3, config: &SpatialConfig) -> SpatialOutput;
+pub fn spatialize_listeners(listeners: &[SpatialListener], position: Vec3, velocity: Vec3, occlusion: &[f32], config: &SpatialConfig) -> SpatialMix;
 pub fn constant_power_pan(pan: f32) -> (f32, f32);
 pub fn distance_gain(distance: f32, config: &SpatialConfig) -> f32;
 pub fn doppler_pitch(listener_position: Vec3, listener_velocity: Vec3, emitter_position: Vec3, emitter_velocity: Vec3, speed_of_sound: f32) -> f32;
@@ -730,6 +757,10 @@ impl Mixer {
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) -> Result<(), MixerError>;
     pub fn set_bus_send(&mut self, bus: BusId, target: BusId, gain: f32) -> Result<(), MixerError>;
     pub fn send_gain(&self, bus: BusId, target: BusId) -> Option<f32>;
+    pub fn set_send_gain(&mut self, bus: BusId, target: BusId, gain: f32) -> bool;
+    pub fn set_effect_bypass(&mut self, bus: BusId, index: usize, bypass: bool, fade_ms: f32) -> bool;
+    pub fn apply_routing_plan(&mut self, plan: &RoutingPlan) -> bool;
+    pub fn apply_prepared_routing(&mut self, plan: &mut PreparedRouting) -> bool;
     pub fn send_count(&self, bus: BusId) -> usize;
     pub fn bus_volume(&self, bus: BusId) -> Option<f32>;
     pub fn set_bus_mute(&mut self, bus: BusId, muted: bool) -> Result<(), MixerError>;
@@ -821,7 +852,15 @@ typedef struct KokoroRtpcBinding {
     const char* parameter;
     uint32_t target;          // 0 gain / 1 pitch / 2 pan
     float input_min, input_max, output_min, output_max;
+    uint32_t curve, steps;
+    float exponent, start_slope, end_slope;
+    uint32_t mode;
+    float smoothing_ms;
+    int16_t priority;
 } KokoroRtpcBinding;
+typedef struct KokoroParameterChange { const char* name; float value; bool clear; } KokoroParameterChange;
+/* Scope 0 event, 1 object, 2 instance. Curve and mode as for Bus bindings. */
+int kokoro_engine_set_parameters(KokoroEngine*, uint32_t scope, uint64_t id, const KokoroParameterChange*, uint32_t count);
 
 typedef struct KokoroEventDesc {
     const char* name;
@@ -839,6 +878,7 @@ typedef struct KokoroEventDesc {
     uint32_t max_instances;
     uint32_t concurrency_mode;  // 0 reject / 1 steal oldest
     uint32_t spatial_enabled;
+    int32_t spatial_profile;    // 0..5, zero = Auto
     float fade_in_ms;
     float fade_out_ms;
     float volume_randomization;
@@ -875,6 +915,15 @@ typedef struct KokoroEventDesc {
 **预约和追踪**：`kokoro_engine_schedule_instance(engine, name, object, emitter, at, policy, grid, out_voice)` 沿用迟到策略编号，返回可查询的实例 ID；`emitter=0` 表示无发声点，`out_voice` 可为空。`kokoro_engine_poll_voice_event(engine, &trace)` 成功返回 1 并写入一条 `KokoroVoiceEvent`，空队列返回 0，出错返回负值。直接读取 `trace.handle`、`trace.kind`、`trace.reason`、实例和对象、事件与素材 ID、素材版本、Bus、原始预约帧和实际通知帧。`transition` 使用 `KOKORO_TRANSITION_*` 原因码；`has_requested_sample` 区分第 0 帧预约和即时请求；未知 Bus 为 `UINT32_MAX`。通知仍可能丢失，实例终态查 `kokoro_engine_instance_status`。
 
 0.4.x 新增 `kokoro_engine_set_playback_diagnostics(engine, true)`，成功返回 `KOKORO_OK`。`KokoroVoiceEvent` 保持 0.4.0 布局，原有 kind 0–10 不变。新 kind 11–16 依次为 `KOKORO_VOICE_STREAM_WAITING`、`STREAM_STARVED`、`STREAM_READY`、`STREAM_WAIT_CANCELLED`、`ROUTE_MUTED`、`ROUTE_RESTORED`（均带 `KOKORO_VOICE_` 前缀）。关闭后已入队的记录仍可读。
+
+#### 0.5 / 0.6 控制接口
+
+以下函数名省略 `kokoro_engine_`，播放入口返回声部句柄，设置入口返回状态码。均由控制线程调用，数组在调用期间须有效；空数组可用 `NULL, 0`，仍须符合各接口的最小数量。`KokoroEventDesc` 新增 `spatial_profile`，需使用当前头文件重编宿主。见 [C 联调用例](../crates/kokoro-ffi/tests/header.c)。
+
+- `bind_bus_rtpc` / `unbind_bus_rtpc` 使用 `KokoroBusRtpcTarget { kind, bus, index_or_target }`。`kind` 0/1 分别设置滤波器频率/Q，最后一个字段为效果索引；2 设置 Send 增益，最后一个字段为目标 Bus。3 设置总线音量，最后一个字段填 0。用 `bind_bus_rtpcs` 一次提交 `KokoroBusRtpcBinding` 数组。`clear_rtpc` 清除全局值。`set_bus_effect_bypass`、`replace_bus_sends` 和 `set_bus_latency_compensation` 沿用 Rust 语义。`set_resampling_quality` 接受 0 线性、1 均衡、2 高质量。
+- `play_event_at_with_profile` 单次覆盖空间档位，`set_voice_spatial_profile` 运行中修改。两者可传 −1 恢复事件值。
+- `register_spatial_event` 同时接收事件描述和 `KokoroSpatialEvent`，可指定曲线、组、可选策略和是否替换。`set_listeners` 提交 1–4 个视角；`set_emitter_motion` 提交位置与速度；`set_emitter_occlusion` 和 `set_emitter_occlusion_filtered` 使用同一组时间戳；`set_reverb_zones` 整组替换区域。
+- `set_binaural(engine, true, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET)` 开启内置模型。`set_hrir(engine, sample_rate, points, count, budget)` 切到外部模型，复制各 `KokoroHrirDirection` 的脉冲。传 `set_binaural(engine, false, 0)` 淡出任一模式。预算不足返回 `KOKORO_ERR_CAPACITY`，参数非法返回 `KOKORO_ERR_INVALID`。
 
 C 侧典型流程：
 

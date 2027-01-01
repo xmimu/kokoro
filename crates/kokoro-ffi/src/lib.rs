@@ -11,9 +11,6 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-mod middleware;
-pub use middleware::*;
-
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kokoro_dsp::{Biquad, Chorus, Compressor, Delay, Gain, Limiter, Reverb};
 use kokoro_engine::{
     ClipDefinition, ConcurrencyMode, EngineConfig, EngineControl, EngineRenderer, EventDefinition,
-    LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, create_engine,
+    LoopMode, PlayOptions, RtpcBinding, RtpcTarget, SelectionMode, SpatialProfile, create_engine,
 };
 use kokoro_spatial::{AttenuationModel, Listener, SpatialConfig};
 use kokoro_types::{AudioConfig, BusId, EmitterId, VoiceHandle};
@@ -82,6 +79,13 @@ macro_rules! ffi_try {
         }
     };
 }
+
+mod programme;
+pub use programme::*;
+mod rooms;
+pub use rooms::*;
+mod middleware;
+pub use middleware::*;
 
 // `from_raw_parts` requires the complete slice layout to fit in `isize::MAX` bytes.
 fn valid_slice_len<T>(len: usize) -> bool {
@@ -226,7 +230,7 @@ impl Default for KokoroEngineConfig {
 
 /// RTPC binding description for [`kokoro_engine_register_event`] (C ABI).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct KokoroRtpcBinding {
     /// RTPC parameter name, null-terminated UTF-8.
     pub parameter: *const c_char,
@@ -240,6 +244,14 @@ pub struct KokoroRtpcBinding {
     pub output_min: f32,
     /// Output value at upper input bound.
     pub output_max: f32,
+    pub curve: u32,
+    pub steps: u32,
+    pub exponent: f32,
+    pub start_slope: f32,
+    pub end_slope: f32,
+    pub mode: u32,
+    pub smoothing_ms: f32,
+    pub priority: i16,
 }
 
 /// Event description for [`kokoro_engine_register_event`] (C ABI).
@@ -277,6 +289,8 @@ pub struct KokoroEventDesc {
     pub concurrency_mode: u32,
     /// Non-zero enables spatialization.
     pub spatial_enabled: u32,
+    /// SpatialProfile code (0 = Auto). Inheritance applies only to voices.
+    pub spatial_profile: i32,
     /// Fade-in time in ms.
     pub fade_in_ms: f32,
     /// Default fade-out time in ms.
@@ -581,7 +595,7 @@ pub unsafe extern "C" fn kokoro_engine_register_event(
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, false, None, None) }
+    unsafe { register_event(engine, desc, out_event_id, false, None, None, None) }
 }
 
 /// Registers or replaces a definition, retaining its logical ID and cooldown.
@@ -591,7 +605,7 @@ pub unsafe extern "C" fn kokoro_engine_replace_event(
     desc: *const KokoroEventDesc,
     out_event_id: *mut u64,
 ) -> i32 {
-    unsafe { register_event(engine, desc, out_event_id, true, None, None) }
+    unsafe { register_event(engine, desc, out_event_id, true, None, None, None) }
 }
 
 pub(crate) unsafe fn register_event(
@@ -606,6 +620,7 @@ pub(crate) unsafe fn register_event(
         Option<kokoro_engine::RealizePolicy>,
         Option<f32>,
     )>,
+    spatial: Option<SpatialConfig>,
 ) -> i32 {
     guard(|| {
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
@@ -670,7 +685,8 @@ pub(crate) unsafe fn register_event(
             Some(unsafe { std::slice::from_raw_parts(desc.clip_state_values, count) })
         };
 
-        let mut event = EventDefinition::new(name, BusId(desc.bus_id));
+        let mut event = EventDefinition::new(name, BusId(desc.bus_id))
+            .with_spatial_profile(ffi_try!(parse_spatial_profile(desc.spatial_profile)));
         for (index, raw_id) in asset_ids.iter().enumerate() {
             let Some(asset) = engine.control.asset(kokoro_types::AssetId(*raw_id)) else {
                 return KOKORO_ERR_INVALID;
@@ -734,7 +750,9 @@ pub(crate) unsafe fn register_event(
             max_instances: desc.max_instances,
             mode: concurrency_mode,
         };
-        if desc.spatial_enabled != 0 {
+        if let Some(config) = spatial {
+            event = event.with_spatial(config);
+        } else if desc.spatial_enabled != 0 {
             event.spatial = kokoro_engine::SpatialSettings {
                 enabled: true,
                 config: SpatialConfig {
@@ -777,14 +795,32 @@ pub(crate) unsafe fn register_event(
                     2 => RtpcTarget::Pan,
                     _ => return KOKORO_ERR_INVALID,
                 };
-                event.add_rtpc_binding(RtpcBinding::new(
-                    parameter,
-                    target,
-                    binding.input_min,
-                    binding.input_max,
-                    binding.output_min,
-                    binding.output_max,
-                ));
+                let (curve, mode) = ffi_try!(
+                    KokoroBusRtpcBinding {
+                        curve: binding.curve,
+                        mode: binding.mode,
+                        steps: binding.steps,
+                        exponent: binding.exponent,
+                        start_slope: binding.start_slope,
+                        end_slope: binding.end_slope,
+                        ..Default::default()
+                    }
+                    .shape()
+                );
+                event.add_rtpc_binding(
+                    RtpcBinding::new(
+                        parameter,
+                        target,
+                        binding.input_min,
+                        binding.input_max,
+                        binding.output_min,
+                        binding.output_max,
+                    )
+                    .with_curve(curve)
+                    .with_mode(mode)
+                    .with_priority(binding.priority)
+                    .with_smoothing_ms(binding.smoothing_ms),
+                );
             }
         }
 
@@ -837,12 +873,43 @@ pub unsafe extern "C" fn kokoro_engine_play_event_at(
     y: f32,
     z: f32,
 ) -> u64 {
+    unsafe { kokoro_engine_play_event_at_with_profile(engine, name, x, y, z, -1) }
+}
+
+fn parse_spatial_profile(value: i32) -> Result<SpatialProfile, i32> {
+    u8::try_from(value)
+        .ok()
+        .and_then(SpatialProfile::from_u8)
+        .ok_or(KOKORO_ERR_INVALID)
+}
+
+fn voice_profile(value: i32) -> Result<Option<SpatialProfile>, i32> {
+    if value == -1 {
+        Ok(None)
+    } else {
+        parse_spatial_profile(value).map(Some)
+    }
+}
+
+/// Submit the position and initial profile in one play command.
+/// -1 inherits the event. 0 explicitly selects Auto.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_play_event_at_with_profile(
+    engine: *mut KokoroEngine,
+    name: *const c_char,
+    x: f32,
+    y: f32,
+    z: f32,
+    profile: i32,
+) -> u64 {
     submit_handle(|| {
         let engine = unsafe { engine_ref(engine) }.ok_or(KOKORO_ERR_NULL)?;
         let name = unsafe { required_str(name) }?;
+        let mut options = PlayOptions::new().at_position([x, y, z]);
+        options.spatial_profile = voice_profile(profile)?;
         engine
             .control
-            .play_event_with(name, PlayOptions::new().at_position([x, y, z]))
+            .play_event_with(name, options)
             .map(|handle| handle.0)
             .map_err(map_audio_error)
     })

@@ -17,13 +17,17 @@
 
 #![forbid(unsafe_code)]
 
+mod binaural;
 mod command;
 mod config;
 mod control;
+mod environment;
 mod error;
 mod event;
 mod instance;
 mod loader;
+mod motion;
+pub use motion::{MotionSample, SpatialReason};
 mod logic;
 mod parameters;
 mod plan;
@@ -32,11 +36,15 @@ mod rng;
 mod shared;
 mod snapshot;
 mod source;
+pub use environment::EnvironmentZone;
+mod spatial;
 mod stream;
 mod voice;
 
+pub use binaural::{BinauralStats, DEFAULT_BINAURAL_TAP_BUDGET, SpatialProfile};
 pub use command::{LatePolicy, PlayOptions};
 pub use config::{EngineConfig, default_engine_config};
+pub use control::automation::{BusRtpcBinding, BusRtpcCurve, BusRtpcMode, BusRtpcTarget};
 pub use control::{AssetLoadHandle, BankDiagnostic, BankUpdate, EngineControl};
 pub use error::EngineError;
 pub use event::{
@@ -44,8 +52,10 @@ pub use event::{
     RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings, StateRequirement, SwitchRequirement,
     VoicePolicy,
 };
+pub use instance::ParameterScope;
 pub use instance::{EventInstance, EventParameters, InstanceState};
 pub use kokoro_assets::LoadMode;
+pub use kokoro_mixer::{Detector, Dynamics, Sidechain};
 pub use kokoro_types::{AudioObjectId, EventInstanceId, MixStateId};
 pub use renderer::EngineRenderer;
 pub use shared::{
@@ -53,6 +63,8 @@ pub use shared::{
     VoiceTrace, VoiceTransitionCause,
 };
 pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
+pub use source::ResamplingQuality;
+pub use spatial::{Directivity, MAX_REVERB_ZONES, Occlusion, Propagation};
 
 use std::sync::{Arc, Mutex};
 

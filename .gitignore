@@ -5,3 +5,7 @@
 .idea/
 .kokoro_offline.wav
 kokoro_offline.wav
+
+# Local agent instructions
+/AGENTS.md
+/agent.md

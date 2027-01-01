@@ -12,22 +12,26 @@ mod chorus;
 mod compressor;
 mod delay;
 mod effect;
+mod eq;
 mod gain;
 mod limiter;
 mod pan;
 mod reverb;
 mod smoothed;
+mod true_peak;
 
 pub use biquad::{Biquad, FilterKind};
 pub use chorus::Chorus;
 pub use compressor::Compressor;
 pub use delay::Delay;
 pub use effect::{AudioEffect, EffectChain, ParamDesc, ParamKind};
+pub use eq::{EqBand, EqKind, MAX_EQ_BANDS, ParametricEq};
 pub use gain::Gain;
 pub use limiter::Limiter;
 pub use pan::Pan;
 pub use reverb::Reverb;
 pub use smoothed::SmoothedValue;
+pub use true_peak::{MIN_TRUE_PEAK_FRAMES, TruePeakLimiter};
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
@@ -74,3 +78,9 @@ mod tests {
         }
     }
 }
+mod meter;
+pub use meter::{MasterMeter, ProgrammeMeter, analyze_programme};
+mod room;
+pub use room::RoomReverb;
+mod convolution;
+pub use convolution::{CONVOLUTION_LATENCY, ConvolutionReverb, MAX_CONVOLUTION_FRAMES};

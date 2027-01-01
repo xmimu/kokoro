@@ -74,7 +74,7 @@
 | `kokoro-dsp` | `AudioEffect` trait、`EffectChain`、内置效果、`SmoothedValue` | types |
 | `kokoro-decoder` | WAV/OGG/FLAC 解码、帧定位、重采样与低通系数设计 | types, symphonia |
 | `kokoro-assets` | `AssetManager`、`AudioAsset`、按路径/名称缓存、卸载 | types, decoder |
-| `kokoro-spatial` | Listener/Emitter 计算、衰减模型、等功率声像、Doppler 数学函数 | types |
+| `kokoro-spatial` | 视角功率合成、衰减曲线、等功率声像、Doppler 与球形区域 | types |
 | `kokoro-mixer` | 固定容量 Bus 树、音量/静音/独奏、效果链、混音 | types, dsp |
 | `kokoro-engine` | Control/Renderer 拆分、命令队列、Voice/Event、并发/抢占、流式和异步解码、Stats | types, dsp, assets, decoder, mixer, spatial |
 | `kokoro-backend` | CPAL 实时流、离线渲染、WAV 写出 | types, engine, cpal(可选), hound |
@@ -123,7 +123,9 @@ let (control, renderer) = kokoro::create_engine(config)?;
 enum AudioCommand {
     Play { handle, event: Arc<RegisteredEvent>, instance, options, stream, preselected_clip, scheduled_at, late },
     ObjectRtpc / InstanceRtpc / ObjectImportance / StopInstance / DestroyObject,
-    EmitterBatch / SetAttenuationPosition / SetUserGain / SetMix / ApplySnapshot,
+    EmitterBatch / SetAttenuationPosition / SetUserGain / SetMix / ApplyMixPlan,
+    SetRtpc / SetBusAutomation / SetBusEffectBypass,
+    SetListeners / SetOcclusion / SetReverbZones / SetBinaural / SetResamplingQuality,
     Stop { handle, fade_ms: Option<f32> },
     SetPaused { handle, paused },
     SetVoiceVolume { handle, volume },
@@ -134,7 +136,7 @@ enum AudioCommand {
     SetBusVolume / SetBusMute / SetBusSolo,
     AddBusEffect { bus, effect: Box<dyn AudioEffect> },
     SetListener { listener },
-    SetEmitterPosition { emitter, position },
+    SetEmitterPosition { emitter, position, velocity },
 }
 ```
 
@@ -172,7 +174,7 @@ enum Garbage {
 
 **实现层面的保障**：
 
-- `Voice`、`Mixer`、`EmitterPositions`、`AudioBuffer`、层包络、变速 FIR 系数表和排序工作区预分配。
+- `Voice`、`Mixer`、`SpatialScene` 的发声点表、`AudioBuffer`、层包络、变速 FIR 系数表和排序工作区预分配。
 - `EffectChain` 的 `Vec` 预留容量；`Delay` 的环形缓冲在 `prepare`（控制线程）分配。
 - Renderer 直接将待释放对象写入预分配的回收环形队列。
 - Renderer 的降混/空间化只使用栈变量和预分配数组。
@@ -306,12 +308,7 @@ Voice 数组分为 R 个渲染槽和 R 个待启动槽，后者容纳预约与�
 - 名称均校验为 1..=32 字节；RTPC 命令使用内联 `ShortName`，音频线程不分配/释放字符串。
 - 容量由 `EngineConfig.max_rtpcs` / `max_switches` / `max_states`（默认各 64）决定，控制侧在提交前检查容量，超限返回 `CapacityExceeded`。
 
-**RTPC 绑定**：按实例 → 对象 → 全局解析值。`InstanceData` 的局部覆盖按定义中绑定的顺序预编译。每个 `RtpcBinding` 将值从 `[input_min, input_max]` 线性（clamp）映射到 `[output_min, output_max]`：
-
-- `RtpcTarget::Gain`：乘到 Voice 增益上；多个绑定相乘，负值按 0 处理。
-- `RtpcTarget::Pitch`：乘到播放速率上；最终 clamp `[0.01, 16.0]`。
-- `RtpcTarget::Pan`：相加后 clamp `[-1, 1]`，以立体声 balance 方式应用（`pan > 0` 衰减左声道，`pan < 0` 衰减右声道）；Mono 输出忽略 pan。
-- Voice 使用 `rtpc_gain` / `rtpc_pitch` / `rtpc_pan` 三个 `SmoothedValue`（5ms），每个 Block 根据当前 RTPC 值更新目标，逐帧平滑；新 Voice 以当前 RTPC 求值结果初始化，不会从默认值跳变。
+**RTPC 绑定** 按实例 → 对象 → 事件 → 全局解析各名称，缺失时跳过。事件级值保存在各版 RegisteredEvent 上，由渲染线程按 FIFO 写入。InstanceData 按绑定顺序预留对象和实例覆盖。增益和速率倍率、声像偏移分别解析优先级覆盖、加法和乘法。新声部立即取目标，已播放声部逐帧平滑，各目标独立配置时长。见[作用域与回落](mixing/MIX_AUTOMATION.md#事件对象与实例)。
 
 **Switch / State**：`ClipDefinition` 可带 `switch_requirements` / `state_requirements`（`with_switch` / `with_state`）：
 
@@ -375,7 +372,7 @@ Game Thread                                   Audio Thread
 
 - **播放速率**：`rate = (base_pitch * pitch_factor * rtpc_pitch_smoothed).clamp(0.01, 16.0)`。
   - 因为 Asset 已重采样到 Engine 采样率，`rate = 1.0` 即原速。
-  - `rate > 1` 且有完整窗口时，按速率插值预计算的 33 抽头低通 FIR 系数，在滤波后的两个样本间线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘、预读不足或速度不超过原速时使用线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
+  - `Balanced` 默认在 `rate > 1` 且有完整窗口时以 33–257 抽头低通 FIR 过滤相邻采样再插值。`High` 用 64–512 抽头窗函数 sinc；`Linear` 只用线性插值。PCM 循环回绕后滤波窗口只取循环区间内的样本；Streaming 用固定长度历史和不消费数据的环形缓冲前瞻。起止边缘或预读不足时回退到线性插值。恒定原速、同声道且无处理的连续 PCM 保留直接复制路径。
 - **声道映射**：
   - 源 mono → 输出 stereo：左右相同。
   - 源 stereo → 输出 stereo：L/R 独立。
@@ -401,8 +398,8 @@ Game Thread                                   Audio Thread
 - 当 `event.spatial.enabled == true` 且 `PlayOptions` 提供了 `position` 或 `emitter` 时，Voice 启用空间化。
 - 若提供了 `position` / `emitter` 但事件没有开启 spatial，也会自动启用并使用 `event.spatial.config` 的默认/事件配置（`spatial_enabled = (event.spatial.enabled || has_position) && has_position`）。
 - `set_voice_position` 会把 Voice 切到 `Fixed(position)` 并启用空间化。
-- `EmitterId` 在 Renderer 的 `EmitterPositions` 中二分查找；找不到时使用 Listener 位置。距离仍按独立衰减参考点计算。
-- 0.1 中 `rate_scale`（Godot `_mix` 参数）与 Doppler 未接入 Voice 渲染。
+- `EmitterId` 在 Renderer 的 `SpatialScene` 中二分查找；未定位时使用第一个 Listener 的摄像机位置。每个视角用自己的距离参考点。
+- Rust 的 `set_emitter_motion` 和 `set_listeners` 提供 Doppler 所需速度。Godot 的 `_mix` 参数 `rate_scale` 仍未接入。
 
 ---
 
@@ -445,6 +442,8 @@ Game Thread                                   Audio Thread
 - 每个 Bus 预留 `max_sends_per_bus`（默认 4）个 `SendSlot { active, target, gain: SmoothedValue }`，在 `Mixer::new` 中预分配。
 - Send 为 **post-fader**：Bus 经过音量平滑与效果链处理后的信号，除送往父 Bus 外，还按 Send 增益累加到目标 Bus 的输入 scratch。
 - Control 检查目标到源的可达性，拒绝包含父子边的环；Mixer 新增反向索引边时用预分配标记表增量调整拓扑顺序。
+- `replace_bus_sends` 与 `apply_snapshot` 在 Control 端编译最终拓扑，Renderer 在块边界核对布局并复用按目标匹配的增益包络。空间区域在 Voice 效果之后直接送往返回 Bus，独立于普通 Send 图。
+- `set_bus_latency_compensation` 选择汇合 Bus。Control 按拓扑计算处理延迟差、检查预算和准备延迟线；Renderer 保留长度和目标未变的历史，旧计划由控制线程回收。仅补偿 Bus 效果声明的固定延迟。
 - Master 不能作为 Send 源，禁止自 Send；`set_bus_send` 可新增或更新（5ms 平滑）Send 增益，默认 0..16。
 - Solo 传播同时沿父 Bus 与 Send 目标传播，Solo 源 Bus 时其 Return Bus 保持可听。
 - Snapshot：Control 跟踪 Bus、Send 与实例索引对应的效果器参数（含内置构造初值）。`apply_snapshot` 发布单条预构建命令，在 Block 边界整体应用；已有增益沿用平滑，额外 Send 被删除并释放槽位。Snapshot 不包含效果器拓扑变化。
@@ -516,7 +515,7 @@ for frame in 0..frames { let g = gain.next(); ... }
 - 支持每 Voice 效果链，源结束后进入独立的零输入尾音阶段，按实际结束帧计时。
 - 不支持效果器移除（避免音频线程 drop）。
 - 没有动态 DSP Graph；Master/Bus 的 Effect Chain 是固定顺序。
-- 已有 Voice Gain/Pitch/Pan 的线性 RTPC 映射。自定义曲线和效果器旁路开关仍待实现。
+- Voice Gain/Pitch/Pan 支持分层 RTPC。Bus 滤波与 Send 使用全局值，Control 侧选择优先级并计算目标。效果旁路使用预分配干声缓冲，湿声历史持续推进，见[动态混音](mixing/MIX_AUTOMATION.md)。
 
 ---
 
@@ -550,7 +549,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 - `seek_voice(handle, seconds)` 在控制侧按循环区间归一化目标，worker 和逻辑游标使用同一帧。默认模式锁外同步开流，新旧会话重叠计费；复核 `stream_id` 后才替换，失败保留旧会话。管理模式通过 `maintain()` 异步先关后开，可在单许可下工作。
 - 异步加载：使用按需启动的 2 个工作线程、最多 16 个未轮询完成的句柄。分块解码支持协作取消；完成结果在 `poll_asset_load` 时注册，保留原始采样率。
 - 内存预算：统计已注册/仍被引用的资产 payload 与异步加载暂存 payload。`unload` 只移除映射，仍被资产/Event/Voice 引用保活的资产继续计费。此预算不等同进程 RSS，详细范围见稳定性说明。
-- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载。10 分钟实时流式验收通过 `standalone-player --soak-seconds 600` 执行，结果见 `docs/TESTING.md`。
+- `configure_streams` 在首次开流前设许可上限，默认 R+1；`stream_usage` 返回占用数和环负载（含每个会话 2 KiB 变速历史）。10 分钟实时流式验收通过 `standalone-player --soak-seconds 600` 执行，结果见 `docs/TESTING.md`。
 - `AssetManager`：
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。
@@ -576,7 +575,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 - Listener：`position`、`forward`（默认 `-Z`）、`up`（默认 `+Y`）。
 - `spatialize_from` 允许距离参考点与 Listener 分开；`set_attenuation_position(None)` 恢复跟随。声像与前后仍由 Listener 决定。
 - `Listener::right()` = `normalize(forward × up)`（默认 `+X`）。
-- `EmitterPositions` 在创建时预留 `max_emitters` 项，按单调 ID 排序，只存已定位项。移除时释放表项并冻结受影响 Voice 的最后位置。
+- `SpatialScene` 预留 `max_emitters` 项，按单调 ID 排序，记录位置、速度及各视角带时间戳的遮挡。移除时释放表项并冻结受影响 Voice 的最后位置。
 
 ### 9.2 衰减模型
 
@@ -584,6 +583,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 pub enum AttenuationModel {
     None,
     Linear,
+    Curve(AttenuationCurve),           // 最多 6 个内部节点，隐含两端
     InverseDistance { rolloff: f32 },  // gain = min / (min + rolloff * (d - min))
     Exponential { rolloff: f32 },      // gain = (min / d)^rolloff
 }
@@ -604,9 +604,10 @@ pub enum AttenuationModel {
 
 ### 9.4 移动 Emitter
 
-- `KokoroAudioEmitter3D` 每帧调用 `set_emitter_position`；Renderer 更新 `EmitterPositions`。
+- `KokoroAudioEmitter3D` 每帧调用 `set_emitter_position`；只更新位置时速度归零。
 - Voice 渲染时每个 Block 计算目标左右增益，通过 `SmoothedValue` 逐帧过渡，避免更新步进造成 click。
-- `doppler_pitch()` 数学函数已实现并测试（靠近源音高升高），Voice 尚未接入速度数据。后续空间能力见[路线图](ROADMAP.md)。
+- `spatialize_listeners` 按每个视角的可听功率加权合成 Doppler，真实和按时间推进的虚拟声共用源时钟。区域混响、遮挡和分屏合成见[空间音频](SPATIAL_AUDIO.md)。
+- 双耳模式的卷积历史按真实槽预留，内置模型与外部脉冲共用直接 FIR。空间音源在双耳处理后依次经过遮挡低通、RTPC 声像、Voice 效果和区域发送。外部数据由宿主解析。
 
 ---
 

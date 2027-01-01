@@ -5,7 +5,7 @@
 > 它拥有**完全独立于游戏引擎的实时音频运行时**，提供事件驱动的音频播放、实时混音、DSP 效果处理与 3D 空间音频能力，可通过 Rust API 或 C ABI 集成到不同的游戏引擎与应用程序中。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 
 ---
@@ -21,7 +21,13 @@
 
 ---
 
-## 当前版本：[v0.4.0](https://github.com/xmimu/kokoro/releases/tag/v0.4.0)（2026-12-29）
+## Kokoro 0.6.0
+
+[0.6.0](https://github.com/xmimu/kokoro/releases/tag/v0.6.0) 包含[动态混音](docs/mixing/MIX_AUTOMATION.md)和[空间音频](docs/SPATIAL_AUDIO.md)。详见[变更记录](CHANGELOG.md)。
+
+正式版本和下载见 [GitHub Releases](https://github.com/xmimu/kokoro/releases)。
+
+从 0.4 升级时，C 事件结构 `KokoroEventDesc` 已加入 `spatial_profile`，请让宿主和库使用同一版[头文件](crates/kokoro-ffi/include/kokoro.h)构建。
 
 **从 0.3 升级**：`KokoroVoiceEvent` 的结构体已扩大，使用 C 轮询接口的宿主须用新版头文件重新编译。Rust 和 Godot 迁移说明见[变更记录](CHANGELOG.md)。
 
@@ -52,9 +58,10 @@
 | 调度、流式和热重载 | 到点接纳、四种迟到策略、共享解码线程、素材与定义批量发布 |
 | 混音与空间 | 用户音量、加权混音层、无环 Send、Bus 电平、独立衰减原点 |
 | 虚拟化与自动恢复 | Rust opt-in PCM/流式循环虚拟化、组上限与 Max Within Radius、C/Godot 配置与诊断；见 [0.4 设计](docs/VOICE_MANAGEMENT.md) |
-| 内容校验与诊断 | 0.4.x 工作树（未发布）：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
-| 动态混音与 DSP | 已支持独立混音层过渡，0.5 优先扩展滤波与 Send 自动化 |
-| 高级空间 / 音乐容器 / Bank 编译 | 分别规划在 0.6 / 0.7 / 0.8 |
+| 内容校验与诊断 | 0.6.0 包含 0.4.x 开发成果：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
+| 动态混音与 DSP | [混音与自动化](docs/mixing/MIX_AUTOMATION.md)：总线、事件、对象与实例自动化，独立侧链压缩与闪避，1–8 段参数均衡，按组延迟补偿、[真峰值限幅](docs/mixing/TRUE_PEAK.md)与[三档变速](docs/mixing/RESAMPLING_VALIDATION.md) |
+| 高级空间 | [空间音频](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、三频段材质透射、指向性、空气吸收、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，支持[事件与声部选档](docs/SPATIAL_AUDIO.md#事件与声部的空间档位)及[动态双耳上限](docs/hrtf/HRTF_RUNTIME.md) |
+| 音乐容器 / Bank 编译 | 分别规划在 0.7 / 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -97,6 +104,7 @@ kokoro/
 │   ├── kokoro-decoder/    Symphonia 解码（WAV/OGG/FLAC）、帧定位与重采样
 │   ├── kokoro-assets/     AssetManager、AudioAsset、缓存/卸载
 │   ├── kokoro-spatial/    Listener、衰减模型、等功率声像、Doppler 计算
+│   ├── kokoro-hrtf/       在控制侧校验并加载离线编译的双耳 Bank
 │   ├── kokoro-mixer/      Bus 树、音量/静音/独奏、效果链、实时混音
 │   ├── kokoro-engine/     Runtime 核心：控制/渲染拆分、Voice、Event、Command、Stats
 │   ├── kokoro-backend/    CPAL 实时输出 + 离线渲染/WAV 导出
@@ -280,8 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 文档 | 内容 |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构设计、线程模型、核心数据结构、混音/DSP/空间/资源详解 |
-| [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载；五卷参考资料与验收依据 |
-| [docs/MIDDLEWARE_REVIEW_0_4.md](docs/MIDDLEWARE_REVIEW_0_4.md) | 五卷对照、修订前的复现实验及路线调整依据 |
+| [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md) | 对象和实例、命令顺序、预约时钟、流预算、混音与热重载 |
 | [docs/GLOSSARY.md](docs/GLOSSARY.md) | 游戏音频术语表：对象、事件、播放、混音与虚拟通道 |
 | [docs/VOICE_MANAGEMENT.md](docs/VOICE_MANAGEMENT.md) | 虚拟通道设计提案：播放状态、渲染预算、流式恢复与分阶段验收 |
 | [docs/AUTHORING.md](docs/AUTHORING.md) | Authoring、Bank 编译、编辑器与 Profiler 规划：分层、仓库归属、校验与分阶段验收 |
@@ -300,8 +307,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 资源默认解码到内存；0.2 已支持 Streaming（后台解码 + 环形缓冲 + 预取 + 循环区域 + Seek）、后台异步加载轮询句柄（`AssetLoadHandle`）与内存预算；暂无 Future/回调风格 API。10 分钟实时 Streaming 验收已通过（Windows，见 `docs/TESTING.md`），人工听感确认待执行。
 - 降采样与加速播放使用有限长度 FIR 抑制混叠。实时变速在首尾、刚恢复或缺少足够样本时回退到线性插值。混音层每引擎最多 64 个，退出淡化中的层仍占名额。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
-- 交互式音乐、动态 DSP Graph 和滤波器 RTPC 映射尚未实现。
-- 空间音频为**单 Listener + 距离衰减 + 等功率声像**；Doppler 数学函数已实现但尚未接线；无 HRTF、Occlusion、Reverb Zones。
+- 交互式音乐、任意 DSP Graph 和动态修改 Bus 父级尚未实现。分组补偿默认关闭，只处理 Bus 效果声明的固定处理延迟。
+- Rust、C 和 Godot 均支持多监听者混音。最多 4 个监听视角混为一份输出，最多 8 个环境区域可指定独立返回 Bus。遮挡由宿主测量。双耳模式仅支持立体声，默认关闭。[内置 Viking T](docs/HRTF.md#内置-viking-t-与分发) 提供 1,513 个实测方向，随产品保留 CC BY 4.0 署名。也可加载[校准 KEMAR](docs/hrtf/HRTF_CALIBRATION.md) 或自备 HRIR。实测见[四视角性能](docs/hrtf/HRTF_PRIORITY.md)、[设备验收](docs/hrtf/HRTF_DEVICE.md)与[定位误差](docs/hrtf/HRTF_HIGH_BAND.md)。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - 等待池与渲染槽已分开。管理模式的真实、虚拟和预约实例共享逻辑上限；永久抢占会终止播放。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。
@@ -321,4 +328,4 @@ Kokoro 的游戏引擎适配层由独立仓库维护。
 
 ## 许可证
 
-MIT。详见 [LICENSE](LICENSE)。
+代码采用 [MIT](LICENSE)。内置 Viking T 测量数据采用 [CC BY 4.0](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。离线回归使用的 MIT KEMAR 数据另附[原始声明](tools/hrtf/fixtures/mit/THIRD_PARTY_NOTICES.txt)。

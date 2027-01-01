@@ -7,15 +7,69 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [0.6.0] — 2027-01-01
 
+This release combines the 0.5 mixing milestone with 0.6 spatial audio.
+There is no separate 0.5 release.
+
+### Upgrade notes
+
+- Rebuild C hosts with the matching [header](crates/kokoro-ffi/include/kokoro.h).
+  The layout of `KokoroEventDesc` changed with the addition of `spatial_profile`.
+- See the [validation plan](docs/history/PLAN_05_06.md) for remaining device
+  and listening checks.
+
+### Changes
+
+- Reduced moving-source convolution cost with 16-frame FIR groups and
+  single-pass fractional delay accumulation. Added [four-listener timing](docs/hrtf/HRTF_PRIORITY.md)
+  and [silent device tests](docs/hrtf/HRTF_DEVICE.md) with complete phase traces.
+- Corrected late polar arrivals in sparse HRTF grids and improved the optional
+  KEMAR spectral calibration while preserving measured responses. See the
+  [held-out measurements and remaining errors](docs/hrtf/HRTF_HIGH_BAND.md).
+- Added an optional [16x true-peak limiter](docs/mixing/TRUE_PEAK.md) for Rust, C
+  and Godot with linked channels and compensated bypass. Improved near-unity
+  alias rejection and reduced the cost of high-rate PCM resampling.
+
+- Global bus RTPCs support volume, filter frequency, Q and send gain. Atomic
+  binding batches support six curves, priority overrides, additive and
+  multiplicative layers, and custom smoothing. Long fades retain fractional
+  precision. Per-effect bypass and atomic send graph replacement are available.
+  Opt-in per-group processing latency compensation and Linear/Balanced/High
+  runtime resampling. See [mix automation](docs/mixing/MIX_AUTOMATION.md).
+- Rust spatial audio: up to four listener views, Doppler on real and virtual
+  timelines, timestamped host occlusion and per-voice reverb zone sends.
+  Exhaustive matches on `AttenuationModel` must handle the new `Curve` variant.
+  Optional filtered occlusion and stereo binaural rendering with a built-in
+  parametric model or host-supplied HRIRs. See [spatial audio](docs/SPATIAL_AUDIO.md).
+- Events and individual voices support Auto, Pan, Parametric and three HRTF
+  update rates. Spatial playback retains its input history when panned so
+  delayed impulses can fade back in smoothly. Per-voice changes after source
+  completion preserve pending FIR tails.
+- **C ABI change.** Rebuild hosts with the current header. `KokoroEventDesc`
+  now includes `spatial_profile`. Rust, C and Godot expose voice overrides
+  and batch bus automation.
+- [Offline SOFA compilation](docs/HRTF.md) for a subset of SimpleFreeFieldHRIR,
+  with rate conversion, ear delays and opt-in tail loss limits. Load compiled
+  banks with `kokoro_hrtf::CompiledHrtf` or `kokoro_engine_set_hrtf_bank`.
+- Opt-in time-aligned bilinear interpolation for measured elevation rings in
+  Rust and C, with nearest-neighbor reference and held-out direction checks.
+- Sparse elevation interpolation now accounts for opposing octave slopes and
+  the change in head shadow near a pole. Irregular banks can opt into spherical
+  interpolation. The built-in HRTF feature now ships [Viking T](docs/hrtf/HRTF_VIKING.md)
+  with 1,513 measured directions and 166/128 taps at 44.1/48 kHz. Include the
+  [CC BY 4.0 credits](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt) with distributions.
+  A mirrored input history reduces FIR processing time for moving sources.
+- Rust and C support [fixed or adaptive binaural voice limits](docs/hrtf/HRTF_RUNTIME.md)
+  with priority selection, transitions to stereo panning and load statistics.
+  Scheduled voices and streams waiting to bind no longer take audible slots.
 - `EngineControl::diagnose_bank_update` collects field-level errors and warns
   about tighter concurrency caps. `audio_check --batch` checks a JSON manifest,
   including selection probes, asset payloads and simultaneous stream demand.
 - `VoiceTrace::write_json_line`, `audio_check --trace-jsonl` and `footstep_trace`
   export playback records on the host. `set_playback_diagnostics` enables stream
-  and route transitions in the existing Rust/C queue. The C event layout is
-  unchanged since 0.4.0. Rust exhaustive matches on `VoiceEventKind` need to
+  and route transitions in the existing Rust/C queue. The notification layout is unchanged.
+  Rust exhaustive matches on `VoiceEventKind` need to
   handle `StreamWaiting`, `StreamStarved`, `StreamReady`, `StreamWaitCancelled`,
   `RouteMuted` and `RouteRestored` even when the extra notifications are off.
 

@@ -94,6 +94,28 @@ fn prepare_preserves_targets_set_before_insertion() {
 }
 
 #[test]
+fn cancelled_filter_targets_preserve_the_existing_impulse_tail() {
+    fn render(cancel: bool) -> Vec<f32> {
+        let mut filter = Biquad::low_pass(200., 5.);
+        filter.prepare(&AudioConfig::default());
+        let mut impulse = AudioBuffer::from_planar(1, 1, vec![1.]);
+        filter.process(&mut impulse, 1);
+        if cancel {
+            filter.set_frequency(8000.);
+            filter.set_q(0.1);
+            filter.set_frequency(200.);
+            filter.set_q(5.);
+        }
+        let mut tail = AudioBuffer::new(1, 512);
+        filter.process(&mut tail, 512);
+        tail.samples().to_vec()
+    }
+    let expected = render(false);
+    assert!(expected[300].abs() > 1e-4);
+    assert_eq!(expected, render(true));
+}
+
+#[test]
 fn filter_retargets_are_finite_and_independent_of_block_size() {
     fn run(block: usize) -> Vec<f32> {
         let mut filter = Biquad::low_pass(600., 0.7);
@@ -131,4 +153,34 @@ fn delay_smooths_wet_changes_and_invalidates_old_samples_on_reset() {
     let mut zero = AudioBuffer::new(1, 2048);
     delay.process(&mut zero, 2048);
     assert_eq!(zero.peak_prefix(2048), 0.);
+}
+
+#[test]
+fn filter_fade_uses_the_longer_request_and_zero_can_finish_it_without_resetting_history() {
+    fn run(freq_ms: f32, q_ms: f32, update: Option<&str>) -> Vec<f32> {
+        let mut filter = Biquad::low_pass(100., 0.707);
+        filter.prepare(&AudioConfig::default());
+        assert!(filter.set_param_smoothed("frequency", 2400., freq_ms));
+        assert!(filter.set_param_smoothed("q", 2., q_ms));
+        let mut pcm = vec![];
+        for i in 0..3 {
+            if i == 1
+                && let Some(param) = update
+            {
+                assert!(filter.set_param_smoothed(param, filter.param_value(param).unwrap(), 0.));
+            }
+            let mut input = AudioBuffer::from_planar(1, 24, vec![1.; 24]);
+            filter.process(&mut input, 24);
+            pcm.extend_from_slice(input.channel(0));
+        }
+        pcm
+    }
+    let immediate = run(0., 0., None);
+    let fade = run(1., 0., None);
+    assert_ne!(fade[0], immediate[0]);
+    assert_ne!(fade[24], immediate[24]);
+    assert_eq!(fade[48..], immediate[48..]);
+    assert_eq!(fade, run(0.5, 1., None));
+    assert_eq!(run(1., 0., Some("frequency"))[24..], immediate[24..]);
+    assert_eq!(run(1., 0., Some("q")), fade);
 }

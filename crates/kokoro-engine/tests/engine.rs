@@ -637,7 +637,8 @@ fn rtpc_bindings_drive_gain_and_pan() {
     register_event(&control, event);
     let handle = control.play_event("SFX.Rtpc").unwrap();
 
-    // Default RTPC values are 0: gain 0.25, pan 0 -> both channels 0.25.
+    control.set_rtpc("Volume", 0.).unwrap();
+    // Explicit zero: gain 0.25, pan 0 -> both channels 0.25.
     let out = render(&mut renderer, 64);
     assert!((out.sample(0, 32) - 0.25).abs() < 0.01);
     assert!((out.sample(1, 32) - 0.25).abs() < 0.01);

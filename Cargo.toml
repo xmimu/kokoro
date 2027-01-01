@@ -6,6 +6,7 @@ members = [
     "crates/kokoro-decoder",
     "crates/kokoro-assets",
     "crates/kokoro-spatial",
+    "crates/kokoro-hrtf",
     "crates/kokoro-mixer",
     "crates/kokoro-engine",
     "crates/kokoro-backend",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -27,15 +28,16 @@ keywords = ["audio", "game-audio", "middleware", "gamedev"]
 categories = ["game-development", "multimedia::audio"]
 
 [workspace.dependencies]
-kokoro-types = { version = "0.4.0", path = "crates/kokoro-types" }
-kokoro-dsp = { version = "0.4.0", path = "crates/kokoro-dsp" }
-kokoro-decoder = { version = "0.4.0", path = "crates/kokoro-decoder" }
-kokoro-assets = { version = "0.4.0", path = "crates/kokoro-assets" }
-kokoro-spatial = { version = "0.4.0", path = "crates/kokoro-spatial" }
-kokoro-mixer = { version = "0.4.0", path = "crates/kokoro-mixer" }
-kokoro-engine = { version = "0.4.0", path = "crates/kokoro-engine" }
-kokoro-backend = { version = "0.4.0", path = "crates/kokoro-backend", default-features = false }
-kokoro = { version = "0.4.0", path = "crates/kokoro" }
+kokoro-types = { version = "0.6.0", path = "crates/kokoro-types" }
+kokoro-dsp = { version = "0.6.0", path = "crates/kokoro-dsp" }
+kokoro-decoder = { version = "0.6.0", path = "crates/kokoro-decoder" }
+kokoro-assets = { version = "0.6.0", path = "crates/kokoro-assets" }
+kokoro-spatial = { version = "0.6.0", path = "crates/kokoro-spatial" }
+kokoro-hrtf = { version = "0.6.0", path = "crates/kokoro-hrtf" }
+kokoro-mixer = { version = "0.6.0", path = "crates/kokoro-mixer" }
+kokoro-engine = { version = "0.6.0", path = "crates/kokoro-engine" }
+kokoro-backend = { version = "0.6.0", path = "crates/kokoro-backend", default-features = false }
+kokoro = { version = "0.6.0", path = "crates/kokoro" }
 
 cpal = "0.18"
 hound = "3.5"

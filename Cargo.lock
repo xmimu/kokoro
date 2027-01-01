@@ -117,6 +117,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "dasp_sample"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -266,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "kokoro-assets",
  "kokoro-backend",
@@ -282,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-assets"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "hound",
  "kokoro-decoder",
@@ -292,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-backend"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "cpal",
  "hound",
@@ -303,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "kokoro-decoder"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "hound",
  "kokoro-types",
@@ -313,14 +322,14 @@ dependencies = [
 
 [[package]]
 name = "kokoro-dsp"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "kokoro-types",
 ]
 
 [[package]]
 name = "kokoro-engine"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "hound",
  "kokoro-assets",
@@ -335,19 +344,34 @@ dependencies = [
 
 [[package]]
 name = "kokoro-ffi"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "hound",
  "kokoro-assets",
  "kokoro-dsp",
  "kokoro-engine",
+ "kokoro-hrtf",
  "kokoro-spatial",
  "kokoro-types",
 ]
 
 [[package]]
+name = "kokoro-hrtf"
+version = "0.6.0"
+dependencies = [
+ "crc32fast",
+ "hound",
+ "kokoro-engine",
+ "kokoro-spatial",
+ "kokoro-types",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kokoro-mixer"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "kokoro-dsp",
  "kokoro-types",
@@ -355,11 +379,11 @@ dependencies = [
 
 [[package]]
 name = "kokoro-spatial"
-version = "0.4.0"
+version = "0.6.0"
 
 [[package]]
 name = "kokoro-types"
-version = "0.4.0"
+version = "0.6.0"
 
 [[package]]
 name = "lazy_static"
@@ -563,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "offline-render"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "hound",
  "kokoro",
@@ -713,16 +737,19 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "standalone-player"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "kokoro",
 ]
 
 [[package]]
 name = "stress-test"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
+ "cpal",
  "kokoro",
+ "kokoro-hrtf",
+ "rtrb",
  "windows",
 ]
 

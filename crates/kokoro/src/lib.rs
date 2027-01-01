@@ -59,23 +59,29 @@ pub mod prelude {
         AssetManager, AssetSource, AudioAsset, AudioMetadata, LoadMode, StreamingSource,
     };
     pub use crate::dsp::{
-        AudioEffect, Biquad, Chorus, Compressor, Delay, EffectChain, FilterKind, Gain, Limiter,
-        Pan, Reverb,
+        AudioEffect, Biquad, Chorus, Compressor, Delay, EffectChain, EqBand, EqKind, FilterKind,
+        Gain, Limiter, Pan, ParametricEq, Reverb, TruePeakLimiter,
     };
     pub use crate::engine::{
-        AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, ClipDefinition,
-        ConcurrencyMode, ConcurrencySettings, EngineConfig, EngineControl, EngineError,
-        EngineRenderer, EngineStats, EventDefinition, EventInstance, EventInstanceId,
-        EventParameters, InstanceState, LatePolicy, LoopMode, MaxWithinRadius, MixStateId,
-        PlayOptions, RealizePolicy, RtpcBinding, RtpcTarget, SelectionMode, SpatialSettings,
-        StateRequirement, SwitchRequirement, VoiceEvent, VoiceEventKind, VoiceGroupBudget,
-        VoiceManagementConfig, VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason,
-        VoiceTrace, VoiceTransitionCause, create_engine, create_engine_with_voice_management,
+        AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusRtpcBinding, BusRtpcCurve,
+        BusRtpcMode, BusRtpcTarget, BusSendState, ClipDefinition, ConcurrencyMode,
+        ConcurrencySettings, DEFAULT_BINAURAL_TAP_BUDGET, Detector, Directivity, Dynamics,
+        EngineConfig, EngineControl, EngineError, EngineRenderer, EngineStats, EventDefinition,
+        EventInstance, EventInstanceId, EventParameters, InstanceState, LatePolicy, LoopMode,
+        MAX_REVERB_ZONES, MaxWithinRadius, MixStateId, Occlusion, ParameterScope, PlayOptions,
+        Propagation, RealizePolicy, ResamplingQuality, RtpcBinding, RtpcTarget, SelectionMode,
+        Sidechain, SpatialProfile, SpatialSettings, StateRequirement, SwitchRequirement,
+        VoiceEvent, VoiceEventKind, VoiceGroupBudget, VoiceManagementConfig,
+        VoiceManagementDiagnostics, VoicePolicy, VoiceRejectReason, VoiceTrace,
+        VoiceTransitionCause, create_engine, create_engine_with_voice_management,
         default_engine_config,
     };
-    pub use crate::mixer::BusMeter;
+    pub use crate::mixer::{BusMeter, MAX_GROUP_LATENCY, RoutingPlan};
     pub use crate::spatial::{
-        AttenuationModel, Listener, SpatialConfig, SpatialOutput, spatialize, spatialize_from,
+        AttenuationCurve, AttenuationModel, BinauralMode, HrirBank, HrirDirection, Listener,
+        MAX_HRIR_DIRECTIONS, MAX_HRIR_TAPS, MAX_LISTENERS, ReverbZone, SpatialConfig,
+        SpatialListener, SpatialMix, SpatialOutput, spatialize, spatialize_from,
+        spatialize_listeners,
     };
     pub use crate::types::{
         AssetId, AudioBuffer, AudioConfig, BusId, EmitterId, EventId, VoiceHandle,
