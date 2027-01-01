@@ -10,12 +10,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - Reduced moving-source convolution cost with 16-frame FIR groups and
-  single-pass fractional delay accumulation. Added [four-listener timing](docs/HRTF_PRIORITY.md)
-  and [silent device tests](docs/HRTF_DEVICE.md) with complete phase traces.
+  single-pass fractional delay accumulation. Added [four-listener timing](docs/reports/hrtf/motion.md#06-四视角复测)
+  and [silent device tests](docs/reports/hrtf/devices.md) with complete phase traces.
 - Corrected late polar arrivals in sparse HRTF grids and improved the optional
   KEMAR spectral calibration while preserving measured responses. See the
-  [held-out measurements and remaining errors](docs/HRTF_HIGH_BAND.md).
-- Added an optional [16x true-peak limiter](docs/TRUE_PEAK.md) for Rust, C
+  [held-out measurements and remaining errors](docs/reports/hrtf/high-band.md).
+- Added an optional [16x true-peak limiter](docs/MIXING.md#峰值保护与测量) for Rust, C
   and Godot with linked channels and compensated bypass. Improved near-unity
   alias rejection and reduced the cost of high-rate PCM resampling.
 
@@ -24,7 +24,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   multiplicative layers, and custom smoothing. Long fades retain fractional
   precision. Per-effect bypass and atomic send graph replacement are available.
   Opt-in per-group processing latency compensation and Linear/Balanced/High
-  runtime resampling. See [mix automation](docs/MIX_AUTOMATION.md).
+  runtime resampling. See [mix automation](docs/MIXING.md).
 - Rust spatial audio: up to four listener views, Doppler on real and virtual
   timelines, timestamped host occlusion and per-voice reverb zone sends.
   Exhaustive matches on `AttenuationModel` must handle the new `Curve` variant.
@@ -37,18 +37,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - **C ABI change.** Rebuild hosts with the current header. `KokoroEventDesc`
   now includes `spatial_profile`. Rust, C and Godot expose voice overrides
   and batch bus automation.
-- [Offline SOFA compilation](docs/HRTF.md) for a subset of SimpleFreeFieldHRIR,
+- [Offline SOFA compilation](docs/reports/hrtf/accuracy.md#输入约束和处理) for a subset of SimpleFreeFieldHRIR,
   with rate conversion, ear delays and opt-in tail loss limits. Load compiled
   banks with `kokoro_hrtf::CompiledHrtf` or `kokoro_engine_set_hrtf_bank`.
 - Opt-in time-aligned bilinear interpolation for measured elevation rings in
   Rust and C, with nearest-neighbor reference and held-out direction checks.
 - Sparse elevation interpolation now accounts for opposing octave slopes and
   the change in head shadow near a pole. Irregular banks can opt into spherical
-  interpolation. The built-in HRTF feature now ships [Viking T](docs/HRTF_VIKING.md)
+  interpolation. The built-in HRTF feature now ships [Viking T](docs/HRTF.md#测量数据和分发边界)
   with 1,513 measured directions and 166/128 taps at 44.1/48 kHz. Include the
   [CC BY 4.0 credits](crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt) with distributions.
   A mirrored input history reduces FIR processing time for moving sources.
-- Rust and C support [fixed or adaptive binaural voice limits](docs/HRTF_RUNTIME.md)
+- Rust and C support [fixed or adaptive binaural voice limits](docs/HRTF.md#预算与回收)
   with priority selection, transitions to stereo panning and load statistics.
   Scheduled voices and streams waiting to bind no longer take audible slots.
 - `EngineControl::diagnose_bank_update` collects field-level errors and warns
@@ -148,10 +148,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   tracking, synchronized starts, movement, recovery and RTPC workloads. Enforce
   callback deadline and RSS limits in both streaming modes. Add strict rustdoc
   and workspace packaging to CI, and version local library dependencies.
-- The [Windows soak and Godot tests](docs/TESTING.md) include ten minutes of
+- The [Windows soak and Godot tests](docs/archive/progress.md) include ten minutes of
   CPAL playback and Godot 4.8 Dummy and WASAPI smoke tests. Three ten-minute
   paced workloads had zero underruns and three deadline misses across 337,500
-  renders. See [benchmarks](docs/BENCHMARKS.md) for recovery latency at both
+  renders. See [benchmarks](docs/archive/benchmarks.md) for recovery latency at both
   bandwidth limits and the one-hour offline DSP run.
 
 ---

@@ -1,8 +1,9 @@
-# Kokoro 性能基准
+# 历史性能基准与压力矩阵
+
+> 历史归档。保留最初负载、算法版本、硬件和失败样本。复测方法见[性能基准](../TESTING.md#负载与统计口径)。当前范围见[项目状态](../STATUS.md)。旧路径、版本号与“本轮”等措辞按记录时理解。
 
 > 最新复测：2026-12-29，Windows x64
-> 工具：`examples/stress-test`（按系统时钟模拟回调或离线渲染）。真实声卡与 Godot 的结果见[测试记录](TESTING.md)。
-> 记录：`docs/BENCHMARKS.md`
+> 工具：`examples/stress-test`（按系统时钟模拟回调或离线渲染）。真实声卡与 Godot 的结果见[测试记录](progress.md)。
 >
 > 以下按平台和日期保留历史测量。不同平台、声源组合及工具链的耗时不能直接比较。
 
@@ -20,7 +21,7 @@ Windows x64，Rust 1.96.0 Release，32 路空间 PCM 循环，1.25 倍速，内�
 cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block-size 256 --sample-rate 48000 --seconds 5 --binaural --pitch 1.25 --quality balanced
 ```
 
-`--binaural` 自动启用 `--spatial`，仅用于 `steady`。替换 `balanced` 为 `linear` 或 `high` 可复测。关闭双耳的三轮前后对照见[分数倍速实测](MIX_AUTOMATION.md#分数倍速实测)：优化后 Balanced 1.25 倍速均值中位数降低约 37%，2 倍速第三轮有 2/938 块超时，未超过工具的 1% 门槛。
+`--binaural` 自动启用 `--spatial`，仅用于 `steady`。替换 `balanced` 为 `linear` 或 `high` 可复测。关闭双耳的三轮前后对照见[分数倍速实测](#分数倍速实测)：优化后 Balanced 1.25 倍速均值中位数降低约 37%，2 倍速第三轮有 2/938 块超时，未超过工具的 1% 门槛。
 
 ## 0.5 / 0.6 初次集成基线 `95e6a2e`：空间 PCM 变速（2026-12-29）
 
@@ -91,7 +92,7 @@ cargo run --release --locked -p stress-test -- --mode steady --voices 512 --samp
 
 ## 五卷复查后的对照实验（2026-12-28）
 
-Windows x64，Intel Core i7-14700KF，Rust 1.96.0，Release，48 kHz 双声道。修改前为 `ab6d6c9`，修改后为本次 0.4 候选工作树。以下计时均未使用声卡。独立程序的具体设置见[复查基线](MIDDLEWARE_REVIEW_0_4.md)。
+Windows x64，Intel Core i7-14700KF，Rust 1.96.0，Release，48 kHz 双声道。修改前为 `ab6d6c9`，修改后为本次 0.4 候选工作树。以下计时均未使用声卡。独立程序的具体设置见[复查基线](middleware-review-04.md)。
 
 ### 同一复现程序，修订前后对照
 
@@ -394,3 +395,72 @@ cargo run --release -p stress-test -- --mode steady --voices 512 --block-size 12
 cargo run --release -p stress-test -- --mode logic
 cargo run --release -p stress-test -- --mode logic --voices 512 --objects 128 --schedule-burst 128
 ```
+
+## 分数倍速实测
+
+Windows x64 / Rust 1.96.0 Release。对照 `95e6a2e` 与本次优化，使用同一台机器、32 路固定位置空间 PCM 循环、48 kHz 双声道、256 帧、预热 47 块，每轮统计 938 块。以下为三轮各指标的中位数，单位 µs；超时列合计三轮。基线使用原来的默认变速滤波。
+
+| 倍速与档位 | 基线块均值 | 本次块均值 | 基线 p99 | 本次 p99 | 本次超时 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.25 Balanced | 479.8 | 302.5 | 803.4 | 523.8 | 0 |
+| 1.333 Balanced | 444.2 | 333.0 | 792.2 | 560.1 | 0 |
+| 2 Balanced | 277.8 | 209.8 | 493.0 | 405.1 | 2 |
+| 1.25 Linear | — | 78.1 | — | 114.0 | 0 |
+| 1.25 High | — | 767.2 | — | 1056.1 | 0 |
+
+1.25 和 1.333 倍的默认档块均值分别下降约 37% 和 25%。基线各轮均未超时；优化后 2 倍速第三轮超时 2/938，最慢块 9866.0 µs，仍通过工具的 1% 门槛。另用同一配置跑 128 路 1.25 倍速各一轮，Linear / Balanced / High p99 分别为 494.4 / 1543.4 / 3664.3 µs，三轮各 0/938 超时。这是离线 CPU 抽测，未计流式 I/O、真实声卡或 HRTF 消耗。
+
+```sh
+cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block-size 256 --sample-rate 48000 --seconds 5 --spatial --pitch 1.25 --quality balanced
+```
+
+`--quality` 接受 `linear`、`balanced`、`high`，仅用于 `--mode steady`。复测基线时去掉该参数。
+
+## 早期测试矩阵与压力命令
+
+工具：`examples/stress-test`（离线渲染，无音频设备依赖），完整基线结果见 [docs/BENCHMARKS.md](benchmarks.md)。
+
+```bash
+# 36 组 Voice / Block / 采样率矩阵（Markdown 表格）
+cargo run --release -p stress-test -- --mode matrix --markdown
+
+# 移动与批量恢复，另测 4 组有限音 RTPC 对照（3 ≤ R < L）
+cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --seconds 5 --features
+
+# 高频 Play/Stop（60 秒音频）
+cargo run --release -p stress-test -- --mode churn --voices 256 --block-size 128 --sample-rate 48000 --seconds 60
+
+# 长时运行（10 分钟音频，每秒替换 1 个 Voice）
+cargo run --release -p stress-test -- --mode long --voices 256 --block-size 256 --sample-rate 48000 --minutes 10
+
+# 单配置稳态（可叠加 --spatial / --effects）
+cargo run --release -p stress-test -- --mode steady --voices 256 --block-size 128 --sample-rate 48000 --seconds 5
+
+# Audio Logic：密集对象更新 + 集中预约
+cargo run --release -p stress-test -- --mode logic --objects 64 --schedule-burst 64
+
+# 实时流式虚拟化往返长测（降级、恢复、Seek、Stop）
+cargo run --release -p stress-test -- --mode virtual --voices 32 --real-voices 8 --block-size 256 --sample-rate 48000 --seconds 600 --cycle-seconds 6
+
+# Voice 管理性能：L=1024,R=128 动态移动 + 半径限制 + 批量恢复
+cargo run --release -p stress-test -- --mode managed --voices 1024 --real-voices 128 --block-size 256 --sample-rate 48000 --seconds 5
+```
+
+已完成的测试维度与结果摘要：
+
+| 项目 | 目标 | 结果 |
+| --- | --- | --- |
+| Voice 数量 | 100 / 256 / 512 | 36 组矩阵全部 PASS |
+| Block Size | 64 / 128 / 256 / 512 | 全部 PASS |
+| Sample Rate | 44.1 kHz / 48 kHz / 192 kHz | 全部 PASS |
+| 最紧组合 | 512 Voice / 192 kHz / Block 64 | 平均 121.1 µs，p99 143.1 µs，预算 333.3 µs，Load 36.3%，RTF 2.75× |
+| 高频 Play/Stop | 60 秒音频，8 plays/Block | 180,000 次播放/停止，`dropped_commands=0`，RSS +0.1 MB |
+| 长时运行 | 10 分钟音频，256 Voice，每秒替换 1 个 Voice | 112,500 Block，RSS +0.2 MB，前后半段均值 +0.0 MB |
+| 实时 Streaming | `standalone-player --soak-seconds 600`，44.1 kHz / 2ch，循环区域 | 600.1 s 音频，`underruns=0`，`dropped_commands=0`，后端错误 0，PASS |
+| 空间化 / 效果器 | 256 Voice 稳态抽检 | 仍远低于实时预算，全部 PASS |
+| Audio Logic | 48 kHz / Block 256，256 Voice + 64 对象 + 64 预约/块（5 秒） | 渲染 p99 233.4 µs，`tick_logic` p99 6.9 µs，峰值待处理命令 192，`dropped_commands=0` |
+| 实时流式虚拟化 | `virtual`，32 逻辑 / 8 真实流，600 秒实时 | 欠载 0，峰值会话 8，环负载峰值 768,000 B，恢复延迟 avg 159.48 / max 213.96 ms，回调分配 0，PASS |
+| Voice 管理性能 | `managed`，L=1024 / R=128，48 kHz / Block 256，5 秒 | 渲染 p99 810.3 µs，超时率 0.533%（5/938，门槛 ≤1%），峰值真实 128 / 虚拟 1024，实际读帧 15,466,496，voice DSP 调用 0，RSS +0.8 MB，PASS |
+| 不变量 | `active_voices` 回落、`completed + stolen == total_plays`、时钟一致 | 全部 PASS |
+
+说明：压测工具使用 `--release` 构建；结果依赖机器性能，跨机器对比时请以相同环境复测。同帧突发起播与紧带宽结果见[最新性能基准](benchmarks.md)。设备中断与端到端延迟需单独实机测试。

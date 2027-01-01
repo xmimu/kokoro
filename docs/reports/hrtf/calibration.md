@@ -2,11 +2,11 @@
 
 **适用范围**为仓库中 44.1 / 48 kHz 的 MIT KEMAR 普通耳廓库。使用独立的 CIPIC 165 测量作频谱参考，在离线阶段给原库补仰角圈。原有 710 个方向保留全部抽头，另加 725 个估计方向，共 1,435 个方向、每耳 256 抽头。两种整圈留出和每次只删一圈的测试都达到项目的四带汇总 p95 目标。4–8 kHz 单带、最坏方向和个体听感仍需单独看。
 
-校准包是**可选外部库**。内置 HRTF 使用全实测的 [Viking T](HRTF_VIKING.md)，无需运行校准工具。两种库均可通过 Rust/C 外部库接口加载。
+校准包是**可选外部库**。内置 HRTF 使用全实测的 [Viking T](accuracy.md#内置-viking-t)，无需运行校准工具。两种库均可通过 Rust/C 外部库接口加载。
 
 ## 制备与分发
 
-从 [SOFA 的 CIPIC 目录](https://sofacoustics.org/data/database/cipic/) 取得 `subject_165.sofa`，保存在仓库外。脚本会核对文件 SHA-256 `c8ca069d0a9f401aa4ac97f34933116bf5a8e342b76bbfc3386704fd221c3fb7`，同时核对两份 [MIT 测试数据](../tools/hrtf/fixtures/mit)。其他受试者、耳廓或非对称测量不能直接沿用这组参数。Python 环境与 [SOFA 编译器](HRTF.md#快速验证)相同。无需在线服务。
+从 [SOFA 的 CIPIC 目录](https://sofacoustics.org/data/database/cipic/) 取得 `subject_165.sofa`，保存在仓库外。脚本会核对文件 SHA-256 `c8ca069d0a9f401aa4ac97f34933116bf5a8e342b76bbfc3386704fd221c3fb7`，同时核对两份 [MIT 测试数据](../../../tools/hrtf/fixtures/mit)。其他受试者、耳廓或非对称测量不能直接沿用这组参数。Python 环境与 [SOFA 编译器](accuracy.md#快速验证)相同。无需在线服务。
 
 ```sh
 cargo build --release --locked -p kokoro-hrtf --examples
@@ -21,9 +21,9 @@ for rate in 44100 48000; do
 done
 ```
 
-目标目录应尚未存在。两档均通过 Rust 重新加载、逐方向比对后，脚本一次性发布目录。按[外部库接入](HRTF.md#接入)在控制线程选择设备对应的文件，Rust 调用 `bank.enable_bilinear_interpolation()?`，C 使用 `kokoro_engine_set_hrtf_bank_ex` 和 `KOKORO_HRTF_BILINEAR`。运行时无需 Python、SOFA、CIPIC 文件或新格式。校准不会在回调中分配内存、拟合模型或做 FFT。原来 32,768 抽头对的预算仍可用于 128 个 256 抽头的声部。
+目标目录应尚未存在。两档均通过 Rust 重新加载、逐方向比对后，脚本一次性发布目录。按[制备要求](accuracy.md#输入约束和处理)在控制线程选择设备对应的文件，Rust 调用 `bank.enable_bilinear_interpolation()?`，C 使用 `kokoro_engine_set_hrtf_bank_ex` 和 `KOKORO_HRTF_BILINEAR`。运行时无需 Python、SOFA、CIPIC 文件或新格式。校准不会在回调中分配内存、拟合模型或做 FFT。原来 32,768 抽头对的预算仍可用于 128 个 256 抽头的声部。
 
-分发时将输出目录中的 `THIRD_PARTY_NOTICES.txt` 随数据提供，或把内容并入用户可见的第三方声明。它合并了 [MIT 的引用](../tools/hrtf/fixtures/mit/THIRD_PARTY_NOTICES.txt)、[CIPIC 的版权与论文信息](../tools/hrtf/CIPIC_NOTICE.txt)、加工说明和输入文件的 License 原文。CIPIC 源文件要求复制材料时保留版权声明，并请求在发表研究时致谢、开发商业产品时向所列地址发书面致谢。参见 [CIPIC 原论文](https://escholarship.org/uc/item/3d10j9jw) 和 [MIT 原始条款](https://sound.media.mit.edu/resources/KEMAR.html)。本仓库没有新增原始测量或生成的库。
+分发时将输出目录中的 `THIRD_PARTY_NOTICES.txt` 随数据提供，或把内容并入用户可见的第三方声明。它合并了 [MIT 的引用](../../../tools/hrtf/fixtures/mit/THIRD_PARTY_NOTICES.txt)、[CIPIC 的版权与论文信息](../../../tools/hrtf/CIPIC_NOTICE.txt)、加工说明和输入文件的 License 原文。CIPIC 源文件要求复制材料时保留版权声明，并请求在发表研究时致谢、开发商业产品时向所列地址发书面致谢。参见 [CIPIC 原论文](https://escholarship.org/uc/item/3d10j9jw) 和 [MIT 原始条款](https://sound.media.mit.edu/resources/KEMAR.html)。本仓库没有新增原始测量或生成的库。
 
 ## 怎样验证
 
@@ -37,7 +37,7 @@ done
 KOKORO_CIPIC_165="$src" python -m unittest discover -s tools/hrtf -p test_calibration.py
 ```
 
-[评测脚本](../tools/hrtf/evaluate_kemar.py)从 Rust `hrtf_holdout` 取得原来的水平、交替整圈和互补整圈划分。每次先把留出位置的记录从输入文件中移走，再核对缩减库的插值输出与原 Rust 基线逐样本一致。用缩减库自身的圈距和方位数生成中间圈，不提供被删方向的位置或响应。把新库写成 KHRF 后，由 [sample_hrtf](../crates/kokoro-hrtf/examples/sample_hrtf.rs) 重新加载并在留出方向上渲染。最后才与实测波形比较。新网格点不一定与被删方位重合。
+[评测脚本](../../../tools/hrtf/evaluate_kemar.py)从 Rust `hrtf_holdout` 取得原来的水平、交替整圈和互补整圈划分。每次先把留出位置的记录从输入文件中移走，再核对缩减库的插值输出与原 Rust 基线逐样本一致。用缩减库自身的圈距和方位数生成中间圈，不提供被删方向的位置或响应。把新库写成 KHRF 后，由 [sample_hrtf](../../../crates/kokoro-hrtf/examples/sample_hrtf.rs) 重新加载并在留出方向上渲染。最后才与实测波形比较。新网格点不一定与被删方位重合。
 
 `--single` 依次删除 12 个内部仰角圈，每次保留其余 13 圈，合并 653 个方向计分。它和交替留出覆盖同一批内部测量点，检验的是 10° 网格上孤立的 20° 缺口。三种垂直划分都参与过选型，不能当作盲测或不同听者的泛化证据。独立的 CIPIC 165 在这里是输入。单独的 Viking T 复测没有使用 CIPIC 校准。
 
@@ -45,7 +45,7 @@ KOKORO_CIPIC_165="$src" python -m unittest discover -s tools/hrtf -p test_calibr
 
 ### 重载后的统计
 
-沿用[方向留出实验](HRTF.md#方向留出实验)。ITD 用低频互相关，ILD 为每方向 0.5–1、1–2、2–4、4–8 kHz 四个倍频程带的绝对误差。共计每档水平 1,416 个、常规 1,332 个、互补 1,280 个、逐圈 2,612 个 ILD 样本。没有剔除。表中基线为本版未校准的 Rust 双线性，校准后列为中位数 / p95 / 最大值。
+沿用[方向留出实验](accuracy.md#方向留出实验)。ITD 用低频互相关，ILD 为每方向 0.5–1、1–2、2–4、4–8 kHz 四个倍频程带的绝对误差。共计每档水平 1,416 个、常规 1,332 个、互补 1,280 个、逐圈 2,612 个 ILD 样本。没有剔除。表中基线为本版未校准的 Rust 双线性，校准后列为中位数 / p95 / 最大值。
 
 | 划分与采样率 | 基线 ITD p95 / 最大 µs | 校准后 ITD µs | 基线 ILD p95 / 最大 dB | 校准后 ILD dB | 超过 1 dB，前 → 后 |
 |---|---:|---:|---:|---:|---:|
@@ -110,7 +110,7 @@ KOKORO_CIPIC_165="$src" python -m unittest discover -s tools/hrtf -p test_calibr
 ### 方案取舍
 
 - Rust 控制线程遇到 15°–30° 缺口时，优先在两侧各找一个等间距外圈估算曲率。缺一侧则退回原来的相邻圈。参与回调混合的仍是最近的两圈。仅这项改动就把逐圈留出 ITD p95 / 最大值从 20 / 52、20 / 54 降至两档均 18 / 30 µs，ILD p95 从 1.603 / 1.597 降至 1.473 / 1.445 dB。相对 `4d3b9eb`，MIT、Viking T、ARI nh2/4/5/8、HUTUBS pp1–pp5 两档水平和两组交替垂直，以及 ARI 两组同组划分共 82 次未校准输出逐字节一致。
-- [离线校准](../tools/hrtf/kemar_calibration.py)将独立参考分成 100 Hz 能量单元，用保留点 0.5–4 kHz 的谱形做逐耳稳健方向配准。按 MIT 左右对称性合并估计，再用逆多二次径向基函数插值保留点的 ILD 残差。对孤立缺口，同时考虑全库配准和与缺口等间隔的配准，保留边界。所有预测共用参数，没有按测量行号修正。
+- [离线校准](../../../tools/hrtf/kemar_calibration.py)将独立参考分成 100 Hz 能量单元，用保留点 0.5–4 kHz 的谱形做逐耳稳健方向配准。按 MIT 左右对称性合并估计，再用逆多二次径向基函数插值保留点的 ILD 残差。对孤立缺口，同时考虑全库配准和与缺口等间隔的配准，保留边界。所有预测共用参数，没有按测量行号修正。
 - 新增圈取相邻两圈较多的方位数。如果整库在 2,048 方向限制内还可容纳双倍插值点，就统一把新增圈的方位采样加倍，减少二次方位插值。实际 710 点原库加圈后用 1,435 个方向。校正强度随到上下圈的距离乘积变化，完整 10° 间距中点取 20° 缺口中点的四分之一。对 1–2、2–4、4–8 kHz 的目标 ILD 改变量分别限制为 2、2、4/3 dB，侧方进一步收敛高频校正。
 - 只用保留的 MIT 测量估计各耳高频包络。每耳减去自身方向均值，在单位球上以 0.15 弦长尺度、0.001 正则的逆多二次核插值对数幅度偏差，恢复均值后与 Rust 预测比较。频率轴用标准差 300 Hz 的高斯核平滑，差值先限在 ±8 dB，再用余弦过渡施加 4–8 kHz 约 1/3、8–16 kHz 约 2/3 的修正。低于 3.5 kHz 或高于 17.8 kHz 不加包络，不从 CIPIC 搬用高频凹口。
 - 在叠加 ILD 增益、截尾和写盘前，每耳新增包络造成的 4–16 kHz 能量增长最多 0.5 dB，超过时按比例缩小整条 dB 曲线。这个限值只针对包络，最终重载结果另测。不做保护时 48 kHz 常规 / 逐圈的对齐残差最大值为 100.30% / 101.01%，保护后为 96.37% / 96.89%。代价是这两项的单耳 4–16 kHz 谱距 p95 从 5.880 / 5.833 上升到 5.984 / 6.020 dB。保留保护以避免过度填充窄凹口。
@@ -118,4 +118,4 @@ KOKORO_CIPIC_165="$src" python -m unittest discover -s tools/hrtf -p test_calibr
 
 ### 运动探针（增加单耳包络之前）
 
-单监听者、256 帧、128 路、[自适应双耳上限](HRTF_RUNTIME.md)目标 60%。每阶段预热 64 块后统计 1,024 块。44.1 / 48 kHz 下校准库运动阶段 p99 为 2.590 / 2.644 ms，最大 2.625 / 2.970 ms。Viking T 为 1.795 / 1.499 ms，最大 1.837 / 1.884 ms，抽头更短。本机这次静止、运动、恢复、再运动四阶段均未超周期，上限均维持 128。该短测没有触发降级，不能替代设备长测。快速转头探针中，校准库和原库的 DC 最大相邻跳变一致，分别为 0.000020575 / 0.000020087，两档宽带探针均未削波。没有做耳机盲听。
+单监听者、256 帧、128 路、[自适应双耳上限](motion.md)目标 60%。每阶段预热 64 块后统计 1,024 块。44.1 / 48 kHz 下校准库运动阶段 p99 为 2.590 / 2.644 ms，最大 2.625 / 2.970 ms。Viking T 为 1.795 / 1.499 ms，最大 1.837 / 1.884 ms，抽头更短。本机这次静止、运动、恢复、再运动四阶段均未超周期，上限均维持 128。该短测没有触发降级，不能替代设备长测。快速转头探针中，校准库和原库的 DC 最大相邻跳变一致，分别为 0.000020575 / 0.000020087，两档宽带探针均未削波。没有做耳机盲听。
