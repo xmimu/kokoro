@@ -4,23 +4,9 @@
 
 本轮对照 `f2eb4bd`。High 的 96 级扫速 p99 从 629.50 降到 373.96 µs，逐帧变速也有改善。1.015625× 处刚超过输出奈奎斯特频率的泄漏从 −8.47 降到 −44.87 dB。极接近原速时仍有泄漏，见下文加密测量。
 
-单频回归、稳态频谱、原速附近的极窄过渡带和动态扫速各用独立探针。短窗无法分辨的带外分量另列，所有时延均来自离线测量。
-
-## 单频回归
-
-`cargo test --locked --release -p kokoro-engine --test resampling`
-
-48 kHz 立体声 WAV，左声道 18 kHz、右声道 1 kHz，输入振幅 0.25。`resampling.rs` 在稳定区间取 5,760 帧测单频振幅。PCM 和流式结果在下表的显示精度下相同。
-
-| 档位 | 1.5 倍：21 kHz 混叠 | 1.5 倍：1.5 kHz 通带 | 0.75 倍：13.5 kHz 通带 | 0.75 倍：22.5 kHz 镜像 |
-| --- | ---: | ---: | ---: | ---: |
-| Linear | 0.1728262 | 0.2497112 | 0.1582630 | 0.0600142 |
-| Balanced | 0.0003037 | 0.2497055 | 0.1582630 | 0.0600142 |
-| High | 0.0000220 | 0.2499793 | 0.2499945 | 0.0000079 |
-
 ## 复跑
 
-在仓库根目录执行。下方固定使用 `cdbe88b` 的探针和实现以复现该轮实验，需要包含两个提交的 Git 历史。两次编译使用同一份探针和同一个 Git 归档，仅替换重采样实现及两个可变引用，排除同期其他渲染器改动。无需声卡或外部素材。
+在仓库根目录执行。两次编译使用同一份探针和同一个 Git 归档，仅替换重采样实现及两个可变引用，排除同期其他渲染器改动。无需声卡或外部素材。
 
 ```sh
 set -e
@@ -28,13 +14,13 @@ out=$(mktemp -d)
 mkdir "$out/tree"
 git archive f2eb4bd | tar -x -C "$out/tree"
 engine=crates/kokoro-engine
-git show "cdbe88b:$engine/examples/resampling_probe.rs" > "$out/tree/$engine/examples/resampling_probe.rs"
+cp "$engine/examples/resampling_probe.rs" "$out/tree/$engine/examples/"
 build_probe() {
     (cd "$out/tree" && CARGO_TARGET_DIR=target cargo build --locked --release -p kokoro-engine --example resampling_probe)
     cp "$out/tree/target/release/examples/resampling_probe" "$out/$1"
 }
 build_probe before
-git show "cdbe88b:$engine/src/source.rs" > "$out/tree/$engine/src/source.rs"
+cp "$engine/src/source.rs" "$out/tree/$engine/src/"
 perl -pi -e 's/filters: &crate::source::PitchFilters/filters: &mut crate::source::PitchFilters/' "$out/tree/$engine/src/voice.rs"
 perl -pi -e 's/&self\.pitch_filters,/&mut self.pitch_filters,/' "$out/tree/$engine/src/renderer.rs"
 build_probe after
