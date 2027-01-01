@@ -1,7 +1,7 @@
 //! Offline reference sweep and host-side timing probe. No device or external files.
 use kokoro_engine::{
     ClipDefinition, EngineConfig, EngineControl, EventDefinition, LoopMode, ResamplingQuality,
-    create_engine,
+    RtpcBinding, RtpcTarget, create_engine,
 };
 use kokoro_types::{AudioBuffer, BusId};
 use std::{f64::consts::TAU, time::Instant};
@@ -42,11 +42,16 @@ fn db(x: f64) -> f64 {
 
 // Integrate the energy not explained by the fundamental, including images.
 // Each sinusoid completes an integer number of cycles in the output window.
-fn tone(rate: f32, mode: ResamplingQuality, bin: usize, stop: bool) -> (f64, f64) {
+fn tone<const LEN: usize>(
+    rate: f32,
+    mode: ResamplingQuality,
+    bin: usize,
+    stop: bool,
+) -> (f64, f64) {
     let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
-    let omega = TAU * bin as f64 / N as f64;
+    let omega = TAU * bin as f64 / LEN as f64;
     let step = omega / f64::from(rate);
-    let len = ((N + GUARD * 2) as f64 * f64::from(rate)) as usize;
+    let len = ((LEN + GUARD * 2) as f64 * f64::from(rate)) as usize;
     let wave = (0..len)
         .map(|i| (i as f64 * step + 0.41).sin() as f32)
         .collect();
@@ -54,10 +59,10 @@ fn tone(rate: f32, mode: ResamplingQuality, bin: usize, stop: bool) -> (f64, f64
     c.set_resampling_quality(mode).unwrap();
     let h = c.play_event("probe").unwrap();
     c.set_voice_pitch(h, rate).unwrap();
-    let mut out = AudioBuffer::new(2, N + GUARD * 2);
+    let mut out = AudioBuffer::new(2, LEN + GUARD * 2);
     r.render_planar_offline(&mut out);
     assert_eq!(c.stats().completed_voices, 1);
-    let x = &out.channel(0)[GUARD..GUARD + N];
+    let x = &out.channel(0)[GUARD..GUARD + LEN];
     let mut sin = 0.;
     let mut cos = 0.;
     for (i, &value) in x.iter().enumerate() {
@@ -65,8 +70,8 @@ fn tone(rate: f32, mode: ResamplingQuality, bin: usize, stop: bool) -> (f64, f64
         sin += s * f64::from(value);
         cos += t * f64::from(value);
     }
-    sin *= 2. / N as f64;
-    cos *= 2. / N as f64;
+    sin *= 2. / LEN as f64;
+    cos *= 2. / LEN as f64;
     let residual = x
         .iter()
         .enumerate()
@@ -76,7 +81,7 @@ fn tone(rate: f32, mode: ResamplingQuality, bin: usize, stop: bool) -> (f64, f64
             (f64::from(x) - fitted).powi(2)
         })
         .sum::<f64>();
-    (db(sin.hypot(cos)), db((residual * 2. / N as f64).sqrt()))
+    (db(sin.hypot(cos)), db((residual * 2. / LEN as f64).sqrt()))
 }
 
 fn sweep() {
@@ -97,7 +102,7 @@ fn sweep() {
                 (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for i in 1..=12 {
                 let bin = (i as f32 * N as f32 * rate.min(1.) / 32.) as usize;
-                let (level, error) = tone(rate, mode, bin, false);
+                let (level, error) = tone::<N>(rate, mode, bin, false);
                 min = min.min(level);
                 max = max.max(level);
                 residue = residue.max(error);
@@ -107,12 +112,12 @@ fn sweep() {
                 1056, 1088, 1152, 1280, 1536, 1792, 2304, 3328, 4736, 6784, 11520, 15616,
             ] {
                 if (bin as f32) < rate * N as f32 * 0.5 {
-                    alias = alias.max(tone(rate, mode, bin, true).1);
+                    alias = alias.max(tone::<N>(rate, mode, bin, true).1);
                 }
             }
             // Also report a bin just 23.4 Hz above output Nyquist.
             let edge = if rate > 1. {
-                tone(rate, mode, 1025, true).1
+                tone::<N>(rate, mode, 1025, true).1
             } else {
                 f64::NEG_INFINITY
             };
@@ -208,20 +213,132 @@ fn timings() {
             times.push(t.elapsed().as_secs_f64() * 1e6);
             c.maintain();
         }
-        controls.sort_by(f64::total_cmp);
-        times.sort_by(f64::total_cmp);
-        println!(
-            "cost_us,{name},control_p99={:.2},p50={:.2},p95={:.2},p99={:.2},max={:.2},over_period={}",
-            controls[950],
-            times[479],
-            times[911],
-            times[950],
-            times[959],
-            times
-                .iter()
-                .filter(|&&x| x > BLOCK as f64 * 1e6 / 48000.)
-                .count()
-        );
+        report(name, controls, times);
+    }
+    for (name, start, end) in [
+        ("high_fixed_16", 16., 16.),
+        ("high_fixed_fraction", 15.96875, 15.96875),
+        ("high_per_frame", 0.25, 16.),
+        ("high_per_frame_top", 14.75, 15.75),
+    ] {
+        // Alternate targets every 256 frames, reaching each endpoint on
+        // the next block boundary. Equal endpoints exercise a steady rate.
+        let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(8)).unwrap();
+        c.set_resampling_quality(ResamplingQuality::High).unwrap();
+        let samples = (0..131072)
+            .map(|i| 0.02 * (i as f32 * 0.131).sin())
+            .collect();
+        let id = c
+            .register_asset_buffer(None, AudioBuffer::from_planar(2, 65536, samples), 48000)
+            .unwrap();
+        let binding = RtpcBinding::new("speed", RtpcTarget::Pitch, 0.25, 16., 0.25, 16.)
+            .with_smoothing_ms(BLOCK as f32 / 48.);
+        c.register_event(
+            EventDefinition::new("glide", BusId::MASTER)
+                .with_clip(ClipDefinition::new(c.asset(id).unwrap()))
+                .with_loop_mode(LoopMode::Loop)
+                .with_fades(0., 0.)
+                .with_rtpc_binding(binding),
+        )
+        .unwrap();
+        c.set_rtpc("speed", start).unwrap();
+        for _ in 0..8 {
+            c.play_event("glide").unwrap();
+        }
+        r.render_block(BLOCK);
+        let mut times = Vec::with_capacity(960);
+        let mut controls = Vec::with_capacity(960);
+        for i in 0..960 {
+            let t = Instant::now();
+            if start != end {
+                let target = if i % 2 == 0 { end } else { start };
+                c.set_rtpc("speed", target).unwrap();
+            }
+            controls.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = Instant::now();
+            r.render_block(BLOCK);
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            c.maintain();
+        }
+        report(name, controls, times);
+    }
+}
+
+fn report(name: &str, mut controls: Vec<f64>, mut times: Vec<f64>) {
+    controls.sort_by(f64::total_cmp);
+    times.sort_by(f64::total_cmp);
+    println!(
+        "cost_us,{name},control_p99={:.2},p50={:.2},p95={:.2},p99={:.2},max={:.2},over_period={}",
+        controls[950],
+        times[479],
+        times[911],
+        times[950],
+        times[959],
+        times
+            .iter()
+            .filter(|&&x| x > BLOCK as f64 * 1e6 / 48000.)
+            .count()
+    );
+}
+
+// Resolve the narrow region immediately above unity. The short sweep's
+// first out-of-band bin would be above input Nyquist here.
+fn near_unity() {
+    const LONG: usize = 131072;
+    for mode in [ResamplingQuality::Balanced, ResamplingQuality::High] {
+        for step in [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            let rate = 1. + step as f32 / (LONG / 2) as f32;
+            let edge = tone::<LONG>(rate, mode, LONG / 2 + 1, true).1;
+            let pass = tone::<LONG>(rate, mode, LONG * 3 / 8, false).0;
+            println!("unity,{mode:?},{rate:.9},pass_db={pass:.4},edge_db={edge:.2}");
+        }
+    }
+}
+
+// Compare against the exact sine at the advancing source position.
+// The two opposite 8 ms steps return to the same phase every cycle.
+fn unity_jitter() {
+    const SPAN: usize = 384;
+    for mode in [ResamplingQuality::Balanced, ResamplingQuality::High] {
+        for delta in [1. / 16384., 1. / 8192., 1. / 1024., 1. / 64.] {
+            for freq in [18000., 20000., 22000.] {
+                let omega = TAU * freq / 48000.;
+                let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+                let wave = (0..SPAN * 12)
+                    .map(|i| (omega * i as f64 + 0.41).sin() as f32)
+                    .collect();
+                register(&c, wave, 1, LoopMode::Once);
+                c.set_resampling_quality(mode).unwrap();
+                let h = c.play_event("probe").unwrap();
+                let mut pcm = AudioBuffer::new(2, SPAN);
+                let mut pos = 0.;
+                let mut gains = [0.; 2];
+                let mut prev = 0.;
+                let mut jump = 0f64;
+                for i in 0..10 {
+                    let rate = if i % 2 == 0 { 1. - delta } else { 1. + delta };
+                    c.set_voice_pitch(h, rate).unwrap();
+                    r.render_planar_offline(&mut pcm);
+                    let (mut signal, mut reference) = (0., 0.);
+                    for (j, &v) in pcm.channel(0).iter().enumerate() {
+                        let ideal = (omega * pos + 0.41).sin();
+                        let err = f64::from(v) - ideal;
+                        if i >= 2 && j == 0 {
+                            jump = jump.max((err - prev).abs());
+                        }
+                        prev = err;
+                        signal += f64::from(v).powi(2);
+                        reference += ideal * ideal;
+                        pos += f64::from(rate);
+                    }
+                    gains[i % 2] = db((signal / reference).sqrt());
+                }
+                println!(
+                    "jitter,{mode:?},delta={delta:.9},hz={freq},gain_diff_db={:.4},boundary_error_step={jump:.6}",
+                    gains[1] - gains[0]
+                );
+            }
+        }
     }
 }
 
@@ -230,4 +347,6 @@ fn main() {
     cursor(1);
     cursor(257);
     sweep();
+    near_unity();
+    unity_jitter();
 }

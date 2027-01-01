@@ -4,6 +4,21 @@ pub use programme::{ProgrammeMeter, analyze_programme};
 use kokoro_types::AudioBuffer;
 use std::f64::consts::PI;
 
+/// Fractional delay about the centre of the 24-tap Blackman-windowed sinc.
+/// Shared by the 4x meter and 16x limiter. The integer phase uses direct PCM.
+pub(crate) fn interpolation_phase(fraction: f64) -> [f32; 24] {
+    debug_assert!(fraction > 0. && fraction < 1.);
+    let mut taps = std::array::from_fn(|i| {
+        let x = PI * (i as f64 - 11. - fraction);
+        (x.sin() / x * (0.42 + 0.5 * (x / 12.).cos() + 0.08 * (x / 6.).cos())) as f32
+    });
+    let dc = taps.iter().sum::<f32>();
+    for t in &mut taps {
+        *t /= dc;
+    }
+    taps
+}
+
 #[derive(Clone, Default)]
 struct Channel {
     history: [f32; 24],
@@ -36,18 +51,7 @@ impl MasterMeter {
         let shelf = section(tan(1681.97445), 0.70717524, h, h.powf(0.499666774));
         let mut hp = section(tan(38.13547), 0.500327, 1., 1.);
         hp[..3].copy_from_slice(&[1., -2., 1.]);
-        // Fractional delays about the centre of a Blackman-windowed sinc.
-        let phases = std::array::from_fn(|p| {
-            let mut taps: [f32; 24] = std::array::from_fn(|i| {
-                let x = PI * (i as f64 - 11. - (p + 1) as f64 * 0.25);
-                (x.sin() / x * (0.42 + 0.5 * (x / 12.).cos() + 0.08 * (x / 6.).cos())) as f32
-            });
-            let dc = taps.iter().sum::<f32>();
-            for t in &mut taps {
-                *t /= dc;
-            }
-            taps
-        });
+        let phases = std::array::from_fn(|p| interpolation_phase((p + 1) as f64 * 0.25));
         Self {
             channels: vec![Channel::default(); channels],
             filters: [shelf, hp],

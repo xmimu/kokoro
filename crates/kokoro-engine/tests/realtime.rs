@@ -1253,3 +1253,45 @@ fn motion_tracking_does_not_allocate_in_the_callback() {
     c.probe_motion(None).unwrap();
     realtime(|| r.render_block(128));
 }
+
+#[test]
+fn true_peak_detection_and_bypass_do_not_touch_allocator() {
+    let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
+    let bus = BusId::MASTER;
+    c.set_bus_latency_compensation(bus, 240).unwrap();
+    let slot = c
+        .add_bus_effect_with_id(
+            bus,
+            Box::new(kokoro_dsp::TruePeakLimiter::new(0.5, 240).unwrap()),
+        )
+        .unwrap();
+    let pcm = AudioBuffer::from_planar(
+        2,
+        4096,
+        (0..8192)
+            .map(|i| if i % 4 < 2 { 0.48 } else { -0.48 })
+            .collect(),
+    );
+    let id = c.register_asset_buffer(None, pcm, 48000).unwrap();
+    c.register_event(
+        EventDefinition::new("hot", bus).with_clip(ClipDefinition::new(c.asset(id).unwrap())),
+    )
+    .unwrap();
+    c.play_event("hot").unwrap();
+    for bypass in [false, true, false] {
+        c.set_bus_effect_bypass(bus, slot, bypass, 1.).unwrap();
+        realtime(|| {
+            r.render_block(257);
+            r.render_block(257);
+        });
+        let peak = c.master_levels().1;
+        assert!(
+            if bypass {
+                peak > 0.6
+            } else {
+                (0.45..=0.5).contains(&peak)
+            },
+            "{peak}"
+        );
+    }
+}

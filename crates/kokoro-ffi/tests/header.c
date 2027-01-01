@@ -319,6 +319,43 @@ int main(void) {
     assert(kokoro_engine_render_interleaved(ir_engine, pcm, 256) == 256);
     kokoro_engine_destroy(ir_engine);
 
+    KokoroEngine* tp_engine = kokoro_engine_create(NULL);
+    uint32_t tp_slot = UINT32_MAX;
+    assert(tp_engine != NULL);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, 240, NULL) == KOKORO_ERR_NULL);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 1.1f, 240, &tp_slot) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, KOKORO_MIN_TRUE_PEAK_FRAMES-1, &tp_slot) == KOKORO_ERR_INVALID);
+    assert(kokoro_engine_set_bus_latency_compensation(tp_engine, 0, 239) == KOKORO_OK);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, 240, &tp_slot) == KOKORO_ERR_CAPACITY);
+    assert(tp_slot == UINT32_MAX);
+    assert(kokoro_engine_set_bus_latency_compensation(tp_engine, 0, 240) == KOKORO_OK);
+    assert(kokoro_engine_add_true_peak_limiter(tp_engine, 0, 0.04f, 240, &tp_slot) == KOKORO_OK);
+    assert(tp_slot == 0);
+    assert(kokoro_engine_load_asset_file(tp_engine, "testdata/tone_440_1s.wav", &asset) == KOKORO_OK);
+    memset(&desc, 0, sizeof(desc));
+    desc.name = "C.TruePeak";
+    desc.clip_count = 1;
+    desc.asset_ids = &asset;
+    desc.volume = desc.pitch = 1.0f;
+    assert(kokoro_engine_register_event(tp_engine, &desc, &event) == KOKORO_OK);
+    assert(kokoro_engine_play_event(tp_engine, desc.name) != 0);
+    assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+    for (size_t i = 0; i < 480; ++i) assert(pcm[i] == 0.f);
+    assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+    assert(kokoro_engine_master_levels(tp_engine, &lufs, &tp) == KOKORO_OK);
+    /* The fixture fades in over the first 10 ms. Check both attack and sustain. */
+    assert(tp > 0.f && tp <= 0.040001f);
+    for (int i = 0; i < 3; ++i) {
+        assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+        assert(kokoro_engine_master_levels(tp_engine, &lufs, &tp) == KOKORO_OK);
+        assert(tp > 0.f && tp <= 0.040001f);
+    }
+    assert(tp > 0.039f);
+    assert(kokoro_engine_set_bus_effect_bypass(tp_engine, 0, tp_slot, true, 0.f) == KOKORO_OK);
+    assert(kokoro_engine_render_interleaved(tp_engine, pcm, 256) == 256);
+    assert(kokoro_engine_master_levels(tp_engine, &lufs, &tp) == KOKORO_OK && tp > 0.04f);
+    kokoro_engine_destroy(tp_engine);
+
     managed_group.reserved_real_voices = 3;
     assert(kokoro_engine_create_with_voice_management(&managed_config, &management) == NULL);
     return 0;

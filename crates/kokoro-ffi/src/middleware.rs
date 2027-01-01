@@ -922,3 +922,37 @@ pub unsafe extern "C" fn kokoro_engine_add_lookahead_limiter(
         Box::new(Limiter::with_lookahead(threshold, frames))
     })
 }
+
+/// Installs a fixed-latency intersample limiter, returning its bypass slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kokoro_engine_add_true_peak_limiter(
+    engine: *mut KokoroEngine,
+    bus: u32,
+    ceiling: f32,
+    frames: u16,
+    out_index: *mut u32,
+) -> i32 {
+    guard(|| {
+        let Some(engine) = (unsafe { engine_ref(engine) }) else {
+            return KOKORO_ERR_NULL;
+        };
+        if out_index.is_null() {
+            return KOKORO_ERR_NULL;
+        }
+        let Some(effect) = kokoro_dsp::TruePeakLimiter::new(ceiling, frames) else {
+            return KOKORO_ERR_INVALID;
+        };
+        match engine
+            .control
+            .add_bus_effect_with_id(BusId(bus), Box::new(effect))
+        {
+            Ok(index) => {
+                unsafe {
+                    *out_index = index as u32;
+                }
+                KOKORO_OK
+            }
+            Err(e) => map_audio_error(e),
+        }
+    })
+}

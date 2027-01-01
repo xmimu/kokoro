@@ -60,7 +60,7 @@ pub mod prelude {
     };
     pub use crate::dsp::{
         AudioEffect, Biquad, Chorus, Compressor, Delay, EffectChain, EqBand, EqKind, FilterKind,
-        Gain, Limiter, Pan, ParametricEq, Reverb,
+        Gain, Limiter, Pan, ParametricEq, Reverb, TruePeakLimiter,
     };
     pub use crate::engine::{
         AssetLoadHandle, AudioObjectId, BankDiagnostic, BankUpdate, BusRtpcBinding, BusRtpcCurve,

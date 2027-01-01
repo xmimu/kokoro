@@ -352,3 +352,27 @@ fn real_limiter_compensates_parallel_and_bypassed_paths() {
         }
     }
 }
+
+#[test]
+fn true_peak_delay_and_bypass_align_with_parallel_dry_signal() {
+    for block in [1, 17, 128, 257] {
+        let (c, mut r) = create_engine(config(block)).unwrap();
+        let wet = c.create_bus("wet", None).unwrap();
+        c.set_bus_latency_compensation(BusId::MASTER, 221).unwrap();
+        let slot = c
+            .add_bus_effect_with_id(
+                wet,
+                Box::new(kokoro_dsp::TruePeakLimiter::new(0.5, 221).unwrap()),
+            )
+            .unwrap();
+        for bypass in [false, true, false] {
+            c.set_bus_effect_bypass(wet, slot, bypass, 0.).unwrap();
+            impulse(&c, wet, 1.);
+            impulse(&c, BusId::MASTER, 0.25);
+            let peaks = events(&render(&mut r, 256));
+            assert_eq!(peaks.len(), 1);
+            assert_eq!(peaks[0].0, 221);
+            assert!((peaks[0].1 - if bypass { 1.25 } else { 0.75 }).abs() < 0.004);
+        }
+    }
+}

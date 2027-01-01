@@ -665,7 +665,7 @@ pub(crate) fn render_voice<const OFFLINE: bool>(
     audio: &AudioConfig,
     scene: &SpatialScene,
     binaural: Option<(&mut PreparedBinaural, usize)>,
-    filters: &crate::source::PitchFilters,
+    filters: &mut crate::source::PitchFilters,
     rtpcs: &[RtpcSlot],
     block_start: u64,
     out: &mut AudioBuffer,

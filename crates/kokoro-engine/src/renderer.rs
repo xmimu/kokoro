@@ -2898,7 +2898,7 @@ impl EngineRenderer {
                 &self.audio,
                 &self.scene,
                 self.binaural.as_mut().map(|pool| (pool, index)),
-                &self.pitch_filters,
+                &mut self.pitch_filters,
                 &self.rtpcs,
                 block_start,
                 &mut self.voice_scratch,

@@ -307,3 +307,34 @@ fn high_speed_passband_and_alias_rejection_scale_through_sixteen_x() {
         }
     }
 }
+
+#[test]
+fn near_unity_supersonic_tone_is_filtered_without_cursor_drift() {
+    let rate = 1.015625;
+    let wave = wav(24023.4375 / f64::from(rate), 4160);
+    for (q, limit) in [
+        (ResamplingQuality::Balanced, 0.045),
+        (ResamplingQuality::High, 0.008),
+    ] {
+        let pcm = run(
+            &wave,
+            LoadMode::DecompressOnLoad,
+            257,
+            rate,
+            &[(Some(q), 4096)],
+        );
+        let stream = run(&wave, LoadMode::Streaming, 37, rate, &[(Some(q), 4096)]);
+        for ch in 0..2 {
+            for (&a, &b) in pcm[ch].iter().zip(&stream[ch]) {
+                assert!((a - b).abs() < 1e-6, "{q:?}: {a} {b}");
+            }
+        }
+        // RMS includes all spurs. The input peak is 0.25 before WAV quantization.
+        let energy = pcm[0][1024..3072]
+            .iter()
+            .map(|&x| f64::from(x).powi(2))
+            .sum::<f64>();
+        let ratio = (2. * energy / 2048.).sqrt() / 0.25;
+        assert!(ratio < limit, "{q:?} folded RMS={ratio}");
+    }
+}

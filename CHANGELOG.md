@@ -9,6 +9,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Added an optional [16x true-peak limiter](docs/TRUE_PEAK.md) for Rust, C
+  and Godot with linked channels and compensated bypass. Improved near-unity
+  alias rejection and reduced the cost of high-rate PCM resampling.
+
 - Global bus RTPCs support volume, filter frequency, Q and send gain. Atomic
   binding batches support six curves, priority overrides, additive and
   multiplicative layers, and custom smoothing. Long fades retain fractional

@@ -191,7 +191,7 @@ c.set_bus_latency_compensation(group, 0)?;    // 撤销这一组的请求
 | `Balanced = 1`（默认） | 33–257 点对称抗混叠滤波及线性插值。分数倍速共享两相邻窗口的采样和系数；整数位置只算一次滤波 |
 | `High = 2` | 64–512 点 Blackman 窗 sinc，按速率与分数相位双线性插值系数。减速也处理分数位置，改善通带和镜像抑制 |
 
-首次选择 High 时控制线程构造共享只读系数表（按倍频程分四组，约 2.24 MiB），可提前预热。渲染端只访问已准备好的表。三档都不增加输出帧数。首尾、Seek 后或实时流式前瞻不足时，没有完整窗口的采样回落到线性插值。离线渲染会等待流式输入。已回绕的短循环只重复循环内样本。切档不跨档淡化，建议在加载或过场时切换；阻带衰减随速率和频率变化。详见[0.25–16 倍速实测](RESAMPLING_VALIDATION.md)。
+首次选择 High 时控制线程构造共享只读系数表（按倍频程分四组，约 2.25 MiB），可提前预热。每个渲染器预分配 10 KiB 工作区，对高于 2 倍的连续 PCM 复用相同速率下的插值系数。原速附近采用平滑过渡，避免轻微的速度变化造成滤波器突切。三档都不增加输出帧数。首尾、Seek 后或实时流式前瞻不足时，没有完整窗口的采样回落到线性插值。离线渲染会等待流式输入。已回绕的短循环只重复循环内样本。切档不跨档淡化，建议在加载或过场时切换；阻带衰减随速率和频率变化。详见[0.25–16 倍速实测](RESAMPLING_VALIDATION.md)。
 
 48 kHz 立体声 WAV，左声道 18 kHz、右声道 1 kHz，输入振幅 0.25。`resampling.rs` 在稳定区间取 5,760 帧测单频振幅。PCM 和流式结果在下列精度相同：
 
@@ -246,6 +246,6 @@ cargo clippy --locked -p kokoro-engine -p kokoro-mixer -p kokoro-dsp -p stress-t
 
 先用 `save_snapshot` 保存基础状态。调用 `push_snapshot("quiet", 10, 0.7, 500.)` 冻结该快照已有总线的绝对推子值，返回和普通混音层共用的句柄（共 64 个槽）。每帧从当前自动化推子开始，按优先级从小到大、同级从早到晚计算 `v += (snapshot - v) * weight`。之后叠加 dB 层和效果，玩家音量仍独立生效。用 `set_mix_weight` 改目标、`pop_mix_state` 撤销，各自指定毫秒数。完整替换用 `apply_snapshot`，叠加不切换静音、独奏、Send、效果参数或拓扑。
 
-`Limiter::with_lookahead(0.9, 240)` 在 48 kHz 延迟 5 ms。检测端即时压低增益，保持至峰值到达，随后指数释放。它限制采样峰值，插值峰值可能更高。先对汇合总线设置 `set_bus_latency_compensation`，预算至少覆盖最长串联延迟，旁路也保持延迟。离线渲染记得补尾。C 对应 `kokoro_engine_add_lookahead_limiter`、`kokoro_engine_push_snapshot` 和 `kokoro_engine_master_levels`。
+`Limiter::with_lookahead(0.9, 240)` 在 48 kHz 延迟 5 ms。检测端即时压低增益，保持至峰值到达，随后指数释放。它限制采样峰值，插值峰值可能更高。要约束重建波形，在输出链末端选用 [`TruePeakLimiter` 的 16 倍检测](TRUE_PEAK.md)，此时 C 入口为 `kokoro_engine_add_true_peak_limiter`。先对汇合总线设置 `set_bus_latency_compensation`，预算至少覆盖最长串联延迟，旁路也保持延迟。离线渲染记得补尾。C 对应 `kokoro_engine_add_lookahead_limiter`、`kokoro_engine_push_snapshot` 和 `kokoro_engine_master_levels`。
 
 `master_levels()` 读取最近内部块的 400 ms K 加权瞬时 LUFS（启动补零，静音下限 −120）与线性真峰值估计。单声道或左右声道能量相加，原采样与 24 抽头 Blackman 窗 sinc 的三个插值相位取最大，插值约晚 12 帧。轮询可能漏峰。全节目综合响度、双门限和全段峰值见[离线分析](PROGRAMME.md)。真峰值为插值估计，未经认证。运行 `cargo run -p kokoro-dsp --example master_levels` 检查四档采样率。

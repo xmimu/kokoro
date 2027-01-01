@@ -18,6 +18,7 @@ mod limiter;
 mod pan;
 mod reverb;
 mod smoothed;
+mod true_peak;
 
 pub use biquad::{Biquad, FilterKind};
 pub use chorus::Chorus;
@@ -30,6 +31,7 @@ pub use limiter::Limiter;
 pub use pan::Pan;
 pub use reverb::Reverb;
 pub use smoothed::SmoothedValue;
+pub use true_peak::{MIN_TRUE_PEAK_FRAMES, TruePeakLimiter};
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
