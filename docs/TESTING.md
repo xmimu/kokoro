@@ -40,8 +40,8 @@ cargo doc --workspace --no-deps --open
 - [C 头文件程序](../crates/kokoro-ffi/tests/header.c) 验证控制接口、预算失败和返回 Bus 电平。头文件与 DLL 的 120 个函数名一致。`ffi.rs` 在提交后覆盖原始 HRIR 数组，验证 PCM 仍使用已复制的脉冲，非法替换保留旧版本。
 - 独立 Godot 集成分支在 Windows Godot 4.8 的 Dummy / WASAPI（44100 Hz）上通过。分屏区域发送与 RTPC 联动，切换内置模型到外部合成脉冲，清除 RTPC 后返回电平归零。停止后双耳池计费归零，丢命令、丢通知、流欠载均为 0。
 
-- [真峰值限幅](TRUE_PEAK.md)覆盖 16 倍检测、独立 64 倍复核、补偿与旁路、尾音和实时分配检测。[变速实测](RESAMPLING_VALIDATION.md)保留原速附近的误差和三轮 CPU 对照。
-- [混音测试](MIX_AUTOMATION.md#自动验证)：按优先级绑定、解除、快照回落、36 种进出顺序、扫频、脉冲、效果旁路、路由图替换及队列失败原子性。
+- [真峰值限幅](mixing/TRUE_PEAK.md)覆盖 16 倍检测、独立 64 倍复核、补偿与旁路、尾音和实时分配检测。[变速实测](mixing/RESAMPLING_VALIDATION.md)保留原速附近的误差和三轮 CPU 对照。
+- [混音测试](mixing/MIX_AUTOMATION.md#自动验证)：按优先级绑定、解除、快照回落、36 种进出顺序、扫频、脉冲、效果旁路、路由图替换及队列失败原子性。
 - [空间测试](SPATIAL_AUDIO.md#平滑实时约束与验证)：分屏、第三人称、瞬移、乱序遮挡、区域边界、Doppler 在虚拟时间和流式读取中的一致性。
 - [跨模块回归](../crates/kokoro/tests/spatial_mix.rs)：干声和区域返回的共同父级静音，仅区域返回的自动化 Send 通向输出。第 300 帧撤销 Send 后虚拟化，第 337 帧恢复快照后重新出声，遮挡一侧视角使功率减半，清除 RTPC 后第 818 帧再次静音。1、64、257 和 512 帧分块的 PCM 逐样本一致。用 `cargo test --locked -p kokoro --no-default-features --test spatial_mix` 复测。
 - 回调分配检测覆盖多目标更新、路由切换、四视角与八区域，另有 [Release 变速与托管声部抽检](BENCHMARKS.md)。
@@ -131,7 +131,7 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 
 ### 0.4 复查新增验收
 
-对应[修订前实验](MIDDLEWARE_REVIEW_0_4.md)，性能数据见[基准](BENCHMARKS.md)。默认、全特性和 Release 比修订前各多 21 个测试。以下场景必须同时核对状态和实际输出：
+对应[修订前实验](history/MIDDLEWARE_REVIEW_0_4.md)，性能数据见[基准](BENCHMARKS.md)。默认、全特性和 Release 比修订前各多 21 个测试。以下场景必须同时核对状态和实际输出：
 
 - 同 ID 的上限降至 1，两个旧声存活时即时和预约播放均拒绝；停止一条后 `StealOldest` 恢复一换一。已知长度的 WAV 缩短后，失效循环区间在完整解码和流式下均拒绝发布。
 - 10 ms 的有限音等待唯一流许可，在采样帧 480 结束；`PlayFromElapsedTime` 的 2,400 帧短音按时到达 EOF，许可归还后都不能补播。预读仍有效时验证第一段 PCM 对齐当前游标。

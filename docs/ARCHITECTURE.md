@@ -308,7 +308,7 @@ Voice 数组分为 R 个渲染槽和 R 个待启动槽，后者容纳预约与�
 - 名称均校验为 1..=32 字节；RTPC 命令使用内联 `ShortName`，音频线程不分配/释放字符串。
 - 容量由 `EngineConfig.max_rtpcs` / `max_switches` / `max_states`（默认各 64）决定，控制侧在提交前检查容量，超限返回 `CapacityExceeded`。
 
-**RTPC 绑定** 按实例 → 对象 → 事件 → 全局解析各名称，缺失时跳过。事件级值保存在各版 RegisteredEvent 上，由渲染线程按 FIFO 写入。InstanceData 按绑定顺序预留对象和实例覆盖。增益和速率倍率、声像偏移分别解析优先级覆盖、加法和乘法。新声部立即取目标，已播放声部逐帧平滑，各目标独立配置时长。见[作用域与回落](MIX_AUTOMATION.md#事件对象与实例)。
+**RTPC 绑定** 按实例 → 对象 → 事件 → 全局解析各名称，缺失时跳过。事件级值保存在各版 RegisteredEvent 上，由渲染线程按 FIFO 写入。InstanceData 按绑定顺序预留对象和实例覆盖。增益和速率倍率、声像偏移分别解析优先级覆盖、加法和乘法。新声部立即取目标，已播放声部逐帧平滑，各目标独立配置时长。见[作用域与回落](mixing/MIX_AUTOMATION.md#事件对象与实例)。
 
 **Switch / State**：`ClipDefinition` 可带 `switch_requirements` / `state_requirements`（`with_switch` / `with_state`）：
 
@@ -515,7 +515,7 @@ for frame in 0..frames { let g = gain.next(); ... }
 - 支持每 Voice 效果链，源结束后进入独立的零输入尾音阶段，按实际结束帧计时。
 - 不支持效果器移除（避免音频线程 drop）。
 - 没有动态 DSP Graph；Master/Bus 的 Effect Chain 是固定顺序。
-- Voice Gain/Pitch/Pan 支持分层 RTPC。Bus 滤波与 Send 使用全局值，Control 侧选择优先级并计算目标。效果旁路使用预分配干声缓冲，湿声历史持续推进，见[动态混音](MIX_AUTOMATION.md)。
+- Voice Gain/Pitch/Pan 支持分层 RTPC。Bus 滤波与 Send 使用全局值，Control 侧选择优先级并计算目标。效果旁路使用预分配干声缓冲，湿声历史持续推进，见[动态混音](mixing/MIX_AUTOMATION.md)。
 
 ---
 

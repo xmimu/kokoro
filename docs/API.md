@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.4.0 及后续开发接口。[0.5 混音](MIX_AUTOMATION.md) 和 [0.6 空间音频](SPATIAL_AUDIO.md) 在 Rust、C 与 Godot 的本地集成分支提供。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
+本文档汇总 Kokoro 0.6.0 候选接口。[0.5 混音](mixing/MIX_AUTOMATION.md) 和 [0.6 空间音频](SPATIAL_AUDIO.md) 在 Rust、C 与 Godot 的本地集成分支提供。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -425,7 +425,7 @@ while let Some(row) = control.poll_voice_trace() {
 | `replace_bus_sends(&[BusSendState])` | 控制端检查最终图及容量，块边界整批替换，保留相同边的增益平滑。空切片移除全部普通 Send，保留空间区域发送 |
 | `set_bus_effect_bypass(bus, index, bypass, fade_ms)` | 按效果索引过渡，旁路继续处理效果历史和尾音。选定补偿组内的干声延迟与效果声明匹配 |
 | `set_bus_latency_compensation(bus, max_frames)` | 默认关闭。1–65536 帧为组内路径处理延迟上限，0 撤销该组请求。对齐直达、子 Bus 和 Send 输入，保留创作回声与耳间时差；超预算保留原图 |
-| `set_resampling_quality(ResamplingQuality)` | `Linear` / `Balanced`（默认）/ `High`。下个内部块同时切换 PCM 和流式变速，保留游标。首次 High 在控制端构造约 2.25 MiB [系数表](RESAMPLING_VALIDATION.md)，每渲染器另预分配 10 KiB 工作区 |
+| `set_resampling_quality(ResamplingQuality)` | `Linear` / `Balanced`（默认）/ `High`。下个内部块同时切换 PCM 和流式变速，保留游标。首次 High 在控制端构造约 2.25 MiB [系数表](mixing/RESAMPLING_VALIDATION.md)，每渲染器另预分配 10 KiB 工作区 |
 | `set_master_volume(volume) -> Result<(), EngineError>` | 便捷设置 Master 音量 |
 | `save_snapshot(name) -> Result<(), EngineError>` | 保存当前 Bus 音量/Mute/Solo、Send 增益与已设置的效果器参数快照（同名覆盖） |
 | `apply_snapshot(name) -> Result<(), EngineError>` | 发布单条原子命令，在 Block 边界恢复已记录的参数；已有增益沿用 5 ms 平滑。快照外的 Send 被删除并释放槽位；保存后追加的效果器及其参数保持当前值 |
@@ -438,13 +438,13 @@ while let Some(row) = control.poll_voice_trace() {
 | --- | --- |
 | `set_rtpc(name, value) -> Result<(), EngineError>` | 设置全局连续参数（名称 1..=32 字节，值需有限；事件通过 `RtpcBinding` 映射到 Gain/Pitch/Pan） |
 | `bind_bus_rtpc(BusRtpcBinding)` | 映射全局 RTPC 到 `BusRtpcTarget::Volume`、`FilterFrequency`、`FilterQ` 或 `SendGain`。对象和实例覆盖只影响 Voice |
-| `bind_bus_rtpcs(&[BusRtpcBinding])` | 原子绑定，支持六种[曲线、叠加与平滑](MIX_AUTOMATION.md)。任一参数非法或命令提交失败时整批不生效 |
+| `bind_bus_rtpcs(&[BusRtpcBinding])` | 原子绑定，支持六种[曲线、叠加与平滑](mixing/MIX_AUTOMATION.md)。任一参数非法或命令提交失败时整批不生效 |
 | `unbind_bus_rtpc(name, target)` | 移除指定绑定，回落到下一个有效绑定或最新基础值。手动设参与快照修改基础值 |
 | `clear_rtpc(name)` | 释放全局值槽，保留绑定。没有局部覆盖的 Voice 退出该绑定，Bus 按优先级回落。显式写入 0 仍参与优先级比较 |
 | `set_switch(group, switch_value) -> Result<(), EngineError>` | 设置全局 Switch 组当前值（Play 时选择满足条件的 Clip） |
 | `set_state(group, state) -> Result<(), EngineError>` | 设置全局 State 组当前值（Play 时选择满足条件的 Clip） |
 
-同一次 `set_rtpc` 的 Voice 和 Bus 更新共用一条命令。快照不保存绑定和旁路。删除普通 Send 后，绑定休眠，重建时使用当前值。范围、示例和队列语义见[动态混音](MIX_AUTOMATION.md)。
+同一次 `set_rtpc` 的 Voice 和 Bus 更新共用一条命令。快照不保存绑定和旁路。删除普通 Send 后，绑定休眠，重建时使用当前值。范围、示例和队列语义见[动态混音](mixing/MIX_AUTOMATION.md)。
 
 #### 空间
 
@@ -580,7 +580,7 @@ pub trait AudioEffect: Send {
 | `Biquad` | `Biquad::low_pass(freq, q)` / `Biquad::high_pass(freq, q)` / `Biquad::new(FilterKind, freq, q)` | `"frequency"`, `"q"` |
 | `Delay` | `Delay::new(delay_ms, feedback, mix)` / `Delay::with_max_delay(..., max_delay_ms)` | `"delay_ms"`, `"feedback"`, `"mix"` |
 | `Limiter` | `Limiter::new(threshold)` / `Limiter::with_release(threshold, release_ms)` / `Limiter::with_lookahead(threshold, frames)` | `"threshold"`, `"release_ms"`，限制采样峰值 |
-| [`TruePeakLimiter`](TRUE_PEAK.md) | `TruePeakLimiter::new(ceiling, frames) -> Option<Self>`，16 倍检测 | 固定线性上限 0.01–1，固定总延迟 70–65535 帧 |
+| [`TruePeakLimiter`](mixing/TRUE_PEAK.md) | `TruePeakLimiter::new(ceiling, frames) -> Option<Self>`，16 倍检测 | 固定线性上限 0.01–1，固定总延迟 70–65535 帧 |
 | `Compressor` | `Compressor::new(threshold_db, ratio, attack_ms, release_ms)` / `.with_makeup_db(db)` / `.with_knee_db(db)` | `"threshold_db"`, `"ratio"`, `"attack_ms"`, `"release_ms"`, `"makeup_db"`, `"knee_db"` |
 | `Reverb` | `Reverb::new(room_size, damping, wet)` / `.with_dry(dry)` / `.with_width(width)` | `"room_size"`, `"damping"`, `"wet"`, `"dry"`, `"width"` |
 | `Chorus` | `Chorus::new(rate_hz, depth_ms, delay_ms, mix)` / `.with_feedback(fb)` | `"rate_hz"`, `"depth_ms"`, `"delay_ms"`, `"mix"`, `"feedback"` |

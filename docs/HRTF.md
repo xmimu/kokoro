@@ -1,14 +1,14 @@
 # 从 SOFA 到双耳渲染
 
-[深化计划](PLAN_05_06.md)的第一阶段提供离线 SOFA 编译器、独立 Rust 加载库和 C 字节接口。Python、NumPy 和 NetCDF 用于制备文件和离线测量。已有 `HrirBank::new`、C 数组接口以及参数化双耳仍可单独使用。默认按最近方向选取 FIR，按仰角分圈的数据可启用双线性插值，非规则方向可启用球面三角插值。[方向切换、内存和抽头预算](SPATIAL_AUDIO.md)保持原有规则。
+[深化计划](history/PLAN_05_06.md)的第一阶段提供离线 SOFA 编译器、独立 Rust 加载库和 C 字节接口。Python、NumPy 和 NetCDF 用于制备文件和离线测量。已有 `HrirBank::new`、C 数组接口以及参数化双耳仍可单独使用。默认按最近方向选取 FIR，按仰角分圈的数据可启用双线性插值，非规则方向可启用球面三角插值。[方向切换、内存和抽头预算](SPATIAL_AUDIO.md)保持原有规则。
 
 ## 垂直定位与外部库选择
 
 | 方案 | 方向数 | 垂直留出 ILD p95 | 交付 |
 |---|---:|---:|---|
-| [内置 Viking T](HRTF_VIKING.md) | 1,513 实测 | 0.897–0.923 dB | Godot 默认构建已包含，保留 CC BY 4.0 署名、许可和变更说明 |
+| [内置 Viking T](hrtf/HRTF_VIKING.md) | 1,513 实测 | 0.897–0.923 dB | Godot 默认构建已包含，保留 CC BY 4.0 署名、许可和变更说明 |
 | [MIT KEMAR 对照库](#实测基线) | 710 实测 | 1.397–1.517 dB | 仅用于回归与离线制备，使用时保留 MIT 引用 |
-| [离线校准的 MIT KEMAR](HRTF_CALIBRATION.md) | 710 实测 + 725 插值 | 0.944–0.983 dB | 制备时提供 CIPIC 165，运行时只需对应采样率的外部库，分发时保留合并署名 |
+| [离线校准的 MIT KEMAR](hrtf/HRTF_CALIBRATION.md) | 710 实测 + 725 插值 | 0.944–0.983 dB | 制备时提供 CIPIC 165，运行时只需对应采样率的外部库，分发时保留合并署名 |
 
 表内为 44.1 / 48 kHz 两组交替整圈留出、四个倍频程带的汇总范围。均使用时间对齐双线性插值。Viking T 的实测圈距只有 MIT 的一半，不能把两者的分数直接当作算法对照。校准包另测了逐圈留出、同增益最小相位对照和 128 路运动负载。外部库入口默认仍为最近邻。
 
@@ -20,13 +20,13 @@
 - C 使用 `kokoro_engine_enable_builtin_hrtf(engine, KOKORO_DEFAULT_BINAURAL_TAP_BUDGET)`，未编入数据时返回 `KOKORO_ERR_INVALID`。用 `kokoro_engine_set_binaural(engine, false, 0)` 关闭。
 - Godot 默认构建直接调用 `AudioManager.enable_hrtf(true)`，无需另外配置资源。使用 `AudioManager.builtin_hrtf_notice()` 获取完整署名。
 
-44.1 和 48 kHz 分别使用每耳 166 和 128 抽头的 [Viking T 实测数据](HRTF_VIKING.md)，时间对齐双线性插值。其他采样率使用参数化双耳。仅在控制线程切换时准备数据。128 个真实声部所需的抽头对预算分别为 21,248 和 16,384，均低于默认的 32,768。更换已启用的长核时，仍需满足[重叠期间的预算](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。非立体声、预算不足或准备失败均保留原模式。
+44.1 和 48 kHz 分别使用每耳 166 和 128 抽头的 [Viking T 实测数据](hrtf/HRTF_VIKING.md)，时间对齐双线性插值。其他采样率使用参数化双耳。仅在控制线程切换时准备数据。128 个真实声部所需的抽头对预算分别为 21,248 和 16,384，均低于默认的 32,768。更换已启用的长核时，仍需满足[重叠期间的预算](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。非立体声、预算不足或准备失败均保留原模式。
 
 分发含数据的产品时，请在用户可见的第三方声明中保留[署名、来源、许可与变更说明](../crates/kokoro-hrtf/THIRD_PARTY_NOTICES.txt)。数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，独立于代码许可。原始 SOFA、MIT KEMAR、ARI、CIPIC 和 HUTUBS 均未嵌入。MIT 参考数据保存在[离线工具目录](../tools/hrtf/fixtures/mit)。
 
 ## 垂直留出、快速转头与声部上限
 
-大量运动声源可选[按实时渲染耗时调整双耳声部数](HRTF_RUNTIME.md)。原有固定上限、无限额接口和离线导出均不需要读时钟。
+大量运动声源可选[按实时渲染耗时调整双耳声部数](hrtf/HRTF_RUNTIME.md)。原有固定上限、无限额接口和离线导出均不需要读时钟。
 
 下文记录 MIT KEMAR 对照库未使用外部校准时的历史基线。以 `b7fb5c4` 为对照，在控制线程估计相邻倍频程的反向变化，并根据整圈头影变化调节极区高频。细节见[大间距仰角圈的高频修正](#大间距仰角圈的高频修正)。两处只针对稀疏仰角。完整 KEMAR 的 10° 圈距不触发修正，两档采样率各 710 个实测点逐样本一致。删除整圈的结果不能代表使用完整库的主观定位精度。
 
@@ -47,7 +47,7 @@ KEMAR 划分均参与了选型。前一版在中间两圈头影同侧且两侧�
 
 ### HUTUBS 独立复测
 
-本节为历史基线。当前[极区修正与十组新增独立验证](HRTF_HIGH_BAND.md#新增十组独立受试者验证)另列全部峰值与退化。
+本节为历史基线。当前[极区修正与十组新增独立验证](hrtf/HRTF_HIGH_BAND.md#新增十组独立受试者验证)另列全部峰值与退化。
 
 使用 [SOFA 目录](https://sofacoustics.org/data/database/hutubs/) 中的 `pp1_HRIRs_measured.sofa` 到 `pp5_HRIRs_measured.sofa`。pp1 是 FABIAN 假人。pp1–pp3 用来检查极区补偿，无条件启用会使 +60° 的 72 个频带样本在 48 kHz 新增 11 / 13 / 6 个超过 1 dB 的误差。按整圈变化调节后均为 0。固定算法后才取得 pp4、pp5 做独立验证。每份 440 个方向，原始采样率 44.1 kHz，每耳 256 抽头。48 kHz 重采样的最大单耳尾部能量损失依次为 1.157%、0.989%、0.802%、1.017%、0.631%。十份编译库的已测方向全部逐样本复现。
 
@@ -88,7 +88,7 @@ KOKORO_HUTUBS_DIR="$H" python -m unittest discover -s tools/hrtf -p test_spheric
 
 ### 动态复测
 
-下文为 MIT KEMAR 历史对照。内置 Viking T 的复测详见[运行负载](HRTF_RUNTIME.md)。
+下文为 MIT KEMAR 历史对照。内置 Viking T 的复测详见[运行负载](hrtf/HRTF_RUNTIME.md)。
 
 ```sh
 cargo build --locked --release -p kokoro-hrtf --examples
@@ -117,7 +117,7 @@ done
 | 128 / 128 | 2.711 / 3.045 | 3.498 / 7.408 | 6.679 / 7.169 |
 | 128 / 32 | 0.922 / 1.193 | 0.985 / 1.299 | 未提供 |
 
-48 kHz 下 128 路全开超出 5.333 ms 的块从 1024 降到 1。其余新版本组合未超时。上限按声部优先级分配，超出部分继续以普通声像播放，详情见[双耳预算](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。上表为单视角离线短测。新一轮的[多采样率压力测试和设备长测](HRTF_RUNTIME.md)单独记录。
+48 kHz 下 128 路全开超出 5.333 ms 的块从 1024 降到 1。其余新版本组合未超时。上限按声部优先级分配，超出部分继续以普通声像播放，详情见[双耳预算](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。上表为单视角离线短测。新一轮的[多采样率压力测试和设备长测](hrtf/HRTF_RUNTIME.md)单独记录。
 
 ## 快速验证
 

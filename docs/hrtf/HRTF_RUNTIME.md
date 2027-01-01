@@ -1,6 +1,6 @@
 # 双耳渲染的负载控制与设备复测
 
-启动时双耳关闭。使用[内置 Viking T](HRTF.md#内置-viking-t-与分发)时，44.1 和 48 kHz 走实测库，其他采样率使用参数模型。默认和固定上限接口都不计时。以下策略需显式启用，适合声源数量和移动频率变化大的场景。
+启动时双耳关闭。使用[内置 Viking T](../HRTF.md#内置-viking-t-与分发)时，44.1 和 48 kHz 走实测库，其他采样率使用参数模型。默认和固定上限接口都不计时。以下策略需显式启用，适合声源数量和移动频率变化大的场景。
 
 ## 接入
 
@@ -14,7 +14,7 @@ control.set_adaptive_binaural(mode, kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET, 
 let load = control.binaural_stats();
 ```
 
-C 的内置数据入口与状态读取见 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h)。Godot 对应 `AudioManager.enable_adaptive_hrtf(8, 128, 60)`。
+C 的内置数据入口与状态读取见 [kokoro.h](../../crates/kokoro-ffi/include/kokoro.h)。Godot 对应 `AudioManager.enable_adaptive_hrtf(8, 128, 60)`。
 
 ```c
 int result = kokoro_engine_enable_builtin_hrtf_adaptive(
@@ -43,7 +43,7 @@ Godot 的 `stats()` 提供 `binaural_voice_limit`、`binaural_target_percent` �
 3. 连续半秒不超过目标的 70% 时，增加当前名额的 1/8，向上取整且不越过上限。中间区域保持原值。在 60% 目标下，恢复门槛为 42%。
 4. 用固定长度的优先级计数表分配名额，同级优先保留已获选声部，仍同分按真实槽顺序。相差一级时，需持续领先 50 ms 后在下一个渲染片段抢占，相差至少两级立即抢占。见[切换频率与四视角峰值](HRTF_PRIORITY.md)。溢出声部保留播放进度和普通声像，已发声的声部双向切换用 5 ms 渐变。过渡和尾音期间卷积数可能超过名额，仍按所有真实槽检查抽头和内存预算。
 
-[控制器](../crates/kokoro-engine/src/binaural/load.rs)没有堆分配或锁。测试使用可重复的时间序列验证孤立尖峰、连续压力、离线中断和恢复，并对移动渲染跟踪分配与释放。**目标是持续负载的调节值**。单次抢占、恢复满载的前几窗、最低名额过高或其他处理已耗尽可用时间，都可能造成超时。需要可预测成本时可使用[固定上限](SPATIAL_AUDIO.md#可选双耳空间化hrtf)。
+[控制器](../../crates/kokoro-engine/src/binaural/load.rs)没有堆分配或锁。测试使用可重复的时间序列验证孤立尖峰、连续压力、离线中断和恢复，并对移动渲染跟踪分配与释放。**目标是持续负载的调节值**。单次抢占、恢复满载的前几窗、最低名额过高或其他处理已耗尽可用时间，都可能造成超时。需要可预测成本时可使用[固定上限](../SPATIAL_AUDIO.md#可选双耳空间化hrtf)。
 
 ## 四监听者与整段运动
 
@@ -114,7 +114,7 @@ Apple M5 Pro，Release，以下按分档实测命令将两个数值参数改为 
 
 ## 分档实测
 
-[事件、单次播放和运行时切换](SPATIAL_AUDIO.md#事件与声部的空间档位)共用同一优先级上限。下面是 Apple M5 Pro、macOS arm64、Rust 1.98.0、Release 的短测。每种配置使用同一 Viking T 库、单视角、128 个真实运动声部和固定 128 个名额。每段预热 64 块，计时 1,024 块，每块 256 帧，按每块更新位置。表中是渲染耗时 p99 / 最大值，单位 µs。
+[事件、单次播放和运行时切换](../SPATIAL_AUDIO.md#事件与声部的空间档位)共用同一优先级上限。下面是 Apple M5 Pro、macOS arm64、Rust 1.98.0、Release 的短测。每种配置使用同一 Viking T 库、单视角、128 个真实运动声部和固定 128 个名额。每段预热 64 块，计时 1,024 块，每块 256 帧，按每块更新位置。表中是渲染耗时 p99 / 最大值，单位 µs。
 
 | 采样率 | 普通声像 | 参数模型 | 低档 | 中档 | 高档 |
 |---|---:|---:|---:|---:|---:|
@@ -139,7 +139,7 @@ done
 cargo test --release --locked -p kokoro-engine --test binaural --test realtime
 ```
 
-[切换回归](../crates/kokoro-engine/tests/binaural.rs)使用仅第 255 帧有单位脉冲的双耳库。48 kHz 下延迟长于 240 帧渐变。核对普通声像、名额恢复和全局中途启用的连续输入无缺口，最后一个输入样本进入尾音后再改声部档位也能收到最后一个抽头的输出。分配跟踪覆盖反复选档、全局预算、连续运动和恢复。
+[切换回归](../../crates/kokoro-engine/tests/binaural.rs)使用仅第 255 帧有单位脉冲的双耳库。48 kHz 下延迟长于 240 帧渐变。核对普通声像、名额恢复和全局中途启用的连续输入无缺口，最后一个输入样本进入尾音后再改声部档位也能收到最后一个抽头的输出。分配跟踪覆盖反复选档、全局预算、连续运动和恢复。
 
 ## 内置 Viking T 的运动与负载
 
@@ -223,7 +223,7 @@ done
 
 ## CoreAudio 设备复测
 
-[设备探针](../examples/stress-test/examples/hrtf_device.rs)默认使用立体声 f32 输出设备，也可[按名称或编号选择](HRTF_DEVICE.md)，要求 44.1 或 48 kHz。真实回调把引擎输出渲染到预留缓冲区，设备缓冲区始终写零。控制线程按收到的回调批次更新运动位置、收集测量值并打印每分钟进度。无需修改设备音量、采样率或缓冲区大小。该测试只验证回调节奏与计算耗时，不能评价扬声器或耳机实际输出。
+[设备探针](../../examples/stress-test/examples/hrtf_device.rs)默认使用立体声 f32 输出设备，也可[按名称或编号选择](HRTF_DEVICE.md)，要求 44.1 或 48 kHz。真实回调把引擎输出渲染到预留缓冲区，设备缓冲区始终写零。控制线程按收到的回调批次更新运动位置、收集测量值并打印每分钟进度。无需修改设备音量、采样率或缓冲区大小。该测试只验证回调节奏与计算耗时，不能评价扬声器或耳机实际输出。
 
 ```sh
 cargo build --release --locked -p stress-test --features device-probe --example hrtf_device

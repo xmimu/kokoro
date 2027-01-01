@@ -15,8 +15,8 @@ fn install(control: &kokoro_engine::EngineControl, ir: &[f32], rate: u32)
 - 输入为交错 f32 单声道或立体声 PCM。1–131072 帧，每个样本须有限且在 ±16 内，整段全零会拒绝。传入的采样率必须等于引擎采样率。请在离线或加载阶段完成解码、重采样、增益和授权检查。控制线程预计算 IR 频谱，返回后即可释放调用方 PCM。
 - 激励取左右均值，反相输入会相消。单通道 IR 输出到左右两耳，双通道 IR 分别卷积，单声道设备取左右结果均值。没有自动归一化，注意预留峰值余量。采样点 0 的直达分量也会保留，用于并联时按需要预先处理。
 - 均匀分区长 256，FFT 长 512。算法延迟固定 256 帧，48 kHz 约 5.33 ms。补偿组预算需覆盖最长串联效果延迟，旁路路径也会对齐。IR 自身的前导静音属于声学延时。离线输入结束后追加 `256 + IR帧数 - 1` 帧零以排完尾声。旁路会把输入原样送往返回总线，要仅移除混响可淡出发送。
-- C 调用 `kokoro_engine_add_convolution_reverb(engine, bus, pcm, sample_count, channels, rate, &index)`。长度按浮点数个数计，两个指针必填，成功才写入效果索引。`KOKORO_CONVOLUTION_LATENCY` 和 `KOKORO_MAX_CONVOLUTION_FRAMES` 见 [C 头文件](../crates/kokoro-ffi/include/kokoro.h)。
-- [回调](../crates/kokoro-dsp/src/convolution.rs)的输入历史、变换缓冲、系数和重叠尾段都在提交前分配。空输入分区跳过前向 FFT 及其后续乘加，仍推进尾段；重置只作废历史计数及当前输出，不遍历整个 IR。支持任意块长。极小回调会集中承受每 256 帧一次的计算，建议先实测最大耗时。
+- C 调用 `kokoro_engine_add_convolution_reverb(engine, bus, pcm, sample_count, channels, rate, &index)`。长度按浮点数个数计，两个指针必填，成功才写入效果索引。`KOKORO_CONVOLUTION_LATENCY` 和 `KOKORO_MAX_CONVOLUTION_FRAMES` 见 [C 头文件](../../crates/kokoro-ffi/include/kokoro.h)。
+- [回调](../../crates/kokoro-dsp/src/convolution.rs)的输入历史、变换缓冲、系数和重叠尾段都在提交前分配。空输入分区跳过前向 FFT 及其后续乘加，仍推进尾段；重置只作废历史计数及当前输出，不遍历整个 IR。支持任意块长。极小回调会集中承受每 256 帧一次的计算，建议先实测最大耗时。
 
 ## 复测
 

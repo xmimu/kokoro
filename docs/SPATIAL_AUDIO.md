@@ -50,7 +50,7 @@ Bus、效果器、区域和 Emitter 通常只需初始化一次。宿主定期�
 - `EngineControl::set_listeners(&[SpatialListener])` 用一条命令替换全部视角。数组长度为 1 到 `kokoro_spatial::MAX_LISTENERS`（4），`weight` 在 `[0,1]`，至少一项大于零。`camera` 决定声像和前后；`attenuation_position: None` 跟随摄像机，`Some` 使用独立参考点。旧的 `set_attenuation_position` 只改第 0 个参考点；`set_listener` 恢复单视角、将监听速度归零并保留第 0 个参考点。
 - `spatialize_from` 可查每个视角的 `distance`、`pan` 和 `behind`。`spatialize_listeners` 返回合成后的 `SpatialMix`。每声道增益为 `sqrt(sum(weight * gain²) / sum(weight))`，其中每个 `gain` 已计入距离、遮挡和该声道的等功率声像。单声道使用声像前的增益。两个完全相同的视角不会使响度翻倍；远处或被挡住的视角仍计入权重分母。零权重表示停用该槽位。
 - `set_emitter_motion(id, position, velocity)` 同步设置位置和速度。`SpatialListener.velocity` 对应距离参考点。只更新位置的 `set_emitter_position`、批量 `set_emitter_positions` 都会清零对应速度，即使位置未变。瞬移时给零速度；引擎不会从两次位置差推断速度，也不会用速度外推位置。
-- [运动与诊断](MOTION.md)分别投影声源和监听者速度。默认声速 343 m/s，近场半径 0.5 m，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 RTPC 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
+- [运动与诊断](spatial/MOTION.md)分别投影声源和监听者速度。默认声速 343 m/s，近场半径 0.5 m，倍数限于 `[0.5, 2]`。单视角直接用该倍数；多视角按 `weight * 遮挡后声像前增益²` 加权，全部无声时用 1。与已有音高和 RTPC 相乘后，最终速率限于 `[0.01, 16]`。内存 PCM、流式读取、`PlayFromElapsedTime` 虚拟推进都使用该速率；迟到 `CatchUp` 仍限于内存 PCM，按接纳时速率补算，不回放历史姿态。
 - 自定义曲线：`AttenuationModel::Curve(AttenuationCurve::new(&[(0.25, 0.6), (0.75, 0.1)]).unwrap())`，赋给 `SpatialConfig.attenuation` 再传入 `EventDefinition::with_spatial`。横坐标是 `min_distance` 到 `max_distance` 的归一化距离，纵坐标是 `[0,1]` 线性增益。隐含端点 `(0,1)` 和 `(1,0)`，最多六个严格递增的内部点，分段线性插值；非法点返回 `None`。旧模型继续可用。Rust 对 `AttenuationModel` 的穷举匹配需补 `Curve` 分支。
 
 ## 可选双耳空间化（HRTF）
@@ -126,13 +126,13 @@ fn background(control: &EngineControl, h: kokoro_types::VoiceHandle) -> Result<(
 
 C 的 `KokoroEventDesc.spatial_profile` 使用 `KOKORO_SPATIAL_*` 常量。宿主需要与新头文件一同构建。单次播放用 `kokoro_engine_play_event_at_with_profile`，运行中用 `kokoro_engine_set_voice_spatial_profile`。后两个接口接受 `KOKORO_SPATIAL_INHERIT`（−1）继承或恢复事件设置。Godot 的 `AudioEvent.spatial_profile`、`AudioManager.play_event_at`、`AudioManager.set_voice_spatial_profile` 使用相同编号。显式 0 表示自动档，即便事件默认使用普通声像也会参与双耳分配。
 
-中低档将不同物理槽的更新时间错开，按音频帧计时，到期后在下一渲染片段开始时使用最新姿态。首次发声、换档、任一有效视角方向跳过 30°、视角从无声变为可听、归一化权重变化至少 0.25 均可提前更新。换档保留输入历史和当前过渡进度。普通声像及超额声部在双耳池开启时只写单声道历史。新建池接管已在播放的声部时，先让干声继续，等输入历史足够后再渐变 5 ms。已进入尾音阶段的声部保持原响应。详见[运行负载与切换回归](HRTF_RUNTIME.md#分档实测)。
+中低档将不同物理槽的更新时间错开，按音频帧计时，到期后在下一渲染片段开始时使用最新姿态。首次发声、换档、任一有效视角方向跳过 30°、视角从无声变为可听、归一化权重变化至少 0.25 均可提前更新。换档保留输入历史和当前过渡进度。普通声像及超额声部在双耳池开启时只写单声道历史。新建池接管已在播放的声部时，先让干声继续，等输入历史足够后再渐变 5 ms。已进入尾音阶段的声部保持原响应。详见[运行负载与切换回归](hrtf/HRTF_RUNTIME.md#分档实测)。
 
 **运动声源降级。** Rust 的 `set_binaural_with_voice_limit(mode, tap_pairs_per_frame, limit)` 和 C 的 `kokoro_engine_enable_builtin_hrtf_limited(engine, tap_budget, limit)` 接受正整数上限。在每个渲染片段用固定大小的计数表，优先保留高优先级的真实定位声部。未到期、已暂停、等待流绑定、虚拟和尾音声部不占新名额，同级按物理槽顺序。超出名额的声部继续普通声像播放，名额恢复时重新进入双耳。已发声的声部过渡 5 ms，尾音自然结束。默认接口不限额。固定上限不读取时钟。渐变和尾音期间卷积数可能暂时超过上限，完整抽头和内存预算仍然生效。
 
 **预算与回收。** `set_binaural_with_budget(mode, tap_pairs_per_frame)` 限制每输出帧的立体声抽头对数，`set_binaural` 默认采用 `kokoro_engine::DEFAULT_BINAURAL_TAP_BUDGET`（32768）。全局模式所需预算为 `EngineConfig.max_voices × mode.max_taps(sample_rate)`，不乘逻辑槽或视角数。如果本次预算还能容纳参数模型，保留两种模式中较长的核作为预算高水位，允许单独覆盖参数模型。参数模型最长为 `ceil(0.00063 × sample_rate) + 2`，超出 256 时拒绝。切换中可能保留较长的历史核，尤其是暂停中的 Voice；在 `Off` 淡出且通过 `maintain()` 完成全部回收前，预算按期间最长核检查。暂停会冻结该 Voice 的淡出，需要恢复或停止它才能释放对应池。预算只约束 FIR 长度；方向变化时每个活跃视角还需最多 2048 次方向比较，系数过渡也需要额外计算。设备上线前应按实际负载测回调时长。
 
-**自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标，或最近 32 窗内累计三次超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](HRTF_RUNTIME.md)。
+**自适应上限。** 可显式调用 `set_adaptive_binaural(mode, tap_pairs_per_frame, min_voices, max_voices, target_percent)`。连续两个约 10 ms 的测量窗口超标，或最近 32 窗内累计三次超标时减少名额。连续半秒负载不超过目标的 70% 时逐步恢复。`binaural_stats()` 可读取下一块上限、目标百分比和最近一窗的渲染耗时占比。详见[接口、开销与设备复测](hrtf/HRTF_RUNTIME.md)。
 
 每个真实槽预留固定长度的输入历史、当前核和目标核。256 帧输入历史写入两个相邻副本，每帧卷积连续读取一次，避免在回绕处拆分内循环。镜像比单份历史每槽多用 1,024 字节，128 个槽增加 128 KiB，计入效果预算。开启时在控制线程创建，关闭后通过垃圾队列回收。历史池和 HRIR 数据与 Voice 效果共用 `max_effect_memory_bytes`，可从 `voice_management_diagnostics().resident_effect_bytes` 查看。替换时新旧池需要同时容纳，失败保留原模式和计费。虚拟、未到期的 Voice 不分配卷积槽；恢复、Seek 和复用槽位清空旧 FIR 与低通历史。暂停保留历史，恢复后继续；正常 EOF 和有淡出的 Stop 发送零输入，依次保留 `核长 - 1` 帧、低通衰减和 Voice 效果尾音。立即停止和抢占沿用原有截断规则。双耳处理接在音源之后，低通、RTPC 声像、Voice 效果与区域发送之前。
 
@@ -196,7 +196,7 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 - `kokoro-spatial/tests/binaural.rs`、`kokoro-engine/tests/binaural.rs`：自制脉冲、内置头影与时差、方向和模式中途切换、滤波与尾音、最长抽头、分屏、暂停/恢复、虚拟与复用、流式 Seek、队列与预算失败。
 - `kokoro-engine/tests/realtime.rs`：跟踪分配、扩容和释放，覆盖四视角、八区域、变速、遮挡虚拟化/恢复、区域数组替换、双耳数据集替换、效果处理及销毁发声点。
 
-参数模型和实测 HRIR 分开验证。实测库的[方向留出结果](HRTF.md#垂直留出快速转头与声部上限)不能代表个人听感。分屏不提供独立多设备输出。C 与 Godot 的 Windows 联调见[测试记录](TESTING.md)，双耳和三档变速联合抽测见[性能基准](BENCHMARKS.md)。[本机设备长测](HRTF_RUNTIME.md)使用静音输出。尚未完成耳机听评和同条件跨平台复测。
+参数模型和实测 HRIR 分开验证。实测库的[方向留出结果](HRTF.md#垂直留出快速转头与声部上限)不能代表个人听感。分屏不提供独立多设备输出。C 与 Godot 的 Windows 联调见[测试记录](TESTING.md)，双耳和三档变速联合抽测见[性能基准](BENCHMARKS.md)。[本机设备长测](hrtf/HRTF_RUNTIME.md)使用静音输出。尚未完成耳机听评和同条件跨平台复测。
 
 ## 独立反射与监听区域
 
@@ -212,7 +212,7 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 
 控制端使用 `kokoro_spatial::rooms::PortalPath::find` 或 `kokoro_portal_path`。宿主确定声源和耳朵所属的凸房间 ID。最多 32 个双向矩形开孔，半尺寸仅一个轴为零。开度表示透过功率，零会断开连接。路径搜索先按门心间距与开度代价选择通路，再将折点约束到开口内。返回路径米数、额外秒数、首段方向上的虚拟声源和三带振幅。绕射按 250、1000、4000 Hz 与额外路程估算。该函数只提供控制值，未向干声插入传播延迟。多条路径不相干叠加、曲面和动态网格反射均未建模。
 
-`RoomBake::bake` 与 `kokoro_bake_room` 在控制端生成浮点交错立体声湿响应。位置相对于房间最小角，以米为单位，面反射振幅顺序为 −X、+X、−Y、+Y、−Z、+Z。镜像总阶数 1–12，听者朝 −Z。直达声到达时为时间零，响应不含直达声。烘焙结果只对指定听音点和声源有效。C 先传 NULL 和 0 查询样本数，再用对应容量写入。卷积接入和分区延迟见[卷积混响](CONVOLUTION.md)。
+`RoomBake::bake` 与 `kokoro_bake_room` 在控制端生成浮点交错立体声湿响应。位置相对于房间最小角，以米为单位，面反射振幅顺序为 −X、+X、−Y、+Y、−Z、+Z。镜像总阶数 1–12，听者朝 −Z。直达声到达时为时间零，响应不含直达声。烘焙结果只对指定听音点和声源有效。C 先传 NULL 和 0 查询样本数，再用对应容量写入。卷积接入和分区延迟见[卷积混响](spatial/CONVOLUTION.md)。
 
 ```sh
 cargo run -p kokoro-engine --example bake_room -- booth.wav

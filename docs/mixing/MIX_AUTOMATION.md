@@ -73,7 +73,7 @@ c.pop_mix_state(speech, 60.)?;
 
 `bind_bus_rtpc(binding)` 注册单条。调用 `bind_bus_rtpcs(&[...])` 可用一个命令一次提交多条，按切片顺序增加或替换 `(名称, 目标)`。重复键取最后一条，保留其他绑定，空切片不入队。任何一条非法、目标不存在、超出每目标 `EngineConfig::max_rtpcs` 限制或队列已满，整批均不生效。绑定本身不占用全局值槽。
 
-C 宿主可用 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 中的 `KokoroBusRtpcBinding` 和 `kokoro_engine_bind_bus_rtpcs`。结构体全零初始化时 `smoothing_ms` 为 0，需要淡化时显式赋值。原单条入口仍使用线性覆盖和 5 ms。
+C 宿主可用 [kokoro.h](../../crates/kokoro-ffi/include/kokoro.h) 中的 `KokoroBusRtpcBinding` 和 `kokoro_engine_bind_bus_rtpcs`。结构体全零初始化时 `smoothing_ms` 为 0，需要淡化时显式赋值。原单条入口仍使用线性覆盖和 5 ms。
 
 ## 参数归属与回落
 

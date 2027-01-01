@@ -250,7 +250,7 @@ filter and send updates in the same command. Local overrides affect voices
 only. Snapshot recall restores base values under active bindings. Whole-graph
 send replacement and recall validate the final topology on the control side;
 the renderer keeps ramps by destination and returns the plan for reclamation.
-Effect bypass preserves processing and tails. See [mix automation](MIX_AUTOMATION.md).
+Effect bypass preserves processing and tails. See [mix automation](mixing/MIX_AUTOMATION.md).
 
 Up to four listeners share one source clock. Occlusion is ordered by measurement
 frame per emitter and listener slot, without automatic expiry. Position-only

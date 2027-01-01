@@ -20,7 +20,7 @@ Windows x64，Rust 1.96.0 Release，32 路空间 PCM 循环，1.25 倍速，内�
 cargo run --release --locked -p stress-test -- --mode steady --voices 32 --block-size 256 --sample-rate 48000 --seconds 5 --binaural --pitch 1.25 --quality balanced
 ```
 
-`--binaural` 自动启用 `--spatial`，仅用于 `steady`。替换 `balanced` 为 `linear` 或 `high` 可复测。关闭双耳的三轮前后对照见[分数倍速实测](MIX_AUTOMATION.md#分数倍速实测)：优化后 Balanced 1.25 倍速均值中位数降低约 37%，2 倍速第三轮有 2/938 块超时，未超过工具的 1% 门槛。
+`--binaural` 自动启用 `--spatial`，仅用于 `steady`。替换 `balanced` 为 `linear` 或 `high` 可复测。关闭双耳的三轮前后对照见[分数倍速实测](mixing/MIX_AUTOMATION.md#分数倍速实测)：优化后 Balanced 1.25 倍速均值中位数降低约 37%，2 倍速第三轮有 2/938 块超时，未超过工具的 1% 门槛。
 
 ## 0.5 / 0.6 初次集成基线 `95e6a2e`：空间 PCM 变速（2026-12-29）
 
@@ -91,7 +91,7 @@ cargo run --release --locked -p stress-test -- --mode steady --voices 512 --samp
 
 ## 五卷复查后的对照实验（2026-12-28）
 
-Windows x64，Intel Core i7-14700KF，Rust 1.96.0，Release，48 kHz 双声道。修改前为 `ab6d6c9`，修改后为本次 0.4 候选工作树。以下计时均未使用声卡。独立程序的具体设置见[复查基线](MIDDLEWARE_REVIEW_0_4.md)。
+Windows x64，Intel Core i7-14700KF，Rust 1.96.0，Release，48 kHz 双声道。修改前为 `ab6d6c9`，修改后为本次 0.4 候选工作树。以下计时均未使用声卡。独立程序的具体设置见[复查基线](history/MIDDLEWARE_REVIEW_0_4.md)。
 
 ### 同一复现程序，修订前后对照
 
