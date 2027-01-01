@@ -13,7 +13,7 @@
 | 0.4 | 运行时稳定性、Voice 管理和流式预算 | 已发布（2026-12-29，`0.4.0`），运行时长测、三平台 CI 与 Windows Godot 4.8 Dummy / WASAPI [验收通过](TESTING.md) |
 | 0.4.x | 内容校验、播放诊断与宿主接口 | A/B 已集成到核心与 Godot，作为开发里程碑，不单独发布；[双角色脚步验收](TESTING.md#04x-离线验收) |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 随 0.6.0 交付，不单独发版。[混音与自动化](mixing/MIX_AUTOMATION.md)，Rust、C、Godot 已接入分层混音、延迟补偿、[真峰值限幅](mixing/TRUE_PEAK.md)与[三档重采样](mixing/RESAMPLING_VALIDATION.md) |
-| 0.6 | 高级空间音频 | 已发布（2027-01-01，[`0.6.0`](https://github.com/xmimu/kokoro/releases/tag/v0.6.0)）。[空间音频](SPATIAL_AUDIO.md)：多视角、Doppler、曲线、滤波遮挡、区域发送、内置双耳模型与外部 HRIR；Rust/C/Godot 已接入 |
+| 0.6 | 高级空间音频 | 已发布（2027-01-01，[`0.6.1`](https://github.com/xmimu/kokoro/releases/tag/v0.6.1)）。[空间音频](SPATIAL_AUDIO.md)：多视角、Doppler、曲线、滤波遮挡、区域发送、内置双耳模型与外部 HRIR；Rust/C/Godot 已接入 |
 | 0.7 | 音乐与容器 | 固定网格可用；多轨、节拍映射待做 |
 | 0.8 | Authoring、Bank 编译与热更新 | 运行时版本发布已有；离线编译待做 |
 | 0.9 | Godot 编辑器（适配层在独立仓库）、Profiler | 基础指标可查询；编辑器待做 |

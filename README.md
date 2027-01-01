@@ -5,7 +5,7 @@
 > 它拥有**完全独立于游戏引擎的实时音频运行时**，提供事件驱动的音频播放、实时混音、DSP 效果处理与 3D 空间音频能力，可通过 Rust API 或 C ABI 集成到不同的游戏引擎与应用程序中。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.1-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 
 ---
@@ -21,9 +21,9 @@
 
 ---
 
-## Kokoro 0.6.0
+## Kokoro 0.6.1
 
-[0.6.0](https://github.com/xmimu/kokoro/releases/tag/v0.6.0) 包含[动态混音](docs/mixing/MIX_AUTOMATION.md)和[空间音频](docs/SPATIAL_AUDIO.md)。详见[变更记录](CHANGELOG.md)。
+[0.6.1](https://github.com/xmimu/kokoro/releases/tag/v0.6.1) 修复了流式播放欠载时的渲染开销、声部准入时的空间状态更新，以及重叠峰值下的限幅问题。详见[变更记录](CHANGELOG.md)。
 
 正式版本和下载见 [GitHub Releases](https://github.com/xmimu/kokoro/releases)。
 
