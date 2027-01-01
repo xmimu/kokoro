@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文档汇总 Kokoro 0.6.0 候选接口。[0.5 混音](mixing/MIX_AUTOMATION.md) 和 [0.6 空间音频](SPATIAL_AUDIO.md) 在 Rust、C 与 Godot 的本地集成分支提供。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
+本文介绍 Kokoro 的 Rust API 和 C ABI。[动态混音](mixing/MIX_AUTOMATION.md)和[空间音频](SPATIAL_AUDIO.md)分别说明总线自动化、监听者配置与声源路由。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
 ```bash
 cargo doc --workspace --no-deps --open
@@ -333,7 +333,7 @@ cargo run --locked -p kokoro --no-default-features --example audio_check -- test
 
 单文件模式以 48 kHz 引擎帧检查循环和 `--pitch` 下的单流带宽。`--trace` 在第 37 帧预约，离线渲染 1024 帧并打印通知、峰值和流许可。改用 `--trace-jsonl trace.jsonl` 将通知写到新文件，目标已存在时拒绝覆盖。
 
-**批量检查（0.4.x 工作树）**：以下两条命令分别预期退出 0 和 1。示例和测试使用的 Serde 依赖仅在开发时引入。
+**批量检查**：以下两条命令分别预期退出 0 和 1。示例和测试使用的 Serde 依赖仅在开发时引入。
 
 ```bash
 cargo run --locked -p kokoro --no-default-features --example audio_check -- --batch testdata/audio_check.json

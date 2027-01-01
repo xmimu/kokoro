@@ -2,7 +2,7 @@
 
 0.5 和 0.6 的后续工作见[混音与空间音频深化计划](history/PLAN_05_06.md)，从 HRTF 数据导入开始，逐项记录交付和验收范围。
 
-版本号用于安排交付顺序，发布记录见 [CHANGELOG](../CHANGELOG.md)。[中间件设计](MIDDLEWARE.md) 标出当前实现和后续协议，[进度记录](PROGRESS.md) 保留早期阶段的验证结果。当前工作树已经实现部分后续版本的基础能力，仍按下列验收条件决定何时发布。
+版本号用于安排交付顺序，发布记录见 [CHANGELOG](../CHANGELOG.md)。[中间件设计](MIDDLEWARE.md) 标出当前实现和后续协议，[进度记录](PROGRESS.md) 保留早期阶段的验证结果。
 
 | 目标 | 核心交付 | 当前进展 |
 | --- | --- | --- |
@@ -12,8 +12,8 @@
 | 0.3 | Audio Object、Event Instance、参数作用域、Audio Logic | 已发布（2026-12-25，`0.3.0`）：对象、实例、参数作用域、带版本低频策略 `tick_logic`、跨宿主实例状态/拒绝原因查询、离线驱动与密集更新/集中预约基准（见 `BENCHMARKS.md`）；验收项覆盖见 `TESTING.md` |
 | 0.4 | 运行时稳定性、Voice 管理和流式预算 | 已发布（2026-12-29，`0.4.0`），运行时长测、三平台 CI 与 Windows Godot 4.8 Dummy / WASAPI [验收通过](TESTING.md) |
 | 0.4.x | 内容校验、播放诊断与宿主接口 | A/B 已集成到核心与 Godot，作为开发里程碑，不单独发布；[双角色脚步验收](TESTING.md#04x-离线验收) |
-| 0.5 | 动态混音、路由与 DSP 自动化 | 随 0.6.0 交付，不单独发版。[本地功能完成](mixing/MIX_AUTOMATION.md)，Rust、C、Godot 已接入分层混音、延迟补偿、[真峰值限幅](mixing/TRUE_PEAK.md)与[三档重采样](mixing/RESAMPLING_VALIDATION.md) |
-| 0.6 | 高级空间音频 | 0.6.0 发布准备中。[本地集成](SPATIAL_AUDIO.md)：多视角、Doppler、曲线、滤波遮挡、区域发送、内置双耳模型与外部 HRIR；Rust/C/Godot 已接入 |
+| 0.5 | 动态混音、路由与 DSP 自动化 | 随 0.6.0 交付，不单独发版。[混音与自动化](mixing/MIX_AUTOMATION.md)，Rust、C、Godot 已接入分层混音、延迟补偿、[真峰值限幅](mixing/TRUE_PEAK.md)与[三档重采样](mixing/RESAMPLING_VALIDATION.md) |
+| 0.6 | 高级空间音频 | [空间音频](SPATIAL_AUDIO.md)：多视角、Doppler、曲线、滤波遮挡、区域发送、内置双耳模型与外部 HRIR；Rust/C/Godot 已接入 |
 | 0.7 | 音乐与容器 | 固定网格可用；多轨、节拍映射待做 |
 | 0.8 | Authoring、Bank 编译与热更新 | 运行时版本发布已有；离线编译待做 |
 | 0.9 | Godot 编辑器（适配层在独立仓库）、Profiler | 基础指标可查询；编辑器待做 |
@@ -69,7 +69,7 @@
 
 **验收**：在无 Godot 的环境中检查坏素材，重现同帧两名角色触发脚步只有一个出声的情况，能区分未命中、拒播、虚拟、流等待和路由静音。完整源格式与编辑器仍按 [Authoring 规划](AUTHORING.md) 分期交付。
 
-工作树入口：`audio_check --batch` 读取检查清单，`footstep_trace` 输出同帧两次触发的记录。[API](API.md#离线检查示例) 列出清单字段、预算假设及各类通知的含义。0.8 再确定正式工程格式与编译产物，0.9 接入编辑器和 Profiler。
+验证工具：`audio_check --batch` 读取检查清单，`footstep_trace` 输出同帧两次触发的记录。[API](API.md#离线检查示例) 列出清单字段、预算假设及各类通知的含义。0.8 再确定正式工程格式与编译产物，0.9 接入编辑器和 Profiler。
 
 ## 0.5：动态混音与 DSP
 

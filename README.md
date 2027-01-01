@@ -5,7 +5,7 @@
 > 它拥有**完全独立于游戏引擎的实时音频运行时**，提供事件驱动的音频播放、实时混音、DSP 效果处理与 3D 空间音频能力，可通过 Rust API 或 C ABI 集成到不同的游戏引擎与应用程序中。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.6.0--dev-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 
 ---
@@ -21,13 +21,13 @@
 
 ---
 
-## 0.6.0 发布准备
+## Kokoro 0.6.0
 
-本次合并交付 [0.5 混音](docs/mixing/MIX_AUTOMATION.md) 和 [0.6 空间音频](docs/SPATIAL_AUDIO.md)，0.5 不单独发版。详见[变更记录](CHANGELOG.md)。
+0.6.0 包含 [0.5 混音](docs/mixing/MIX_AUTOMATION.md) 和 [0.6 空间音频](docs/SPATIAL_AUDIO.md)，0.5 不单独发版。详见[变更记录](CHANGELOG.md)。
 
-最近正式版为 [v0.4.0](https://github.com/xmimu/kokoro/releases/tag/v0.4.0)（2026-12-29）
+正式版本和下载见 [GitHub Releases](https://github.com/xmimu/kokoro/releases)。
 
-开发分支的 C 事件结构 `KokoroEventDesc` 已加入 `spatial_profile`，请让宿主和库使用同一版[头文件](crates/kokoro-ffi/include/kokoro.h)构建。
+从 0.4 升级时，C 事件结构 `KokoroEventDesc` 已加入 `spatial_profile`，请让宿主和库使用同一版[头文件](crates/kokoro-ffi/include/kokoro.h)构建。
 
 **从 0.3 升级**：`KokoroVoiceEvent` 的结构体已扩大，使用 C 轮询接口的宿主须用新版头文件重新编译。Rust 和 Godot 迁移说明见[变更记录](CHANGELOG.md)。
 
@@ -309,7 +309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 降采样与加速播放使用有限长度 FIR 抑制混叠。实时变速在首尾、刚恢复或缺少足够样本时回退到线性插值。混音层每引擎最多 64 个，退出淡化中的层仍占名额。
 - Event 实例与 Voice 是 **1:1**，尚无 Layered / Multi-track / Blend Container。
 - 交互式音乐、任意 DSP Graph 和动态修改 Bus 父级尚未实现。分组补偿默认关闭，只处理 Bus 效果声明的固定处理延迟。
-- 0.5 和 0.6 在 Rust、C 和独立 Godot 适配器的开发分支接入。最多 4 个监听视角混为一份输出，最多 8 个环境区域可指定独立返回 Bus。遮挡由宿主测量。双耳模式仅支持立体声，默认关闭。[内置 Viking T](docs/HRTF.md#内置-viking-t-与分发) 提供 1,513 个实测方向，随产品保留 CC BY 4.0 署名。也可加载[校准 KEMAR](docs/hrtf/HRTF_CALIBRATION.md) 或自备 HRIR。实测见[四视角性能](docs/hrtf/HRTF_PRIORITY.md)、[设备验收](docs/hrtf/HRTF_DEVICE.md)与[定位误差](docs/hrtf/HRTF_HIGH_BAND.md)。
+- Rust、C 和 Godot 均支持多监听者混音。最多 4 个监听视角混为一份输出，最多 8 个环境区域可指定独立返回 Bus。遮挡由宿主测量。双耳模式仅支持立体声，默认关闭。[内置 Viking T](docs/HRTF.md#内置-viking-t-与分发) 提供 1,513 个实测方向，随产品保留 CC BY 4.0 署名。也可加载[校准 KEMAR](docs/hrtf/HRTF_CALIBRATION.md) 或自备 HRIR。实测见[四视角性能](docs/hrtf/HRTF_PRIORITY.md)、[设备验收](docs/hrtf/HRTF_DEVICE.md)与[定位误差](docs/hrtf/HRTF_HIGH_BAND.md)。
 - Bus 不支持删除；创建子 Bus 时父 Bus 必须存在，Send 可指向任意已创建且不构成环的目标。
 - 等待池与渲染槽已分开。管理模式的真实、虚拟和预约实例共享逻辑上限；永久抢占会终止播放。正常 `stop` 支持淡出。
 - 主总线不会自动限幅；建议手动给 Master 添加 `Limiter`。

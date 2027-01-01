@@ -168,7 +168,7 @@ int install(KokoroEngine *engine, const uint8_t *bytes, size_t len) {
 }
 ```
 
-Godot 集成分支从 `320472e` 起支持 `AudioManager.load_hrtf_bank(path, 32768)` 和 `AudioManager.set_hrtf_bank(bytes, 32768)`。导出预设需包含 `*.khrtf`。内置版 Demo 按 B 启用内置模式，按 H 可关闭双耳。
+Godot 适配器支持 `AudioManager.load_hrtf_bank(path, 32768)` 和 `AudioManager.set_hrtf_bank(bytes, 32768)`。导出预设需包含 `*.khrtf`。内置版 Demo 按 B 启用内置模式，按 H 可关闭双耳。
 
 ## 可选的方向插值
 
