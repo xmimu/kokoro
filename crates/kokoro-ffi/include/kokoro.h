@@ -262,6 +262,9 @@ int kokoro_engine_set_mix_weight(KokoroEngine* engine, uint64_t state, float wei
 int kokoro_engine_pop_mix_state(KokoroEngine* engine, uint64_t state, float fade_ms);
 int kokoro_engine_bus_meter(KokoroEngine* engine, uint32_t bus, float* peak, float* rms);
 int kokoro_engine_set_attenuation_position(KokoroEngine* engine, bool enabled, float x, float y, float z);
+/* File caches use canonical paths. Byte loads and reloads use a separate key
+ * namespace. All modes replace non-finite PCM with zero before resampling.
+ * Registered events keep their original clips until explicitly replaced. */
 uint64_t kokoro_engine_reload_asset_bytes(KokoroEngine* engine, const char* key, const uint8_t* data, size_t len, const char* extension, bool streaming);
 int kokoro_engine_unload_asset(KokoroEngine* engine, uint64_t asset_id);
 

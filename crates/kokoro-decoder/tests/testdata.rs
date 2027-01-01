@@ -1,12 +1,5 @@
-use std::path::PathBuf;
-
 use kokoro_decoder::{StreamDecoder, StreamSource, decode_file};
-
-fn testdata(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata")
-        .join(name)
-}
+use kokoro_testdata::path as testdata;
 
 #[test]
 fn decodes_wav_fixture() {

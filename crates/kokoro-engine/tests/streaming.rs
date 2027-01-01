@@ -360,10 +360,7 @@ fn streaming_clip_selection_uses_switch_state() {
 
 #[test]
 fn loads_streaming_asset_from_file() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../testdata/tone_440_1s.wav"
-    );
+    let path = kokoro_testdata::path("tone_440_1s.wav");
     let (control, mut renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let asset_id = control.load_asset_file_streaming(path).unwrap();
     let asset = control.asset(asset_id).unwrap();
@@ -496,6 +493,30 @@ mod managed {
             .filter(|e| e.handle == h)
             .map(|e| e.kind)
             .collect()
+    }
+
+    #[test]
+    fn immediate_virtual_stream_does_not_inherit_a_cancelled_skip_policy() {
+        let (c, mut r) = setup();
+        let first = c
+            .schedule_event_with_policy(
+                "blocker",
+                500,
+                PlayOptions::default(),
+                kokoro_engine::LatePolicy::Skip,
+            )
+            .unwrap();
+        c.stop_immediately(first).unwrap();
+        r.render_block(1);
+        assert_eq!(events(&c, first), [Scheduled, Cancelled]);
+        c.maintain();
+
+        let next = c
+            .play_event_with("music", PlayOptions::new().with_volume(0.))
+            .unwrap();
+        r.render_block(1);
+        assert_eq!(events(&c, next), [Started, Virtualized]);
+        assert_eq!(c.stream_usage().0, 0);
     }
 
     #[test]

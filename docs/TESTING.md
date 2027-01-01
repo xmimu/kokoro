@@ -13,7 +13,7 @@ cargo test --workspace
 # 仅核心运行时
 cargo test -p kokoro-engine
 
-# 仅解码（需要仓库内 testdata/）
+# 仅解码（测试素材通过开发依赖提供）
 cargo test -p kokoro-decoder
 
 # FFI 端到端
@@ -75,33 +75,33 @@ cargo run --locked -p kokoro --no-default-features --example footstep_trace -- m
 | 测试目标 | 位置 | 数量 | 重点验证 |
 | --- | --- | ---: | --- |
 | 基础类型 | `crates/kokoro-types/src/lib.rs` | 4 | Planar 布局、缩放混音、时间换算、配置校验 |
-| DSP | `crates/kokoro-dsp/src/*.rs` | 18 | 平滑、内置效果器、尾音/reset、数值稳定性 |
-| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 7 | 参数平滑、取消滤波目标保留尾音、限幅上限、准备前设参、驻留大小及延迟饱和 |
-| 解码 | `crates/kokoro-decoder/src` + `tests/testdata.rs` | 11 | WAV/OGG/FLAC、重采样、定位和分块一致性 |
-| 资源 | `crates/kokoro-assets/src/lib.rs` | 8 | 重采样、缓存模式、重复热重载、卸载保活与预算 |
+| DSP | `crates/kokoro-dsp/src/*.rs` | 30 | 短淡化边界、前瞻峰值窗口、低频高 Q 精度、尾音/reset |
+| DSP 自动化 | `crates/kokoro-dsp/tests/automation.rs` | 8 | 参数平滑、取消滤波目标保留尾音、限幅上限、准备前设参、驻留大小及延迟饱和 |
+| 解码 | `crates/kokoro-decoder/src` + `tests/testdata.rs` | 12 | WAV/OGG/FLAC、非有限样本清理、重采样、定位和分块一致性 |
+| 资源 | `crates/kokoro-assets/src/lib.rs` | 10 | PCM 清理、路径与字节键隔离、缓存模式、重复热重载、卸载保活与预算 |
 | 空间 | `crates/kokoro-spatial` | 11 | 声像、衰减、Doppler、多视角、区域边界、HRIR 校验与内置模型 |
-| Mixer | `crates/kokoro-mixer/src` | 9 | Bus 路由、Mute/Solo、效果链、Send/Return 与整批规划 |
+| Mixer | `crates/kokoro-mixer/src` | 10 | Bus 路由、Mute/Solo、快照权重与淡化预测、Send/Return 与整批规划 |
 | 后端 | `crates/kokoro-backend/src/lib.rs` | 5 | 离线流式、调度、暂停/Seek、WAV 往返、跨内部块驱动与多声道错误 |
-| 引擎内部 | `crates/kokoro-engine/src` | 23 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试、变速等价性 |
+| 引擎内部 | `crates/kokoro-engine/src` | 40 | 控制锁隔离、流生命周期、最低水位优先、循环定位、命令上限、计划版本与重试、变速等价性 |
 | 接纳 | `crates/kokoro-engine/tests/admission.rs` | 9 | 并发、抢占、保留槽、淡出与虚拟化接纳 |
-| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 8 | 取消、缓存命中、预算、重采样一致性 |
+| 异步加载 | `crates/kokoro-engine/tests/async_load.rs` | 10 | 取消、缓存隔离、非有限样本与重载、预算、重采样一致性 |
 | 引擎 | `crates/kokoro-engine/tests/engine.rs` | 28 | RTPC、Switch/State、选择、调度、效果与空间音频 |
-| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 41 | 对象/实例、快照、Bank 多条诊断与并发收紧、独立层包络与容量、路由追踪及状态查询 |
+| 中间件 | `crates/kokoro-engine/tests/middleware.rs` | 47 | 对象/实例、快照、Bank 多条诊断与并发收紧、跨引擎与过期素材校验、独立层包络与容量、路由追踪及状态查询 |
 | 管线 | `crates/kokoro-engine/tests/pipeline.rs` | 2 | WAV fixture 加载播放、播放期间注销事件 |
-| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 14 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角、区域、双耳与补偿切换 |
-| 双耳 | `crates/kokoro-engine/tests/binaural.rs` | 13 | 方向平滑、遮挡、尾音、暂停、Seek、槽位复用和预算 |
-| 补偿 | `crates/kokoro-engine/tests/latency.rs` | 6 | 分组对齐、旁路、耳间时差、重排与预算 |
-| 变速 | `crates/kokoro-engine/tests/resampling.rs` | 4 | PCM 和流式频谱、切档、短循环、背压 |
-| 动态混音 | `crates/kokoro-engine/tests/mix_automation.rs` | 9 | 滤波、Send、优先级、旁路与尾音、路由计划及背压 |
-| 空间渲染 | `crates/kokoro-engine/tests/spatial_audio.rs` | 11 | 多视角、Doppler、遮挡、虚拟化与逐 Voice 区域发送 |
+| 分配检测 | `crates/kokoro-engine/tests/realtime.rs` | 28 | 通知溢出、虚拟化、变速、发声点、计划索引、混音层、Bus 自动化、多视角、区域、双耳与补偿切换 |
+| 双耳 | `crates/kokoro-engine/tests/binaural.rs` | 30 | 方向平滑、遮挡、尾音、暂停、Seek、槽位复用和预算 |
+| 补偿 | `crates/kokoro-engine/tests/latency.rs` | 9 | 分组对齐、旁路、耳间时差、重排与预算 |
+| 变速 | `crates/kokoro-engine/tests/resampling.rs` | 7 | PCM 和流式频谱、切档、短循环、背压 |
+| 动态混音 | `crates/kokoro-engine/tests/mix_automation.rs` | 20 | 滤波、Send、优先级、旁路与尾音、路由计划及背压 |
+| 空间渲染 | `crates/kokoro-engine/tests/spatial_audio.rs` | 21 | 多视角、Doppler、遮挡、虚拟化与逐 Voice 区域发送 |
 | 门面集成 | `crates/kokoro/tests/spatial_mix.rs` | 1 | 区域、RTPC Send、快照及诊断分块一致性 |
 | 生命周期与 PCM | `crates/kokoro-engine/tests/regressions.rs` | 23 | 抢占、调度、快照、尾音和逐帧一致性 |
-| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 35 | 单许可交接、等待与恢复追踪、等待时限、恢复对齐、循环回滚、频谱、Seek、欠载与 EOF |
+| Streaming | `crates/kokoro-engine/tests/streaming.rs` | 36 | 单许可交接、等待与恢复追踪、等待时限、恢复对齐、循环回滚、频谱、Seek、欠载与 EOF |
 | 虚拟化 | `crates/kokoro-engine/tests/virtualization.rs` | 24 | 逻辑容量、半径竞争、同块重要性、暂停持槽、溢出隔离、每组整块预算与替换顺序 |
 | Voice envelope | `crates/kokoro-engine/tests/voice_envelope.rs` | 5 | 虚拟化/停止淡化与欠载时钟 |
-| Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 16 | 有限音超时、源帧与尾音、关闭后计费、满队列时 Bus/Voice 析构重入 |
+| Voice policy | `crates/kokoro-engine/tests/voice_policy.rs` | 18 | 静音快照抢占、有限音超时、尾音、关闭计费、效果器析构与引用环 |
 | Voice timeline | `crates/kokoro-engine/tests/voice_timeline.rs` | 15 | 交接取消、候补提前结束、变速循环滤波、RTPC 平滑越阈与四种路由的跨块一致性 |
-| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 14 | C ABI、并发渲染、字符串与数组校验、HRIR 复制、有限音超时、Voice 管理与诊断 |
+| FFI | `crates/kokoro-ffi/src/lib.rs` + `tests/ffi.rs` | 19 | C ABI、并发渲染、字符串与数组校验、HRIR 复制、有限音超时、Voice 管理与诊断 |
 | 文档示例 | `crates/kokoro/src/lib.rs` | 1 | 门面 crate doctest 编译 |
 | 检查与追踪示例 | `crates/kokoro/examples` | 3 | 好坏清单、预算边界、双角色脚步的五种原因与 JSONL 导出 |
 | 压力测试工具 | `examples/stress-test/src/main.rs` | 9 | TimingStats、CLI 参数、RSS 采样、回调超时门槛与模式解析 |
@@ -349,13 +349,13 @@ Godot 导出验证流程与结果已迁移至 `kokoro-godot` 仓库 `docs/GODOT.
 
 ## 6. CI 与本地打包
 
-仓库的 [CI](../.github/workflows/ci.yml) 在 Windows/Linux/macOS 上运行工作区测试、严格 Clippy 和 rustdoc、格式检查、无默认特性检查、FFI 编译及 C 头文件链接运行。Linux 另做 1.94 核心检查及十个库的打包检查。内部库尚未发布时应一起打包，Cargo 会在本地临时注册表中解析依赖。以下命令还会从生成的包编译验证：
+仓库的 [CI](../.github/workflows/ci.yml) 在 Windows/Linux/macOS 上运行工作区测试、严格 Clippy 和 rustdoc、格式检查、无默认特性检查、FFI 编译及 C 头文件链接运行。Linux 另做 Rust 1.94 核心检查和分发包验证。运行以下命令会将 11 个库和测试素材包一起打包、解压到临时工作区，再通过本地 Cargo 补丁解析同批依赖，运行所有目标和特性的测试。
 
 ```bash
-cargo package --workspace --exclude offline-render --exclude standalone-player --exclude stress-test --locked
+bash tools/test-packages.sh
 ```
 
-本地验证未提交的工作树时加 `--allow-dirty`。只打包门面 `-p kokoro` 并生成锁文件需要注册表可解析匹配版本的内部库。尚未发布依赖时，可用 `cargo package -p kokoro --exclude-lockfile --no-verify` 仅检查门面包内容；完整验证仍用上面的联合打包命令。
+验证未提交的改动时加 `--allow-dirty`。开发依赖 `kokoro-testdata` 提供合成音频、双耳脉冲和示例清单。发布到注册表时先发布此包，让单独下载其他 crate 的开发者也能编译测试。正常构建核心库和 Godot 插件时不会链接这些素材。
 
 注意：
 
@@ -366,7 +366,7 @@ cargo package --workspace --exclude offline-render --exclude standalone-player -
 
 ## 7. 测试数据
 
-`testdata/` 中 fixture：
+测试素材位于 [kokoro-testdata](../testdata/)。其中三份合成 `.khrtf` 用于插值与 C 接口测试，[转换测试](../tools/hrtf/test_compile_sofa.py) 逐字节核对生成结果。
 
 | 文件 | 格式 | 参数 | 用途 |
 | --- | --- | --- | --- |

@@ -114,7 +114,7 @@ kokoro/
 │   ├── offline-render/    离线合成 5 秒 Demo，输出 WAV
 │   ├── standalone-player/ CPAL 实时播放 Demo
 │   └── stress-test/       压力测试与性能基准工具（matrix / churn / long / steady）
-├── testdata/              WAV / OGG / FLAC 测试音频
+├── testdata/              kokoro-testdata，测试音频、合成 HRTF 和事件清单
 └── docs/                  架构、路线图、进度、基准、测试、API 文档
 ```
 

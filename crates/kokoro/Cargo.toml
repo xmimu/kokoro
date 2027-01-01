@@ -25,6 +25,7 @@ kokoro-engine.workspace = true
 kokoro-backend = { workspace = true }
 
 [dev-dependencies]
+kokoro-testdata.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -3,7 +3,8 @@ use std::io::Cursor;
 use std::time::{Duration, Instant};
 
 use kokoro_engine::{
-    ClipDefinition, EngineConfig, EngineError, EventDefinition, SelectionMode, create_engine,
+    ClipDefinition, EngineConfig, EngineError, EventDefinition, LoadMode, SelectionMode,
+    create_engine,
 };
 use kokoro_types::{AudioBuffer, AudioConfig, BusId};
 
@@ -53,11 +54,8 @@ fn wait_load(
 #[test]
 fn cached_requests_need_no_extra_payload_and_are_immediately_pollable() {
     let (c, _r) = create_engine(EngineConfig::default()).unwrap();
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../testdata/tone_440_1s.wav"
-    );
-    let file = c.load_asset_file(path).unwrap();
+    let path = kokoro_testdata::path("tone_440_1s.wav");
+    let file = c.load_asset_file(&path).unwrap();
     let bytes = wav_bytes();
     let memory = c.load_asset_bytes("test", &bytes, Some("wav")).unwrap();
     c.load_asset_bytes_streaming("stream", &bytes, Some("wav"))
@@ -67,9 +65,9 @@ fn cached_requests_need_no_extra_payload_and_are_immediately_pollable() {
         .load_asset_bytes_async("test", &bytes, Some("wav"))
         .unwrap();
     assert_eq!(c.poll_asset_load(h).unwrap().unwrap(), memory);
-    let h = c.load_asset_file_async(path).unwrap();
+    let h = c.load_asset_file_async(&path).unwrap();
     assert_eq!(c.poll_asset_load(h).unwrap().unwrap(), file);
-    let h = c.load_asset_file_async(path).unwrap();
+    let h = c.load_asset_file_async(&path).unwrap();
     assert!(c.cancel_asset_load(h));
     assert!(matches!(
         c.load_asset_bytes_async("stream", &bytes, Some("wav")),
@@ -77,6 +75,88 @@ fn cached_requests_need_no_extra_payload_and_are_immediately_pollable() {
             kokoro_assets::AssetError::LoadModeMismatch(_)
         ))
     ));
+}
+
+#[test]
+fn asynchronous_file_and_bytes_share_no_cache_entry_with_the_same_name() {
+    let path = kokoro_testdata::path("tone_440_1s.wav");
+    let key = "tone_440_1s";
+    let bytes = kokoro_testdata::STEREO_WAV;
+    for file_first in [false, true] {
+        let (c, _r) = create_engine(EngineConfig::default()).unwrap();
+        let file = c.load_asset_file_async(&path).unwrap();
+        let memory = c.load_asset_bytes_async(key, bytes, Some("wav")).unwrap();
+        let (disk, encoded) = if file_first {
+            (wait_load(&c, file).unwrap(), wait_load(&c, memory).unwrap())
+        } else {
+            let encoded = wait_load(&c, memory).unwrap();
+            (wait_load(&c, file).unwrap(), encoded)
+        };
+        assert_ne!(disk, encoded);
+        assert_eq!(c.asset(disk).unwrap().metadata.channels, 1);
+        assert_eq!(c.asset(encoded).unwrap().metadata.channels, 2);
+        assert_eq!(c.asset_id(key), Some(encoded));
+        for (h, expected) in [
+            (c.load_asset_file_async(&path).unwrap(), disk),
+            (
+                c.load_asset_bytes_async(key, bytes, Some("wav")).unwrap(),
+                encoded,
+            ),
+        ] {
+            assert_eq!(c.poll_asset_load(h).unwrap().unwrap(), expected);
+        }
+        let mut update = c.begin_bank_update();
+        let fresh = update
+            .load_bytes(key, bytes, Some("wav"), LoadMode::Streaming)
+            .unwrap();
+        assert_eq!(fresh.id, encoded);
+        let again = update
+            .load_bytes(key, &[], None, LoadMode::Streaming)
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&fresh, &again));
+        c.commit_bank_update(update).unwrap();
+        assert_eq!(c.load_asset_file(&path).unwrap(), disk);
+        assert!(!c.asset(disk).unwrap().is_streaming());
+        assert!(c.asset(encoded).unwrap().is_streaming());
+    }
+}
+
+#[test]
+fn async_and_reloaded_float_pcm_replace_invalid_samples_before_interpolation() {
+    let mut wav = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 24_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for sample in [1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5] {
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finalize().unwrap();
+    let (c, _r) = create_engine(EngineConfig::default()).unwrap();
+    let bytes = wav.into_inner();
+    let handle = c
+        .load_asset_bytes_async("float", &bytes, Some("wav"))
+        .unwrap();
+    let id = wait_load(&c, handle).unwrap();
+    for revision in [1, 2] {
+        if revision == 2 {
+            assert_eq!(
+                c.reload_asset_bytes("float", &bytes, Some("wav"), LoadMode::DecompressOnLoad)
+                    .unwrap(),
+                id
+            );
+        }
+        let asset = c.asset(id).unwrap();
+        assert_eq!(asset.revision, revision);
+        let pcm = asset.decoded_buffer().unwrap();
+        assert_eq!(pcm.samples(), [1., 0.5, 0., 0., 0., 0., 0., 0.25, 0.5, 0.5]);
+    }
 }
 
 #[test]
@@ -154,11 +234,7 @@ fn engine_memory_budget_limits_registration() {
 fn async_resampling_preserves_source_rate() {
     let (control, _renderer) = create_engine(EngineConfig::new(audio_config())).unwrap();
     let handle = control
-        .load_asset_bytes_async(
-            "44k",
-            include_bytes!("../../../testdata/tone_440_1s.wav"),
-            Some("wav"),
-        )
+        .load_asset_bytes_async("44k", kokoro_testdata::TONE_WAV, Some("wav"))
         .unwrap();
     let asset = control.asset(wait_load(&control, handle).unwrap()).unwrap();
     assert_eq!(asset.metadata.original_sample_rate, 44_100);

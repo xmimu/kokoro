@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use kokoro_decoder::{
-    DecodeError, StreamDecoder, StreamSource, decode_bytes, decode_file, resample,
+    DecodeError, StreamDecoder, StreamSource, decode_bytes, decode_file, resample, sanitize_pcm,
 };
 use kokoro_types::{AssetId, AudioBuffer};
 
@@ -86,6 +86,17 @@ pub struct StreamingSource {
     pub target_sample_rate: u32,
 }
 
+/// PCM with non-finite samples silenced. Convert on the decoding worker to
+/// keep publication under the registry lock independent of the clip length.
+pub struct PreparedPcm(AudioBuffer);
+
+impl From<AudioBuffer> for PreparedPcm {
+    fn from(mut buffer: AudioBuffer) -> Self {
+        sanitize_pcm(buffer.samples_mut());
+        Self(buffer)
+    }
+}
+
 /// An audio asset shared with the audio thread.
 #[derive(Debug)]
 pub struct AudioAsset {
@@ -143,7 +154,9 @@ pub struct AssetManager {
     next_id: u64,
     target_sample_rate: u32,
     assets: HashMap<AssetId, Arc<AudioAsset>>,
+    // File stems and named PCM are display aliases, never keys for encoded data.
     by_name: HashMap<String, AssetId>,
+    by_bytes: HashMap<String, AssetId>,
     by_path: HashMap<PathBuf, AssetId>,
     memory_budget: Option<usize>,
     retired: Vec<Weak<AudioAsset>>,
@@ -157,6 +170,7 @@ impl AssetManager {
             target_sample_rate,
             assets: HashMap::new(),
             by_name: HashMap::new(),
+            by_bytes: HashMap::new(),
             by_path: HashMap::new(),
             memory_budget: None,
             retired: Vec::new(),
@@ -249,9 +263,9 @@ impl AssetManager {
             .transpose()
     }
 
-    /// Distinguish a missing key from a conflicting cache mode.
+    /// Check an explicit encoded byte key, independent of file and PCM names.
     pub fn cached_bytes(&self, key: &str, mode: LoadMode) -> Result<Option<AssetId>, AssetError> {
-        self.by_name
+        self.by_bytes
             .get(key)
             .map(|&id| self.cached(id, mode))
             .transpose()
@@ -316,8 +330,8 @@ impl AssetManager {
         bytes: &[u8],
         extension: Option<&str>,
     ) -> Result<AssetId, AssetError> {
-        if let Some(&id) = self.by_name.get(key) {
-            return self.cached(id, LoadMode::Streaming);
+        if let Some(id) = self.cached_bytes(key, LoadMode::Streaming)? {
+            return Ok(id);
         }
         self.check_budget(bytes.len())?;
         let data: Arc<[u8]> = Arc::from(bytes);
@@ -326,7 +340,7 @@ impl AssetManager {
             extension: extension.map(str::to_string),
         };
         let id = self.insert_streaming(Some(key.to_string()), source)?;
-        self.by_name.insert(key.to_string(), id);
+        self.by_bytes.insert(key.to_string(), id);
         Ok(id)
     }
 
@@ -339,12 +353,12 @@ impl AssetManager {
         bytes: &[u8],
         extension: Option<&str>,
     ) -> Result<AssetId, AssetError> {
-        if let Some(&id) = self.by_name.get(key) {
-            return self.cached(id, LoadMode::DecompressOnLoad);
+        if let Some(id) = self.cached_bytes(key, LoadMode::DecompressOnLoad)? {
+            return Ok(id);
         }
         let decoded = decode_bytes(bytes, extension)?;
         let id = self.insert_decoded(Some(key.to_string()), decoded.buffer, decoded.sample_rate)?;
-        self.by_name.insert(key.to_string(), id);
+        self.by_bytes.insert(key.to_string(), id);
         Ok(id)
     }
 
@@ -357,7 +371,7 @@ impl AssetManager {
         extension: Option<&str>,
         mode: LoadMode,
     ) -> Result<AssetId, AssetError> {
-        let Some(&id) = self.by_name.get(key) else {
+        let Some(&id) = self.by_bytes.get(key) else {
             return self.load_bytes_with_mode(key, bytes, extension, mode);
         };
         let fresh = match mode {
@@ -399,12 +413,12 @@ impl AssetManager {
 
     /// Registers an already-decoded file buffer under its canonical path.
     ///
-    /// Used by asynchronous loading; the buffer is assumed to be at the manager's
-    /// target sample rate (or is resampled in place).
+    /// Supply the original rate. For PCM already converted to the target rate,
+    /// use [`Self::insert_resampled`] to retain the original rate as metadata.
     pub fn insert_decoded_file(
         &mut self,
         path: impl AsRef<Path>,
-        buffer: AudioBuffer,
+        buffer: impl Into<PreparedPcm>,
         original_sample_rate: u32,
     ) -> Result<AssetId, AssetError> {
         let path = path.as_ref();
@@ -416,7 +430,7 @@ impl AssetManager {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| key.to_string_lossy().into_owned());
-        let id = self.insert_decoded(Some(name.clone()), buffer, original_sample_rate)?;
+        let id = self.insert_decoded(Some(name.clone()), buffer.into().0, original_sample_rate)?;
         self.by_name.insert(name, id);
         self.by_path.insert(key, id);
         Ok(id)
@@ -424,14 +438,15 @@ impl AssetManager {
 
     /// Registers an already-decoded buffer, resampling it if necessary.
     ///
-    /// Useful for generated audio or tests.
+    /// Non-finite samples are silenced before resampling. The optional name
+    /// is a lookup alias and does not reserve an encoded byte key.
     pub fn insert_buffer(
         &mut self,
         name: Option<String>,
-        buffer: AudioBuffer,
+        buffer: impl Into<PreparedPcm>,
         original_sample_rate: u32,
     ) -> Result<AssetId, AssetError> {
-        let id = self.insert_decoded(name.clone(), buffer, original_sample_rate)?;
+        let id = self.insert_decoded(name.clone(), buffer.into().0, original_sample_rate)?;
         if let Some(name) = name {
             self.by_name.insert(name, id);
         }
@@ -540,9 +555,21 @@ impl AssetManager {
         self.assets.get(&id).cloned()
     }
 
-    /// Returns an asset id by logical name or cache key.
+    /// Check identity and target rate. Asset IDs and revisions are local to a registry.
+    pub fn is_current(&self, asset: &Arc<AudioAsset>) -> bool {
+        asset.metadata.sample_rate == self.target_sample_rate
+            && self
+                .assets
+                .get(&asset.id)
+                .is_some_and(|a| Arc::ptr_eq(a, asset))
+    }
+
+    /// Resolve an encoded byte key first, then a file stem or PCM name.
     pub fn get_by_name(&self, name: &str) -> Option<AssetId> {
-        self.by_name.get(name).copied()
+        self.by_bytes
+            .get(name)
+            .or_else(|| self.by_name.get(name))
+            .copied()
     }
 
     /// Removes an asset from the registry.
@@ -552,10 +579,12 @@ impl AssetManager {
     pub fn unload(&mut self, id: AssetId) -> Option<Arc<AudioAsset>> {
         let asset = self.assets.remove(&id)?;
         self.retired.push(Arc::downgrade(&asset));
-        if let Some(name) = &asset.name
-            && self.by_name.get(name.as_ref()) == Some(&id)
-        {
-            self.by_name.remove(name.as_ref());
+        if let Some(name) = &asset.name {
+            for index in [&mut self.by_name, &mut self.by_bytes] {
+                if index.get(name.as_ref()) == Some(&id) {
+                    index.remove(name.as_ref());
+                }
+            }
         }
         self.by_path.retain(|_, value| *value != id);
         Some(asset)
@@ -567,6 +596,7 @@ impl AssetManager {
             .extend(self.assets.values().map(Arc::downgrade));
         self.assets.clear();
         self.by_name.clear();
+        self.by_bytes.clear();
         self.by_path.clear();
         self.retired.retain(|asset| asset.strong_count() > 0);
     }
@@ -587,7 +617,7 @@ impl AssetManager {
         &mut self,
         name: String,
         path: Option<PathBuf>,
-        buffer: AudioBuffer,
+        buffer: impl Into<PreparedPcm>,
         original_rate: u32,
     ) -> Result<AssetId, AssetError> {
         // A concurrent load can have published a different revision by now.
@@ -603,10 +633,12 @@ impl AssetManager {
         if self.target_sample_rate == 0 || original_rate == 0 {
             return Err(AssetError::InvalidSampleRate(0));
         }
-        let id = self.store_pcm(Some(name.clone()), buffer, original_rate)?;
-        self.by_name.insert(name, id);
+        let id = self.store_pcm(Some(name.clone()), buffer.into().0, original_rate)?;
         if let Some(key) = path {
+            self.by_name.insert(name, id);
             self.by_path.insert(key, id);
+        } else {
+            self.by_bytes.insert(name, id);
         }
         Ok(id)
     }
@@ -628,8 +660,87 @@ mod tests {
     use std::f32::consts::PI;
 
     #[test]
+    fn file_stems_and_byte_keys_remain_independent_on_load_reload_and_unload() {
+        let path = kokoro_testdata::path("tone_440_1s.wav");
+        let key = "tone_440_1s";
+        let bytes = kokoro_testdata::STEREO_WAV;
+        for mode in [LoadMode::DecompressOnLoad, LoadMode::Streaming] {
+            for file_first in [false, true] {
+                let mut assets = AssetManager::new(48_000);
+                if file_first {
+                    assets.load_file_with_mode(&path, mode).unwrap();
+                    assert_eq!(assets.cached_bytes(key, mode).unwrap(), None);
+                }
+                let memory = assets
+                    .load_bytes_with_mode(key, bytes, Some("wav"), mode)
+                    .unwrap();
+                let disk = assets.load_file_with_mode(&path, mode).unwrap();
+                assert_ne!(disk, memory);
+                assert_eq!(assets.get_by_name(key), Some(memory));
+                assert_eq!(assets.cached_bytes(key, mode).unwrap(), Some(memory));
+                assert_eq!(
+                    assets.reload_bytes(key, bytes, Some("wav"), mode).unwrap(),
+                    memory
+                );
+                assert_eq!(assets.get(memory).unwrap().revision, 2);
+                assert_eq!(assets.get(memory).unwrap().metadata.channels, 2);
+                assert_eq!(assets.load_file_with_mode(&path, mode).unwrap(), disk);
+                assert_eq!(assets.get(disk).unwrap().revision, 1);
+                assert_eq!(assets.get(disk).unwrap().metadata.channels, 1);
+                assets.unload(memory);
+                assert_eq!(assets.cached_bytes(key, mode).unwrap(), None);
+                assert_eq!(assets.get_by_name(key), Some(disk));
+                assets.clear();
+                assert!(assets.get_by_name(key).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn raw_pcm_is_sanitized_before_resampling_and_has_no_encoded_key() {
+        let mut assets = AssetManager::new(48_000);
+        let raw = || {
+            AudioBuffer::from_planar(
+                1,
+                5,
+                vec![1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25],
+            )
+        };
+        let clean = AudioBuffer::from_planar(1, 5, vec![1.5, 0., 0., 0., -0.25]);
+        for rate in [24_000, 48_000, 96_000] {
+            let id = assets
+                .insert_buffer(Some("tone".into()), raw(), rate)
+                .unwrap();
+            let expected = resample(&clean, rate, 48_000);
+            let pcm = assets.get(id).unwrap().decoded_buffer().unwrap();
+            assert_eq!(pcm.samples(), expected.samples());
+            assert_eq!(
+                assets
+                    .cached_bytes("tone", LoadMode::DecompressOnLoad)
+                    .unwrap(),
+                None
+            );
+        }
+        let disk = assets
+            .insert_decoded_file("tone.wav", raw(), 48_000)
+            .unwrap();
+        let memory = assets
+            .insert_resampled("tone".into(), None, raw(), 48_000)
+            .unwrap();
+        assert_ne!(disk, memory);
+        for id in [disk, memory] {
+            let pcm = assets.get(id).unwrap().decoded_buffer().unwrap();
+            assert_eq!(pcm.samples(), clean.samples());
+        }
+        assets.unload(disk);
+        assert_eq!(assets.get_by_name("tone"), Some(memory));
+        assets.clear();
+        assert_eq!(assets.get_by_name("tone"), None);
+    }
+
+    #[test]
     fn reloading_without_readers_keeps_only_the_current_payload_charged() {
-        let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+        let bytes = kokoro_testdata::TONE_WAV;
         for mode in [LoadMode::DecompressOnLoad, LoadMode::Streaming] {
             let mut assets = AssetManager::new(48000);
             let id = assets
@@ -775,7 +886,7 @@ mod tests {
 
     #[test]
     fn requesting_another_load_mode_is_an_explicit_error() {
-        let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+        let bytes = kokoro_testdata::TONE_WAV;
         let mut manager = AssetManager::new(48_000);
         manager.load_bytes("same", bytes, Some("wav")).unwrap();
         assert!(matches!(

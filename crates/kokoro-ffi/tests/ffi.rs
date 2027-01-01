@@ -119,7 +119,7 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
         );
         let dry = render_frames(engine, 4);
         assert!(dry[0] > 0.3 && (dry[0] - dry[1]).abs() < 1e-6);
-        let mut bank = include_bytes!("../../kokoro-hrtf/tests/impulses.khrtf").to_vec();
+        let mut bank = kokoro_testdata::IMPULSES.to_vec();
         let install = |bytes: &[u8], budget| {
             kokoro_engine_set_hrtf_bank(engine, bytes.as_ptr(), bytes.len(), budget)
         };
@@ -147,12 +147,12 @@ fn scene_controls_validate_arrays_and_copy_hrir_before_render() {
             4
         );
         assert_eq!(pcm, [0., 0.375, 0., -0.125, 0.125, 0., 0., 0.]);
-        let cube = include_bytes!("../../kokoro-hrtf/tests/cube.khrtf");
+        let cube = kokoro_testdata::CUBE;
         assert_eq!(
             kokoro_engine_set_hrtf_bank_ex(engine, cube.as_ptr(), cube.len(), 5, 2),
             KOKORO_OK
         );
-        let ring = include_bytes!("../../kokoro-hrtf/tests/ring.khrtf");
+        let ring = kokoro_testdata::RING;
         assert_eq!(
             kokoro_engine_set_hrtf_bank_ex(engine, ring.as_ptr(), ring.len(), 5, 1),
             KOKORO_OK
@@ -191,7 +191,7 @@ fn required_strings_distinguish_null_from_invalid_utf8() {
         assert_eq!(unsafe { kokoro_engine_play_event(engine, value) }, 0);
         assert_eq!(kokoro_last_handle_error(), code);
     }
-    let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let bytes = kokoro_testdata::TONE_WAV;
     assert_eq!(
         unsafe {
             kokoro_engine_load_asset_bytes(
@@ -398,7 +398,7 @@ fn ffi_rejects_invalid_byte_lengths_and_event_codes() {
     );
     assert_eq!(kokoro_last_handle_error(), KOKORO_ERR_INVALID);
 
-    let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let wav = kokoro_testdata::TONE_WAV;
     let ext = CString::new("wav").unwrap();
     assert_eq!(
         unsafe {
@@ -767,7 +767,7 @@ fn submission_errors_distinguish_capacity_budget_and_backpressure() {
     };
     let engine = unsafe { kokoro_engine_create(&config) };
     let name = c"test".as_ptr();
-    let bytes = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let bytes = kokoro_testdata::TONE_WAV;
     unsafe {
         let mut bus = 0;
         assert_eq!(

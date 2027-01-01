@@ -387,11 +387,7 @@ fn append_decoded(
             "sample rate changed mid-stream from {expected_rate} to {rate}"
         )));
     }
-    scratch.clear();
-    decoded.copy_to_vecs_planar::<f32>(scratch);
-    for (dst, src) in planes.iter_mut().zip(scratch.iter()) {
-        dst.extend_from_slice(src);
-    }
+    crate::append_pcm(decoded, planes, scratch);
     Ok(())
 }
 
@@ -421,6 +417,53 @@ mod tests {
             writer.finalize().unwrap();
         }
         cursor.into_inner()
+    }
+
+    #[test]
+    fn nonfinite_samples_are_silenced_before_both_resamplers() {
+        let mut bytes = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut bytes,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for x in [
+            1.5,
+            f32::NAN,
+            f32::INFINITY,
+            -2.,
+            f32::NEG_INFINITY,
+            0.25,
+            -0.5,
+            0.,
+        ] {
+            writer.write_sample(x).unwrap();
+        }
+        writer.finalize().unwrap();
+        let clean = AudioBuffer::from_planar(2, 4, vec![1.5, 0., 0., -0.5, 0., -2., 0.25, 0.]);
+        let decoded = decode_bytes(bytes.get_ref(), Some("wav")).unwrap();
+        assert_eq!(decoded.buffer.samples(), clean.samples());
+        let source = StreamSource::Bytes {
+            data: bytes.into_inner().into(),
+            extension: Some("wav".into()),
+        };
+        for rate in [24_000, 48_000, 96_000] {
+            let mut decoder = StreamDecoder::open(&source, rate).unwrap();
+            let expected = crate::resample(&clean, 48_000, rate);
+            for frame in 0..expected.frames() {
+                let chunk = decoder.read_chunk(1).unwrap().unwrap();
+                assert_eq!(
+                    chunk.data,
+                    [expected.sample(0, frame), expected.sample(1, frame)]
+                );
+            }
+            assert!(decoder.read_chunk(1).unwrap().is_none());
+        }
     }
 
     #[test]

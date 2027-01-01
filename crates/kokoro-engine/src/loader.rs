@@ -1,6 +1,6 @@
 //! Bounded, cancellable decoding jobs. Neither jobs nor completed PCM can grow
 //! without bound when the host stops polling its load handles.
-use kokoro_assets::AssetError;
+use kokoro_assets::{AssetError, PreparedPcm};
 use kokoro_decoder::{DecodeError, StreamDecoder, StreamSource};
 use kokoro_types::AudioBuffer;
 use std::collections::VecDeque;
@@ -67,7 +67,7 @@ impl Drop for Permit {
 }
 
 pub(crate) struct LoadedAudio {
-    pub buffer: AudioBuffer,
+    pub buffer: PreparedPcm,
     pub original_rate: u32,
     pub permit: Permit,
 }
@@ -264,7 +264,7 @@ fn decode(
     drop(source);
     permit.resize(data.len() * std::mem::size_of::<f32>())?;
     Ok(LoadedAudio {
-        buffer: AudioBuffer::from_planar(channels, frames, data),
+        buffer: AudioBuffer::from_planar(channels, frames, data).into(),
         original_rate,
         permit,
     })

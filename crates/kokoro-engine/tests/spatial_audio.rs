@@ -357,7 +357,7 @@ fn teleport_across_the_camera_changes_distance_and_pan_without_a_spike() {
 fn streaming_and_decoded_doppler_match_across_a_velocity_change() {
     let run = |stream| {
         let (c, mut r) = engine(if stream { 64 } else { 257 }, 2, false);
-        let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+        let wav = kokoro_testdata::TONE_WAV;
         let asset = if stream {
             c.load_asset_bytes_streaming("wave", wav, Some("wav"))
         } else {
@@ -478,6 +478,42 @@ fn wall(sample_frame: u64, valid_frames: u32, transmission: [f32; 3]) -> Propaga
         transmission,
     }
 }
+
+#[test]
+fn propagation_expires_before_admission_at_the_same_sample() {
+    for block in [1, 7, 32] {
+        let (c, mut r) = engine(block, 1, true);
+        register(&c, vec![1.; 1], FLAT, LoopMode::Once);
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, ORIGIN).unwrap();
+        c.set_emitter_propagation(id, 0, wall(0, 7, [0.; 3]))
+            .unwrap();
+        for frame in [6, 7, 8] {
+            c.schedule_event_with("tone", frame, PlayOptions::new().on_emitter(id))
+                .unwrap();
+        }
+        assert_eq!(pcm(&mut r, 9), [0., 0., 0., 0., 0., 0., 0., 1., 1.]);
+        assert_eq!(c.stats().rejected_plays, 1);
+        assert_eq!(c.stats().completed_voices, 2);
+
+        c.set_emitter_propagation(id, 0, wall(9, 7, [0.; 3]))
+            .unwrap();
+        pcm(&mut r, 7);
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        assert_eq!(pcm(&mut r, 1), [1.]);
+
+        // A delayed result that already expired advances the watermark.
+        c.set_emitter_propagation(id, 0, wall(13, 2, [0.; 3]))
+            .unwrap();
+        c.set_emitter_propagation(id, 0, wall(12, 64, [0.; 3]))
+            .unwrap();
+        c.play_event_with("tone", PlayOptions::new().on_emitter(id))
+            .unwrap();
+        assert_eq!(pcm(&mut r, 1), [1.]);
+    }
+}
+
 #[test]
 fn door_expiry_and_delayed_updates_follow_audio_time() {
     let run = |block| {
@@ -715,6 +751,37 @@ fn hall(bus: BusId) -> EnvironmentZone {
         blend: 2.,
         priority: 1,
         send: 1.,
+    }
+}
+
+#[test]
+fn immediate_admission_uses_only_preceding_listener_and_environment_commands() {
+    for scheduled in [false, true] {
+        let (c, mut r) = engine(64, 1, true);
+        register(&c, vec![0.5; 4], FLAT, LoopMode::Once);
+        let bus = c.create_bus("hall", None).unwrap();
+        let id = c.create_emitter().unwrap();
+        c.set_emitter_position(id, ORIGIN).unwrap();
+        occlude(&c, id, 0, 1.);
+        let options = PlayOptions::new().on_emitter(id);
+        c.play_event_with("tone", options).unwrap();
+        c.set_environments(&[hall(bus)]).unwrap();
+        if scheduled {
+            c.schedule_event_with("tone", 0, options).unwrap();
+        } else {
+            c.play_event_with("tone", options).unwrap();
+        }
+        assert_eq!(pcm(&mut r, 4), [0.5; 4]);
+        assert_eq!(c.stats().rejected_plays, 1);
+
+        c.set_listener(Listener::at([10., 0., 0.])).unwrap();
+        pcm(&mut r, 3200);
+        c.play_event_with("tone", options).unwrap();
+        c.set_listeners(&[SpatialListener::default()]).unwrap();
+        c.play_event_with("tone", options).unwrap();
+        assert!(pcm(&mut r, 4)[3] > 0.);
+        assert_eq!(c.stats().rejected_plays, 2);
+        assert_eq!(c.stats().completed_voices, 2);
     }
 }
 

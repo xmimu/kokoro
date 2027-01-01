@@ -44,9 +44,10 @@ impl EnvironmentZone {
 }
 
 pub(crate) struct Environment {
-    pub zones: Box<[EnvironmentZone]>,
+    zones: Box<[EnvironmentZone]>,
     sends: Vec<(SmoothedValue, f32)>,
     pub active: bool,
+    dirty: bool,
     first: bool,
 }
 impl Environment {
@@ -55,11 +56,19 @@ impl Environment {
             zones: Box::default(),
             sends: vec![(SmoothedValue::new(0., rate, 65.), 0.); buses],
             active: false,
+            dirty: false,
             first: true,
         }
     }
+    pub fn replace(&mut self, zones: Box<[EnvironmentZone]>) -> Box<[EnvironmentZone]> {
+        self.invalidate();
+        std::mem::replace(&mut self.zones, zones)
+    }
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
     pub fn update(&mut self, views: &Listeners) {
-        if self.zones.is_empty() && !self.active {
+        if !std::mem::take(&mut self.dirty) || (self.zones.is_empty() && !self.active) {
             return;
         }
         for (_, v) in &mut self.sends {
@@ -119,6 +128,7 @@ impl Environment {
             .sum()
     }
     pub fn distribute(&mut self, mono: &[f32], scratch: &mut AudioBuffer, mixer: &mut Mixer) {
+        self.active = false;
         for (i, (r, _)) in self.sends.iter_mut().enumerate() {
             if r.upper_bound_after(0) == 0. {
                 continue;
@@ -130,6 +140,7 @@ impl Environment {
                 }
             }
             mixer.add_to_bus(BusId(i as u32), scratch, mono.len());
+            self.active |= r.upper_bound_after(0) > 0.;
         }
     }
 }

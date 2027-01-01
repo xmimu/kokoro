@@ -20,6 +20,7 @@ kokoro-hrtf.workspace = true
 kokoro-dsp.workspace = true
 
 [dev-dependencies]
+kokoro-testdata.workspace = true
 hound.workspace = true
 
 [features]

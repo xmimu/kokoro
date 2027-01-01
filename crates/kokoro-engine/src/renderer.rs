@@ -1,5 +1,5 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 use kokoro_dsp::AudioEffect;
 use kokoro_mixer::{Mixer, MixerConfig};
@@ -10,7 +10,7 @@ use rtrb::{Consumer, Producer};
 use crate::binaural::PreparedBinaural;
 use crate::command::{AudioCommand, PlayOptions};
 use crate::config::EngineConfig;
-use crate::control::automation::BusUpdate;
+use crate::control::{RendererShutdown, automation::BusUpdate};
 use crate::event::{LoopMode, RegisteredEvent, VoicePolicy};
 use crate::parameters::{RtpcSlot, eval_rtpc_bindings, set_rtpc};
 use crate::plan::LogicPlanMailbox;
@@ -241,7 +241,7 @@ pub struct EngineRenderer {
     audio: AudioConfig,
     commands: Consumer<AudioCommand>,
     // Only used on destruction, never while rendering.
-    submission: Arc<Mutex<Producer<AudioCommand>>>,
+    shutdown: RendererShutdown,
     shared: Arc<EngineShared>,
     logic_plan: Arc<LogicPlanMailbox>,
     adopted_plan_version: u64,
@@ -289,7 +289,7 @@ impl EngineRenderer {
     pub(crate) fn new(
         config: EngineConfig,
         commands: Consumer<AudioCommand>,
-        submission: Arc<Mutex<Producer<AudioCommand>>>,
+        shutdown: RendererShutdown,
         shared: Arc<EngineShared>,
         logic_plan: Arc<LogicPlanMailbox>,
         garbage: Producer<Garbage>,
@@ -359,7 +359,7 @@ impl EngineRenderer {
             config,
             audio,
             commands,
-            submission,
+            shutdown,
             events: Notifications {
                 sample_position: 0,
                 detailed: false,
@@ -495,6 +495,7 @@ impl EngineRenderer {
                 .fill(self.shared.management.as_ref().unwrap().max_radius_checks);
         }
         self.scene.moved = 0;
+        self.scene.expire_propagation(self.events.sample_position);
         self.process_commands::<OFFLINE>();
         if !OFFLINE && let Some(policy) = self.binaural.as_mut().and_then(|b| b.adaptive.as_mut()) {
             policy.poses(self.scene.moved, frames, self.audio.sample_rate);
@@ -551,7 +552,8 @@ impl EngineRenderer {
         while offset < frames {
             let now = block_start + offset as u64;
             self.events.sample_position = now;
-            let mut count = frames - offset;
+            // Expire transmission before scoring any starts at this sample.
+            let mut count = self.scene.propagation_span(now, frames - offset);
             if let Some(&(at, _, index)) = self.starts.last() {
                 if at <= now {
                     self.starts.pop();
@@ -559,9 +561,8 @@ impl EngineRenderer {
                     restore_due = true;
                     continue;
                 }
-                count = (at - now) as usize;
+                count = count.min((at - now) as usize);
             }
-            count = self.scene.propagation_span(now, count);
             if self.shared.management.is_some() {
                 count = self.recover_virtualizing_voices(count);
                 count = self.virtualize_quiet_loops(count, &mut restore_due);
@@ -586,7 +587,7 @@ impl EngineRenderer {
                 }
                 for voice in &self.voices[..self.config.max_voices] {
                     if self.virtual_count > 0 || voice.virtualizing {
-                        count = voice.render_span(count, &self.rtpcs, &self.scene);
+                        count = voice.render_span::<OFFLINE>(count, &self.rtpcs, &self.scene);
                     }
                 }
             }
@@ -830,9 +831,16 @@ impl EngineRenderer {
             }
             AudioCommand::SetDirectivity(id, cone) => self.scene.set_directivity(id, cone),
             AudioCommand::SetAirAbsorption(id, loss) => self.scene.set_air(id, loss),
-            AudioCommand::SetOcclusion(id, slot, measurement, pole, spectrum) => self
-                .scene
-                .set_occlusion(id, slot, measurement, pole, spectrum),
+            AudioCommand::SetOcclusion(id, slot, measurement, pole, spectrum) => {
+                self.scene.set_occlusion(
+                    id,
+                    slot,
+                    measurement,
+                    pole,
+                    spectrum,
+                    self.events.sample_position,
+                )
+            }
             AudioCommand::SetBinaural(Some(mut next)) => {
                 if let Some(mut old) = self.binaural.take() {
                     next.inherit(&mut old);
@@ -846,7 +854,7 @@ impl EngineRenderer {
                 }
             }
             AudioCommand::Environments(plan) => {
-                let old = std::mem::replace(&mut self.scene.environment.zones, plan);
+                let old = self.scene.environment.replace(plan);
                 self.push_garbage(Garbage::Environments(old));
             }
             AudioCommand::SetReverbZones(bus, zones) => {
@@ -1459,15 +1467,17 @@ impl EngineRenderer {
         };
         self.voices[slot].activate(init);
         self.voices[slot].requested_sample = origin.requested_sample;
+        self.voices[slot].late = scheduled_at.map(|(_, policy)| policy);
         if pending {
             if let Some(ctx) = &self.voices[slot].instance {
                 ctx.ticket.transition(InstanceState::Scheduled);
             }
-            self.voices[slot].late = scheduled_at.map(|(_, policy)| policy);
             self.pending_count += 1;
             self.events
                 .notify(&self.voices[slot], VoiceEventKind::Scheduled);
         } else if self.shared.management.is_some() {
+            // Score immediate starts against preceding scene commands only.
+            self.scene.environment.update(&self.scene.listeners);
             self.pending_count += 1;
             self.activate_scheduled(slot, now);
         } else {
@@ -3018,12 +3028,7 @@ struct SlotRules {
 
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
-        {
-            // Wait for any in-flight publisher. Release the guard before running
-            // user destructors, which can themselves submit commands.
-            let _guard = self.submission.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.renderer_alive.store(false, Ordering::Release);
-        }
+        self.shutdown.close();
         // A control handle can outlive its renderer. Release queued instance
         // tickets now, even if the producer end remains alive.
         while let Ok(command) = self.commands.pop() {
@@ -3042,11 +3047,7 @@ mod tests {
     fn both_pose_commands_count_only_changes_in_this_block() {
         let (c, mut r) = crate::create_engine(EngineConfig::default()).unwrap();
         let id = c
-            .load_asset_bytes(
-                "tone",
-                include_bytes!("../../../testdata/tone_440_1s.wav"),
-                Some("wav"),
-            )
+            .load_asset_bytes("tone", kokoro_testdata::TONE_WAV, Some("wav"))
             .unwrap();
         c.register_event(
             crate::EventDefinition::new("tone", BusId::MASTER)
@@ -3074,11 +3075,7 @@ mod tests {
         let (c, mut r) =
             crate::create_engine(EngineConfig::default().with_max_commands(1)).unwrap();
         let id = c
-            .load_asset_bytes_streaming(
-                "tone",
-                include_bytes!("../../../testdata/tone_440_1s.wav"),
-                Some("wav"),
-            )
+            .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
             .unwrap();
         c.register_event(
             crate::EventDefinition::new("tone", BusId::MASTER)
@@ -3125,11 +3122,7 @@ mod tests {
     fn seek_reports_failure_of_the_replaced_stream_once() {
         let (c, mut r) = crate::create_engine(EngineConfig::default()).unwrap();
         let id = c
-            .load_asset_bytes_streaming(
-                "tone",
-                include_bytes!("../../../testdata/tone_440_1s.wav"),
-                Some("wav"),
-            )
+            .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
             .unwrap();
         c.register_event(
             crate::EventDefinition::new("tone", BusId::MASTER)
@@ -3159,18 +3152,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stalled_stream_cannot_hold_a_stopping_voice() {
+    // Feed only an interpolation pair. The decoder neither refills the ring
+    // nor publishes EOF until the test explicitly does so.
+    fn start_stalled_stream(
+        control: &crate::EngineControl,
+        renderer: &mut EngineRenderer,
+    ) -> VoiceHandle {
         use crate::stream::StreamFrame;
         use std::sync::atomic::AtomicBool;
-        let (control, mut renderer) = crate::create_engine(EngineConfig::default()).unwrap();
-        control.set_playback_diagnostics(true);
         let id = control
-            .load_asset_bytes_streaming(
-                "tone",
-                include_bytes!("../../../testdata/tone_440_1s.wav"),
-                Some("wav"),
-            )
+            .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
             .unwrap();
         let definition = crate::EventDefinition::new("tone", BusId::MASTER)
             .with_clip(crate::ClipDefinition::new(control.asset(id).unwrap()));
@@ -3192,8 +3183,9 @@ mod tests {
             finished: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
         };
+        let voice = VoiceHandle(999);
         renderer.handle_play(
-            VoiceHandle(1),
+            voice,
             control.registered_event(event).unwrap(),
             PlayOptions::default(),
             Some(stream),
@@ -3201,8 +3193,65 @@ mod tests {
             None,
             None,
         );
+        voice
+    }
+
+    #[test]
+    fn stalled_one_shot_does_not_split_the_graph_per_sample_while_a_loop_waits() {
+        let (control, mut renderer) = crate::create_engine_with_voice_management(
+            EngineConfig::default().with_max_voices(1),
+            crate::VoiceManagementConfig::new(2),
+        )
+        .unwrap();
+        let stream = start_stalled_stream(&control, &mut renderer);
+        let asset = control
+            .register_asset_buffer(None, AudioBuffer::new(1, 32), 48000)
+            .unwrap();
+        control
+            .register_event(
+                crate::EventDefinition::new("loop", BusId::MASTER)
+                    .with_clip(crate::ClipDefinition::new(control.asset(asset).unwrap()))
+                    .with_loop_mode(LoopMode::Loop)
+                    .with_priority(0),
+            )
+            .unwrap();
+        let waiting = control.play_event("loop").unwrap();
+        renderer.render_block(512);
+        assert_eq!(control.stats().virtual_voices, 1);
+        let stats = control.voice_management_diagnostics();
+        assert_eq!(stats.source_frames_read, 1);
+        assert!(stats.rendered_voice_blocks <= 2);
+        assert!((1..=2).contains(&control.stats().stream_underruns));
+
+        // The final sample is now known to be the last. Release the slot and
+        // realize the waiting loop immediately after that sample.
+        renderer.voices[0]
+            .stream
+            .as_ref()
+            .unwrap()
+            .finished
+            .store(true, Ordering::Release);
+        renderer.render_block(64);
+        let changes: Vec<_> = std::iter::from_fn(|| control.poll_voice_event())
+            .filter(|e| matches!(e.kind, VoiceEventKind::Finished | VoiceEventKind::Realized))
+            .map(|e| (e.handle, e.kind, e.sample_position))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (stream, VoiceEventKind::Finished, 513),
+                (waiting, VoiceEventKind::Realized, 513),
+            ]
+        );
+    }
+
+    #[test]
+    fn stalled_stream_cannot_hold_a_stopping_voice() {
+        let (control, mut renderer) = crate::create_engine(EngineConfig::default()).unwrap();
+        control.set_playback_diagnostics(true);
+        let voice = start_stalled_stream(&control, &mut renderer);
         renderer.render_block(1);
-        control.stop_with_fade(VoiceHandle(1), 1.0).unwrap();
+        control.stop_with_fade(voice, 1.0).unwrap();
         renderer.render_block(47);
         assert_eq!(control.stats().active_voices, 1);
         renderer.render_block(1);
@@ -3289,7 +3338,7 @@ mod tests {
                                 control
                                     .load_asset_bytes(
                                         "tone",
-                                        include_bytes!("../../../testdata/tone_440_1s.wav"),
+                                        kokoro_testdata::TONE_WAV,
                                         Some("wav"),
                                     )
                                     .unwrap(),
@@ -3364,7 +3413,7 @@ mod tests {
                                 control
                                     .load_asset_bytes(
                                         "tone",
-                                        include_bytes!("../../../testdata/tone_440_1s.wav"),
+                                        kokoro_testdata::TONE_WAV,
                                         Some("wav"),
                                     )
                                     .unwrap(),

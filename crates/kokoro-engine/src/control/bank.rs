@@ -101,11 +101,8 @@ impl BankUpdate {
         extension: Option<&str>,
         mode: LoadMode,
     ) -> EngineResult<Arc<AudioAsset>> {
-        let id = if let Some(old) = self.refreshed.get(key) {
-            if *old != mode {
-                return Err(AssetError::LoadModeMismatch(key.into()).into());
-            }
-            self.staged.get_by_name(key).expect("staged key")
+        let id = if self.refreshed.contains_key(key) {
+            self.staged.cached_bytes(key, mode)?.expect("staged key")
         } else {
             let id = self.staged.reload_bytes(key, bytes, extension, mode)?;
             self.refreshed.insert(key.to_owned(), mode);
@@ -187,21 +184,7 @@ impl EngineControl {
                     "Rebuild against the current event registry",
                 )?;
             }
-            for (index, clip) in event.clips.iter().enumerate() {
-                if !update
-                    .staged
-                    .get(clip.asset.id)
-                    .is_some_and(|a| Arc::ptr_eq(&a, &clip.asset))
-                {
-                    report(
-                        Some(index),
-                        "asset",
-                        EngineError::InvalidValue("event references stale or foreign asset"),
-                        "Use the asset returned by this BankUpdate",
-                    )?;
-                }
-            }
-            policies.push(self.validate_definition(state, event, true, report)?);
+            policies.push(self.validate_definition(state, &update.staged, event, true, report)?);
         }
         self.check_event_capacity(state, &update.definitions)?;
         Ok(policies)

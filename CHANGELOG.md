@@ -7,6 +7,20 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- Silence non-finite PCM before resampling, isolate byte keys from file aliases,
+  and check asset identity on event registration and replacement.
+- Bound render work during stream starvation. Refresh scene state and weighted
+  snapshot gains before voice admission, reset late policies on slot reuse,
+  and reclaim retired effects when the renderer is dropped.
+- Keep overlapping peaks in the lookahead limiter window. Use double precision
+  for biquad feedback and evaluate smoothed gains without cumulative drift.
+- Share synthetic fixtures through the development-only `kokoro-testdata`
+  crate and run the tests from unpacked archives in CI.
+
 ## [0.6.0] — 2027-01-01
 
 This release combines the 0.5 mixing milestone with 0.6 spatial audio.

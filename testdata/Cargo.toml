@@ -1,0 +1,10 @@
+[package]
+name = "kokoro-testdata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Synthetic audio, HRTF and event fixtures for Kokoro tests and examples."
+include = ["src/**", "*.wav", "*.flac", "*.ogg", "*.json", "*.khrtf"]

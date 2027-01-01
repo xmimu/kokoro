@@ -4,7 +4,7 @@ use kokoro_spatial::BinauralMode;
 use kokoro_types::{AudioBuffer, BusId};
 
 // Rebuilt and compared byte-for-byte by tools/hrtf/test_compile_sofa.py.
-const FIXTURE: &[u8] = include_bytes!("impulses.khrtf");
+const FIXTURE: &[u8] = kokoro_testdata::IMPULSES;
 
 fn resign(data: &mut [u8]) {
     let (body, crc) = data.split_at_mut(data.len() - 4);
@@ -73,8 +73,7 @@ fn enforces_limits_and_runtime_invariants_even_with_valid_checksum() {
 fn mismatched_replacement_keeps_the_active_impulse_response() {
     let (control, mut renderer) =
         create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
-    let loaded =
-        CompiledHrtf::load(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/impulses.khrtf")).unwrap();
+    let loaded = CompiledHrtf::load(kokoro_testdata::path("impulses.khrtf")).unwrap();
     control
         .set_binaural(BinauralMode::Hrir(loaded.bank))
         .unwrap();

@@ -389,20 +389,27 @@ while let Some(row) = control.poll_voice_trace() {
 | `set_memory_budget(Option<usize>)` / `memory_usage_bytes() -> usize` | 设置/查询资产内存预算（解码 PCM + Streaming 编码字节） |
 | `register_asset_buffer(name, buffer, original_sample_rate) -> Result<AssetId, EngineError>` | 注册已解码 PCM |
 | `asset(id) -> Option<Arc<AudioAsset>>` | 获取资产 |
-| `asset_id(name) -> Option<AssetId>` | 按名称/缓存 key 查找 |
+| `asset_id(name) -> Option<AssetId>` | 优先查内存字节 key，再查文件主名或手动注册的 PCM 名称 |
 | `unload_asset(id) -> Option<Arc<AudioAsset>>` | 移除映射；已有 Event/Voice/资产引用保活的 payload 仍计入预算，直到最后一个资产引用释放 |
 | `cancel_asset_load(handle) -> bool` | 取消排队/正在解码的异步任务，或丢弃尚未轮询的结果；最多 16 个未完成轮询的加载句柄、2 个工作线程 |
 
-异步加载在提交时检查缓存。文件按规范路径匹配，内存按 key 匹配；同模式命中时返回可立即轮询的句柄，仍占一个句柄名额，无需新增解码预算。轮询前若该 ID 已卸载或已改为流式，轮询返回错误。当前仅提供轮询式 `AssetLoadHandle`，Future/回调风格 API 推迟到后续版本。
+文件按规范路径缓存，编码字节按显式 key 缓存。即使 key 与文件主名或手动注册的 PCM 名称相同，加载和热重载编码字节也只影响对应的字节资源。需要定位某个文件时，请使用加载时返回的 ID 或原路径。
+
+整段解码、流式解码和手动注册 PCM 都会在重采样前将 NaN、正负无穷样本替换为零，保留原帧数和有限样本，包括超过满刻度的峰值。异步加载在工作线程完成样本处理。
+
+异步加载在提交时检查缓存。同模式命中时返回可立即轮询的句柄，仍占一个句柄名额，无需新增解码预算。轮询前若该 ID 已卸载或已改为流式，轮询返回错误。当前仅提供轮询式 `AssetLoadHandle`，Future/回调风格 API 推迟到后续版本。
 
 #### Event
 
 | 方法 | 说明 |
 | --- | --- |
 | `register_event(EventDefinition) -> Result<EventId, EngineError>` | 注册并分配 ID。检查名称、引用的 Bus、权重、同组 Switch/State 条件冲突及循环边界。PCM 和已知长度的流均按引擎帧验证 `[start,end)` |
+| `replace_event(EventDefinition) -> Result<EventId, EngineError>` | 注册或原子替换定义，保留已有事件的 ID，校验失败保留原定义 |
 | `unregister_event(name) -> bool` | 注销（已播 Voice 仍安全播完） |
 | `event_id(name) -> Option<EventId>` | 名称查 ID |
 | `event(id) -> Option<Arc<EventDefinition>>` | ID 查定义 |
+
+注册和替换时，所有 Clip 必须持有本引擎当前版本的 `Arc<AudioAsset>`。批量更新时按该批次暂存的版本校验。外来素材、已卸载素材及被重载替换的旧版本都会返回 `InvalidValue`。此前已注册的事件及已播放的声部仍可使用原版本。
 
 #### Bus
 
@@ -599,6 +606,7 @@ pub trait AudioEffect: Send {
 // decoder
 pub fn decode_file(path: impl AsRef<Path>) -> Result<DecodedAudio, DecodeError>;
 pub fn decode_bytes(bytes: &[u8], extension: Option<&str>) -> Result<DecodedAudio, DecodeError>;
+pub fn sanitize_pcm(samples: &mut [f32]); // 将非有限样本原地清零
 pub fn resample(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> AudioBuffer; // 默认，降采样时低通
 pub fn resample_linear(buffer: &AudioBuffer, from_rate: u32, to_rate: u32) -> AudioBuffer;
 
@@ -660,6 +668,7 @@ impl AudioAsset {
     pub fn is_streaming(&self) -> bool;
 }
 
+pub struct PreparedPcm(/* ... */); // 通过 PreparedPcm::from(buffer) 在后台完成样本清理
 pub struct AssetManager { /* ... */ }
 impl AssetManager {
     pub fn new(target_sample_rate: u32) -> Self;
@@ -673,19 +682,21 @@ impl AssetManager {
     pub fn load_bytes_streaming(&mut self, key: &str, bytes: &[u8], extension: Option<&str>) -> Result<AssetId, AssetError>;
     pub fn load_file_with_mode(&mut self, path, mode: LoadMode) -> Result<AssetId, AssetError>;
     pub fn load_bytes_with_mode(&mut self, key: &str, bytes: &[u8], extension: Option<&str>, mode: LoadMode) -> Result<AssetId, AssetError>;
-    pub fn insert_buffer(&mut self, name: Option<String>, buffer: AudioBuffer, original_sample_rate: u32) -> Result<AssetId, AssetError>;
-    pub fn insert_decoded_file(&mut self, path, buffer: AudioBuffer, original_sample_rate: u32) -> Result<AssetId, AssetError>;
+    pub fn insert_buffer(&mut self, name: Option<String>, buffer: impl Into<PreparedPcm>, original_sample_rate: u32) -> Result<AssetId, AssetError>;
+    pub fn insert_decoded_file(&mut self, path, buffer: impl Into<PreparedPcm>, original_sample_rate: u32) -> Result<AssetId, AssetError>;
+    pub fn insert_resampled(&mut self, name: String, path: Option<PathBuf>, buffer: impl Into<PreparedPcm>, original_rate: u32) -> Result<AssetId, AssetError>;
     pub fn set_memory_budget(&mut self, budget_bytes: Option<usize>);
     pub fn memory_budget(&self) -> Option<usize>;
     pub fn memory_usage_bytes(&self) -> usize;
     pub fn get(&self, id: AssetId) -> Option<Arc<AudioAsset>>;
+    pub fn is_current(&self, asset: &Arc<AudioAsset>) -> bool;
     pub fn get_by_name(&self, name: &str) -> Option<AssetId>;
     pub fn unload(&mut self, id: AssetId) -> Option<Arc<AudioAsset>>;
     pub fn clear(&mut self);
 }
 ```
 
-`AssetError`：`Io`、`Decode`、`UnsupportedFormat`、`NoAudioTrack`、`UnsupportedChannels(>2)`、`InvalidSampleRate`、`MemoryBudgetExceeded { used_bytes, requested_bytes, budget_bytes }`。
+`AssetError` 可返回 `Decode(DecodeError)`、`NotFound`、`InvalidSampleRate`、`LoadModeMismatch` 或 `MemoryBudgetExceeded { used_bytes, requested_bytes, budget_bytes }`。同一路径或同一字节 key 已缓存为另一种加载模式时，普通加载返回 `LoadModeMismatch`。显式调用 `reload_bytes` 可以替换字节资源的模式。
 
 ---
 

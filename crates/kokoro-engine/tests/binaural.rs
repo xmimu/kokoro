@@ -445,7 +445,7 @@ fn initially_occluded_binaural_voice_has_one_transmission_ramp() {
 #[test]
 fn streaming_seek_clears_ear_and_filter_memory() {
     let (c, mut r) = create_engine(config(64)).unwrap();
-    let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let wav = kokoro_testdata::TONE_WAV;
     let id = c
         .load_asset_bytes_streaming("tone", wav, Some("wav"))
         .unwrap();

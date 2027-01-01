@@ -144,6 +144,11 @@ struct LayerEnvelope {
     releasing: bool,
 }
 
+fn blend_snapshot(base: f32, snapshot: f32, weight: f32) -> f32 {
+    let weight = weight.clamp(0., 1.);
+    base * (1. - weight) + snapshot * weight
+}
+
 // Multiplying linear gains adds their dB contributions. Clamp the product
 // once, so opposing layers cancel regardless of their insertion order.
 fn layer_product(values: impl Iterator<Item = f32>) -> f32 {
@@ -752,7 +757,7 @@ impl Mixer {
     }
 
     /// Estimated linear gain from this bus through parents/sends to output.
-    /// Uses the larger of current and target smoothed values without advancing.
+    /// Bounds the remaining ramps in mix order without advancing them.
     pub fn estimated_route_gain(&self, bus: BusId) -> f32 {
         let Some(root) = self.find_index(bus) else {
             return 0.0;
@@ -823,6 +828,7 @@ impl Mixer {
 
     fn route_estimates(&self, gains: &mut [f32], frames: usize) -> bool {
         let mut falling = false;
+        let mut snapshot_ramping = false;
         let mut estimate = |ramp: SmoothedValue| {
             falling |= ramp.current() > ramp.target();
             ramp.upper_bound_after(frames)
@@ -838,11 +844,23 @@ impl Mixer {
             }
             let effective = audible[index] && !slot.muted;
             let self_gain = if effective {
-                slot.layers
-                    .iter()
-                    .filter_map(|l| l.snapshot.map(|s| s.2))
-                    .fold(estimate(slot.volume), f32::max)
-                    * estimate(slot.user_gain)
+                let mut base = estimate(slot.volume);
+                for layer in &slot.layers {
+                    if let Some((_, _, value)) = layer.snapshot {
+                        // The blend is monotone in the base. With that upper
+                        // bound fixed, the louder weight is one of the two
+                        // endpoints, even when several layers fade together.
+                        let weight = layer.gain;
+                        snapshot_ramping |= weight.is_smoothing();
+                        let w = if value < base {
+                            weight.value_after(frames).min(weight.target())
+                        } else {
+                            weight.upper_bound_after(frames)
+                        };
+                        base = blend_snapshot(base, value, w);
+                    }
+                }
+                base * estimate(slot.user_gain)
                     * estimate(slot.mix_gain)
                     * layer_product(
                         slot.layers
@@ -878,7 +896,7 @@ impl Mixer {
                 0.0
             };
         }
-        falling
+        falling || snapshot_ramping
     }
 
     fn slot_mut(&mut self, bus: BusId) -> Result<&mut BusSlot, MixerError> {
@@ -950,7 +968,7 @@ impl Mixer {
                     let mut base = volume.next();
                     for layer in slot.layers.iter_mut().filter(|l| l.snapshot.is_some()) {
                         let w = layer.gain.next();
-                        base = base * (1. - w) + layer.snapshot.unwrap().2 * w;
+                        base = blend_snapshot(base, layer.snapshot.unwrap().2, w);
                     }
                     let gain = base
                         * slot.mix_gain.next()
@@ -1257,6 +1275,35 @@ mod tests {
                 target: BusId(1)
             })
         );
+    }
+
+    #[test]
+    fn snapshot_estimates_follow_mix_order_weights_and_remaining_fades() {
+        let mut mixer = Mixer::new(MixerConfig::new(config()));
+        let bus = BusId::MASTER;
+        // Insert in reverse priority. The higher priority layer halves the
+        // result of a half-weight blend from unity to three.
+        assert!(mixer.set_weighted_layer(Some((2, 1, 0.5)), bus, 0, Some(0.), 0.));
+        assert!(mixer.set_weighted_layer(Some((1, 2, 0.5)), bus, 1, Some(3.), 0.));
+        assert!(mixer.set_weighted_layer(Some((3, 3, 0.)), bus, 2, Some(9.), 0.));
+        assert_eq!(mixer.estimated_route_gain(bus), 1.);
+
+        // Increasing the weight of a quieter snapshot makes the route fall.
+        assert!(mixer.set_weighted_layer(Some((2, 1, 1.)), bus, 0, Some(0.), 5.));
+        assert!((mixer.estimated_route_gain_after(bus, 120) - 0.5).abs() < 1e-5);
+        assert_eq!(mixer.estimated_route_gain_after(bus, 240), 0.);
+        assert_eq!(mixer.estimated_route_gain(bus), 1.);
+        let mut out = AudioBuffer::new(2, 256);
+        mixer.begin_block(240);
+        mixer.add_to_bus(bus, &constant_buffer(240, 1.), 240);
+        mixer.process(240, &mut out);
+        assert!((out.sample(0, 119) - 0.5).abs() < 1e-5);
+        assert_eq!(out.sample(0, 239), 0.);
+        assert_eq!(mixer.estimated_route_gain(bus), 0.);
+
+        // A release can reveal a louder route immediately for admission.
+        assert!(mixer.set_weighted_layer(Some((2, 1, 0.)), bus, 0, None, 5.));
+        assert_eq!(mixer.estimated_route_gain(bus), 2.);
     }
 
     #[test]

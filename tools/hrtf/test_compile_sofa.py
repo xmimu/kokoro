@@ -10,7 +10,7 @@ import numpy as np
 from compile_sofa import compile_bank, process
 from metrics import compare_holdout, measure
 
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/kokoro-hrtf/tests/impulses.khrtf"
+FIXTURE = Path(__file__).resolve().parents[2] / "testdata/impulses.khrtf"
 
 
 def synthetic(path, *, spherical=False, shared_delay=False, ring=False):

@@ -459,11 +459,26 @@ impl SourceReader {
 
     /// Lower bound on distance to EOF using only frames already published.
     /// Include the interpolation pair and account for pending pitch skips.
-    pub(crate) fn stream_span(&self, stream: &StreamHandle, rate: f64) -> usize {
+    pub(crate) fn stream_span<const OFFLINE: bool>(
+        &self,
+        stream: &StreamHandle,
+        rate: f64,
+        frames: usize,
+    ) -> usize {
         let ready = stream.consumer.slots()
             + usize::from(self.current.is_some())
             + usize::from(self.next.is_some());
-        (((ready as f64 - self.fraction) / rate) as usize).max(1)
+        // A live decoder without an interpolation pair stalls the source clock.
+        // Let read_stream retry at this segment's start, then mix silence until
+        // the next boundary instead of splitting the entire graph every frame.
+        // Offline rendering can wait for more input, so keep its EOF bound.
+        if !OFFLINE
+            && ready < self.fraction as usize + 2
+            && !stream.finished.load(Ordering::Acquire)
+        {
+            return frames;
+        }
+        frames.min((((ready as f64 - self.fraction) / rate) as usize).max(1))
     }
 
     /// Keep lookahead through the next source position, so even a fast pitch

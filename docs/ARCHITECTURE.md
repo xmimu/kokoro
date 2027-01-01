@@ -544,7 +544,7 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
 ```
 
 - 支持的容器/编码：WAV、OGG/Vorbis、FLAC、PCM（由 workspace `symphonia` features 启用）。
-- 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。
+- 解码与重采样默认在控制线程完成，产物通过 `Arc<AudioBuffer>` 共享给音频线程。整段和流式解码共用 PCM 写入逻辑，在重采样前将非有限样本清零。异步任务在工作线程构造 `PreparedPcm`，轮询发布时无需扫描样本。
 - Streaming：每路有独立立体声环（`target_rate / 4`，限 2048..65536 帧）。共享 worker 优先补充余量最少的环，等水位轮转，每次最多产出 1024 帧。欠载输出静音并保留游标。单轨 WAV、FLAC、OGG/Vorbis 支持按输出帧定位到前序包，保留绝对采样相位、滤波历史和 Vorbis 预解码；无法精确定位时重开顺序跳帧。兼容播放等待预填充，实例接口异步预读。`maintain()` 释放旧会话，销毁流管理器时统一 join。
 - `seek_voice(handle, seconds)` 在控制侧按循环区间归一化目标，worker 和逻辑游标使用同一帧。默认模式锁外同步开流，新旧会话重叠计费；复核 `stream_id` 后才替换，失败保留旧会话。管理模式通过 `maintain()` 异步先关后开，可在单许可下工作。
 - 异步加载：使用按需启动的 2 个工作线程、最多 16 个未轮询完成的句柄。分块解码支持协作取消；完成结果在 `poll_asset_load` 时注册，保留原始采样率。
@@ -554,7 +554,8 @@ Arc<RegisteredEvent> ── Play command ──▶ Audio Thread
   - `load_file(path)`：按规范化路径缓存，返回 `AssetId`。
   - `load_bytes(key, bytes, extension)`：按 `key` 缓存（Godot 适配层用 `res://` 路径作 key）。
   - `insert_buffer(name, buffer, original_sample_rate)`：注册已解码/生成的内存音频。
-  - `get` / `get_by_name` / `unload` / `clear`。
+  - `get_by_name` 优先查编码字节的 key，再查文件主名或手动 PCM 名。路径与字节缓存相互独立，热重载只替换对应字节 key 的内容。
+  - `get` / `is_current` / `unload` / `clear`。注册、替换和 Bank 发布都检查采样率和 `Arc` 身份，避免跨引擎 ID 碰撞和过期引用。
 - `load_asset_bytes` 通过 `Cursor<Vec<u8>>` 支持 Godot `FileAccess` 读到的打包资源，导出后仍可用。
 - `unload_asset` 只移除 AssetManager 中的映射；已经注册的 Event 仍持有 `Arc<AudioAsset>`，已播放的 Voice 仍持有 `Arc<EventDefinition>`，因此不会出现悬垂指针。要真正释放内存需同时注销相关 Event 并等待 Voice 结束。
 - 完整、异步和流式降采样共用 Blackman 窗 sinc 低通，单侧长度为 `min(ceil(16 × 输入率 / 输出率), 256)`。流式分块保留左侧历史并等足右侧数据，确保与整段处理一致。显式 `resample_linear` 保留原线性语义。
@@ -747,7 +748,7 @@ kokoro/
 │   ├── offline-render/src/main.rs
 │   ├── standalone-player/src/main.rs
 │   └── stress-test/src/main.rs
-├── testdata/{tone_440_1s.wav,tone_440_1s.ogg,tone_440_1s.flac,stereo_tone.wav}
+├── testdata/                  kokoro-testdata，仅测试和示例依赖，含音频、合成 HRTF 和事件清单
 └── docs/{ARCHITECTURE,VOICE_MANAGEMENT,STABILITY,ROADMAP,PROGRESS,BENCHMARKS,API,TESTING,AUTHORING,GLOSSARY,MIDDLEWARE}.md
 ```
 

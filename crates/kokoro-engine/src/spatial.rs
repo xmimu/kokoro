@@ -170,6 +170,7 @@ impl SpatialScene {
     }
 
     pub fn refresh_listeners(&mut self) {
+        self.environment.invalidate();
         for (_, e) in &mut self.emitters {
             if e.emission.active() {
                 e.refresh_all(&self.listeners);
@@ -204,13 +205,21 @@ impl SpatialScene {
         &mut self,
         id: EmitterId,
         listener: usize,
-        result: Occlusion,
-        pole: f32,
-        spectrum: Spectrum,
+        mut result: Occlusion,
+        mut pole: f32,
+        mut spectrum: Spectrum,
+        now: u64,
     ) {
         let (emitter, listeners) = self.emitter_mut(id);
         let current = &mut emitter.occlusion[listener];
         if result.sample_frame >= current.sample_frame {
+            // A delayed packet can already be stale at command consumption.
+            // Preserve its watermark without scheduling another scene scan.
+            if spectrum.expires <= now {
+                result.amount = 0.;
+                pole = 0.;
+                spectrum = Spectrum::default();
+            }
             *current = result;
             emitter.poles[listener] = pole;
             emitter.spectra[listener] = spectrum;
@@ -220,7 +229,7 @@ impl SpatialScene {
     }
 
     /// Keep the timestamp watermark after expiry so delayed results cannot revive a wall.
-    pub fn propagation_span(&mut self, now: u64, frames: usize) -> usize {
+    pub fn expire_propagation(&mut self, now: u64) {
         if self.next_expiry <= now {
             self.next_expiry = u64::MAX;
             for (_, e) in &mut self.emitters {
@@ -235,6 +244,9 @@ impl SpatialScene {
                 }
             }
         }
+    }
+    pub fn propagation_span(&mut self, now: u64, frames: usize) -> usize {
+        self.expire_propagation(now);
         frames.min(
             self.next_expiry
                 .saturating_sub(now)

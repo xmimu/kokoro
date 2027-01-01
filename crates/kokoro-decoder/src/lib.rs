@@ -3,6 +3,7 @@
 //! Decoding is powered by [Symphonia] and supports WAV, OGG/Vorbis, FLAC and
 //! PCM containers in Kokoro 0.1. Decoding is intended to run on a control or
 //! background thread, never on the audio thread.
+//! Non-finite PCM samples are replaced with silence before resampling.
 //!
 //! [Symphonia]: https://github.com/pdeljanov/Symphonia
 
@@ -245,12 +246,31 @@ fn append_decoded(
         planes.resize_with(*channels, Vec::new);
     }
 
+    append_pcm(decoded, planes, scratch);
+    Ok(())
+}
+
+/// Silence invalid samples before they reach a resampler or a feedback filter.
+/// Preserve finite samples, including peaks above full scale.
+pub fn sanitize_pcm(samples: &mut [f32]) {
+    for sample in samples {
+        if !sample.is_finite() {
+            *sample = 0.;
+        }
+    }
+}
+
+fn append_pcm(
+    decoded: &GenericAudioBufferRef<'_>,
+    planes: &mut [Vec<f32>],
+    scratch: &mut Vec<Vec<f32>>,
+) {
     scratch.clear();
     decoded.copy_to_vecs_planar::<f32>(scratch);
-    for (dst, src) in planes.iter_mut().zip(scratch.iter()) {
+    for (dst, src) in planes.iter_mut().zip(scratch) {
+        sanitize_pcm(src);
         dst.extend_from_slice(src);
     }
-    Ok(())
 }
 
 /// Round half up consistently for full buffers, streaming chunks and metadata.

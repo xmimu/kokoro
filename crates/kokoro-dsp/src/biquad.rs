@@ -1,5 +1,3 @@
-use std::f32::consts::PI;
-
 use kokoro_types::{AudioBuffer, AudioConfig};
 
 use crate::{AudioEffect, ParamDesc, ParamKind};
@@ -61,16 +59,9 @@ pub struct Biquad {
     frequency: f32,
     q: f32,
     sample_rate: u32,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: [f32; 2],
-    z2: [f32; 2],
+    current: Section,
     prepared: bool,
-    tail: usize,
-    previous: Option<FilterState>,
+    previous: Option<Section>,
     // Keep queued parameter times separate from the active crossfade.
     requested_frames: [usize; 2],
     fading: [bool; 2],
@@ -80,10 +71,50 @@ pub struct Biquad {
     applied: (f32, f32),
 }
 
-struct FilterState {
-    coeff: [f32; 5],
-    z1: [f32; 2],
-    z2: [f32; 2],
+// Keep coefficients and both feedback states in f64. At high sample
+// rates, rounding the poles of a 20 Hz filter to f32 shifts the resonance.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Section {
+    b: [f64; 3],
+    a: [f64; 2],
+    state: [[f64; 2]; 2],
+    pub(super) tail: usize,
+}
+
+impl Section {
+    pub(super) fn identity() -> Self {
+        Self {
+            b: [1., 0., 0.],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn new([b0, b1, b2, a0, a1, a2]: [f64; 6]) -> Self {
+        // Estimate decay from the dominant pole of z² + a1*z + a2.
+        let a = [a1 / a0, a2 / a0];
+        let half = a[0] * 0.5;
+        let disc = half * half - a[1];
+        let radius = if disc < 0. {
+            a[1].sqrt()
+        } else {
+            half.abs() + disc.sqrt()
+        };
+        Self {
+            b: [b0 / a0, b1 / a0, b2 / a0],
+            a,
+            state: Default::default(),
+            tail: 2usize.saturating_add((1e-8_f64.ln() / radius.ln()).ceil() as usize),
+        }
+    }
+
+    #[inline]
+    pub(super) fn tick(&mut self, x: f64, ch: usize) -> f64 {
+        let z = &mut self.state[ch];
+        let y = self.b[0] * x + z[0];
+        z[0] = self.b[1] * x - self.a[0] * y + z[1];
+        z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
 }
 
 impl Biquad {
@@ -104,15 +135,8 @@ impl Biquad {
             frequency: crate::finite_or(frequency, 1_000.0).max(20.0),
             q: crate::finite_or(q, 0.707).clamp(0.1, 20.0),
             sample_rate: 48_000,
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: [0.0; 2],
-            z2: [0.0; 2],
+            current: Section::identity(),
             prepared: false,
-            tail: 0,
             previous: None,
             requested_frames: [0; 2],
             fading: [false; 2],
@@ -161,17 +185,15 @@ impl Biquad {
     }
 
     fn update_coefficients(&mut self) {
-        let sample_rate = self.sample_rate.max(1) as f32;
-        let max_frequency = sample_rate * 0.45;
+        let sample_rate = self.sample_rate.max(1);
+        let max_frequency = sample_rate as f32 * 0.45;
         self.frequency = self
             .frequency
             .clamp(20.0_f32.min(max_frequency), max_frequency);
         self.applied = (self.frequency, self.q);
-        let frequency = self.frequency;
-        let w0 = 2.0 * PI * frequency / sample_rate;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / (2.0 * self.q.max(0.05));
+        let w0 = std::f64::consts::TAU * f64::from(self.frequency) / f64::from(sample_rate);
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * f64::from(self.q));
 
         let (b0, b1, b2) = match self.kind {
             FilterKind::LowPass => ((1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5),
@@ -181,25 +203,7 @@ impl Biquad {
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
 
-        self.b0 = b0 / a0;
-        self.b1 = b1 / a0;
-        self.b2 = b2 / a0;
-        self.a1 = a1 / a0;
-        self.a2 = a2 / a0;
-        // Estimate decay from the dominant pole of z² + a1*z + a2. Include
-        // both feed-forward taps and headroom for a near-repeated pole.
-        let half = f64::from(self.a1) * 0.5;
-        let discriminant = half * half - f64::from(self.a2);
-        let radius = if discriminant < 0.0 {
-            f64::from(self.a2).sqrt()
-        } else {
-            half.abs() + discriminant.sqrt()
-        };
-        self.tail = if radius < 1.0 {
-            2 + (1e-8_f64.ln() / radius.ln()).ceil() as usize
-        } else {
-            self.sample_rate as usize * 10
-        };
+        self.current = Section::new([b0, b1, b2, a0, a1, a2]);
     }
 }
 
@@ -244,32 +248,22 @@ impl AudioEffect for Biquad {
             if dirty && (self.remaining == 0 || duration == 0) {
                 self.transition = duration;
                 self.fading = std::array::from_fn(|i| changed[i] && self.requested_frames[i] != 0);
-                self.previous = (duration > 0).then_some(FilterState {
-                    coeff: [self.b0, self.b1, self.b2, self.a1, self.a2],
-                    z1: self.z1,
-                    z2: self.z2,
-                });
-                self.z1 = [0.; 2];
-                self.z2 = [0.; 2];
+                self.previous = (duration > 0).then_some(self.current);
                 self.update_coefficients();
                 dirty = false;
                 self.remaining = self.transition;
             }
             for channel in 0..channels {
                 let sample = &mut data[channel * stride + frame];
-                let x = *sample;
-                let y = self.b0 * x + self.z1[channel];
-                self.z1[channel] = self.b1 * x - self.a1 * y + self.z2[channel];
-                self.z2[channel] = self.b2 * x - self.a2 * y;
-                *sample = if let Some(old) = &mut self.previous {
-                    let [b0, b1, b2, a1, a2] = old.coeff;
-                    let z = b0 * x + old.z1[channel];
-                    old.z1[channel] = b1 * x - a1 * z + old.z2[channel];
-                    old.z2[channel] = b2 * x - a2 * z;
-                    y + (z - y) * (self.remaining as f32 / self.transition as f32)
+                let x = f64::from(*sample);
+                let y = self.current.tick(x, channel);
+                let out = if let Some(old) = &mut self.previous {
+                    let weight = self.remaining as f64 / self.transition as f64;
+                    y + (old.tick(x, channel) - y) * weight
                 } else {
                     y
                 };
+                *sample = out.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
             }
             if self.remaining > 0 {
                 self.remaining -= 1;
@@ -286,14 +280,17 @@ impl AudioEffect for Biquad {
         }
         self.previous = None;
         self.remaining = 0;
-        self.z1 = [0.0; 2];
-        self.z2 = [0.0; 2];
+        self.current.state = Default::default();
     }
     fn resident_bytes(&self) -> usize {
         std::mem::size_of::<Biquad>()
     }
     fn tail_frames(&self) -> usize {
-        self.tail
+        self.current.tail.max(
+            self.previous
+                .as_ref()
+                .map_or(0, |old| old.tail.min(self.remaining)),
+        )
     }
     fn param_value(&self, param: &str) -> Option<f32> {
         match param {
@@ -359,6 +356,7 @@ impl std::fmt::Debug for Biquad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     fn sine_rms(freq: f32, sample_rate: u32, frames: usize) -> f32 {
         let mut buffer = AudioBuffer::new(1, frames);
@@ -366,6 +364,34 @@ mod tests {
             *sample = (2.0 * PI * freq * i as f32 / sample_rate as f32).sin();
         }
         buffer.rms()
+    }
+
+    #[test]
+    fn low_frequency_resonance_tracks_q_at_high_sample_rates() {
+        for rate in [48_000, 96_000, 192_000, 384_000] {
+            let period = rate as usize / 20;
+            let config = AudioConfig {
+                sample_rate: rate,
+                channels: 1,
+                max_block_size: period,
+            };
+            let mut cycle = AudioBuffer::new(1, period);
+            for (i, sample) in cycle.samples_mut().iter_mut().enumerate() {
+                *sample = 0.01 * (std::f64::consts::TAU * i as f64 / period as f64).sin() as f32;
+            }
+            // For both RBJ responses the steady-state gain at cutoff is Q.
+            for kind in [FilterKind::LowPass, FilterKind::HighPass] {
+                let mut filter = Biquad::new(kind, 20., 20.);
+                filter.prepare(&config);
+                let mut output = AudioBuffer::new(1, period);
+                for _ in 0..96 {
+                    output.samples_mut().copy_from_slice(cycle.samples());
+                    filter.process(&mut output, period);
+                }
+                let gain = output.rms() / cycle.rms();
+                assert!((gain - 20.).abs() < 0.002, "{kind:?} at {rate}: {gain}");
+            }
+        }
     }
 
     #[test]

@@ -88,9 +88,11 @@ back to the listener pose at removal if the emitter never had a position. Stale 
 are rejected. Godot nodes release their IDs on exit; the manager retries releases
 after command-queue backpressure. Renderer destruction makes later command
 submissions fail with `EngineError::Closed`. Teardown serializes with the
-command producer, closes admission and then drops queued commands outside
-the lock. Unfinished instance tickets become `Cancelled` by the time renderer
-destruction completes, even if control handles remain alive.
+command producer, closes admission and then drains retirements and queued
+commands outside the producer lock. This final drain also releases retired
+custom effects that own a cloned control handle. Unfinished instance tickets
+become `Cancelled` by the time renderer destruction completes, even if control
+handles remain alive.
 
 ## Realtime work and memory
 
@@ -147,7 +149,10 @@ and EOF results. Fractional advancement survives underruns. Loop interpolation
 wraps to the loop start. EOF enters a zero-input effect-draining phase at the
 exact source end frame. Delayed starts do not advance DSP before their start.
 Stopping a not-yet-started voice cancels it immediately, including the exact
-start boundary. Stop fades advance on the output clock during underruns. At EOF
+start boundary. Stop and virtualization fades advance on the output clock
+during underruns. While a virtual voice waits for a slot, a live decoder with
+too little input to interpolate can stall until the next render segment.
+It does not force a per-sample split of the other voices. At EOF
 the stream reader counts queued and interpolated samples, including samples skipped
 by pitch. Contiguous unit-rate PCM spans with matching channels and steady gain
 can use a direct copy; fractional positions, wraps and end blocks use the scalar reader.
@@ -218,7 +223,9 @@ or rejection. `active_voices` includes `scheduled_voices`; `total_plays` counts
 only admissions. Both immediate and scheduled admissions record cooldown at
 `Started`, even if another command steals that slot before mixing. `peak_voices`
 includes voices which finish within a single render segment. The late policies are immediate, skip, decoded catch-up at the
-current rate and next grid. A pending play never steals ahead of its deadline.
+current rate and next grid. Policies belong to the individual request. Reusing
+a scheduled slot for an immediate play clears its previous late policy.
+A pending play never steals ahead of its deadline.
 
 ## Mixer transactions and effect identity
 

@@ -66,7 +66,7 @@ pub use snapshot::{BusSendState, BusState, EffectParamState, Snapshot};
 pub use source::ResamplingQuality;
 pub use spatial::{Directivity, MAX_REVERB_ZONES, Occlusion, Propagation};
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rtrb::RingBuffer;
 
@@ -227,16 +227,22 @@ fn build_engine(
     let (events, receive) = RingBuffer::new(capacity);
     let shared = Arc::new(shared::EngineShared::new(config.max_buses, management));
     let logic_plan = Arc::new(plan::LogicPlanMailbox::new(slots * 2));
-    let send = Arc::new(Mutex::new(send));
-    let renderer = EngineRenderer::new(
+    let control = EngineControl::new(
         config.clone(),
-        commands,
-        send.clone(),
+        send,
         shared.clone(),
         logic_plan.clone(),
+        collect,
+        receive,
+    );
+    let renderer = EngineRenderer::new(
+        config,
+        commands,
+        control.renderer_shutdown(),
+        shared,
+        logic_plan,
         garbage,
         events,
     );
-    let control = EngineControl::new(config, send, shared, logic_plan, collect, receive);
     Ok((control, renderer))
 }

@@ -430,7 +430,7 @@ impl Voice {
     }
 
     /// Conservative distance to a possible slot release while a loop waits.
-    pub(crate) fn render_span(
+    pub(crate) fn render_span<const OFFLINE: bool>(
         &self,
         frames: usize,
         rtpcs: &[RtpcSlot],
@@ -449,9 +449,6 @@ impl Voice {
         if self.virtualizing {
             frames = frames.min((self.virtualize_remaining as usize).max(1));
         }
-        if self.underrun && (self.stopping || self.virtualizing) {
-            return frames;
-        }
         if self.looping
             && self
                 .stream
@@ -463,7 +460,7 @@ impl Voice {
         let event = self.event.as_ref().expect("active voice");
         let rate = self.max_rate(rtpcs, scene);
         if let Some(stream) = &self.stream {
-            return frames.min(self.source.stream_span(stream, rate));
+            return self.source.stream_span::<OFFLINE>(stream, rate, frames);
         }
         if self.streaming() {
             return frames;

@@ -569,11 +569,7 @@ mod tests {
         {
             let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
             let asset = c
-                .load_asset_bytes_streaming(
-                    "tone",
-                    include_bytes!("../../../testdata/tone_440_1s.wav"),
-                    Some("wav"),
-                )
+                .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
                 .unwrap();
             c.register_event(
                 EventDefinition::new("tone", BusId::MASTER)

@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn budget_boundaries_and_concurrency_warnings() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let root = kokoro_testdata::path("");
         let mut batch: Batch = serde_json::from_value(json!({
             "assets":[{"key":"ogg", "path":"tone_440_1s.ogg", "stream":true}],
             "events":[{"name":"wind", "previous_max_instances":4, "max_instances":2, "voices":2,
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn batch_resolves_paths_and_reports_multiple_precise_failures() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let root = kokoro_testdata::path("");
         assert!(inspect(&root.join("audio_check.json")).unwrap().is_empty());
         let file = root.join("audio_check_invalid.json");
         let rows = inspect(&file).unwrap();

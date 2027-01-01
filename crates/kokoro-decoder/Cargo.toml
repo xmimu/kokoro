@@ -14,4 +14,5 @@ symphonia.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+kokoro-testdata.workspace = true
 hound.workspace = true

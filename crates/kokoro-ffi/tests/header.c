@@ -3,7 +3,42 @@
 #include <math.h>
 #include <string.h>
 
+static void check_nonfinite_pcm(bool streaming) {
+    /* Mono IEEE float WAV with NaN, +Inf, -Inf and a valid 0.5 sample. */
+    const uint8_t wav[] = {
+        'R','I','F','F',52,0,0,0,'W','A','V','E','f','m','t',' ',
+        16,0,0,0,3,0,1,0,128,187,0,0,0,238,2,0,4,0,32,0,
+        'd','a','t','a',16,0,0,0,
+        0,0,192,127, 0,0,128,127, 0,0,128,255, 0,0,0,63
+    };
+    KokoroEngineConfig config = kokoro_engine_config_default();
+    config.channels = 1;
+    KokoroEngine* engine = kokoro_engine_create(&config);
+    assert(engine);
+    assert(kokoro_engine_add_lowpass_effect(engine, 0, 1000.0f, 0.707f) == KOKORO_OK);
+    uint64_t asset = 0, event = 0;
+    int status = (streaming ? kokoro_engine_load_asset_bytes_streaming : kokoro_engine_load_asset_bytes)
+        (engine, "pcm", wav, sizeof(wav), "wav", &asset);
+    assert(status == KOKORO_OK);
+    KokoroEventDesc desc = {0};
+    desc.name = "pcm";
+    desc.clip_count = 1;
+    desc.asset_ids = &asset;
+    desc.volume = desc.pitch = 1.0f;
+    assert(kokoro_engine_register_event(engine, &desc, &event) == KOKORO_OK);
+    assert(kokoro_engine_play_event(engine, desc.name));
+    float out[512];
+    for (int block = 0; block < 2; ++block) {
+        assert(kokoro_engine_render_interleaved(engine, out, 512) == 512);
+        for (size_t i = 0; i < 512; ++i) assert(isfinite(out[i]));
+        if (block == 0) assert(out[3] > 0.0f);
+    }
+    kokoro_engine_destroy(engine);
+}
+
 int main(void) {
+    check_nonfinite_pcm(false);
+    check_nonfinite_pcm(true);
     const float programme[] = {1.0f, 1.0f};
     KokoroProgrammeMeter levels;
     assert(kokoro_analyze_programme(programme,2,48000,1,&levels)==KOKORO_OK);

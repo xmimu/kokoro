@@ -1,6 +1,6 @@
 //! Reproduce two simultaneous footsteps. Only the first reaches the master.
 use kokoro::prelude::*;
-use std::{error::Error, io::Write, path::Path};
+use std::{error::Error, io::Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let case = std::env::args()
@@ -32,7 +32,7 @@ fn reproduce(case: &str, mut out: impl Write) -> Result<(), Box<dyn Error>> {
         "stream" => {
             // Keep the initial 1024-frame burst below the 2048-frame prefill.
             c.configure_streams_with_bandwidth(1, 1)?;
-            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/tone_440_1s.wav");
+            let file = kokoro_testdata::path("tone_440_1s.wav");
             let id = c.load_asset_file_streaming(file)?;
             step.add_clip(ClipDefinition::new(c.asset(id).unwrap()).with_switch("floor", "wood"));
             c.set_object_switch(b, "floor", "wood")?;

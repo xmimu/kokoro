@@ -1097,6 +1097,86 @@ fn wav(level: i16) -> Vec<u8> {
 }
 
 #[test]
+fn direct_registration_and_bank_updates_reject_foreign_assets_even_with_matching_ids() {
+    let (c, mut r) = engine(1);
+    let local = clip(&c, 0.25, 1);
+    c.set_memory_budget(Some(4));
+    let existing = c
+        .register_event(EventDefinition::new("live", BusId::MASTER).with_clip(local.clone()))
+        .unwrap();
+    for sample_rate in [24_000, 48_000] {
+        let (other, _r) = create_engine(EngineConfig::new(AudioConfig {
+            sample_rate,
+            ..Default::default()
+        }))
+        .unwrap();
+        let foreign = clip(&other, 1., 48_000);
+        assert_eq!(local.asset.id, foreign.asset.id);
+        assert_eq!(local.asset.revision, foreign.asset.revision);
+        let event = |name| {
+            EventDefinition::new(name, BusId::MASTER)
+                .with_clip(local.clone())
+                .with_clip(foreign.clone())
+        };
+        assert!(matches!(
+            c.register_event(event("new")),
+            Err(EngineError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            c.replace_event(event("live")),
+            Err(EngineError::InvalidValue(_))
+        ));
+        let mut update = c.begin_bank_update();
+        update.add_event(event("live")).unwrap();
+        let diagnostics = c.diagnose_bank_update(&update);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].field, "asset");
+        assert_eq!(diagnostics[0].clip, Some(1));
+        assert!(c.commit_bank_update(update).is_err());
+        assert!(c.event_id("new").is_none());
+        assert_eq!(c.event(existing).unwrap().clips.len(), 1);
+        assert_eq!(c.memory_usage_bytes(), 4);
+    }
+    c.play_event("live").unwrap();
+    assert_eq!(output(&mut r, 1), [0.25]);
+}
+
+#[test]
+fn retired_revisions_can_play_but_cannot_be_registered_again() {
+    let (c, mut r) = engine(2);
+    let id = c
+        .load_asset_bytes("tone", &wav(16384), Some("wav"))
+        .unwrap();
+    let event = |name, asset| {
+        EventDefinition::new(name, BusId::MASTER).with_clip(ClipDefinition::new(asset))
+    };
+    let original = c.asset(id).unwrap();
+    c.register_event(event("live", original.clone())).unwrap();
+    c.reload_asset_bytes("tone", &wav(8192), Some("wav"), LoadMode::DecompressOnLoad)
+        .unwrap();
+    assert!(matches!(
+        c.replace_event(event("live", original.clone())),
+        Err(EngineError::InvalidValue(_))
+    ));
+    let current = c.asset(id).unwrap();
+    c.register_event(event("fresh", current.clone())).unwrap();
+    c.unload_asset(id);
+    for retired in [original, current] {
+        assert!(matches!(
+            c.register_event(event("new", retired.clone())),
+            Err(EngineError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            c.replace_event(event("live", retired)),
+            Err(EngineError::InvalidValue(_))
+        ));
+    }
+    c.play_event("live").unwrap();
+    c.play_event("fresh").unwrap();
+    assert_eq!(output(&mut r, 1), [0.75]);
+}
+
+#[test]
 fn reload_publishes_asset_and_definition_together_and_rolls_back_on_error() {
     let (c, mut r) = engine(4);
     let id = c.load_asset_bytes("a", &wav(16384), Some("wav")).unwrap();

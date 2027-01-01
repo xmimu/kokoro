@@ -1,5 +1,6 @@
 //! Cascaded parametric EQ. Design and filter in f64 so low-frequency poles
 //! remain well resolved even when the output device runs at 192 kHz.
+use crate::biquad::Section;
 use crate::{AudioEffect, ParamDesc, ParamKind};
 use kokoro_types::{AudioBuffer, AudioConfig};
 
@@ -46,21 +47,10 @@ fn valid(index: usize, value: f32) -> bool {
     (min..=max).contains(&value)
 }
 
-#[derive(Clone, Copy, Default)]
-struct Section {
-    b: [f64; 3],
-    a: [f64; 2],
-    state: [[f64; 2]; 2],
-    tail: usize,
-}
-
 impl Section {
     fn design(band: EqBand, rate: u32) -> Self {
         if band.gain_db == 0. {
-            return Self {
-                b: [1., 0., 0.],
-                ..Self::default()
-            };
+            return Self::identity();
         }
         let frequency = f64::from(band.frequency).min(0.45 * f64::from(rate));
         let (s, c) = (std::f64::consts::TAU * frequency / f64::from(rate)).sin_cos();
@@ -71,7 +61,7 @@ impl Section {
         let t = 2. * g.sqrt() * alpha;
         // RBJ constant-Q peaking and shelving sections. Opposite gains
         // exchange numerator and denominator up to a shared scale.
-        let [b0, b1, b2, a0, a1, a2] = match band.kind {
+        Self::new(match band.kind {
             EqKind::Peak => [
                 1. + alpha * g,
                 -2. * c,
@@ -96,30 +86,7 @@ impl Section {
                 2. * (m - p * c),
                 p - m * c - t,
             ],
-        };
-        let a = [a1 / a0, a2 / a0];
-        let half = a[0] * 0.5;
-        let disc = half * half - a[1];
-        let radius = if disc < 0. {
-            a[1].sqrt()
-        } else {
-            half.abs() + disc.sqrt()
-        };
-        Self {
-            b: [b0 / a0, b1 / a0, b2 / a0],
-            a,
-            state: Default::default(),
-            tail: 2 + (1e-8_f64.ln() / radius.ln()).ceil() as usize,
-        }
-    }
-
-    #[inline]
-    fn tick(&mut self, x: f64, ch: usize) -> f64 {
-        let z = &mut self.state[ch];
-        let y = self.b[0] * x + z[0];
-        z[0] = self.b[1] * x - self.a[0] * y + z[1];
-        z[1] = self.b[2] * x - self.a[1] * y;
-        y
+        })
     }
 }
 

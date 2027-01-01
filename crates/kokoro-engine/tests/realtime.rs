@@ -450,11 +450,7 @@ fn managed_stream_restore_seek_and_cancellation_do_not_touch_allocator() {
     c.configure_streams_with_bandwidth(1, 4_800_000).unwrap();
     c.set_playback_diagnostics(true);
     let id = c
-        .load_asset_bytes_streaming(
-            "tone",
-            include_bytes!("../../../testdata/tone_440_1s.wav"),
-            Some("wav"),
-        )
+        .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
         .unwrap();
     c.register_event(
         EventDefinition::new("tone", BusId::MASTER)
@@ -649,12 +645,7 @@ fn compensated_mix_replans_and_runtime_pitch_quality_do_not_touch_allocator() {
         ("stream", LoadMode::Streaming),
     ] {
         let asset = c
-            .load_asset_bytes_with_mode(
-                name,
-                include_bytes!("../../../testdata/stereo_tone.wav"),
-                Some("wav"),
-                mode,
-            )
+            .load_asset_bytes_with_mode(name, kokoro_testdata::STEREO_WAV, Some("wav"), mode)
             .unwrap();
         c.register_event(
             EventDefinition::new(name, fast)
@@ -883,7 +874,7 @@ fn rejected_load_never_copies_the_payload() {
     assert!(c.load_asset_bytes_async("large", &bytes, None).is_err());
     assert!(LARGEST.with(Cell::get) < bytes.len());
     c.set_memory_budget(None);
-    let fixture = include_bytes!("../../../testdata/tone_440_1s.wav");
+    let fixture = kokoro_testdata::TONE_WAV;
     for i in 0..16 {
         c.load_asset_bytes_async(&format!("file{i}"), fixture, Some("wav"))
             .unwrap();
@@ -906,11 +897,7 @@ fn emitter_churn_and_layer_releases_do_not_allocate_during_fast_playback() {
     let (c, mut r) =
         create_engine_with_voice_management(cfg, VoiceManagementConfig::new(16)).unwrap();
     let id = c
-        .load_asset_bytes_streaming(
-            "tone",
-            include_bytes!("../../../testdata/tone_440_1s.wav"),
-            Some("wav"),
-        )
+        .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
         .unwrap();
     c.register_event(
         EventDefinition::new("tone", BusId::MASTER)
@@ -973,11 +960,7 @@ fn streaming_seek_and_emitter_retirement_are_allocator_free() {
     let emitter = c.create_emitter().unwrap();
     c.set_emitter_position(emitter, [0.0; 3]).unwrap();
     let id = c
-        .load_asset_bytes_streaming(
-            "music",
-            include_bytes!("../../../testdata/tone_440_1s.wav"),
-            Some("wav"),
-        )
+        .load_asset_bytes_streaming("music", kokoro_testdata::TONE_WAV, Some("wav"))
         .unwrap();
     c.register_event(
         EventDefinition::new("music", BusId::MASTER)

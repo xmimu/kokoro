@@ -10,10 +10,9 @@ use kokoro_types::AudioConfig;
 pub struct SmoothedValue {
     current: f32,
     target: f32,
-    // Short ramps keep the original f32 stepping. Long ramps evaluate from
-    // the destination so a sub-ULP increment cannot stall for seconds.
+    // Evaluate from the destination so small increments cannot stall or
+    // accumulate rounding error beyond the target.
     step: f64,
-    direct: bool,
     frames_remaining: u32,
     smoothing_frames: u32,
     sample_rate: u32,
@@ -28,7 +27,6 @@ impl SmoothedValue {
             current: value,
             target: value,
             step: 0.0,
-            direct: false,
             frames_remaining: 0,
             smoothing_frames: config_ms_to_frames(sample_rate, smoothing_ms),
             sample_rate,
@@ -61,7 +59,6 @@ impl SmoothedValue {
 
     fn start_ramp(&mut self, target: f32) {
         self.target = target;
-        let delta = target - self.current;
         if target == self.current || self.smoothing_frames == 0 {
             self.current = target;
             self.frames_remaining = 0;
@@ -69,12 +66,8 @@ impl SmoothedValue {
             return;
         }
         self.frames_remaining = self.smoothing_frames;
-        self.direct = self.frames_remaining > 2048 || !delta.is_finite();
-        self.step = if self.direct {
-            (f64::from(target) - f64::from(self.current)) / f64::from(self.frames_remaining)
-        } else {
-            f64::from(delta / self.frames_remaining as f32)
-        };
+        self.step =
+            (f64::from(target) - f64::from(self.current)) / f64::from(self.frames_remaining);
     }
 
     /// Sets the value immediately, cancelling any ramp.
@@ -98,10 +91,8 @@ impl SmoothedValue {
             self.frames_remaining -= 1;
             self.current = if self.frames_remaining == 0 {
                 self.target
-            } else if self.direct {
-                self.at_remaining(self.frames_remaining)
             } else {
-                self.current + self.step as f32
+                self.at_remaining(self.frames_remaining)
             };
         }
         self.current
@@ -131,19 +122,25 @@ impl SmoothedValue {
         (f64::from(self.target) - self.step * f64::from(frames)) as f32
     }
 
+    /// Project a ramp without advancing it. Match the renderer's precision at crossings.
+    pub fn value_after(self, frames: usize) -> f32 {
+        if frames == 0 {
+            self.current
+        } else if frames >= self.frames_remaining as usize {
+            self.target
+        } else {
+            self.at_remaining(self.frames_remaining - frames as u32)
+        }
+    }
+
     /// Upper bound on the linear gain from `frames` onward, assuming no
-    /// further changes. Match the renderer's precision at crossings.
-    pub fn upper_bound_after(mut self, frames: usize) -> f32 {
-        if self.current <= self.target || frames >= self.frames_remaining as usize {
-            return self.target;
+    /// further changes.
+    pub fn upper_bound_after(self, frames: usize) -> f32 {
+        if self.current <= self.target {
+            self.target
+        } else {
+            self.value_after(frames).max(self.target)
         }
-        if self.direct && frames != 0 {
-            return self.at_remaining(self.frames_remaining - frames as u32);
-        }
-        for _ in 0..frames {
-            self.next();
-        }
-        self.current.max(self.target)
     }
 }
 
@@ -187,6 +184,23 @@ mod tests {
             value.next();
         }
         assert_eq!(value.current(), 0.0);
+    }
+
+    #[test]
+    fn short_shallow_fades_match_projection_and_do_not_overshoot() {
+        for (start, end) in [(1., 0.999), (0.999, 1.)] {
+            let mut ramp = SmoothedValue::new(start, 48_000, 40.);
+            ramp.set_target(end);
+            let initial = ramp;
+            let mut previous = start;
+            for frame in 1..=1920 {
+                let next = ramp.next();
+                assert_eq!(initial.value_after(frame), next);
+                assert!((previous.min(end)..=previous.max(end)).contains(&next));
+                previous = next;
+            }
+            assert_eq!(previous, end);
+        }
     }
 
     #[test]

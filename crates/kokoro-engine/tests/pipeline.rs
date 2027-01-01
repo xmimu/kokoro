@@ -11,10 +11,7 @@ fn loads_wav_fixture_through_asset_manager_and_plays() {
         max_block_size: 256,
     };
     let (control, mut renderer) = create_engine(EngineConfig::new(audio)).unwrap();
-    let fixture = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../testdata/tone_440_1s.wav"
-    );
+    let fixture = kokoro_testdata::path("tone_440_1s.wav");
     let asset_id = control.load_asset_file(fixture).unwrap();
     let asset = control.asset(asset_id).unwrap();
     assert_eq!(asset.metadata.original_sample_rate, 44_100);

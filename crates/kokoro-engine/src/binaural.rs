@@ -894,11 +894,7 @@ mod tests {
         pool.adaptive = Some(Adaptive::new(1, 2, 60));
         let (control, _) = create_engine(config).unwrap();
         let id = control
-            .load_asset_bytes_streaming(
-                "pending",
-                include_bytes!("../../../testdata/tone_440_1s.wav"),
-                Some("wav"),
-            )
+            .load_asset_bytes_streaming("pending", kokoro_testdata::TONE_WAV, Some("wav"))
             .unwrap();
         let mut voices = [Voice::inactive(48000, 0), Voice::inactive(48000, 0)];
         for v in &mut voices {

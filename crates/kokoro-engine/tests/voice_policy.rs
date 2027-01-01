@@ -73,25 +73,49 @@ fn direct_realize_policy_survives_registration_and_finite_validation() {
     ));
 }
 
+struct InspectOnDrop(EngineControl);
+impl AudioEffect for InspectOnDrop {
+    fn name(&self) -> &'static str {
+        "inspect"
+    }
+    fn prepare(&mut self, _: &AudioConfig) {}
+    fn process(&mut self, _: &mut AudioBuffer, _: usize) {}
+    fn reset(&mut self) {}
+    fn resident_bytes(&self) -> usize {
+        100
+    }
+}
+impl Drop for InspectOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.memory_usage_bytes();
+    }
+}
+
+#[test]
+fn renderer_shutdown_reclaims_retired_effects_holding_control_handles() {
+    for control_first in [false, true] {
+        let (c, mut r) = create_engine(EngineConfig::new(audio())).unwrap();
+        let event = event_with_samples(&c, "short", vec![1.], LoopMode::Once);
+        let asset = Arc::downgrade(&event.clips[0].asset);
+        c.register_event(event).unwrap();
+        let h = c.play_event("short").unwrap();
+        c.add_voice_effect(h, Box::new(InspectOnDrop(c.clone())))
+            .unwrap();
+        r.render_block(1);
+        assert_eq!(c.stats().completed_voices, 1);
+        if control_first {
+            drop(c);
+            drop(r);
+        } else {
+            drop(r);
+            drop(c);
+        }
+        assert!(asset.upgrade().is_none());
+    }
+}
+
 #[test]
 fn full_queue_releases_effect_without_holding_state_or_leaking_budget() {
-    struct InspectOnDrop(EngineControl);
-    impl AudioEffect for InspectOnDrop {
-        fn name(&self) -> &'static str {
-            "inspect"
-        }
-        fn prepare(&mut self, _: &AudioConfig) {}
-        fn process(&mut self, _: &mut AudioBuffer, _: usize) {}
-        fn reset(&mut self) {}
-        fn resident_bytes(&self) -> usize {
-            100
-        }
-    }
-    impl Drop for InspectOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.memory_usage_bytes();
-        }
-    }
     let (c, r) = create_engine(EngineConfig::new(audio()).with_max_commands(1)).unwrap();
     let mut renderer = Some(r);
     c.register_event(event_with_samples(
@@ -403,6 +427,39 @@ fn loop_restart_and_resume_follow_on_realize_policy() {
     assert!((resumed - 0.75).abs() < 0.02, "resumed {resumed}");
     let restarted = sample_after_restore(RealizePolicy::Restart);
     assert!((restarted - 0.25).abs() < 0.02, "restarted {restarted}");
+}
+
+#[test]
+fn fully_weighted_silent_snapshot_cannot_steal_the_only_real_voice() {
+    let (c, mut r) = managed(1, 2, VoiceManagementConfig::new(2));
+    let quiet = c.create_bus("quiet", None).unwrap();
+    c.set_bus_volume(quiet, 0.).unwrap();
+    c.save_snapshot("silent").unwrap();
+    c.set_bus_volume(quiet, 1.).unwrap();
+    c.push_snapshot("silent", 0, 1., 0.).unwrap();
+    render(&mut r, 300);
+
+    c.register_event(event_with_samples(
+        &c,
+        "tone",
+        vec![0.5; 64],
+        LoopMode::Once,
+    ))
+    .unwrap();
+    let live = c.play_event("tone").unwrap();
+    render(&mut r, 1);
+    let silent = c
+        .play_event_with("tone", PlayOptions::new().on_bus(quiet).with_priority(200))
+        .unwrap();
+    assert_eq!(render(&mut r, 16), vec![0.5; 16]);
+    assert_eq!(
+        events(&c),
+        [
+            (live, VoiceEventKind::Started),
+            (silent, VoiceEventKind::Rejected)
+        ]
+    );
+    assert_eq!(c.stats().stolen_voices, 0);
 }
 
 #[test]

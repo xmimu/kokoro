@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "testdata",
     "crates/kokoro-types",
     "crates/kokoro-dsp",
     "crates/kokoro-decoder",
@@ -28,6 +29,7 @@ keywords = ["audio", "game-audio", "middleware", "gamedev"]
 categories = ["game-development", "multimedia::audio"]
 
 [workspace.dependencies]
+kokoro-testdata = { version = "0.6.0", path = "testdata" }
 kokoro-types = { version = "0.6.0", path = "crates/kokoro-types" }
 kokoro-dsp = { version = "0.6.0", path = "crates/kokoro-dsp" }
 kokoro-decoder = { version = "0.6.0", path = "crates/kokoro-decoder" }

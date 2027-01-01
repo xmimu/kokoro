@@ -99,8 +99,8 @@ C 宿主可用 [kokoro.h](../../crates/kokoro-ffi/include/kokoro.h) 中的 `Koko
 ### 过渡与同帧冲突
 
 - 时长为 0–60,000 ms。一个目标共用一条过渡，所有有效绑定中优先级最高、同级最近绑定的那条决定时长。最后一个有效绑定退出时，用其时长回到基础值，后续手动调整恢复默认 5 ms。
-- Bus 音量和已有 Send 按帧线性过渡，重定向从当前值出发。重复相同目标不会重启，改为零时长可立即结束。超过 2,048 帧的过渡按剩余帧数用双精度算出当前值，避免细小步长被逐帧舍入。新 Send 直接采用目标增益。
-- Biquad 在两套固定系数间交叉淡化。频率和 Q 共用一套系数，同一帧两者都变化时取较长时长。非零过渡期间仅保留最新请求，在当前淡化结束后逐帧接续。零时长可立即切换。处理前撤回同块内的参数变更不会重置滤波历史。第三方效果通过 `AudioEffect::set_param_smoothed` 可自行实现过渡，默认交给原 `set_param`。
+- Bus 音量和已有 Send 按帧线性过渡，重定向从当前值出发。重复相同目标不会重启，改为零时长可立即结束。所有过渡按剩余帧数用双精度计算，避免小幅变化逐帧累加时越过目标。新 Send 直接采用目标增益。
+- Biquad 和参数均衡器共用双精度二阶滤波计算，音频缓冲区仍为单精度。Biquad 在两套固定系数间交叉淡化。频率和 Q 共用一套系数，同一帧两者都变化时取较长时长。非零过渡期间仅保留最新请求，在当前淡化结束后逐帧接续。零时长可立即切换。处理前撤回同块内的参数变更不会重置滤波历史。第三方效果通过 `AudioEffect::set_param_smoothed` 可自行实现过渡，默认交给原 `set_param`。
 - 渲染端在内部块边界按 FIFO 处理命令。需避免中间状态或部分成功时用一次批量绑定。批量绑定不包含全局值写入。
 
 ## 事件、对象与实例
@@ -246,6 +246,8 @@ cargo clippy --locked -p kokoro-engine -p kokoro-mixer -p kokoro-dsp -p stress-t
 
 先用 `save_snapshot` 保存基础状态。调用 `push_snapshot("quiet", 10, 0.7, 500.)` 冻结该快照已有总线的绝对推子值，返回和普通混音层共用的句柄（共 64 个槽）。每帧从当前自动化推子开始，按优先级从小到大、同级从早到晚计算 `v += (snapshot - v) * weight`。之后叠加 dB 层和效果，玩家音量仍独立生效。用 `set_mix_weight` 改目标、`pop_mix_state` 撤销，各自指定毫秒数。完整替换用 `apply_snapshot`，叠加不切换静音、独奏、Send、效果参数或拓扑。
 
-`Limiter::with_lookahead(0.9, 240)` 在 48 kHz 延迟 5 ms。检测端即时压低增益，保持至峰值到达，随后指数释放。它限制采样峰值，插值峰值可能更高。要约束重建波形，在输出链末端选用 [`TruePeakLimiter` 的 16 倍检测](TRUE_PEAK.md)，此时 C 入口为 `kokoro_engine_add_true_peak_limiter`。先对汇合总线设置 `set_bus_latency_compensation`，预算至少覆盖最长串联延迟，旁路也保持延迟。离线渲染记得补尾。C 对应 `kokoro_engine_add_lookahead_limiter`、`kokoro_engine_push_snapshot` 和 `kokoro_engine_master_levels`。
+声部准入与路由诊断按相同顺序估算快照增益。淡化期间取每层剩余权重区间中较响的一端。权重稳定为 1 时，静音快照覆盖基础推子，避免无声事件抢占可听声部。
+
+`Limiter::with_lookahead(0.9, 240)` 在 48 kHz 延迟 5 ms。检测端按整个前瞻窗口的最大值压低增益。峰值输出后开始指数释放，窗口中的后续峰值仍受保护。准备阶段为每帧前瞻额外分配 8 字节保存区间最大值，每帧最多更新 16 层。它限制采样峰值，插值峰值可能更高。要约束重建波形，在输出链末端选用 [`TruePeakLimiter` 的 16 倍检测](TRUE_PEAK.md)，此时 C 入口为 `kokoro_engine_add_true_peak_limiter`。先对汇合总线设置 `set_bus_latency_compensation`，预算至少覆盖最长串联延迟，旁路也保持延迟。离线渲染记得补尾。C 对应 `kokoro_engine_add_lookahead_limiter`、`kokoro_engine_push_snapshot` 和 `kokoro_engine_master_levels`。
 
 `master_levels()` 读取最近内部块的 400 ms K 加权瞬时 LUFS（启动补零，静音下限 −120）与线性真峰值估计。单声道或左右声道能量相加，原采样与 24 抽头 Blackman 窗 sinc 的三个插值相位取最大，插值约晚 12 帧。轮询可能漏峰。全节目综合响度、双门限和全段峰值见[离线分析](PROGRAMME.md)。真峰值为插值估计，未经认证。运行 `cargo run -p kokoro-dsp --example master_levels` 检查四档采样率。

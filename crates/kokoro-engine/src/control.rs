@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use kokoro_assets::{AssetError, AssetManager, AudioAsset, LoadMode, StreamingSource};
+use kokoro_assets::{AssetError, AssetManager, AudioAsset, LoadMode, PreparedPcm, StreamingSource};
 use kokoro_decoder::StreamSource;
 use kokoro_dsp::AudioEffect;
 use kokoro_spatial::Listener;
@@ -200,7 +200,7 @@ struct ControlInner {
     config: EngineConfig,
     // Control callers serialize access to their ends of the SPSC rings.
     // Renderer teardown shares the command lock to close the producer.
-    commands: Arc<Mutex<Producer<AudioCommand>>>,
+    commands: Mutex<Producer<AudioCommand>>,
     garbage: Mutex<Consumer<Garbage>>,
     notifications: Mutex<Consumer<crate::shared::Notification>>,
     shared: Arc<EngineShared>,
@@ -222,10 +222,34 @@ pub struct EngineControl {
     inner: Arc<ControlInner>,
 }
 
+/// Used only when the renderer is destroyed, outside the audio callback.
+/// A weak link keeps the control side free to shut down first.
+pub(crate) struct RendererShutdown(Weak<ControlInner>);
+
+impl RendererShutdown {
+    pub(crate) fn close(&self) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        {
+            // Wait for in-flight publishers and prevent new submissions.
+            let _guard = inner.commands.lock().unwrap_or_else(|e| e.into_inner());
+            inner.shared.renderer_alive.store(false, Ordering::Release);
+        }
+        // Retired custom effects may hold the last control handles. Drain
+        // them outside the producer lock so their destructors can re-enter.
+        EngineControl { inner }.maintain();
+    }
+}
+
 impl EngineControl {
+    pub(crate) fn renderer_shutdown(&self) -> RendererShutdown {
+        RendererShutdown(Arc::downgrade(&self.inner))
+    }
+
     pub(crate) fn new(
         config: EngineConfig,
-        commands: Arc<Mutex<Producer<AudioCommand>>>,
+        commands: Producer<AudioCommand>,
         shared: Arc<EngineShared>,
         logic_plan: Arc<LogicPlanMailbox>,
         garbage: Consumer<Garbage>,
@@ -292,7 +316,7 @@ impl EngineControl {
                 stream_manager: OnceLock::new(),
                 stream_init: Mutex::new(()),
                 config,
-                commands,
+                commands: Mutex::new(commands),
                 garbage: Mutex::new(garbage),
                 notifications: Mutex::new(notifications),
                 shared,
@@ -1009,13 +1033,15 @@ impl EngineControl {
         Ok(state.with_assets(|assets| assets.load_bytes(key, bytes, extension))?)
     }
 
-    /// Registers an already-decoded buffer, resampling to the engine rate.
+    /// Registers an already-decoded buffer. Non-finite samples become silence
+    /// before resampling to the engine rate.
     pub fn register_asset_buffer(
         &self,
         name: Option<String>,
         buffer: AudioBuffer,
         original_sample_rate: u32,
     ) -> EngineResult<AssetId> {
+        let buffer = PreparedPcm::from(buffer);
         let mut state = self.lock_state();
         Ok(state.with_assets(|assets| assets.insert_buffer(name, buffer, original_sample_rate))?)
     }
@@ -1025,7 +1051,7 @@ impl EngineControl {
         self.lock_state().assets.get(id)
     }
 
-    /// Returns an asset id by logical name or cache key.
+    /// Resolve an encoded byte key first, then a file stem or PCM name.
     pub fn asset_id(&self, name: &str) -> Option<AssetId> {
         self.lock_state().assets.get_by_name(name)
     }
@@ -1041,13 +1067,15 @@ impl EngineControl {
 
     /// Registers an event definition and returns its id.
     ///
-    /// The event inherits the bus specified in the definition, which must
-    /// already exist.
+    /// The bus must exist. Clips must reference the current asset revision
+    /// from this engine. Existing definitions keep their clips across unloads
+    /// and reloads, but new registrations cannot reuse retired revisions.
     pub fn register_event(&self, event: EventDefinition) -> EngineResult<EventId> {
         self.register_event_inner(event, false)
     }
 
-    /// Atomically registers or replaces a definition. Existing voices keep the old definition.
+    /// Atomically registers or replaces a definition. The same asset checks as
+    /// [`Self::register_event`] apply. Existing voices keep the old definition.
     pub fn replace_event(&self, event: EventDefinition) -> EngineResult<EventId> {
         self.register_event_inner(event, true)
     }
@@ -1060,7 +1088,9 @@ impl EngineControl {
         let mut state = self.lock_state();
         self.check_event_capacity(&state, std::slice::from_ref(&event))?;
         event.on_realize =
-            self.validate_definition(&state, &event, replace, |_, _, err, _| Err(err))?;
+            self.validate_definition(&state, &state.assets, &event, replace, |_, _, err, _| {
+                Err(err)
+            })?;
         Ok(Self::publish_definition(&mut state, event))
     }
 
@@ -1089,6 +1119,7 @@ impl EngineControl {
     fn validate_definition(
         &self,
         state: &ControlState,
+        assets: &AssetManager,
         event: &EventDefinition,
         replace: bool,
         mut report: impl FnMut(
@@ -1227,6 +1258,13 @@ impl EngineControl {
             let mut invalid = |field, message, fix| {
                 report(Some(index), field, EngineError::InvalidValue(message), fix)
             };
+            if !assets.is_current(&clip.asset) {
+                invalid(
+                    "asset",
+                    "event references stale or foreign asset",
+                    "Use the current asset from this engine or bank update",
+                )?;
+            }
             if clip.switch_requirements.iter().enumerate().any(|(i, r)| {
                 clip.switch_requirements[..i]
                     .iter()
@@ -2829,11 +2867,7 @@ mod tests {
     fn opening_stream_releases_registry_and_rechecks_definition_identity() {
         let (c, mut r) = create_engine(EngineConfig::default()).unwrap();
         let asset = c
-            .load_asset_bytes_streaming(
-                "tone",
-                include_bytes!("../../../testdata/tone_440_1s.wav"),
-                Some("wav"),
-            )
+            .load_asset_bytes_streaming("tone", kokoro_testdata::TONE_WAV, Some("wav"))
             .unwrap();
         let event = EventDefinition::new("tone", BusId::MASTER)
             .with_clip(ClipDefinition::new(c.asset(asset).unwrap()));

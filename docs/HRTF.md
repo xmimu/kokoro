@@ -125,7 +125,7 @@ done
 
 ```sh
 cargo test --locked -p kokoro-hrtf -p kokoro-ffi
-cargo run --locked -p kokoro-hrtf --example check_hrtf -- crates/kokoro-hrtf/tests/impulses.khrtf
+cargo run --locked -p kokoro-hrtf --example check_hrtf -- testdata/impulses.khrtf
 python3 -m venv tools/hrtf/.venv
 . tools/hrtf/.venv/bin/activate
 python -m pip install -r tools/hrtf/requirements.txt

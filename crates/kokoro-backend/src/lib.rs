@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn offline_immediate_stream_observes_fifo_admission_and_pause() {
         let (c, mut r) = create_engine(EngineConfig::default().with_max_voices(1)).unwrap();
-        let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+        let wav = kokoro_testdata::TONE_WAV;
         let stream = c.load_asset_bytes_streaming("s", wav, Some("wav")).unwrap();
         let pcm = c
             .register_asset_buffer(None, AudioBuffer::new(1, 64), 48000)
@@ -76,7 +76,7 @@ mod tests {
                     max_block_size: block,
                 }))
                 .unwrap();
-                let wav = include_bytes!("../../../testdata/tone_440_1s.wav");
+                let wav = kokoro_testdata::TONE_WAV;
                 let id = if stream {
                     c.load_asset_bytes_streaming("tone", wav, Some("wav"))
                 } else {

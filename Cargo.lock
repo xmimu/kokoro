@@ -284,6 +284,7 @@ dependencies = [
  "kokoro-engine",
  "kokoro-mixer",
  "kokoro-spatial",
+ "kokoro-testdata",
  "kokoro-types",
  "serde",
  "serde_json",
@@ -295,6 +296,7 @@ version = "0.6.0"
 dependencies = [
  "hound",
  "kokoro-decoder",
+ "kokoro-testdata",
  "kokoro-types",
  "thiserror 2.0.24",
 ]
@@ -306,6 +308,7 @@ dependencies = [
  "cpal",
  "hound",
  "kokoro-engine",
+ "kokoro-testdata",
  "kokoro-types",
  "thiserror 2.0.24",
 ]
@@ -315,6 +318,7 @@ name = "kokoro-decoder"
 version = "0.6.0"
 dependencies = [
  "hound",
+ "kokoro-testdata",
  "kokoro-types",
  "symphonia",
  "thiserror 2.0.24",
@@ -337,6 +341,7 @@ dependencies = [
  "kokoro-dsp",
  "kokoro-mixer",
  "kokoro-spatial",
+ "kokoro-testdata",
  "kokoro-types",
  "rtrb",
  "thiserror 2.0.24",
@@ -352,6 +357,7 @@ dependencies = [
  "kokoro-engine",
  "kokoro-hrtf",
  "kokoro-spatial",
+ "kokoro-testdata",
  "kokoro-types",
 ]
 
@@ -363,6 +369,7 @@ dependencies = [
  "hound",
  "kokoro-engine",
  "kokoro-spatial",
+ "kokoro-testdata",
  "kokoro-types",
  "libc",
  "serde",
@@ -379,6 +386,10 @@ dependencies = [
 
 [[package]]
 name = "kokoro-spatial"
+version = "0.6.0"
+
+[[package]]
+name = "kokoro-testdata"
 version = "0.6.0"
 
 [[package]]
