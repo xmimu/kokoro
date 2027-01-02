@@ -2,7 +2,7 @@
 
 本文记录运行时契约，以及下一步如何扩展。具体入口见 [API](API.md)，线程与数据结构见 [架构](ARCHITECTURE.md)，虚拟化单独见 [0.4 设计](VOICE_MANAGEMENT.md)。[五卷复查](history/MIDDLEWARE_REVIEW_0_4.md)记录修改前的实测。
 
-当前开发版已[统一游戏输入与混音命名](NAMING_PLAN.md)。第 4 节说明通知消费方式和[日志与诊断](DIAGNOSTICS_PLAN.md)。
+0.7.0 已[统一游戏输入与混音命名](NAMING_PLAN.md)。第 4 节说明通知消费方式和[日志与诊断](DIAGNOSTICS_PLAN.md)。
 
 ## 1. 从三个游戏场景确定边界
 

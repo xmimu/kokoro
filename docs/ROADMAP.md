@@ -1,6 +1,6 @@
 # Kokoro 路线图
 
-0.7 开发版已完成[游戏输入与混音命名](NAMING_PLAN.md)及[日志与诊断](DIAGNOSTICS_PLAN.md)。[音乐与容器](MUSIC.md)已接入开发版。0.5 和 0.6 的交付记录及待验证项见[混音与空间音频深化计划](history/PLAN_05_06.md)。
+0.7.0 已完成[游戏输入与混音命名](NAMING_PLAN.md)及[日志与诊断](DIAGNOSTICS_PLAN.md)。[音乐与容器](MUSIC.md)和[空间传播](SPATIAL_AUDIO.md#多层遮挡和滑动门)随本版交付。0.5 和 0.6 的交付记录及待验证项见[混音与空间音频深化计划](history/PLAN_05_06.md)。
 
 版本号用于安排交付顺序，发布记录见 [CHANGELOG](../CHANGELOG.md)。[中间件设计](MIDDLEWARE.md) 标出当前实现和后续协议，[进度记录](PROGRESS.md) 保留早期阶段的验证结果。
 
@@ -14,9 +14,9 @@
 | 0.4.x | 内容校验、播放诊断与宿主接口 | A/B 已集成到核心与 Godot，作为开发里程碑，不单独发布；[双角色脚步验收](TESTING.md#04x-离线验收) |
 | 0.5 | 动态混音、路由与 DSP 自动化 | 随 0.6.0 交付，不单独发版。[混音与自动化](mixing/MIX_AUTOMATION.md)，Rust、C、Godot 已接入分层混音、延迟补偿、[真峰值限幅](mixing/TRUE_PEAK.md)与[三档重采样](mixing/RESAMPLING_VALIDATION.md) |
 | 0.6 | 高级空间音频 | 已发布（2027-01-01，[`0.6.1`](https://github.com/xmimu/kokoro/releases/tag/v0.6.1)）。[空间音频](SPATIAL_AUDIO.md)：多视角、Doppler、曲线、滤波遮挡、区域发送、内置双耳模型与外部 HRIR；Rust/C/Godot 已接入 |
-| 0.7 前置 A | [游戏输入与混音命名](NAMING_PLAN.md) | 已在开发版统一 Parameter、Selector 和 Mix Layer，Rust、C、Godot 与离线工具完成本地联调 |
+| 0.7 前置 A | [游戏输入与混音命名](NAMING_PLAN.md) | 已统一 Parameter、Selector 和 Mix Layer，Rust、C、Godot 与离线工具完成本地联调 |
 | 0.7 前置 B | [日志、追踪与性能诊断](DIAGNOSTICS_PLAN.md) | 已实现结构化日志、独立订阅、丢失统计和导出失败重试，见[本地验证](TESTING.md#07-前置-b-本地联调) |
-| 0.7 | 音乐与容器 | 已实现[多轨同步、节拍映射和段落切换](MUSIC.md)，见[本地验收](TESTING.md#07-音乐与容器) |
+| 0.7 | 音乐与容器 | 已发布（2027-01-02，[0.7.0](https://github.com/xmimu/kokoro/releases/tag/v0.7.0)）。已实现[多轨同步、节拍映射和段落切换](MUSIC.md)，见[本地验收](TESTING.md#07-音乐与容器) |
 | 0.8 | Authoring、Bank 编译与热更新 | 运行时版本发布已有；离线编译待做 |
 | 0.9 | Godot 编辑器（适配层在独立仓库）、Profiler | 基础指标可查询；编辑器待做 |
 | 1.0 | 稳定 API、平台验证、发布 | 待做 |
@@ -91,7 +91,7 @@
 
 ## 0.7 前置工作
 
-A、B 是 0.7 内部的交付顺序，不单独发版。当前开发版接口见 [API](API.md)。
+A、B 是 0.7 内部的交付顺序，不单独发版。0.7.0 接口见 [API](API.md)。
 
 1. **[统一命名](NAMING_PLAN.md)**。连续数值使用 Parameter，离散条件使用 Selector。原 State 由只读全局的选择器条件表达。Snapshot 保存混音配置，Mix Layer 表示可撤销的调整。验证局部覆盖、全局限定、预约选片、参数回落与叠层撤销。
 2. **[日志与诊断](DIAGNOSTICS_PLAN.md)**。已验证游戏轮询、JSONL 导出和模拟 Profiler 同时读取。单个订阅者停顿时，其余订阅者、播放、终态查询和回收继续推进。

@@ -1,6 +1,6 @@
 # Kokoro API 参考
 
-本文对应 0.7 开发版。与 0.6.1 的接口差异见[命名对照](NAMING_PLAN.md)和[诊断设计](DIAGNOSTICS_PLAN.md)。
+本文对应 0.7.0。与 0.6.1 的接口差异见[命名对照](NAMING_PLAN.md)和[诊断设计](DIAGNOSTICS_PLAN.md)。
 
 本文介绍 Kokoro 的 Rust API 和 C ABI。[动态混音](mixing/MIX_AUTOMATION.md)和[空间音频](SPATIAL_AUDIO.md)分别说明总线自动化、监听者配置与声源路由。声明块为节选，完整签名以 rustdoc 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h) 为准。Godot GDScript API 由[独立适配器](https://github.com/xmimu/kokoro-godot)维护。生成 rustdoc：
 
@@ -898,7 +898,7 @@ impl CpalStream {
 
 `kokoro_engine_block_stats(engine, &block)` 一次读取 `KokoroBlockStats`，包含兼容的 `stats` 及 `block_number`、`scheduled_voices`、`late_plays`。`kokoro_engine_clear_object_selector`、`kokoro_engine_clear_object_parameter`、`kokoro_engine_clear_instance_parameter` 可解除对应的局部覆盖。
 
-**0.7 开发版改变了 C ABI。** `KokoroEngineConfig`、`KokoroEventDesc`、`KokoroVoiceEvent`、`KokoroDiagnostics` 的布局和实例提交签名均已更新。用匹配的 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 重编宿主并更新语言绑定。完整调用及错误处理见 [header.c](../crates/kokoro-ffi/tests/header.c)。
+**0.7.0改变了 C ABI。** `KokoroEngineConfig`、`KokoroEventDesc`、`KokoroVoiceEvent`、`KokoroDiagnostics` 的布局和实例提交签名均已更新。用匹配的 [kokoro.h](../crates/kokoro-ffi/include/kokoro.h) 重编宿主并更新语言绑定。完整调用及错误处理见 [header.c](../crates/kokoro-ffi/tests/header.c)。
 
 `kokoro_engine_post_event(engine, name, object, emitter, inputs, out_voice)` 和预约接口都在 `out_voice` 前接收可空的 `const KokoroEventParameters*`。单次输入的 `selectors` 与 `parameters` 分别是 `KokoroSelectorValue` 和 `KokoroParameterValue` 数组。每组名称唯一，长度分别由 `selector_count` 和 `parameter_count` 指定。所有数组和字符串只需在调用期间有效。非法输入使整个请求失败。
 

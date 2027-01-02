@@ -5,7 +5,7 @@
 > 它拥有**完全独立于游戏引擎的实时音频运行时**，提供事件驱动的音频播放、实时混音、DSP 效果处理与 3D 空间音频能力，可通过 Rust API 或 C ABI 集成到不同的游戏引擎与应用程序中。
 
 [![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.6.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue)](CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-cross--platform-blue)](.github/workflows/ci.yml)
 
 ---
@@ -21,13 +21,13 @@
 
 ---
 
-## 当前开发版
+## Kokoro 0.7.0
 
-0.7 前置 A 统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)。前置 B 增加了[结构化日志和独立追踪订阅](docs/API.md#结构化日志)。[音乐与容器](docs/MUSIC.md)支持多轨起播、节拍量化和段落切换。下文示例使用开发版接口。C 宿主需要使用同版本头文件和动态库重新编译。Godot 需匹配开发版插件、脚本与资源。使用已发布版本时请查阅 [0.6.1 API](https://github.com/xmimu/kokoro/blob/v0.6.1/docs/API.md)。
+[音乐与容器](docs/MUSIC.md)支持多轨同步起播、按拍插入提示音和按小节切换段落。宿主可以用同一个父实例停止所有子轨及预约。[空间传播](docs/SPATIAL_AUDIO.md#多层遮挡和滑动门)支持多层材质透射和滑动门绕射。
 
-## Kokoro 0.6.1
+本版统一了 [Parameter、Selector 与 Mix Layer](docs/NAMING_PLAN.md)，并加入[结构化日志和独立追踪订阅](docs/API.md#结构化日志)。详见[变更记录](CHANGELOG.md)。
 
-[0.6.1](https://github.com/xmimu/kokoro/releases/tag/v0.6.1) 修复了流式播放欠载时的渲染开销、声部准入时的空间状态更新，以及重叠峰值下的限幅问题。详见[变更记录](CHANGELOG.md)。
+**升级提示**　C ABI 有变更。请用同版本的 [kokoro.h](crates/kokoro-ffi/include/kokoro.h) 和动态库重新编译宿主，并更新语言绑定。Godot 项目请配套更新 [0.7.0 插件](https://github.com/xmimu/kokoro-godot/releases/tag/v0.7.0)、脚本和资源。
 
 正式版本和下载见 [GitHub Releases](https://github.com/xmimu/kokoro/releases)。
 
@@ -65,7 +65,7 @@
 | 内容校验与诊断 | 0.6.0 包含 0.4.x 开发成果：[批量清单检查与播放诊断](docs/API.md#离线检查示例)、JSONL 导出和双角色脚步复现；C 沿用 `KokoroVoiceEvent` |
 | 动态混音与 DSP | [混音与自动化](docs/mixing/MIX_AUTOMATION.md)：总线、事件、对象与实例自动化，独立侧链压缩与闪避，1–8 段参数均衡，按组延迟补偿、[真峰值限幅](docs/mixing/TRUE_PEAK.md)与[三档变速](docs/mixing/RESAMPLING_VALIDATION.md) |
 | 高级空间 | [空间音频](docs/SPATIAL_AUDIO.md)支持分屏、Doppler、自定义衰减、[多层材质透射与滑动门绕射](docs/SPATIAL_AUDIO.md#多层遮挡和滑动门)、指向性、空气吸收、混响区域、双耳模型和外部 HRIR。[SOFA 编译与加载](docs/HRTF.md)已接入 Rust 和 C，支持[事件与声部选档](docs/SPATIAL_AUDIO.md#事件与声部的空间档位)及[动态双耳上限](docs/hrtf/HRTF_RUNTIME.md) |
-| 音乐容器 / Bank 编译 | 开发版已接入[多轨容器](docs/MUSIC.md)，Bank 编译规划在 0.8 |
+| 音乐容器 / Bank 编译 | 0.7.0 已接入[多轨容器](docs/MUSIC.md)，Bank 编译规划在 0.8 |
 
 > 详细进度与验收证据见 [docs/PROGRESS.md](docs/PROGRESS.md)，长期路线见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

@@ -1,12 +1,12 @@
 # 0.7 前置 A · 游戏输入与混音命名计划
 
-**已在 0.7 开发版完成本地联调，尚未发版。** 下表以 0.6.1 为对照。实现见 [API](API.md) 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h)，验收记录见[测试与验证](TESTING.md)。后续的[日志与诊断](DIAGNOSTICS_PLAN.md)也已接入开发版。
+**以下接口随 0.7.0 发布。** 下表以 0.6.1 为对照。实现见 [API](API.md) 和 [C 头文件](../crates/kokoro-ffi/include/kokoro.h)，验收记录见[测试与验证](TESTING.md)。后续的[日志与诊断](DIAGNOSTICS_PLAN.md)也随本版发布。
 
 ## 设计决定
 
 游戏通过 **Parameter（参数）** 传入连续数值，例如车速。通过 **Selector（选择器）** 传入离散选项，例如路面材质或战斗阶段。输入如何影响声音，由参数映射或选片条件定义。保留 Event、Bank、Clip、Voice、Bus、Snapshot 等通用术语。
 
-| 0.6.1 | 开发版名称 | 职责 |
+| 0.6.1 | 0.7.0名称 | 职责 |
 | --- | --- | --- |
 | RTPC | Parameter | 保存和更新数值，支持按作用域覆盖与清除 |
 | RTPC Binding | Parameter Mapping | 将输入映射到 Voice 或 Bus 属性，定义曲线、合成方式与平滑 |
@@ -55,7 +55,7 @@
 
 以下使用 Rust 接口名。C 函数保留 `kokoro_engine_` 前缀，Godot 通过 `AudioManager` 使用同一组动词。
 
-| 0.6.1 入口或字段 | 开发版 |
+| 0.6.1 入口或字段 | 0.7.0 |
 | --- | --- |
 | `set_rtpc`、`clear_rtpc`、`set_object_rtpc`、`clear_object_rtpc` | `set_parameter`、`clear_parameter`、`set_object_parameter`、`clear_object_parameter` |
 | `set_parameters`、`set_instance_parameter`、`clear_instance_parameter` | 保留现有命名和作用域语义 |
