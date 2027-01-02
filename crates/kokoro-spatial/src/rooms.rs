@@ -1,6 +1,10 @@
 //! Control-side room routing. Positions are in metres. Rooms are convex and
 //! connected by axis-aligned rectangular apertures supplied by the host.
 use crate::Vec3;
+
+mod propagation;
+pub use propagation::{AcousticSolution, MAX_LAYERS, MAX_RAYS, SlidingPanel};
+
 pub const MAX_PORTALS: usize = 32;
 const STATES: usize = MAX_PORTALS * 2;
 const SOUND_SPEED: f32 = 343.;
@@ -60,6 +64,11 @@ impl Portal {
     }
 }
 
+struct Route {
+    ids: [usize; STATES],
+    len: usize,
+}
+
 impl PortalPath {
     /// Find a single dominant path from ear to source. No allocation. A closed
     /// graph returns None; wall transmission remains an independent host path.
@@ -87,6 +96,18 @@ impl PortalPath {
                 bands: [1.; 3],
             });
         }
+        Some(Route::find(portals, ear_room, ear, source_room, source)?.trace(portals, ear, source))
+    }
+}
+
+impl Route {
+    fn find(
+        portals: &[Portal],
+        ear_room: u32,
+        ear: Vec3,
+        source_room: u32,
+        source: Vec3,
+    ) -> Option<Self> {
         // Dijkstra over directed apertures, not room IDs. Two entrances to the
         // same room may have substantially different costs to the next exit.
         let mut cost = [f32::INFINITY; STATES];
@@ -142,14 +163,20 @@ impl PortalPath {
         }
         let mut ids = [0; STATES];
         let mut n = 0;
-        let mut power = 1.;
         while winner != STATES {
             ids[n] = winner / 2;
-            power *= portals[winner / 2].open;
             winner = prev[winner];
             n += 1;
         }
         ids[..n].reverse();
+        Some(Self { ids, len: n })
+    }
+
+    fn trace(&self, portals: &[Portal], ear: Vec3, source: Vec3) -> PortalPath {
+        let n = self.len;
+        let ids = &self.ids[..n];
+        let power: f32 = ids.iter().map(|&i| portals[i].open).product();
+        let direct = length(ear, source);
         let mut points = [[0.; 3]; STATES + 2];
         points[0] = ear;
         points[n + 1] = source;
@@ -184,13 +211,13 @@ impl PortalPath {
         // grazing incidence to avoid a step as a ray clears the door frame.
         let excess_seconds = excess / SOUND_SPEED;
         let bands = [250., 1000., 4000.].map(|hz| (power / (1. + 4. * hz * excess_seconds)).sqrt());
-        Some(Self {
+        PortalPath {
             hops: n,
             apparent,
             distance,
             excess_seconds,
             bands,
-        })
+        }
     }
 }
 

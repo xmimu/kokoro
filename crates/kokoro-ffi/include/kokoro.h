@@ -732,6 +732,29 @@ typedef struct KokoroPortalPath {
 int32_t kokoro_portal_path(const KokoroPortal* portals, uint32_t count,
     uint32_t ear_room, const float ear[3], uint32_t source_room,
     const float source[3], KokoroPortalPath* out);
+/* Control thread. Up to 32 frames, one optional panel per frame.
+ * offset is world displacement from closed, parallel to one frame axis.
+ * Keep the frame's open power at 1 for a door controlled by a panel. */
+typedef struct KokoroSlidingPanel {
+    uint32_t portal_index; float offset[3], transmission[3];
+} KokoroSlidingPanel;
+#define KOKORO_MAX_RAYS 32u
+#define KOKORO_MAX_LAYERS 4u
+typedef struct KokoroMaterialRay {
+    uint32_t count; /* 0 means clear. One low/mid/high pressure triple per body. */
+    float layers[KOKORO_MAX_LAYERS][3];
+} KokoroMaterialRay;
+typedef struct KokoroAcousticSolution {
+    uint32_t hits; float blocked, transmission[3], gain[3], apparent[3], excess_seconds;
+} KokoroAcousticSolution;
+/* Supply 1..32 rays. Disconnected rooms still use direct transmission.
+ * Publish blocked and transmission in KokoroPropagation. gain includes clear
+ * rays. Errors leave out untouched. NULL arrays are valid only at count 0. */
+int32_t kokoro_solve_propagation(const KokoroPortal* portals, uint32_t portal_count,
+    const KokoroSlidingPanel* panels, uint32_t panel_count,
+    const KokoroMaterialRay* rays, uint32_t ray_count, uint32_t ear_room,
+    const float ear[3], uint32_t source_room, const float source[3],
+    KokoroAcousticSolution* out);
 typedef struct KokoroRoomBake {
     float size[3], source[3], ear[3], surfaces[6]; uint32_t order, rate;
 } KokoroRoomBake;

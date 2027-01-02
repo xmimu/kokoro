@@ -32,6 +32,22 @@ pub struct Propagation {
     pub transmission: [f32; 3],
 }
 
+impl Propagation {
+    /// Timestamp a control-side solution at the start of the host's ray measurement.
+    pub fn from_solution(
+        sample_frame: u64,
+        valid_frames: u32,
+        solution: &kokoro_spatial::rooms::AcousticSolution,
+    ) -> Self {
+        Self {
+            sample_frame,
+            valid_frames,
+            blocked: solution.blocked,
+            transmission: solution.transmission,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Spectrum {
     pub bands: [f32; 3],

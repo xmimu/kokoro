@@ -138,7 +138,7 @@ C 的 `KokoroEventDesc.spatial_profile` 使用 `KOKORO_SPATIAL_*` 常量。宿�
 
 ## 遮挡与区域边界
 
-`EngineControl::set_emitter_occlusion(id, slot, Occlusion { sample_frame, amount })` 仅消费宿主测量结果。每个 Emitter 的 0–3 号 Listener 槽各自记录最新采样帧。帧号取检测开始时的 `sample_position()`；未来帧拒绝入队，更早的结果在渲染侧忽略，同帧按命令顺序覆盖。时间戳用于排序，命令仍在内部块边界生效。`amount` 在 `[0,1]`，线性透射增益为 `1 - amount`，同时影响干声和区域发送。没有自动过期；恢复通视、换人复用槽位、瞬移后需要提交新测量或显式清零。销毁 Emitter 后 Voice 停在最后位置，解除速度和遮挡跟踪。引擎不做射线检测、绕射或世界空间传播延迟。
+`EngineControl::set_emitter_occlusion(id, slot, Occlusion { sample_frame, amount })` 仅消费宿主测量结果。每个 Emitter 的 0–3 号 Listener 槽各自记录最新采样帧。帧号取检测开始时的 `sample_position()`；未来帧拒绝入队，更早的结果在渲染侧忽略，同帧按命令顺序覆盖。时间戳用于排序，命令仍在内部块边界生效。`amount` 在 `[0,1]`，线性透射增益为 `1 - amount`，同时影响干声和区域发送。没有自动过期；恢复通视、换人复用槽位、瞬移后需要提交新测量或显式清零。销毁 Emitter 后 Voice 停在最后位置，解除速度和遮挡跟踪。射线检测由宿主执行。需要绕射时调用[控制端求解器](#多层遮挡和滑动门)。
 
 频率相关遮挡使用 `c.set_emitter_occlusion_filtered(id, slot, Occlusion { sample_frame, amount }, Some(1200.))`。一次命令同时发布透射量和低通截止频率，范围为 20 Hz 到采样率的一半。传 `None` 或使用原增益接口可清除低通，两种接口共用同一时间戳。即使 `amount = 0`，仍可单独衰减高频。使用一阶低通 `y = (1 - p) × x + p × y_prev`，`p = min(exp(-2π f / sample_rate), 0.9999)`；系数变化平滑 5 ms，尾音按约 −100 dB 估算。普通立体声按各视角在该耳的可听功率加权极点；单声道与双耳模式按声像前可听功率加权。多视角共用滤波状态，适用于一份合成输出。
 
@@ -159,6 +159,34 @@ C 的 `kokoro_engine_set_emitter_propagation` 按值接收 `KokoroPropagation`�
 
 三种遮挡接口共用时间戳，等时后写覆盖，旧结果丢弃，未来时间报错。新接口必须给正有效期。测量在 `sample_frame + valid_frames` 这一帧的播放接纳前失效，立即播放和定时播放遵循同一规则。过期结果只保留时间戳以防老结果复活。旧接口持续至下次更新。首次发声直接取目标，播放中总增益和各带比例分别用 5 ms 线性过渡。按截止帧拆块。48 kHz 单声道全遮挡、透射 [0.8, 0.4, 0.1]，50、1200、16000 Hz 稳态增益实测 0.796、0.462、0.119。复跑 `cargo test -p kokoro-engine --test spatial_audio -- --nocapture`。
 
+### 多层遮挡和滑动门
+
+[控制端求解器](../crates/kokoro-spatial/src/rooms/propagation.rs)接收物理检测结果、房间编号和场景几何。宿主在射线开始时记录采样帧，测量结束后提交结果。求解使用固定容量的栈上数组，音频回调只接收与手动设置三频段透射相同的命令。
+
+```rust
+use kokoro::engine::Propagation;
+use kokoro::spatial::rooms::{AcousticSolution, Portal, SlidingPanel};
+
+let frame = control.sample_position();
+let portals = [
+    Portal { rooms: [0, 1], center: [0., 1.25, 3.], extent: [1.15, 1.25, 0.], open: 1. },
+    Portal { rooms: [1, 2], center: [0., 1.25, -3.], extent: [1.15, 1.25, 0.], open: 1. },
+];
+let curtain = [0.96, 0.80, 0.55];
+let panel = SlidingPanel { portal_index: 1, offset: [0.; 3], transmission: curtain };
+let wall = [0.18, 0.04, 0.01];
+let layers = [curtain, wall];
+let result = AcousticSolution::solve(
+    &portals, &[panel], &[&layers, &[wall]], 2, [0., 1.55, -6.], 0, [7., 0.67, 14.5],
+).expect("valid physical samples");
+control.set_emitter_propagation(id, 0, Propagation::from_solution(frame, 9600, &result))?;
+```
+
+- 输入 1–32 条等权射线，每条带 0–4 层低中高频振幅。同一碰撞体只提交一次，空层列表表示直达。每条受阻射线逐层相乘，并按频段与门洞路径取较大值。同房间或门户不连通时只用实测射线。
+- 门框使用完整矩形，`open` 是基础透过功率，普通滑门填 1。每个门框最多一块滑动门扇。`offset` 是门扇相对关闭位置沿门框平面内任一坐标轴的有符号位移，单位为米。零位移时走门扇透射，位移达到门宽或门高时完全打开。核心从位移求开口和覆盖矩形，在选中的房间路径上计算各分支的绕射和材质损耗，按面积加权合并功率。沿途前四扇滑门分别计算几何路径，最多 16 个组合。其余滑门保留面积与材质权重，用整扇门框近似几何。
+- `hits` 是受阻射线数。`blocked` 与 `transmission` 用于提交，`gain` 已计入未受阻射线。固定声源可采用按中频能量和遮挡比例求出的 `apparent`。移动车辆保留真实位置和速度以计算多普勒。`excess_seconds` 是绕行路程对应的延时估计，干声不插入延迟。
+- C 调用 `kokoro_solve_propagation`，将返回的 `blocked` 和 `transmission` 填入 `KokoroPropagation`。参数非法时 Rust 返回 `None`，C 返回错误码并保留输出。参见 [C 用例](../crates/kokoro-ffi/tests/header.c) 和[走廊双向行车回归](../crates/kokoro-spatial/tests/propagation.rs)。
+
 ## 声源指向性与空气吸收
 
 两项按发声点设置，默认全向且无空气损耗。各视角独立使用从声源到衰减原点的方向与距离，未指定原点时取监听者位置。声像仍随相机变化。与原点重合时两项增益均为 1。
@@ -173,7 +201,7 @@ c.set_emitter_air_absorption(id, [0.02, 0.25, 1.0])?;
 
 `forward` 为有限、非零的世界空间发声轴，宿主在声源转动时更新。两个角度均为半角，满足 0° ≤ 内角 < 外角 ≤ 180°。内锥增益为 1，外锥以外取线性增益 `outer_gain`（0–1），中间按夹角余弦做 smoothstep。传 `None` 恢复全向。C 用 `kokoro_engine_set_emitter_directivity`，传空指针清除。
 
-空气吸收按低、中、高三带传入 0–12 dB/m 的损耗，假定一个世界单位为一米。上例为便于短距离试听而放大的值。每带将材质透射乘以 `10^(-距离 × 损耗 / 20)`，提取最大增益后复用遮挡的分频器。传全零关闭，C 用 `kokoro_engine_set_emitter_air_absorption`。两项均独立于射线结果的有效期，运行中平滑 5 ms。姿态、材质或模型更新时重算并缓存，多个声部共用。当前区域湿声沿用该传播结果，尚无独立的反射路径。
+空气吸收按低、中、高三带传入 0–12 dB/m 的损耗，假定一个世界单位为一米。上例为便于短距离试听而放大的值。每带将材质透射乘以 `10^(-距离 × 损耗 / 20)`，提取最大增益后复用遮挡的分频器。传全零关闭，C 用 `kokoro_engine_set_emitter_air_absorption`。两项均独立于射线结果的有效期，运行中平滑 5 ms。姿态、材质或模型更新时重算并缓存，多个声部共用。独立的环境返回路径见下文。
 
 运行 `cargo test --locked -p kokoro-engine --test spatial_audio -- --nocapture` 可复测。10 m、材质透射 [0.5, 1, 1]、空气损耗 [0, 0.60206, 1.20412] dB/m 时，各带目标为 [0.5, 0.5, 0.25]。分频带重叠，50、1200、16000 Hz 正弦实测增益分别为 0.500、0.485、0.259。回归另覆盖分屏、衰减原点变化、墙体过期、关闭和销毁。
 
@@ -212,7 +240,7 @@ cargo clippy --locked -p kokoro-spatial -p kokoro-engine --all-targets --all-fea
 
 ## 房间门户与离线响应
 
-控制端使用 `kokoro_spatial::rooms::PortalPath::find` 或 `kokoro_portal_path`。宿主确定声源和耳朵所属的凸房间 ID。最多 32 个双向矩形开孔，半尺寸仅一个轴为零。开度表示透过功率，零会断开连接。路径搜索先按门心间距与开度代价选择通路，再将折点约束到开口内。返回路径米数、额外秒数、首段方向上的虚拟声源和三带振幅。绕射按 250、1000、4000 Hz 与额外路程估算。该函数只提供控制值，未向干声插入传播延迟。多条路径不相干叠加、曲面和动态网格反射均未建模。
+控制端使用 `kokoro_spatial::rooms::PortalPath::find` 或 `kokoro_portal_path`。宿主确定声源和耳朵所属的凸房间 ID。最多 32 个双向矩形开孔，半尺寸仅一个轴为零。开度表示透过功率，零会断开连接。路径搜索先按门心间距与开度代价选择通路，再将折点约束到开口内。返回路径米数、额外秒数、首段方向上的虚拟声源和三带振幅。绕射按 250、1000、4000 Hz 与额外路程估算。该函数只提供控制值，未向干声插入传播延迟。该接口只求一条路径。合并门扇和开口时使用 `AcousticSolution::solve`。两者均未建模曲面或动态网格反射。
 
 `RoomBake::bake` 与 `kokoro_bake_room` 在控制端生成浮点交错立体声湿响应。位置相对于房间最小角，以米为单位，面反射振幅顺序为 −X、+X、−Y、+Y、−Z、+Z。镜像总阶数 1–12，听者朝 −Z。直达声到达时为时间零，响应不含直达声。烘焙结果只对指定听音点和声源有效。C 先传 NULL 和 0 查询样本数，再用对应容量写入。卷积接入和分区延迟见[卷积混响](spatial/CONVOLUTION.md)。
 

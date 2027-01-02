@@ -11,6 +11,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- [Control-side propagation](docs/SPATIAL_AUDIO.md#多层遮挡和滑动门) in Rust and C
+  combines layered ray hits with diffraction through openings and transmission
+  through sliding panels. Hosts supply collision results and scene geometry.
+
 - [Music containers](docs/MUSIC.md) share an instance clock across layers,
   parameter blends, crossfading segments and one-shot stingers. Beat and bar
   starts use fractional tempo spans. Sync groups reserve capacity together,

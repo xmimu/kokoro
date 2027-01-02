@@ -361,17 +361,21 @@ fn split_screen_motion_occlusion_and_zone_replacement_do_not_touch_allocator() {
     )
     .unwrap();
     c.set_emitter_air_absorption(id, [0.01, 0.1, 0.5]).unwrap();
-    c.set_emitter_propagation(
-        id,
+    let layers = [[0.9, 0.6, 0.2], [1., 0.5, 0.5]];
+    let solved = kokoro_spatial::rooms::AcousticSolution::solve(
+        &[],
+        &[],
+        &[&layers, &layers, &layers, &layers, &[]],
         0,
-        kokoro_engine::Propagation {
-            sample_frame: c.sample_position(),
-            valid_frames: 17,
-            blocked: 0.8,
-            transmission: [0.9, 0.3, 0.1],
-        },
+        [0.; 3],
+        0,
+        [4., 0., 0.],
     )
     .unwrap();
+    let measurement = kokoro_engine::Propagation::from_solution(c.sample_position(), 17, &solved);
+    assert_eq!(measurement.blocked, 0.8);
+    assert_eq!(measurement.transmission, [0.9, 0.3, 0.1]);
+    c.set_emitter_propagation(id, 0, measurement).unwrap();
     realtime(|| r.render_block(64));
     for amount in [1., 0.] {
         for slot in 0..MAX_LISTENERS {
